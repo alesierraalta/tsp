@@ -1018,6 +1018,41 @@ func TestCheckAcceptsASubheadingThatOpensItsOwnTable(t *testing.T) {
 	}
 }
 
+// A blank line inside the ledger section is not the end of its table. The checker's scanner tolerates one,
+// so a reader that stopped there dropped rows the checker had just validated — and dropped them silently,
+// because nothing said the rows were unread.
+func TestLedgerReadsARowAfterABlankLine(t *testing.T) {
+	head := "## Evidence ledger\n\n" +
+		"| Id | Claim | Executed | Admit | Inputs | Observed | Digest | Normalize | Mutation | Reproduction | Label |\n" +
+		"|---|---|---|---|---|---|---|---|---|---|---|\n"
+	rows := Ledger(head +
+		"| E1 | first | c | go version | i | o |  |  | m | r | observado |\n" +
+		"\n" +
+		"| E2 | second | c | go env GOOS | i | o |  |  | m | r | observado |\n")
+	if len(rows) != 2 || rows[0].ID != "E1" || rows[1].ID != "E2" {
+		t.Fatalf("rows = %v, want E1 and E2: a blank line inside the section hid the row from the runner", rows)
+	}
+}
+
+// The row a reader sees is the row RecordDigest writes: a blank line inside the section is skipped by both,
+// so a digest never lands on a row the reader cannot find, and never refuses a row the reader can see.
+func TestRecordDigestFindsARowAfterABlankLine(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	doc := "## Evidence ledger\n\n" +
+		"| Id | Claim | Executed | Admit | Inputs | Observed | Digest | Normalize | Mutation | Reproduction | Label |\n" +
+		"|---|---|---|---|---|---|---|---|---|---|---|\n" +
+		"| E1 | first | c | go version | i | o |  |  | m | r | observado |\n" +
+		"\n" +
+		"| E2 | second | c | go env GOOS | i | o |  |  | m | r | observado |\n"
+	out, err := RecordDigest(doc, "E2", digest)
+	if err != nil {
+		t.Fatalf("RecordDigest on a row after a blank line: %v", err)
+	}
+	if !strings.Contains(out, "| "+digest+" |") {
+		t.Fatalf("the digest did not land on E2's Digest cell:\n%s", out)
+	}
+}
+
 // The ledger's machine columns are resolved by name, and the row's own Normalize expression is one of them.
 // A header that carries it must resolve it, and a header that does not must leave the field empty rather
 // than borrowing the cell of the column beside it.

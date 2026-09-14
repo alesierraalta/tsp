@@ -284,6 +284,12 @@ func RecordDigest(doc, id, digest string) (string, error) {
 	for _, line := range strings.Split(body, "\n") {
 		t := strings.TrimSpace(line)
 		if !strings.HasPrefix(t, "|") {
+			// A blank line inside the section is not the end of its table, and table skips it too: stopping
+			// here refused a row the reader can see.
+			if t == "" {
+				lineStart += len(line) + 1
+				continue
+			}
 			if seenHeader {
 				break
 			}
@@ -767,7 +773,9 @@ func table(sec string) (rows [][]string, header []string) {
 	for _, l := range strings.Split(sec, "\n") {
 		t := strings.TrimSpace(l)
 		if !strings.HasPrefix(t, "|") {
-			if header != nil {
+			// A blank line inside the section is not the end of its table. scanTable tolerates one, so stopping
+			// here dropped rows the checker had just validated, and dropped them without saying so.
+			if t != "" && header != nil {
 				break
 			}
 			continue
