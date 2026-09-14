@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/alesierraalta/rdd-plus/internal/buildinfo"
+	"github.com/alesierraalta/rdd-plus/internal/plan"
 )
 
 // buildCLI compiles the command once per test binary; the contract under test is the process's,
@@ -172,6 +174,192 @@ func TestFeedbackCLI(t *testing.T) {
 	}
 }
 
+func TestPlanAddFindingCLI(t *testing.T) {
+	bin := buildCLI(t)
+
+	t.Run("adds a finding and leaves a well formed plan", func(t *testing.T) {
+		path := initPlanWithEvidence(t, bin)
+		args := addFindingArgs(path, "F26", "E1", "fixed", "cmd/rdd-plus/main_test.go :: TestPlanAddFindingCLI")
+		out, code := runCLI(t, bin, args...)
+		if code != 0 {
+			t.Fatalf("add-finding exit = %d, want 0\n%s", code, out)
+		}
+
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(string(raw), "\n")
+		line := 0
+		for i, candidate := range lines {
+			if strings.HasPrefix(candidate, "| F26 |") {
+				line = i + 1
+				break
+			}
+		}
+		if line == 0 {
+			t.Fatal("the added finding row is missing")
+		}
+		want := fmt.Sprintf("added F26 to %s at line %d\n", path, line)
+		if out != want {
+			t.Fatalf("add-finding output = %q, want %q", out, want)
+		}
+
+		if !strings.Contains(string(raw), "| F26 | cmd/rdd-plus/main.go:250 |") {
+			t.Fatalf("the finding row is not present:\n%s", raw)
+		}
+		out, code = runCLI(t, bin, "plan", "check", "--path", path)
+		if code != 0 || out != path+": well formed\n" {
+			t.Fatalf("plan check = %d %q, want 0 and well formed", code, out)
+		}
+	})
+
+	t.Run("value refusals exit 2 without changing the plan", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			extra []string
+			want  string
+		}{
+			{"status outside vocabulary", []string{"--status", "resolved"}, plan.FindingsStatusList},
+			{"empty status lists vocabulary", []string{"--status", ""}, plan.FindingsStatusList},
+			{"empty required flag", []string{"--reason", ""}, "--reason"},
+			{"settled status without pinning test", []string{"--status", "fixed"}, "--test"},
+			{"location is not path line", []string{"--location", "cmd/rdd-plus/main.go"}, "path:line"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				path := initPlanWithEvidence(t, bin)
+				args := addFindingArgs(path, "F27", "E1", "open", "")
+				args = append(args, tc.extra...)
+				before, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				out, code := runCLI(t, bin, args...)
+				if code != 2 || !strings.Contains(out, tc.want) {
+					t.Fatalf("refusal = %d %q, want exit 2 containing %q", code, out, tc.want)
+				}
+				after, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(after) != string(before) {
+					t.Fatal("a value refusal must leave the plan byte-identical")
+				}
+			})
+		}
+	})
+
+	t.Run("plan refusals exit 1 without changing the plan", func(t *testing.T) {
+		t.Run("duplicate id", func(t *testing.T) {
+			path := initPlanWithEvidence(t, bin)
+			args := addFindingArgs(path, "F28", "E1", "fixed", "cmd/rdd-plus/main_test.go :: TestPlanAddFindingCLI")
+			if out, code := runCLI(t, bin, args...); code != 0 {
+				t.Fatalf("first add-finding = %d\n%s", code, out)
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, code := runCLI(t, bin, args...)
+			if code != 1 || !strings.Contains(out, "already row") {
+				t.Fatalf("duplicate = %d %q, want exit 1 naming the existing row", code, out)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(after) != string(before) {
+				t.Fatal("a duplicate refusal must leave the plan byte-identical")
+			}
+		})
+
+		t.Run("dangling evidence id", func(t *testing.T) {
+			path := initPlanWithEvidence(t, bin)
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			args := addFindingArgs(path, "F29", "E9", "open", "")
+			out, code := runCLI(t, bin, args...)
+			if code != 1 || !strings.Contains(out, "E9") {
+				t.Fatalf("dangling evidence = %d %q, want exit 1 naming E9", code, out)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(after) != string(before) {
+				t.Fatal("a dangling evidence refusal must leave the plan byte-identical")
+			}
+		})
+
+		t.Run("findings table cut by prose", func(t *testing.T) {
+			path := initPlanWithEvidence(t, bin)
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cut := strings.Replace(string(raw),
+				"|---|---|---|---|---|---|---|---|---|---|\n\nStatuses: open · confirmed · fixed · rejected · wontfix.",
+				"|---|---|---|---|---|---|---|---|---|---|\nprose interrupted the Findings table\n| F0 | `src/old.go:1` | M | yes | E1 | | open | me | - | - |\n\nStatuses: open · confirmed · fixed · rejected · wontfix.", 1)
+			if cut == string(raw) {
+				t.Fatal("test fixture did not cut the Findings table")
+			}
+			if err := os.WriteFile(path, []byte(cut), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			args := addFindingArgs(path, "F30", "E1", "open", "")
+			out, code := runCLI(t, bin, args...)
+			if code != 1 || !strings.Contains(out, "interrupted") {
+				t.Fatalf("cut table = %d %q, want exit 1 naming the interruption", code, out)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(after) != string(before) {
+				t.Fatal("a cut-table refusal must leave the plan byte-identical")
+			}
+		})
+	})
+}
+
+func initPlanWithEvidence(t *testing.T, bin string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "docs", "testing", "test-plan.md")
+	if out, code := runCLI(t, bin, "plan", "init", "--path", path); code != 0 {
+		t.Fatalf("plan init = %d\n%s", code, out)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := "|---|---|---|---|---|---|---|---|\n\n### Hypotheses (razonado)"
+	seeded := strings.Replace(string(raw), marker,
+		"|---|---|---|---|---|---|---|---|\n| E1 | the observed command preserves quoted commas | `go test ./...` | input: quoted comma | output: preserved | reverted -> red | rerun it | observado |\n\n### Hypotheses (razonado)", 1)
+	if seeded == string(raw) {
+		t.Fatal("test fixture could not find the Evidence ledger table")
+	}
+	if err := os.WriteFile(path, []byte(seeded), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func addFindingArgs(path, id, evidence, status, test string) []string {
+	args := []string{"plan", "add-finding", "--path", path, "--id", id, "--location", "cmd/rdd-plus/main.go:250", "--severity", "data loss", "--data-safe", "yes", "--evidence", evidence, "--status", status, "--verdict-by", "tester / 2026-09-14", "--reason", "confirmed by the real run"}
+	if test != "" {
+		args = append(args, "--test", test)
+	}
+	return args
+}
+
 func runCLI(t *testing.T, bin string, args ...string) (string, int) {
 	t.Helper()
 	cmd := exec.Command(bin, args...)
@@ -189,7 +377,7 @@ func runCLI(t *testing.T, bin string, args ...string) (string, int) {
 
 // A usage text that does not list a command it accepts sends users to the wrong place.
 func TestUsageListsEveryBenchSubcommand(t *testing.T) {
-	for _, sub := range []string{"bench run", "bench score", "bench history", "bench compare", "bench rescore", "plan init", "plan check", "plan gaps"} {
+	for _, sub := range []string{"bench run", "bench score", "bench history", "bench compare", "bench rescore", "plan init", "plan check", "plan gaps", "plan add-finding"} {
 		if !strings.Contains(usage, sub) {
 			t.Errorf("usage does not document %q", sub)
 		}

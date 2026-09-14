@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -32,7 +33,7 @@ commands:
   doctor   report installed skills, the hook wiring, and optional capabilities
   bench    run the testing skill against sealed-key fixtures and score it (run | score | history)
   plan     write the skeleton, check the contract, and name what breadth is still owed
-           (init | check | gaps)
+           (init | check | gaps | add-finding)
   check    say what this repository still owes, from git and the plan alone: no hook payload,
            no transcript, no host. Exit 1 when there is something to do.
   feedback record an honest process report on the method itself, or read the reports back
@@ -56,6 +57,10 @@ plan init [--path docs/testing/test-plan.md] [--force]
 plan check [--path docs/testing/test-plan.md]
 plan gaps  [--path docs/testing/test-plan.md]
            (swept = status done, fixed or closed; n/a, na, none and skipped leave the denominator)
+plan add-finding [--path docs/testing/test-plan.md] --id <id> --location <path:line> --severity <class>
+                 --data-safe <yes|no> --evidence <ids> [--test <test>] --status <status>
+                 --verdict-by <name/date> --reason <text> [--fingerprint <digest>]
+                 (exit 2 for invocation values; exit 1 for plan refusals)
 check [--cwd .]
 feedback [--config-dir <dir>] [--template] [--file <path>] [--plan <path>] [--summary]
 `
@@ -233,6 +238,9 @@ func runPlan(args []string) int {
 		fmt.Fprint(os.Stderr, usage)
 		return 2
 	}
+	if args[0] == "add-finding" {
+		return runPlanAddFinding(args[1:])
+	}
 	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
 	path := fs.String("path", plan.DefaultPath, "plan file")
 	force := fs.Bool("force", false, "replace an existing plan (init only)")
@@ -276,6 +284,39 @@ func runPlan(args []string) int {
 		fmt.Fprint(os.Stderr, usage)
 		return 2
 	}
+}
+
+func runPlanAddFinding(args []string) int {
+	fs := flag.NewFlagSet("plan add-finding", flag.ContinueOnError)
+	path := fs.String("path", plan.DefaultPath, "plan file")
+	id := fs.String("id", "", "finding identifier")
+	location := fs.String("location", "", "finding location (path:line)")
+	severity := fs.String("severity", "", "consequence class")
+	dataSafe := fs.String("data-safe", "", "whether data is safe")
+	evidence := fs.String("evidence", "", "evidence ledger ids")
+	test := fs.String("test", "", "pinning test")
+	status := fs.String("status", "", "finding status")
+	verdictBy := fs.String("verdict-by", "", "verdict author and date")
+	reason := fs.String("reason", "", "reason for the finding")
+	fingerprint := fs.String("fingerprint", "", "cited-files fingerprint")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	line, err := plan.AddFinding(*path, plan.Finding{
+		ID: *id, Location: *location, Severity: *severity, DataSafe: *dataSafe,
+		Evidence: *evidence, Test: *test, Status: *status, VerdictBy: *verdictBy,
+		Reason: *reason, Fingerprint: *fingerprint,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "plan add-finding:", err)
+		if errors.Is(err, plan.ErrUsage) {
+			return 2
+		}
+		return 1
+	}
+	fmt.Printf("added %s to %s at line %d\n", *id, *path, line)
+	return 0
 }
 
 // probeHook runs the wired Stop command the way Claude Code does, with an empty payload on

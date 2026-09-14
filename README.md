@@ -31,6 +31,7 @@ directory and `--dry-run` to see the plan.
 | `rdd-plus gate` | The Stop hook. Reads the hook payload on stdin, decides, logs one line, and emits Stop feedback when a session changed production source without loading the adversarial testing discipline. Always exits 0. |
 | `rdd-plus sync` | Installs the embedded skills and wires the gate. Idempotent. |
 | `rdd-plus doctor` | Reports installed skills (and whether they drift from the embedded version), whether the hook is wired, and which optional tools are on PATH with what degrades without each. `--json` for machines. Exit 1 when git, a skill, or the hook is missing. |
+| `rdd-plus plan add-finding` | Appends one validated Findings row without touching the Evidence ledger. Exit 2 for invocation values and 1 for plan refusals. |
 | `rdd-plus feedback` | Records one honest process report about the testing method itself, or reads the reports back. `--template` prints a fillable skeleton, `--file <path>` records it, `--summary` (the default) answers whether the method is earning its keep. |
 | `rdd-plus version` | Prints the version. |
 
@@ -93,6 +94,7 @@ template.
 
 ```
 rdd-plus plan init                # write the skeleton, tables and all; never overwrites silently
+rdd-plus plan add-finding --id F1 --location src/a.js:5 --severity "data loss" --data-safe yes --evidence E1 --status fixed --test "tests/a.test.js :: keeps a comma" --verdict-by "me / 2026-09-10" --reason "the test holds the verdict"
 rdd-plus plan check               # exit 1 and name every breach of the contract
 ```
 
