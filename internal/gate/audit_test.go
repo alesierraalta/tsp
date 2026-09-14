@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/alesierraalta/rdd-plus/internal/plan"
 )
 
 // The gate's first question is "was the discipline invoked at all". Its second is the one the
@@ -104,5 +106,159 @@ func auditRepo() *fakeRepo {
 		root:   "/repo",
 		status: porcelain(" M src/app.js"),
 		files:  map[string]time.Time{"src/app.js": auditNow},
+	}
+}
+
+// The operator line is built from the decision, never by counting phrases inside the report this
+// package wrote. The prose here is the real one Gaps.Report() writes, colon and all: three unswept
+// layers, and no structured decision behind them. Reading the text would print "3 layer(s) assigned
+// and never invoked" for a Result that holds no such count.
+func TestAuditLineReadsTheDecisionNotTheProse(t *testing.T) {
+	gaps, err := plan.GapsIn("## Layer matrix\n\n| Layer | Skill | Scope | Status |\n|---|---|---|---|\n" +
+		"| Security | `appsec-adversarial-auditor` | untrusted input | pending |\n" +
+		"| Persistence | `database-persistence-testing` | schema | pending |\n" +
+		"| Critical e2e journeys | `real-run-validation` | checkout | pending |\n")
+	if err != nil {
+		t.Fatalf("the fixture plan must read: %v", err)
+	}
+	res := Result{Audit: true, Reason: BuildAuditReason("docs/testing/test-plan.md", gaps.Report())}
+	if line := auditLine(res); line != "rdd-plus: the testing plan owes nothing. Want feedback on this run?" {
+		t.Fatalf("the line reads the decision, never the report text: %q", line)
+	}
+}
+
+// Layers swept is not breadth covered: every layer here is done and one ranked target is not, so the
+// run still owes and the operator line has to name the target instead of taking the all-clear.
+func TestDecideAuditLineNamesPendingTargetsWhenNoLayerIsOwed(t *testing.T) {
+	planned := "## Layer matrix\n\n| Layer | Skill | Scope | Status |\n|---|---|---|---|\n" +
+		"| Security | `appsec-adversarial-auditor` | untrusted input | done |\n\n" +
+		"## Ranked targets\n\n| Target | Verdict | Status |\n|---|---|---|\n" +
+		"| 1. token refresh | probe | pending |\n"
+	r := auditRepo()
+	r.transcript = stamped(auditStart, `{"name":"Skill","input":{"skill":"test-strategy"}}`)
+	r.plan = planned
+	res := Decide(Input{TranscriptPath: "t"}, r.deps(auditNow))
+	if !res.Audit {
+		t.Fatalf("the discipline ran and left a target pending: %s", res.Reason)
+	}
+	line := auditLine(res)
+	t.Logf("operator line: %s", line)
+	if strings.Contains(line, "owes nothing") {
+		t.Fatalf("targets are breadth owed: %q", line)
+	}
+	if !strings.Contains(line, "1 ranked target(s) still pending") {
+		t.Fatalf("auditLine = %q, want the pending target named", line)
+	}
+}
+
+// auditLine renders the decision, not its own prose. One line, always with the feedback offer, naming
+// whichever half of the breadth is owed — both when both are.
+func TestAuditLineNamesWhicheverHalfIsOwed(t *testing.T) {
+	const offer = "Want feedback on this run?"
+	cases := []struct {
+		name    string
+		res     Result
+		want    string
+		notWant string
+	}{
+		{name: "three layers owed", res: Result{Audit: true, Reason: "x", Owed: 3},
+			want: "3 layer(s) assigned and never invoked"},
+		{name: "one layer owed", res: Result{Audit: true, Reason: "x", Owed: 1},
+			want: "1 layer(s) assigned and never invoked", notWant: "target(s)"},
+		{name: "two targets pending", res: Result{Audit: true, Reason: "x", Pending: 2},
+			want: "2 ranked target(s) still pending", notWant: "owes nothing"},
+		{name: "both halves owed", res: Result{Audit: true, Reason: "x", Owed: 1, Pending: 2},
+			want: "1 layer(s) assigned and never invoked, 2 ranked target(s) still pending"},
+		{name: "a cut breadth table", res: Result{Audit: true, Reason: "x", Unreadable: 1},
+			want: "1 breadth table(s) could not be read", notWant: "owes nothing"},
+		{name: "no layer matrix", res: Result{Audit: true, Reason: "x", Unplanned: true},
+			want: "the breadth sweep was never planned", notWant: "owes nothing"},
+		{name: "nothing owed", res: Result{Audit: true, Reason: "x"}, want: "owes nothing"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			line := auditLine(tc.res)
+			if !strings.Contains(line, tc.want) {
+				t.Fatalf("auditLine = %q, want %q", line, tc.want)
+			}
+			if tc.notWant != "" && strings.Contains(line, tc.notWant) {
+				t.Fatalf("auditLine = %q, must not name %q", line, tc.notWant)
+			}
+			if !strings.Contains(line, offer) {
+				t.Fatalf("the offer rides on every line: %q", line)
+			}
+			if strings.Contains(line, "\n") {
+				t.Fatalf("the operator line is one line: %q", line)
+			}
+		})
+	}
+}
+
+// The counts come from the plan, not from parsing the report twice: the audit that reaches Decide has
+// to carry what GapsIn found, and the reason it carries is the line-anchored report, so this test
+// cannot pass vacuously against the prose-counting shape it replaces.
+func TestDecideCarriesTheOwedCountsIntoTheAudit(t *testing.T) {
+	planned := "## Layer matrix\n\n| Layer | Skill | Scope | Status |\n|---|---|---|---|\n" +
+		"| Security | `appsec-adversarial-auditor` | untrusted input | pending |\n\n" +
+		"## Ranked targets\n\n| Target | Verdict | Status |\n|---|---|---|\n" +
+		"| 1. token refresh | probe | pending |\n" +
+		"| 2. slug rendering | probe | pending |\n"
+	r := auditRepo()
+	r.transcript = stamped(auditStart, `{"name":"Skill","input":{"skill":"test-strategy"}}`)
+	r.plan = planned
+	res := Decide(Input{TranscriptPath: "t"}, r.deps(auditNow))
+	if !res.Audit {
+		t.Fatalf("the discipline ran and left breadth owed: %s", res.Reason)
+	}
+	if res.Owed != 1 || res.Pending != 2 {
+		t.Fatalf("owed = %d, pending = %d, want 1 layer and 2 targets", res.Owed, res.Pending)
+	}
+	if !strings.Contains(res.Reason, "assigned and never invoked") || !strings.Contains(res.Reason, "(line ") {
+		t.Fatalf("the reason must be the line-anchored report, or this test proves nothing:\n%s", res.Reason)
+	}
+	line := auditLine(res)
+	t.Logf("operator line: %s", line)
+	for _, want := range []string{"1 layer(s) assigned and never invoked", "2 ranked target(s) still pending"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("auditLine = %q, want %q", line, want)
+		}
+	}
+}
+
+// Any() is also true for a cut breadth table and for a plan that never carried a layer matrix, and
+// neither raises Owed or Pending: reading only those two is how a run whose only owed signal was
+// unreadable still told its operator the plan owes nothing. A finished plan carries no counts at all.
+func TestDecideNamesWhatItCouldNotReadOrPlan(t *testing.T) {
+	r := auditRepo()
+	r.transcript = stamped(auditStart, `{"name":"Skill","input":{"skill":"test-strategy"}}`)
+	r.plan = "## Layer matrix\n\n| Layer | Skill | Scope | Status |\n|---|---|---|---|\n" +
+		"| Security | `appsec-adversarial-auditor` | x | done |\n" +
+		"a sentence that closes the table\n" +
+		"| Persistence | `database-persistence-testing` | x | done |\n"
+	res := Decide(Input{TranscriptPath: "t"}, r.deps(auditNow))
+	if !res.Audit || res.Unreadable != 1 || !strings.Contains(res.Reason, "Layer matrix") {
+		t.Fatalf("audit = %v, unreadable = %d, the reason must name the unreadable table:\n%s", res.Audit, res.Unreadable, res.Reason)
+	}
+	if line := auditLine(res); strings.Contains(line, "owes nothing") {
+		t.Fatalf("an unreadable table is not nothing owed: %q", line)
+	}
+	// A plan that never carried a layer matrix is the same false all-clear, reached the same way.
+	r.plan = "## Ranked targets\n\n| Target | Verdict | Status |\n|---|---|---|\n| 1. token refresh | probe | done |\n"
+	done := Decide(Input{TranscriptPath: "t"}, r.deps(auditNow))
+	if !done.Audit || !done.Unplanned || strings.Contains(auditLine(done), "owes nothing") {
+		t.Fatalf("a plan with no layer matrix must not read as nothing owed: %s", done.Reason)
+	}
+	// A plan that swept everything carries zero counts, and says so.
+	r.plan = "## Layer matrix\n\n| Layer | Skill | Scope | Status |\n|---|---|---|---|\n" +
+		"| Security | `appsec-adversarial-auditor` | untrusted input | done |\n\n" +
+		"## Ranked targets\n\n| Target | Verdict | Status |\n|---|---|---|\n" +
+		"| 1. token refresh | probe | done |\n"
+	finished := Decide(Input{TranscriptPath: "t"}, r.deps(auditNow))
+	if !finished.Audit || finished.Owed != 0 || finished.Pending != 0 || finished.Unreadable != 0 || finished.Unplanned {
+		t.Fatalf("a finished plan carries no counts: audit = %v, owed = %d, pending = %d, unreadable = %d, unplanned = %v",
+			finished.Audit, finished.Owed, finished.Pending, finished.Unreadable, finished.Unplanned)
+	}
+	if line := auditLine(finished); !strings.Contains(line, "owes nothing") {
+		t.Fatalf("a finished run says so: %q", line)
 	}
 }
