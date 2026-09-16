@@ -121,50 +121,71 @@ func TestRunRefusesToWriteAPlanThatChangedUnderIt(t *testing.T) {
 // the write it guards are two separate steps: a writer landing between them was erased just the same. Every writer
 // of the plan takes one lock, so the recording run has to take it too, and the observable difference is that a run
 // holding no lock writes while another writer still holds it. This test pins that ordering: the lock is held until
-// the run has reached its rows, and the release is recorded before it happens, so a run that returns before the
-// release is a run that wrote unserialized. The grace period below only gives a correct run the moment it needs to
-// attempt the lock; a run that never takes it is caught by the assertion, not by a stopwatch.
+// the run has reached its rows, and the run must not finish while the test still holds it. The test owns the
+// release, so a run that fails before its rows cannot leave the lock, or a goroutine waiting for one, behind.
 func TestRecordWaitsForThePlanLock(t *testing.T) {
 	path := writeTestPlan(t, "## Evidence ledger\n\n"+testLedgerHeader+testRow("E1", "`printf 'one\\n'`"))
 	out, errOut := &bytes.Buffer{}, &bytes.Buffer{}
+	dir := t.TempDir()
 
 	lock, err := plan.LockPlan(path)
 	if err != nil {
 		t.Fatalf("taking the plan lock: %v", err)
 	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			plan.UnlockPlan(lock)
+		}
+	}
+	defer release()
+
 	rowRan := make(chan struct{})
 	var rowSignal sync.Once
-	released := make(chan struct{})
+	done := make(chan int, 1)
 	go func() {
-		<-rowRan
-		time.Sleep(100 * time.Millisecond)
-		close(released)
-		plan.UnlockPlan(lock)
+		done <- Run(Request{
+			Path:    path,
+			Execute: true,
+			Record:  []string{"E1"},
+			Dir:     dir,
+		}, Deps{
+			Run: func(_ context.Context, _, _ string) (string, error) {
+				// The row machine may reach the runner more than once for one row; the signal is about the run
+				// having reached the rows, not about the number of calls.
+				rowSignal.Do(func() { close(rowRan) })
+				return "one\n", nil
+			},
+			Out: out,
+			Err: errOut,
+		})
 	}()
 
-	code := Run(Request{
-		Path:    path,
-		Execute: true,
-		Record:  []string{"E1"},
-		Dir:     t.TempDir(),
-	}, Deps{
-		Run: func(_ context.Context, _, _ string) (string, error) {
-			// The row machine may reach the runner more than once for one row; the signal is about the run
-			// having reached the rows, not about the number of calls.
-			rowSignal.Do(func() { close(rowRan) })
-			return "one\n", nil
-		},
-		Out: out,
-		Err: errOut,
-	})
-
 	select {
-	case <-released:
-	default:
-		t.Fatalf("the run finished (exit %d) before the writer holding the plan lock let go, so an edit landing between the check and the write is still lost\nstdout: %s\nstderr: %s", code, out, errOut)
+	case <-rowRan:
+	case code := <-done:
+		t.Fatalf("the run finished (exit %d) before reaching its rows, so the handshake proves nothing", code)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the run never reached its rows, so the ordering the lock exists for was never exercised")
 	}
-	if code != 0 {
-		t.Fatalf("once the lock is free the run must record the row: exit %d\nstdout: %s\nstderr: %s", code, out, errOut)
+
+	// The test still holds the lock, so a run that reaches its write without waiting for it finishes here.
+	// That is the defect: the write it makes erases whatever the holder is writing.
+	select {
+	case code := <-done:
+		t.Fatalf("the run finished (exit %d) while the writer still held the plan lock: an unserialized write is the defect the lock exists to prevent", code)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	release()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("once the lock is free the run must record the row: exit %d\nstdout: %s\nstderr: %s", code, out, errOut)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the run did not finish after the lock was released")
 	}
 	after, err := os.ReadFile(path)
 	if err != nil {
