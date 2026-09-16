@@ -79,20 +79,42 @@ func TestNoRunArtifactsAreEmbedded(t *testing.T) {
 // invoked is believed even when nothing can prove it, and an inline run of a sibling is indistinguishable from a
 // skipped one. The mitigation is disclosure, and this skill is what tells the session to write it: the routing
 // ledger entry for an invoked sibling has to say which mode it ran in. This pins that rule, because its removal
-// is what puts the plan back to reporting coverage nobody can check.
+// is what puts the plan back to reporting coverage nobody can check. The words are checked inside the clause that
+// carries the rule: `routing ledger` and `skipped` read as ordinary prose elsewhere in the skill, so a document
+// that lost the rule could still carry every word of it.
 func TestStrategySkillRequiresTheInvocationModeInTheRoutingLedger(t *testing.T) {
 	data, err := fs.ReadFile(Skills(), "test-strategy/SKILL.md")
 	if err != nil {
 		t.Fatalf("SKILL.md missing: %v", err)
 	}
-	text := string(data)
+	rule := routingLedgerRule(string(data))
+	if rule == "" {
+		t.Fatalf("test-strategy no longer carries the routing-ledger rule")
+	}
 	for _, want := range []struct{ phrase, contract string }{
-		{"routing ledger", "the reply section that carries the per-sibling verdicts, so the mode has somewhere to live"},
-		{"`inline: <path to its SKILL.md>`", "the mode an inline run has to report, which is the only thing that separates it from a skipped one"},
+		{"`contributed rows`", "the entry an invoked sibling has to carry"},
+		{"`invoked`", "the verdict that separates a sibling that ran from one that did not"},
 		{"`skipped`", "the other entry the same ledger rule has to carry"},
+		{"reason", "the reason every entry owes, so a verdict without one is not the contract"},
+		{"`inline: <path to its SKILL.md>`", "the mode an inline run has to report, which is the only thing that separates it from a skipped one"},
 	} {
-		if !strings.Contains(text, want.phrase) {
-			t.Errorf("test-strategy no longer names %s: %s", want.phrase, want.contract)
+		if !strings.Contains(rule, want.phrase) {
+			t.Errorf("the routing-ledger rule no longer names %s: %s", want.phrase, want.contract)
 		}
 	}
+}
+
+// routingLedgerRule returns the parenthetical clause that carries the routing-ledger rule, with the
+// document's wrapping collapsed so a reflowed line does not decide whether the rule is found.
+func routingLedgerRule(doc string) string {
+	flat := strings.Join(strings.Fields(doc), " ")
+	start := strings.Index(flat, "routing ledger (")
+	if start < 0 {
+		return ""
+	}
+	rule := flat[start:]
+	if end := strings.Index(rule, ")"); end >= 0 {
+		return rule[:end]
+	}
+	return rule
 }
