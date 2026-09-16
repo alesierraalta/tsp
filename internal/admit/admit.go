@@ -152,33 +152,7 @@ func Run(req Request, deps Deps) int {
 		// belong to the plan it read, so writing them over a file another writer has changed since would erase
 		// that edit and pin a claim against a plan that no longer exists. The run refuses instead of
 		// overwriting a document it did not read.
-		//
-		// The re-read and the write that follows it are one transaction: every writer of the plan takes this
-		// lock, so no cooperating writer can land an edit between the comparison and the write it guards. The
-		// lock covers those two steps and not the rows, which is why the comparison above is still needed — a
-		// writer that edited while the rows ran is refused rather than overwritten. A lock that cannot be taken
-		// is a refusal, never an unserialized write.
-		lock, err := plan.LockPlan(req.Path)
-		if err != nil {
-			fmt.Fprintln(deps.Err, "plan admit:", err)
-			return 1
-		}
-		defer plan.UnlockPlan(lock)
-		now, err := os.ReadFile(req.Path)
-		if err != nil {
-			fmt.Fprintln(deps.Err, "plan admit:", err)
-			return 1
-		}
-		if string(now) != string(raw) {
-			fmt.Fprintf(deps.Err, "plan admit: %s changed while the rows ran; nothing was written (the digests this run observed belong to the plan it read, not to the one on disk now)\n", req.Path)
-			return 1
-		}
-		info, err := os.Stat(req.Path)
-		if err != nil {
-			fmt.Fprintln(deps.Err, "plan admit:", err)
-			return 1
-		}
-		if err := os.WriteFile(req.Path, []byte(doc), info.Mode().Perm()); err != nil {
+		if err := writeRecorded(req.Path, raw, doc); err != nil {
 			fmt.Fprintln(deps.Err, "plan admit:", err)
 			return 1
 		}
@@ -191,6 +165,33 @@ func Run(req Request, deps Deps) int {
 		return 1
 	}
 	return 0
+}
+
+// writeRecorded replaces the plan with doc, once the lock proves the file is still the one the run read.
+//
+// The re-read and the write that follows it are one transaction: every writer of the plan takes this lock, so
+// no cooperating writer can land an edit between the comparison and the write it guards. The lock covers those
+// two steps and not the rows — the comparison is still needed because a writer that edited while the rows ran is
+// refused rather than overwritten — and it ends here, so the reporting that follows the write never holds the
+// plan. A lock that cannot be taken is a refusal, never an unserialized write.
+func writeRecorded(path string, raw []byte, doc string) error {
+	lock, err := plan.LockPlan(path)
+	if err != nil {
+		return err
+	}
+	defer plan.UnlockPlan(lock)
+	now, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if string(now) != string(raw) {
+		return fmt.Errorf("%s changed while the rows ran; nothing was written (the digests this run observed belong to the plan it read, not to the one on disk now)", path)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, []byte(doc), info.Mode().Perm())
 }
 
 // unknownID returns the first id in ids that names no ledger row, or "" when every id names one. An
