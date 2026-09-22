@@ -53,10 +53,11 @@ context, a template variable rendering empty because the key was missing.
 
 ## The counting principle
 
-For every stage: `in`, `out`, `dropped`, and a reason label per drop.
-`out + dropped == in` must hold, and every unit in `dropped` must carry a reason a human
-would accept. When the numbers do not add up, stop and find the leak before measuring
-anything else. This single table finds more silent loss than any amount of reading.
+For every stage: `in`, `out`, `dropped`, and a reason label per drop. Declare the
+stage-appropriate conservation or reconciliation equation before measuring it. Simple
+one-to-one stages may use `out + dropped == in`, but fan-out, aggregation, joins, retries,
+and sampling require a different equation or denominator. Every unattributed drop is a
+defect under that equation; stop and find the leak before measuring anything else.
 
 ## The with/without diff — for every filter, scope and truncation
 

@@ -24,20 +24,24 @@ LIES. NOT for: crashes, exceptions, failing tests, or security exploitation.
 1. **A system's self-report is a claim, not a measurement.** "OK", exit 0, 200, "0
    errors" say the code RAN, never that the outcome is CORRECT. Never accept them as
    quality evidence.
-2. No quality claim without a NUMBER, a frozen goldset it was measured on, and the date.
+2. No quality claim without a NUMBER, an appropriate frozen oracle (goldset, invariant,
+   reconciliation equation, contract, or reference distribution), and the measurement date.
    "It works well" is not a result.
 3. **Validate the metric before the system**: deliberately break the pipeline (empty the
    index, shuffle the retrieval, drop the reranker, corrupt an input) and confirm the
    metric DROPS. A metric that stays green on a broken system measures nothing — that is
    the first finding, and it outranks everything else.
-4. Every stage reports **in / out / dropped, with a named reason per drop**. An
-   unattributed drop is a defect, whatever the final output looks like.
+4. Every stage reports **in / out / dropped, with a named reason per drop**. Declare a
+   stage-appropriate conservation or reconciliation equation; fan-out, aggregation, joins,
+   retries, and sampling may not satisfy `out + dropped == in`. An unattributed drop is a
+   defect under that equation.
 5. Every filter, permission scope and truncation must be probed WITH and WITHOUT it, and
    the difference set inspected item by item. Over-restriction is invisible by design.
 6. Never conclude from one sample or one run. Nondeterministic output is judged over N
    runs and over the goldset.
-7. Report as a defect anything the system CANNOT observe about itself — a missing
-   counter is why nobody noticed.
+7. Report what the system CANNOT observe as a finding, then classify the consequence:
+   release blocker, observability debt, or accepted risk with a reason. "The system cannot
+   observe X" is a finding; a missing counter is not automatically a defect.
 
 ## Decision Gates
 
@@ -68,8 +72,8 @@ LIES. NOT for: crashes, exceptions, failing tests, or security exploitation.
 
 The stage table (stage → in → out → dropped → reason), the baseline number with its
 goldset and date, the metric-validation result (what broke, how much it dropped), the
-ablation table, and defects split into `pérdida de calidad` vs `ceguera del sistema`.
-Say plainly what remains unmeasured.
+ablation table, and defects split into `quality loss` vs `system blindness`. Say plainly
+what remains unmeasured.
 
 ## References
 

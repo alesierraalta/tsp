@@ -43,7 +43,11 @@ is blind and every green it ever produced was noise.
 | Return a constant answer for everything | Every quality metric collapses to the baseline |
 
 This is mutation testing applied to the evaluation. A green suite over a deliberately
-broken system is the finding, and it outranks anything else you would report.
+broken system is the finding, and it outranks anything else you would report. Before
+trusting a metric, also try to satisfy it while making the outcome worse (metric
+gaming/Goodhart); if it stays green while the outcome degrades, the metric is the first
+finding. Check drift and segment shifts, and record who changed an alert threshold, when,
+and why.
 
 ## 4. Attribute the loss — ablation and ceiling
 

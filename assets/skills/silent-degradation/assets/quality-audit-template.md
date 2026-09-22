@@ -33,7 +33,7 @@
 
 ## Findings
 
-| # | Type (pérdida de calidad / ceguera del sistema) | path:line | Evidence | Fix + the counter left behind |
+| # | Type (quality loss / system blindness) | path:line | Evidence | Fix + the counter left behind |
 |---|---|---|---|---|
 
 ## Unmeasured
