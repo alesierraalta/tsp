@@ -11,7 +11,19 @@ from __future__ import annotations
 # 1) Import the REAL module under test (run with the right venv / PYTHONPATH).
 # from my_pkg.some_module import Thing, ThingError
 
-REAL_INPUT = b"a realistic, representative payload — not foo/bar"
+REAL_INPUT = "a realistic, representative payload — not foo/bar".encode("utf-8")
+EXPECTED_RESULT: object = "<adapt: expected output or observed side-effect snapshot>"
+
+
+def check(result: object) -> bool:
+    """Compare an observed result or side-effect snapshot with the contract."""
+    if result != EXPECTED_RESULT:
+        raise AssertionError(
+            "observed result differs from expected contract:\n"
+            f"  expected: {EXPECTED_RESULT!r}\n"
+            f"  observed: {result!r}"
+        )
+    return True
 
 
 def line(title: str) -> None:
@@ -25,7 +37,7 @@ def main() -> None:
     # result = thing.do(REAL_INPUT)
     # print(f"input   : {REAL_INPUT!r}")
     # print(f"output  : {result!r}")
-    # print(f"matches?: {check(result)}")
+    # print(f"matches?: {check(result)}")  # ADAPT: set EXPECTED_RESULT, then uncomment.
 
     line("FAILURE PATH — must fail as intended, not silently")
     # try:

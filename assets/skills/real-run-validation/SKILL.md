@@ -21,25 +21,35 @@ runtime surface to drive).
 
 - Exercise the REAL built artifact (installed module / running service / real
   CLI), never a mock or reimplementation.
-- Use REAL, representative inputs — a plausible payload, secret, file, or
-  request — not `foo`/`bar` placeholders.
+- Use representative, synthetic, disposable inputs — a plausible payload, file,
+  or request — not `foo`/`bar` placeholders. Never use real secrets, tenants, or
+  production data unless separately authorized.
+- Before execution, resolve and record the actual artifact identity (import path,
+  binary path, or service build) so the run proves this checkout runs, not an
+  editable install elsewhere.
+- Before execution, confirm the target is local, ephemeral, or explicitly authorized.
+  Shared, remote, staging, production, and multi-tenant targets require explicit
+  authorization and the applicable safety gate.
 - OBSERVE and report actual outputs and side effects; do not infer success
   from exit code alone.
-- Explicitly probe the failure path (bad input, tamper, wrong auth) and
-  confirm it fails as intended — fail-closed, not silently.
+- Explicitly probe at least one contract-relevant failure or rejection path where
+  applicable, and confirm it fails as intended — fail-closed, not silently.
 - State plainly what was validated vs what was NOT reachable this way.
 - Never invent output. If you cannot run it, say so and stop.
 - Evidence: every finding carries an executed evidence record per
   `~/.claude/skills/test-strategy/references/evidence.md`; no finding from reading alone.
-- Put throwaway drivers in a scratchpad/temp dir, never in the repo diff. Remove them only after previewing the exact owned path and explicitly confirming destructive deletion; retain rollback/inspection artifacts when required and report skipped ambiguous items.
+- Keep throwaway drivers in bounded, owned scratch paths, never in the repo diff;
+  remove owned scratch artifacts after retaining required evidence and report skipped
+  or ambiguous cleanup.
 
 ## Plan Contribution
 
 When invoked by `test-strategy` in PLAN mode: do not execute. Return target rows for the plan:
 target (journey or runtime surface) · check (real-artifact drive: happy path plus one failure
-path) · target depth · consequence class · why. Cover the two or three journeys the business
-cannot lose and every runtime surface the change touches.
-Also fill the plan's "Real-run recipes" table for every journey you contribute (start command, data setup, sample requests, expected observable); EXECUTE reuses it instead of rediscovering ports, seeds, and codes.
+path) · target depth · consequence class · why. Cover the two or three critical journeys the business cannot lose and the changed runtime
+surfaces whose consequence warrants a real run. Also fill the plan's "Real-run recipes" table
+for every journey you contribute (start command, data setup, sample requests, expected
+observable); EXECUTE reuses it instead of rediscovering ports, seeds, and codes.
 
 ## Decision Gates — how to drive by runtime surface
 
@@ -53,14 +63,16 @@ Also fill the plan's "Real-run recipes" table for every journey you contribute (
 
 ## Execution Steps
 
-1. Identify the runtime surface of the change (table above).
-2. Build/install so the driver hits the REAL artifact (right venv/deps).
-3. Write a minimal driver with real inputs covering: happy path (exact
-   round-trip / expected effect) AND at least one failure path.
+1. Identify the runtime surface of the change (table above) and confirm the target safety boundary.
+2. Build/install, then resolve and record the artifact identity so the driver hits THIS checkout
+   (right venv/deps, import path, binary path, or service build).
+3. Write a minimal driver with synthetic representative inputs covering: happy path (exact
+   round-trip / expected effect) AND at least one applicable contract-relevant failure path.
 4. Run it. Capture verbatim output.
 5. Compare each observed behavior against the intended contract.
 6. Report the observation table; flag any mismatch as a defect, not a nit.
-7. Preview scratchpad cleanup and explicitly confirm deletion of only the owned driver/artifacts within a bounded target; retain rollback/inspection artifacts and report ambiguous or skipped items. Keep all drivers out of the commit.
+7. Remove only owned scratch artifacts from bounded paths after retaining required evidence;
+   report ambiguous or skipped cleanup. Keep all drivers out of the commit.
 
 ## Output Contract
 
