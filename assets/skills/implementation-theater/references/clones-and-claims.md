@@ -2,11 +2,8 @@
 
 ## Divergent clones — duplication is not the finding, DIVERGENCE is
 
-Copy-paste is now the dominant shape in AI-assisted commits: GitClear's dataset shows
-duplicated blocks rising ~8x in 2024, refactoring down ~40%, and, for the first time,
-copy-pasted lines exceeding moved lines. Cloned blocks carry an estimated 15–50% more
-defects. The mechanism is simple and brutal: two copies exist, a bug is found, and the
-fix lands in one of them.
+Copy-paste is common in AI-assisted commits. The mechanism is simple and brutal: two copies
+exist, a bug is found, and the fix lands in one of them.
 
 Procedure:
 
@@ -16,15 +13,17 @@ Procedure:
 2. **Establish which one RUNS** — the R chain in `reachability.md`. Often both do, for
    different callers, which is the worst case.
 3. **Diff them and read the difference.** Every divergence is either an intentional
-   variation (say why) or a fix that landed in only one copy (a defect in the other).
+   variation (say why) or a behavioral difference that violates the shared contract.
 4. **Check the history**: `git log -S "<distinctive fragment>"` over both paths. A commit
-   touching one and not the other is the finding, with the strongest possible evidence.
+   touching one and not the other is corroboration to investigate, not proof; a finding
+   requires a violated shared contract or demonstrated behavioral divergence plus reachability
+   of the diverging copy.
 5. Decide: consolidate, or document why two exist and who owns each. Leaving them
    undocumented guarantees the next fix diverges again.
 
 Same procedure for a partial clone: the same logic reimplemented with different names
-(the arithmetic repeated inside a test instead of calling the unit, a threshold applied
-in two places, a mapping duplicated in the frontend and the backend).
+(the arithmetic repeated inside a test instead of calling the unit, a threshold applied in two
+places, a mapping duplicated in the frontend and the backend).
 
 ## Claim falsification — the name is a contract
 
@@ -32,8 +31,8 @@ Names, docstrings, comments, READMEs and PR descriptions are ASSERTIONS. Code-co
 inconsistency is a well-studied and common defect class; the fix is mechanical.
 
 For each claim: write it as one testable sentence, then find the LINE that makes it true.
-No such line → the claim is false. A false name is worse than a missing comment, because
-everyone downstream programs against the name.
+No such line → the claim is false, and that is a defect. A false name is worse than a
+missing comment, because everyone downstream programs against the name.
 
 High-yield claim shapes to check:
 
@@ -44,19 +43,18 @@ High-yield claim shapes to check:
   actually send one request instead of N?
 - `atomic` / `transactional` — is there a transaction, and what is inside it?
 - `retry` / `backoff` — how many attempts, with what delay, and what happens at the end?
-- `all_` / `bulk_` / `_many` — one call, or a loop pretending to be one?
+- `all_` / `bulk` / `_many` — one call, or a loop pretending to be one?
 - A docstring stating a return type, a raised exception, a unit (ms vs s), a bound
   ("never more than N") or an ordering guarantee — each is directly testable.
 - A README or PR line claiming a number, a benefit or a behavior — ask for its
-  measurement; an unmeasured claim in a PR description is the same defect at a
-  larger scale.
+  measurement; an unmeasured claim in a PR description is the same defect at a larger scale.
 
-Confident comments are the best hunting ground: a comment explaining WHY something is
-safe is a hypothesis someone once had. Falsify it against the current code, not against
-the code as it was when the comment was written.
+Confident comments are the best hunting ground: a comment explaining WHY something is safe
+is a hypothesis someone once had. Falsify it against the current code, not against the code
+as it was when the comment was written.
 
 ## Output shape
 
-State each finding as: the claim, the line that should make it true, and what the code
-does instead. Then the fix — usually renaming or deleting the claim is correct and
-cheaper than making the code live up to it. Say which you chose.
+State each finding as: the claim, the line that should make it true, and what the code does
+instead. Then the fix — usually renaming or deleting the claim is correct and cheaper than
+making the code live up to it. Include confidence, unknowns, and the next proof.
