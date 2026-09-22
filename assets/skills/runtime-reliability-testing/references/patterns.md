@@ -76,3 +76,10 @@ As a default, do not retry immediately; avoid deterministic exponential backoff 
   $$t_i = \text{random}(0, \min(t_{\max}, t_{\text{base}} \cdot 2^i))$$
 * **Decorrelated Jitter Formula (Database Contention)**:
   $$t_i = \min(t_{\max}, \text{random}(t_{\text{base}}, t_{i-1} \cdot 3))$$
+
+## 5. Measurement Sufficiency and Resource Limits
+
+- **Percentiles:** declare the sample count and window before reading p95, p99, or p99.9; do not average percentiles across shards. Aggregate raw observations or report each shard.
+- **Soak leaks:** over a declared window, measure RSS/heap slope with GC activity; call it plateau or grow, then inject the fault and verify recovery rather than accepting a single snapshot.
+- **Retries and jitter:** under dependency failure, measure the downstream-request multiplier (total downstream calls / user requests) and the retry timing distribution; compare both with the declared retry limit and jitter bounds.
+- **Connection pools:** measure wait time and the saturation curve, then exercise the configured limit and record whether requests queue, fail fast, or leak connections.

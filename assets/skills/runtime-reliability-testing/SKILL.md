@@ -24,9 +24,9 @@ NOT for: static unit tests (`test-strategy`), pruning unit test suites (`no-exce
 
 When invoked by `test-strategy` in PLAN mode: do not execute. Return target rows for the plan:
 target (endpoint, dependency seam, journey) · check (latency SLO, soak, saturation, breaker
-transition, network fault, contract fuzz, smoke) · target rung or depth · consequence class ·
-why. Cover every check this skill would run on this codebase, including cheap ones (smoke
-journey, Schemathesis against an existing OpenAPI spec).
+transition, network fault, contract fuzz, or a journey with an explicit runtime SLO/recovery
+contract) · target rung or depth · consequence class · why. Cover every check this skill
+would run on this codebase, including Schemathesis against an existing OpenAPI spec.
 
 ## Hard Rules
 
@@ -47,8 +47,8 @@ journey, Schemathesis against an existing OpenAPI spec).
 | Breaking throughput limit | **autocannon** | Step-up stress with HTTP pipelining | Target-declared saturation criterion |
 | Circuit breaker transitions | **Toxiproxy** | `latency` and drop toxics (`assets/toxiproxy-breaker-test.py`) | Declared state-transition, timeout, fail-fast contract |
 | Network drops and corruption | **Toxiproxy** | `reset_peer`, `packet_loss`, `slicer` | Target-declared idempotency and retry contract |
-| API contract robustness | **Schemathesis** | Property fuzzing against OpenAPI | Target-declared error and schema conformance |
-| Post-deploy golden path | **Playwright** | Headless API and browser journey | Target-declared duration and critical-flow criterion |
+| API contract robustness | **Schemathesis** | Property fuzzing against OpenAPI | Named schema version; target-declared failure oracle and schema conformance |
+| Runtime journey with an explicit SLO or recovery contract | **Playwright** | Headless API and browser journey | Journey-owned runtime duration or recovery SLO; otherwise use `real-run-validation` |
 
 ## Execution Steps
 
@@ -67,7 +67,7 @@ Report: falsifiable invariant table (claim | bound and provenance | observed | c
 
 ## References
 
-- [references/patterns.md](references/patterns.md) — coordinated omission, tail latency amplification, jitter math.
+- [references/patterns.md](references/patterns.md) — coordinated omission, percentile/sample sufficiency, soak leaks, retry amplification, and pool exhaustion.
 - [references/rdd-receipt.md](references/rdd-receipt.md) — receipt contract for `lens:reliability`.
 - [assets/k6-arrival-rate-template.js](assets/k6-arrival-rate-template.js) — k6 open workload script.
 - [assets/toxiproxy-breaker-test.py](assets/toxiproxy-breaker-test.py) — Toxiproxy circuit breaker test.
