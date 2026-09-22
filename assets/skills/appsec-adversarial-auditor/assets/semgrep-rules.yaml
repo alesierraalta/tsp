@@ -5,7 +5,8 @@ rules:
     message: "Untrusted input detected in raw SQL execution. Use parameterized queries."
     metadata:
       cwe: "CWE-89"
-      owasp: "A03:2021 - Injection"
+      owasp: "A05:2025 - Injection"
+      owasp-version: "2025"
     mode: taint
     pattern-sources:
       - pattern: request.json[...]
@@ -15,23 +16,62 @@ rules:
       - pattern: sqlalchemy.text(...)
       - pattern: $DB.session.execute(...)
       - pattern: $CURSOR.execute(...)
-    pattern-sanitizers:
-      - pattern: int(...)
-      - pattern: uuid.UUID(...)
+    pattern-propagators:
+      - pattern: $OUT = $TEMPLATE.format($IN, ...)
+        from: $IN
+        to: $OUT
+      - pattern: $OUT = $SEP.join($ITEMS)
+        from: $ITEMS
+        to: $OUT
+      - pattern: $OUT = $FMT % $IN
+        from: $IN
+        to: $OUT
 
   - id: ssrf-untrusted-request-taint
     languages: [python]
     severity: ERROR
-    message: "Possible SSRF: untrusted URL passed directly to outbound HTTP request."
+    message: "Possible SSRF: untrusted URL passed directly to an outbound HTTP client."
     metadata:
       cwe: "CWE-918"
-      owasp: "A10:2021 - SSRF"
+      owasp: "API7:2023 - Server Side Request Forgery"
+      owasp-version: "2023"
     mode: taint
     pattern-sources:
       - pattern: request.json.get("url")
+      - pattern: request.args.get("url")
       - pattern: $PAYLOAD.url
     pattern-sinks:
-      - pattern: requests.get($URL, ...)
-      - pattern: httpx.get($URL, ...)
-    pattern-sanitizers:
-      - pattern: validate_outbound_ip(...)
+      - pattern: requests.$METHOD($URL, ...)
+      - pattern: httpx.$METHOD($URL, ...)
+      - pattern: urllib.request.urlopen($URL, ...)
+    pattern-propagators:
+      - pattern: $OUT = $TEMPLATE.format($IN, ...)
+        from: $IN
+        to: $OUT
+      - pattern: $OUT = $SEP.join($ITEMS)
+        from: $ITEMS
+        to: $OUT
+      - pattern: $OUT = $FMT % $IN
+        from: $IN
+        to: $OUT
+
+  - id: untrusted-http-response-dangerous-sink
+    languages: [python]
+    severity: ERROR
+    message: "Untrusted HTTP response data reaches a code-execution or deserialization sink."
+    metadata:
+      cwe: "CWE-78/CWE-95/CWE-502"
+      owasp: "A05:2025 - Injection"
+      owasp-version: "2025"
+    mode: taint
+    pattern-sources:
+      - pattern: requests.$METHOD(...).text
+      - pattern: httpx.$METHOD(...).text
+      - pattern: urllib.request.urlopen(...).read()
+    pattern-sinks:
+      - pattern: subprocess.$METHOD(...)
+      - pattern: os.system($CMD)
+      - pattern: eval($CODE, ...)
+      - pattern: exec($CODE, ...)
+      - pattern: pickle.loads($DATA, ...)
+      - pattern: pickle.load($FILE, ...)
