@@ -9,57 +9,93 @@ metadata:
 
 ## Activation Contract
 
-Load when evaluating code design, architectural changes, PR diffs, or refactoring plans. Objective: prove that code respects layer boundaries, exhibits genuine behavioral test resilience (mutation-verified), and stays cognitively readable without "Clean Architecture Theater" (unearned indirection, 1:1 empty interfaces, mock-mirroring tests).
+Load when evaluating code design, architectural changes, PR diffs, or refactoring plans. Objective:
+prove dependency direction, layer boundaries, cycle freedom, accidental indirection, and complexity
+hotspots with architecture-specific evidence. This skill does not diagnose implementation defects or
+own general mutation quality.
 
-NOT for: strategic test allocation (`test-strategy`), pruning excessive tests (`no-excess-tests`), or hunting dead unreferenced code (`implementation-theater`).
+NOT for: strategic test allocation (`test-strategy`), general mutation and adversarial behavior
+(`exploit-testing`), silent error or metric quality (`silent-degradation`), or dead-code and
+reachability triage (`implementation-theater`).
 
 ## Plan Contribution
 
-When invoked by `test-strategy` in PLAN mode: do not execute. Return target rows for the plan:
-target (package, module, or symbol) · check (layer boundary, cycle, domain isolation, unearned
-interface, survived mutants on high-risk logic, complexity hotspot, duplicated logic, swallowed
-error) · target depth · consequence class · why. Cover every check this skill would run on this
-codebase, including cheap static ones (dependency-cruiser / depguard / archon run, complexity scan).
+When invoked by `test-strategy` in PLAN mode: do not execute. Return rows only for applicable
+surfaces: target (package, module, or symbol) · check (boundary, dependency direction, cycle,
+domain isolation, unearned interface, architectural contract, complexity hotspot, or
+cross-layer invariant duplication) · target depth · consequence class · why. Run only checks whose
+surface and configuration exist: for example, `pytest-archon` only when the Python architecture
+suite is configured, `dependency-cruiser` when present for JS/TS, or `depguard` when configured
+for Go. This skill does not diagnose implementation defects, and it does not propose a fixed tool
+matrix for every repository.
 
 ## Hard Rules
 
-1. **Architecture is executable code, not diagrams**: layer boundaries are verified by automated conformance tests (`pytest-archon`, `ArchUnit`, `dependency-cruiser`, `arch-go`).
-2. **Domain isolation is non-negotiable**: the domain core never imports web frameworks, ORMs, or network clients. Infrastructure depends on domain, never the reverse.
-3. **No unearned interfaces**: one production implementation and no process boundary → delete the interface, depend on the concrete type.
-4. **Behavioral testing over line coverage**: for selected high-risk domain logic use incremental mutation when meaningful; classify survivors (equivalent, unexecuted, flaky, timeout, tooling-invalid) instead of treating each as a gap.
-5. **Cognitive complexity signal**: interpret each function against the target's configured threshold with recorded provenance and tolerance; when the target configures none, the package default of 15 defined in [references/conformance-and-complexity.md](references/conformance-and-complexity.md) applies, and it can only reach WARNING (never a blocker).
-6. **No silent error swallowing**: empty `catch`, `except: pass`, uninspected `?? []`, ignored Go errors are defects.
-7. **Evidence**: every finding carries an executed evidence record per `~/.claude/skills/test-strategy/references/evidence.md` (the conformance run, mutation run, or analyzer output); no finding from reading alone.
-8. **Stale comment audit**: a comment contradicting the code it annotates is a finding (`~/.claude/skills/test-strategy/references/comments.md`).
-9. **One invariant, one implementation**: duplicated logic is a maintainability finding, not a correctness one; report every live `path:line` site, then establish which copy actually runs with the clone procedure owned by `implementation-theater` — compare the two bodies, diff their divergence, and check which one the call graph reaches. Consolidate to one implementation, or keep the divergence and record it with the Hard Rule 7 evidence record that shows the two copies cannot disagree.
+1. **Architecture is executable code, not diagrams**: verify declared layer boundaries and dependency
+direction with an applicable conformance or dependency-graph check.
+2. **Respect the declared boundary**: the domain may use standard-library code, internal value
+objects, declared ports, and boundary-safe generated code when the repository allows them. It must
+not depend inward on infrastructure, adapters, UI, or external frameworks forbidden by that boundary.
+3. **Ports follow dependency direction**: the consumer owns the port; infrastructure implements it.
+A one-implementation abstraction without a process or substitution boundary is accidental indirection,
+not architecture.
+4. **Conformance needs a negative control**: intentionally introduce a forbidden import or edge in
+a disposable fixture or test variant and require the check to fail. A green suite without this
+control does not prove the rule can detect a violation.
+5. **Mutation stays architectural**: general mutation quality belongs to `exploit-testing`. Use
+only targeted mutants of an architectural contract or boundary invariant when the risk warrants it;
+a forbidden-import mutant that the conformance check kills is the model.
+6. **Complexity is uncalibrated without repository configuration**: report analyzer, language,
+version, changed-symbol scope, score, and nesting breakdown. A Cognitive Complexity score is a
+violation only when the repository's configured rule or limit says so; never invent a package default.
+7. **Use the right evidence for the finding**: static analyzer output with tool, version, and
+configuration is valid evidence for a static finding. Executed negative controls support boundary
+rules. Do not add a second generic evidence contract to every static finding.
+8. **Keep duplication in scope only when architecture is at risk**: inspect duplication that crosses
+an architectural boundary or repeats an invariant across layers. Structural clone/DRY policy belongs
+to `code-standards`; divergent live copies belong to `implementation-theater`.
 
 ## Decision Gates
 
 | Finding | Classification | Mandatory Agent Action |
 | :--- | :--- | :--- |
-| Domain imports Infra or ORM | **BLOCKER** | Invert: port in application/domain, implementation in infra. |
-| Circular dependency ($|SCC| > 1$) | **BLOCKER** | Break the cycle: shared value object, domain events, or inverted dependency. |
-| Interface with one implementation (non-I/O) | **THEATER** | Remove the interface; inject the concrete class. |
-| High-risk domain logic with survived mutants | **WARNING** | Add the behavioral assertion that kills the exact survivor. |
-| Complexity above a configured threshold or the default 15 | **WARNING** | Guard clauses or extracted sub-functions; report threshold provenance (configured, or the package default 15). |
-| Complexity above a configured critical limit | **BLOCKER** | Redesign before merge; same provenance report. |
-| One invariant implemented twice across two live sites | **WARNING** | Name both `path:line` sites; establish which copy runs, then consolidate to one implementation, or keep the divergence with the Hard Rule 7 evidence record that shows the two copies cannot disagree. |
-| Mock asserting only on its own return values | **THEATER** | Real in-memory collaborator, or drop to integration test. |
-| Empty catch or swallowed exception | **BLOCKER** | Log, handle explicitly, or rethrow a domain exception. |
+| Domain imports a forbidden inward dependency | **BLOCKER** | Move the dependency behind a declared port or revise the boundary explicitly. |
+| Dependency graph contains a real cycle | **BLOCKER** | Break the cycle with an owned port, value object, or domain event; use a graph-capable tool. |
+| Interface has one implementation and no boundary | **THEATER** | Remove the indirection or record the concrete substitution boundary that justifies it. |
+| Conformance rule has no failing negative control | **UNPROVEN** | Add the disposable forbidden edge, observe failure, then restore the fixture. |
+| Complexity exceeds a configured repository limit | **WARNING/BLOCKER** | Report the analyzer provenance and refactor according to the configured severity. |
+| Targeted architectural mutant survives | **WARNING** | Strengthen the boundary assertion or classify why the contract does not apply. |
+| One invariant is duplicated across live architectural layers | **WARNING** | Name both sites and consolidate or document the intentional boundary split. |
 
 ## Execution Steps
 
-1. **Static conformance**: run layer boundary checks (`pytest tests/test_architecture.py`, `npx depcruise`, `golangci-lint` with `depguard`); verify zero framework imports in the domain and an acyclic graph.
-2. **Cognitive complexity audit** on the symbols in the diff; flag against the target's configured threshold, or the package default of 15 when it configures none; remove nesting with early returns.
-3. **Targeted incremental mutation** when risk-appropriate: `stryker --since origin/main` or `mutmut run --paths-to-mutate <changed_domain_files>`; classify each survivor; use contract/invariant, negative-control, differential, metamorphic, or observed-state evidence when mutation is not meaningful.
-4. **Theater audit**: use cases orchestrate and enforce invariants rather than pass through; remove 1:1 DTOs that add no filtering or transformation.
-5. **Duplication audit** on the symbols in the diff: look for one invariant implemented twice (CodeGraph callers, similarity search), then establish which copy runs with the clone procedure owned by `implementation-theater`; consolidate, or keep the divergence with the Hard Rule 7 evidence record that shows the two copies cannot disagree.
+1. **Map applicability**: identify declared layers, dependency surfaces, architecture-test configuration,
+and changed symbols. Skip checks whose language, tool, or surface is absent and record the reason.
+2. **Run static conformance**: use the repository's configured checker (for example `pytest-archon`,
+`dependency-cruiser`, or `depguard`) for boundaries and dependency direction; use a graph-capable
+tool for cycles. Do not claim that an import rule detects cycles.
+3. **Run negative controls**: for each material boundary rule, introduce a temporary forbidden
+import or edge in an isolated fixture or test variant, require the check to fail, and restore it.
+4. **Audit complexity** on changed symbols. Record analyzer, language, version, configuration,
+scope, score, nesting breakdown, and configured limit; an absent limit is an uncalibrated signal,
+not a violation.
+5. **Mutate only architecture contracts** when risk-appropriate: target a forbidden import or
+boundary edge, classify killed, survived, unexecuted, flaky, timeout, equivalent, and tooling-invalid
+outcomes, and route general mutation questions to `exploit-testing`.
+6. **Inspect architectural duplication** only where a boundary or cross-layer invariant is repeated;
+route structural duplication to `code-standards` and divergent live behavior to `implementation-theater`.
+7. **Report** the applicable checks, skipped surfaces, static output, negative-control result, and
+architecture-specific findings. Do not diagnose implementation defects in this skill.
 
 ## Output Contract
 
-Report: architectural violations (file, line, rule) · mutation evidence (candidate gaps and classified survivors, with follow-up evidence) · complexity hotspots (symbol, score, threshold used and its provenance, nesting breakdown, refactoring diff) · duplication findings (every live site, which copy runs, consolidated, or kept with its evidence record) · theater and accidental indirection to prune · the evidence record per finding. RDD receipt when required: [references/rdd-receipt.md](references/rdd-receipt.md).
+Report: applicable and skipped surfaces with reasons · boundary and cycle findings (file, line, rule,
+tool/version/config) · negative-control results · complexity hotspots (symbol, score, configured limit
+or explicitly uncalibrated, nesting breakdown) · targeted architectural mutation outcomes ·
+cross-layer invariant duplication and its owner · accidental indirection · evidence appropriate to
+each finding. RDD receipt when required: [references/rdd-receipt.md](references/rdd-receipt.md).
 
 ## References
 
-- [references/conformance-and-complexity.md](references/conformance-and-complexity.md) — layer rules, Tarjan SCC cycle math, cognitive vs McCabe complexity.
-- [references/rdd-receipt.md](references/rdd-receipt.md) — receipt contract for `lens:architecture`.
+- [references/conformance-and-complexity.md](references/conformance-and-complexity.md) — boundaries, cycle analysis, negative controls, and calibrated complexity.
+- [references/rdd-receipt.md](references/rdd-receipt.md) — pointer to the shared receipt contract for `lens:architecture`.

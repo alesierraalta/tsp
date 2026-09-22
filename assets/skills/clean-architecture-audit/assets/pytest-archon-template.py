@@ -1,8 +1,15 @@
-import pytest
+"""Import-boundary examples for pytest-archon.
+
+IMPORTANT: pytest-archon checks the imports named by each rule; it does not detect graph
+cycles. Use a dependency-graph tool, such as dependency-cruiser for JavaScript/TypeScript,
+when true cycle detection is required.
+"""
+
 from pytest_archon import archrule
 
+
 def test_clean_architecture_domain_purity():
-    """Domain core must not depend on infrastructure, frameworks, or database ORMs."""
+    """Domain core must not depend on forbidden infrastructure or framework imports."""
     (
         archrule("domain_must_be_pure")
         .match("app.domain.*")
@@ -17,6 +24,7 @@ def test_clean_architecture_domain_purity():
         .check()
     )
 
+
 def test_application_depends_only_on_domain():
     """Application use cases depend on domain abstractions, not web or DB internals."""
     (
@@ -30,6 +38,7 @@ def test_application_depends_only_on_domain():
         .check()
     )
 
-def test_no_circular_dependencies():
-    """Prevent circular dependency loops between packages."""
-    archrule("domain_no_cycles").match("app.domain.*").should_not_import("app.domain.*").check()
+
+def test_domain_import_boundary_example():
+    """Import-boundary example: this forbids matching domain imports; it is not cycle detection."""
+    archrule("domain_import_boundary").match("app.domain.*").should_not_import("app.domain.*").check()
