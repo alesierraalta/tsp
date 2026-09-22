@@ -14,6 +14,7 @@ PG_PORT="${PG_PORT:-0}"          # 0 = let Docker pick a free port
 PG_DB="${PG_DB:-test}"
 PG_PASSWORD="${PG_PASSWORD:-test}"
 TMPFS_SIZE="${TMPFS_SIZE:-512m}"
+RUN_ID="${RUN_ID:-$(date +%s)-$$}"
 NAME="eph-pg-$$"
 
 cleanup() {
@@ -21,7 +22,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-docker run --rm -d --name "$NAME" --label ephemeral=1 \
+docker run --rm -d --name "$NAME" --label ephemeral=1 --label "ephemeral-run=$RUN_ID" \
   -e POSTGRES_PASSWORD="$PG_PASSWORD" \
   -e POSTGRES_DB="$PG_DB" \
   -e PGDATA=/pgdata \

@@ -1,6 +1,6 @@
 ---
 name: docker-test-containers
-description: "Trigger: start a throwaway container for a test, spin up Postgres/Redis/Mongo for an integration run, docker compose for local testing, 'no space left on device', reclaiming Docker disk, containers or volumes piling up, WSL disk keeps growing. Ephemeral containers that cost zero disk, plus staged reclaim."
+description: "Trigger: start a throwaway container for a test, spin up Postgres/Redis/Mongo for an integration run, docker compose for local testing, 'no space left on device', reclaiming Docker disk, containers or volumes piling up, WSL disk keeps growing. Ephemeral containers with zero persistent test-state disk when tmpfs is used, plus staged reclaim."
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
@@ -29,26 +29,9 @@ and getting it wrong is why disks fill up.
 | **Anonymous volume** | Same full copy, with no name to notice it by. One created per run. | This is the leak. |
 | **Build cache** | Grows unbounded until a GC policy caps it. | Cap it in `daemon.json`. |
 
-Measured on this machine (Docker 29.1.5, native in WSL2, 2026-08-23):
-
-- 50 containers totalled **183 MB**. Containers were never the problem.
-- 120 volumes, **108 anonymous**, **99 of them fully orphaned**, holding **~25.7 GB**.
-- Images: 37.4 GB, 24.4 GB reclaimable — from many distinct tags, not from many containers.
-
-So: **volumes are what costs disk.** But "cheap in bytes" is not "harmless" — containers accumulate
-in three ways that bytes do not measure, and all three were present on this machine:
-
-- **Name and port collisions.** `docker run --name test-pg` fails outright once a dead `test-pg`
-  still exists, and a leftover `-p 55432` steals the port from the next run.
-- **Resurrection.** 20+ containers here carry `restart: unless-stopped`. They come back on every
-  daemon start, hold their ports, and keep their volumes referenced — so `docker volume prune`
-  cannot reclaim those volumes at all.
-- **Unfindability.** 50 containers here, **0 with a label**. With nothing marking which ones were
-  throwaway, the only safe sweep is none, so they stay forever. 27 were sitting `exited`.
-
-The fix for all three is the label discipline plus `--rm` below. Measured here: **`AutoRemove` was
-`false` on all 50 containers** — the rule exists, it is the one that never gets applied. Prefer a
-mechanism that survives forgetting it: label everything, sweep by label.
+Volumes and images are the persistent disk costs; containers also create collisions, resurrection,
+and unfindable leftovers. Apply the label discipline plus `--rm` below so a bounded sweep remains
+possible when cleanup is interrupted.
 
 ## Hard Rules
 
@@ -68,9 +51,8 @@ mechanism that survives forgetting it: label everything, sweep by label.
   after `docker rm`. Only `docker rm -v <c>` removes it.
 - `docker compose down` does **not** remove named volumes. Always
   `docker compose -p <owned-test-project> down -v --remove-orphans` (after preview and explicit confirmation; retain state when an inspection or rollback exception applies).
-- Put test state on `--tmpfs`, never on a volume. It lives in RAM, costs zero disk, and dies with
-  the container. Verified: `pgvector/pgvector:pg16` with `PGDATA` on tmpfs accepted connections in
-  **2 s** and created **zero** volumes.
+- Put test state on `--tmpfs`, never on a volume. It creates zero persistent test-state disk when
+  tmpfs is used, but images and writable layers still consume disk; it dies with the container.
 - Never build a new image tag per test run. Reuse one tag, or use the official image plus mounted
   init scripts. A fresh tag per run leaves the previous one dangling — that is the 24 GB above.
 - Never run bare `docker system prune -a` to fix disk pressure. It deletes images that stopped work
@@ -85,7 +67,7 @@ mechanism that survives forgetting it: label everything, sweep by label.
 
 | Situation | Do this |
 |---|---|
-| Need a DB for a test run | tmpfs recipe + `--rm`. Zero disk, zero cleanup. |
+| Need a DB for a test run | tmpfs recipe + `--rm`. Zero persistent test-state disk; images and writable layers still consume disk. |
 | Need >1 service wired together | Compose with a unique `-p` project and a `trap ... down -v`. |
 | Need to inspect state after a failure | Run **without** `--rm`, inspect, then `docker rm -v <c>`. Never leave it. |
 | Dataset too large for RAM | Named volume with an explicit name you can find, plus teardown in the same script. |
@@ -94,11 +76,12 @@ mechanism that survives forgetting it: label everything, sweep by label.
 
 ## Recipes
 
-### Postgres + pgvector, zero disk (verified)
+### Postgres + pgvector, zero persistent test-state disk with tmpfs
 
 ```bash
 RUN_ID="pg-$$"
 docker run --rm -d --name test-pg --label ephemeral=1 --label "run=$RUN_ID" \
+  --memory=2g --cpus=2 \
   -e POSTGRES_PASSWORD=test -e PGDATA=/pgdata \
   --tmpfs /pgdata:rw,size=512m,mode=1777 \
   -p 55432:5432 pgvector/pgvector:pg16
@@ -119,7 +102,8 @@ for i in $(seq 1 30); do docker exec test-pg pg_isready -U postgres >/dev/null 2
 
 ```bash
 RUN_ID="redis-$$"
-docker run --rm -d --name test-redis --label ephemeral=1 --label "run=$RUN_ID" -p 56379:6379 \
+docker run --rm -d --name test-redis --label ephemeral=1 --label "run=$RUN_ID" \
+  --memory=512m --cpus=1 -p 56379:6379 \
   redis:7-alpine redis-server --save "" --appendonly no
 ```
 
@@ -251,6 +235,12 @@ There is no `/etc/docker/daemon.json` on this machine, so no builder GC policy i
 Then `sudo systemctl restart docker`. This bounds the build cache permanently; the other four
 categories are bounded by the `--rm` / `down -v` habits above.
 
+## Reclaim reference
+
+If Docker runs inside WSL2 and host disk remains full after staged reclaim, inspect
+`docker system df -v`, then compact the backing VHDX from Windows after `wsl --shutdown`.
+These are conditional host diagnostics, not portable measurements or cleanup steps.
+
 ## Output Contract
 
 When this skill is applied, report:
@@ -264,9 +254,5 @@ Never report a reclaim as "cleaned up" without before/after numbers, selected ta
 ## References
 
 - `assets/ephemeral-pg.sh`, `assets/sweep-ephemeral.sh`, `assets/docker-reclaim.sh` — the helpers.
-- WSL2 reclaim: freeing space inside the Linux filesystem never shrinks the backing VHDX. From
-  Windows: `wsl --shutdown`, then `Optimize-VHD -Path <ext4.vhdx> -Mode Full` (Hyper-V), or
-  `diskpart` → `select vdisk file="<path>"` → `compact vdisk`. Find the disk with
-  `wsl.exe --list --verbose` and the distro's `BasePath` in the registry under
-  `HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss`.
+- Reclaim reference above — conditional WSL2/VHDX follow-up after staged reclaim.
 - Docker docs: `docker volume prune`, `docker builder prune`, compose `tmpfs` and `--wait`.
