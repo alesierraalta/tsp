@@ -46,7 +46,7 @@ Full text and rationale: [references/invariants.md](references/invariants.md).
 
 | Change Scope | Required Testing Altitude | Enforcement / Metric |
 | :--- | :--- | :--- |
-| **New / modified migration** | Static checks (naming, order, up/down, idempotency) plus contract-selected reversibility or compatibility and lock audit | Declared invariant passes; `eugene`/`squawk` findings evaluated against the target's budget |
+| **New / modified migration** | Static checks (naming, order, up/down, idempotency) plus contract-selected reversibility or compatibility and lock audit | Declared invariant passes; use the repository's existing lock-inspection tooling or `pg_stat_activity`/`lock_timeout` directly against the target's budget |
 | **Breaking schema change** | Expand / contract compatibility verification | Compatibility and rollback or backup/restore evidence meet the declared contract |
 | **Repository / query changes** | Query budget and N+1 assertion | Observed behavior meets the configured budget for the sampled workload |
 | **Concurrent mutations / locks** | Declared parallelism and isolation probe | Observed anomalies and recovery meet the documented contract |
@@ -54,10 +54,10 @@ Full text and rationale: [references/invariants.md](references/invariants.md).
 
 ## Execution Steps
 
-1. **Ephemeral test database**: PostgreSQL / MySQL / SQLite in an isolated container or in-process engine.
+1. **Ephemeral test database**: use the production engine and dialect in an isolated container. SQLite is only a fast smoke test of query text, never of lock, isolation, or DDL semantics.
 2. **Static migration checks**: naming, ordering, up/down presence, idempotency (`assets/migration-idempotency-check.sh --mode reversible`, explicit `--target` and argv arrays).
 3. **Contract-selected migration verification**: reversible → baseline/rollback/UP schema dumps compared; irreversible → old and new application compatibility plus the documented restore path. Record dialect, operation class, invariant selection, exceptions.
-4. **Static DDL lock inspection**: `eugene lint` or SQL AST parser for hazardous operations.
+4. **Static DDL lock inspection**: use the repository's existing lock-inspection tooling or inspect `pg_stat_activity`/`lock_timeout` directly for hazardous operations.
 5. **Query budget and N+1 assertions** with query logging interceptors or framework counters.
 6. **Concurrency and isolation suite**: parallel workers on shared state; assert the expected isolation behavior.
 7. **Foreign key index audit** via catalog query (`references/patterns.md`).

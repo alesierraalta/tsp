@@ -16,6 +16,8 @@ The caller must complete authorization and preflight; the label is not proof of 
 Unindexed foreign keys cause PostgreSQL to acquire full-table `SHARE ROW EXCLUSIVE` locks on the referencing table during updates/deletes to the referenced table's primary key:
 
 ```sql
+-- A supporting index is valid, non-partial, non-expression, and has the FK
+-- columns as its leftmost key columns. A matching primary index is accepted.
 SELECT
     c.conrelid::regclass AS table_name,
     c.conname AS foreign_key_name,
@@ -26,6 +28,10 @@ WHERE c.contype = 'f'
       SELECT 1
       FROM pg_index i
       WHERE i.indrelid = c.conrelid
+        AND i.indisvalid
+        AND i.indpred IS NULL
+        AND i.indexprs IS NULL
+        AND i.indnkeyatts >= array_length(c.conkey, 1)
         AND c.conkey = (i.indkey::smallint[])[1:array_length(c.conkey, 1)]
   )
 ORDER BY table_name, foreign_key_name;
@@ -111,3 +117,16 @@ def test_concurrent_worker_skip_locked(db_engine):
     # Assert no duplicate processing
     assert len(processed_items) == len(set(processed_items))
 ```
+
+## 4. Isolation, contention, and partial-failure probes
+
+| Isolation level | Prevents | Still probe |
+|---|---|---|
+| Read Committed | Dirty reads | Non-repeatable reads, phantoms, lost updates, and write skew |
+| Repeatable Read | Dirty and non-repeatable reads; PostgreSQL snapshot isolation also prevents phantoms | Serialization failures and write skew |
+| Serializable | Dirty, non-repeatable, and phantom reads plus serialization anomalies | Expected serialization failures and safe retry behavior |
+
+- **Serialization retry:** force a concurrent conflict, expect a serialization failure, retry the whole transaction once with the same idempotency key, and assert no duplicate or lost effect.
+- **Deadlock victim:** create a deterministic lock-order conflict, identify the database-selected victim, and retry that application operation once with a bounded backoff; assert the final state once.
+- **Pool exhaustion:** fill the pool to its declared limit, measure checkout wait time, and assert the configured capacity behavior (queue, timeout, or fail-fast) without leaked connections.
+- **Migration partial failure:** interrupt after each expand, backfill, and contract phase; resume or restore according to the declared path and assert that existing data is preserved and the next phase remains runnable.

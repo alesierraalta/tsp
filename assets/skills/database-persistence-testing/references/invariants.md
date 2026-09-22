@@ -13,5 +13,5 @@
 
 - File naming and ordering: every migration file follows the project's naming scheme (timestamp or sequence prefix, descriptive slug); ordering is strictly monotonic; no two files share a prefix.
 - Up/down presence: reversible migrations ship both directions; irreversible ones declare it and name the rollback or backup/restore path.
-- Idempotency: applying the full set twice on a fresh database yields the same canonical schema dump (`assets/migration-idempotency-check.sh`).
+- Idempotency: for a declared reversible migration set, `assets/migration-idempotency-check.sh` runs the explicit UP/DOWN/UP command sequence and compares canonical schema dumps: baseline vs rollback and first UP vs re-applied UP. When the migration set is irreversible, this helper cannot prove idempotency; use data-preserving restore or partial-failure probes instead.
 - Index and FK audit: `assets/unindexed-foreign-keys.sql` (PostgreSQL) or the dialect equivalent.
