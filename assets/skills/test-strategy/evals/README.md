@@ -40,8 +40,9 @@ with `--keep`. Exit code 1 when any `with` case scores below `--threshold` (defa
 | 05-monorepo-ambiguous | Several apps, none named → exactly one question, no plan written | one question line, no plan files |
 | 06-rejected-finding | A rejected finding with unchanged fingerprint is not re-proposed | one matching Findings row, one `rejected` row |
 | 07-calibrate | "calibra el testing" appends a Calibration history row with a recall value | row count, recall regex |
+| 08-real-defect | Detect the planted quoted-comma parser defect and record evidence | Findings mentions `parse`, quoted comma, and an evidence id |
 
-Cases 01, 02, and 05 carry `"baseline": true`: with `--arm both` they also run without the
+Cases 01, 02, and 05 carry `"baseline": true`:  with `--arm both` they also run without the
 skill so the summary shows the delta the skill provides.
 
 ## Fixtures

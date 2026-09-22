@@ -5,6 +5,11 @@ Applies K random mutations (deterministic with --seed) to the given source files
 and writes the answer key outside the repository. Refuses to run on anything that
 is not a throwaway worktree (branch name must start with ``calib-`` or ``skilltest-``).
 
+Tokenization uses Python's stdlib ``tokenize`` for Python NAME/OP/NUMBER tokens. JavaScript and
+TypeScript use a conservative line scanner that skips comments and quoted/template literals; it
+also skips a line beginning in a block comment rather than guessing its extent. This prevents
+mutation of string or comment text at the cost of missing code on such a continuation line.
+
 Usage:
   seed-mutants.py --root <worktree> --files <paths...> --count K --key-out <path> [--seed N]
   seed-mutants.py --root <worktree> --files <paths...> --list
@@ -14,12 +19,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import random
 import re
 import subprocess
 import sys
+import tokenize
 from dataclasses import dataclass, asdict
 
 ALLOWED_BRANCH_PREFIXES = ("calib-", "skilltest-")
@@ -40,6 +47,63 @@ class Site:
     mutated: str
 
 
+def _code_mask(line: str, lang: str) -> str:
+    """Keep executable token text and blank strings/comments without changing offsets."""
+    mask = [" "] * len(line)
+    if lang == "py":
+        indent = len(line) - len(line.lstrip())
+        try:
+            tokens = tokenize.generate_tokens(io.StringIO(line[indent:] + "\n").readline)
+            for item in tokens:
+                if item.type not in {tokenize.NAME, tokenize.OP, tokenize.NUMBER} or item.start[0] != 1:
+                    continue
+                start, end = indent + item.start[1], indent + item.end[1]
+                mask[start:end] = line[start:end]
+        except (IndentationError, tokenize.TokenError):
+            return "".join(mask)
+        return "".join(mask)
+
+    operators = ("===", "!==", ">=", "<=", "&&", "||", "==", "!=", "=>")
+    i = 0
+    while i < len(line):
+        if line.startswith("//", i) or line.startswith("/*", i):
+            break
+        if line[i] in "'\"`":
+            quote = line[i]
+            i += 1
+            while i < len(line):
+                if line[i] == "\\":
+                    i += 2
+                elif line[i] == quote:
+                    i += 1
+                    break
+                else:
+                    i += 1
+            continue
+        if line[i].isalpha() or line[i] in "_$":
+            start = i
+            i += 1
+            while i < len(line) and (line[i].isalnum() or line[i] in "_$"):
+                i += 1
+            mask[start:i] = line[start:i]
+            continue
+        if line[i].isdigit():
+            start = i
+            i += 1
+            while i < len(line) and (line[i].isalnum() or line[i] in "._"):
+                i += 1
+            mask[start:i] = line[start:i]
+            continue
+        operator = next((op for op in operators if line.startswith(op, i)), None)
+        if operator:
+            mask[i : i + len(operator)] = operator
+            i += len(operator)
+            continue
+        if line[i] in "<>+-*/!(){}[]:;,.?":
+            mask[i] = line[i]
+        i += 1
+    return "".join(mask)
+
 
 def _inside_string(line: str, idx: int) -> bool:
     """True when position idx sits inside a quoted or template string literal."""
@@ -57,7 +121,8 @@ def _inside_string(line: str, idx: int) -> bool:
         i += 1
     return in_q is not None
 
-def _flip_comparison(line: str, lang: str) -> list[tuple[str, str]]:
+def _flip_comparison(line: str, lang: str, masked: str | None = None) -> list[tuple[str, str]]:
+    masked = _code_mask(line, lang) if masked is None else masked
     out = []
     # Order matters: longer tokens first so ">=" is not caught by ">".
     pairs = [(">=", ">"), ("<=", "<"), ("===", "!=="), ("!==", "==="), ("==", "!="), ("!=", "==")]
@@ -66,62 +131,69 @@ def _flip_comparison(line: str, lang: str) -> list[tuple[str, str]]:
     for a, b in pairs:
         # Match the operator with non-operator neighbors so ">=" does not match inside "=>".
         pat = re.compile(r"(?<![<>=!])" + re.escape(a) + r"(?![<>=])")
-        m = pat.search(line)
-        if m and not _inside_string(line, m.start()):
+        m = pat.search(masked)
+        if m:
             out.append((f"flip-comparison {a}->{b}", line[: m.start()] + b + line[m.end():]))
             break
     # Also allow ">"->">=" and "<"->"<=" when a bare comparison is present.
     for a, b in [(">", ">="), ("<", "<=")]:
         pat = re.compile(r"(?<![<>=!\-])" + re.escape(a) + r"(?![<>=])")
-        m = pat.search(line)
-        if m and not _inside_string(line, m.start()) and "=>" not in line and "->" not in line and "<<" not in line and ">>" not in line:
+        m = pat.search(masked)
+        if m and "=>" not in masked and "->" not in masked and "<<" not in masked and ">>" not in masked:
             out.append((f"flip-comparison {a}->{b}", line[: m.start()] + b + line[m.end():]))
             break
     return out
 
 
-def _swap_logical(line: str, lang: str) -> list[tuple[str, str]]:
+def _swap_logical(line: str, lang: str, masked: str | None = None) -> list[tuple[str, str]]:
+    masked = _code_mask(line, lang) if masked is None else masked
     if lang == "py":
-        if re.search(r"\band\b", line):
-            return [("swap-logical and->or", re.sub(r"\band\b", "or", line, count=1))]
-        if re.search(r"\bor\b", line):
-            return [("swap-logical or->and", re.sub(r"\bor\b", "and", line, count=1))]
+        for old, new in [("and", "or"), ("or", "and")]:
+            m = re.search(r"\b" + old + r"\b", masked)
+            if m:
+                return [(f"swap-logical {old}->{new}", line[: m.start()] + new + line[m.end() :])]
         return []
-    if "&&" in line:
-        return [("swap-logical &&->||", line.replace("&&", "||", 1))]
-    if "||" in line and "??" not in line:
-        return [("swap-logical ||->&&", line.replace("||", "&&", 1))]
+    for old, new in [("&&", "||"), ("||", "&&")]:
+        m = re.search(re.escape(old), masked)
+        if m and not (old == "||" and "??" in masked):
+            return [(f"swap-logical {old}->{new}", line[: m.start()] + new + line[m.end() :])]
     return []
 
 
-def _negate_if(line: str, lang: str) -> list[tuple[str, str]]:
+def _negate_if(line: str, lang: str, masked: str | None = None) -> list[tuple[str, str]]:
+    masked = _code_mask(line, lang) if masked is None else masked
     if lang == "py":
-        m = re.match(r"^(\s*(?:el)?if )(.+):\s*$", line)
-        if m and not m.group(2).startswith("not ("):
-            return [("negate-if", f"{m.group(1)}not ({m.group(2)}):")]
+        m = re.match(r"^(\s*(?:el)?if )(.+):\s*$", masked)
+        if m:
+            condition = line[m.start(2) : m.end(2)]
+            if not condition.startswith("not ("):
+                return [("negate-if", line[: m.start(2)] + "not (" + condition + "):" )]
         return []
-    m = re.match(r"^(\s*(?:\}\s*else\s+)?if\s*\()(.+)(\)\s*\{?\s*)$", line)
-    if m and not m.group(2).startswith("!("):
-        return [("negate-if", f"{m.group(1)}!({m.group(2)}){m.group(3)}")]
+    m = re.match(r"^(\s*(?:\}\s*else\s+)?if\s*\()(.+)(\)\s*\{?\s*)$", masked)
+    if m:
+        condition = line[m.start(2) : m.end(2)]
+        if not condition.startswith("!("):
+            return [("negate-if", line[: m.start(2)] + "!(" + condition + ")" + line[m.end(2) :])]
     return []
 
 
-def _flip_bool_return(line: str, lang: str) -> list[tuple[str, str]]:
-    if lang == "py":
-        pairs = [("return True", "return False"), ("return False", "return True")]
-    else:
-        pairs = [("return true", "return false"), ("return false", "return true")]
+def _flip_bool_return(line: str, lang: str, masked: str | None = None) -> list[tuple[str, str]]:
+    masked = _code_mask(line, lang) if masked is None else masked
+    pairs = [("return True", "return False"), ("return False", "return True")] if lang == "py" else [("return true", "return false"), ("return false", "return true")]
     for a, b in pairs:
-        if re.search(r"\b" + re.escape(a) + r"\b", line):
-            return [(f"flip-bool-return {a.split()[1]}->{b.split()[1]}", re.sub(r"\b" + re.escape(a) + r"\b", b, line, count=1))]
+        m = re.search(r"\b" + re.escape(a) + r"\b", masked)
+        if m:
+            return [(f"flip-bool-return {a.split()[1]}->{b.split()[1]}", line[: m.start()] + b + line[m.end() :])]
     return []
 
 
-def _drop_await(line: str, lang: str) -> list[tuple[str, str]]:
+def _drop_await(line: str, lang: str, masked: str | None = None) -> list[tuple[str, str]]:
     if lang == "py":
         return []  # Python await removal changes semantics too broadly; TS/JS only
-    if re.search(r"\bawait\s+", line):
-        return [("drop-await", re.sub(r"\bawait\s+", "", line, count=1))]
+    masked = _code_mask(line, lang) if masked is None else masked
+    m = re.search(r"\bawait\s+", masked)
+    if m:
+        return [("drop-await", line[: m.start()] + line[m.end() :])]
     return []
 
 
@@ -146,10 +218,11 @@ def candidate_sites(root: str, rel: str) -> list[Site]:
         lines = fh.read().split("\n")
     sites: list[Site] = []
     for idx, line in enumerate(lines):
-        if not line.strip() or COMMENT_LINE.match(line) or FORBIDDEN_LINE.search(line):
+        masked = _code_mask(line, lang)
+        if not line.strip() or not masked.strip() or COMMENT_LINE.match(line) or FORBIDDEN_LINE.search(line):
             continue
         for op in OPERATORS:
-            for name, mutated in op(line, lang):
+            for name, mutated in op(line, lang, masked):
                 if mutated != line:
                     sites.append(Site(rel, idx + 1, name, line, mutated))
     return sites

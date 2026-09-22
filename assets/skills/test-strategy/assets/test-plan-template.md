@@ -11,13 +11,16 @@ Baseline: `<git rev>` · untracked files: <count> · fingerprint: `<assets/finge
 ## Ranked targets
 
 Rows are never removed by budget; budget changes order and status only. Rows contributed by a
-sibling in the layer sweep name that sibling in "Sibling skill".
+sibling in PLAN dispatch name that sibling in "Sibling skill".
 
 | Target | Blast radius | Churn / past fixes | Consequence class | Existing evidence | Altitude | Target rung | Sibling skill | Verdict | Status | Run |
 |---|---|---|---|---|---|---|---|---|---|---|
 
 Verdicts: probe · pin · none. Statuses: pending · in progress · done · blocked · n/a.
-A `none` verdict is created with status `n/a`; the execution ratio excludes `n/a` rows.
+Each target row's existing `Target` cell includes `Hypothesis: if <invariant> breaks, this goes
+wrong` and `Oracle: <mutation|contract|invariant|negative control|differential|metamorphic|observed
+state>` before a sibling is assigned; do not add columns. A `none` verdict is created with status
+`n/a` and a reason; the execution ratio excludes `n/a` rows.
 
 ## Real-run recipes
 
@@ -41,8 +44,9 @@ The `Run` column identifies which bounded run owns each layer and target row; le
 
 Statuses: pending · in progress · done · blocked · n/a. `plan gaps` counts a row as swept when its
 status cell reads `done`, `fixed` or `closed`, and drops `n/a`, `na`, `none` and `skipped` from the
-denominator entirely; the `Skill` cell only labels the rows still owed. In a plan that declares
-`Light:`, every `n/a` row also states its reason in the `Scope` cell.
+denominator; `pending`, `in progress`, and `blocked` remain owed, and the `Skill` cell only labels
+the rows still owed. In a plan that declares `Light:`, every `n/a` row also states its reason in
+the `Scope` cell.
 
 ## Not testing, on purpose
 

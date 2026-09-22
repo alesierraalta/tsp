@@ -16,52 +16,52 @@ Load on ANY request to test something ("haz el testing", "test this") and on the
 questions. The phrase is the whole instruction: read repository state, infer mode and scope
 from the state table, act. Never ask which mode; one question only if the target is ambiguous.
 
-- **PLAN**: inventory → layer sweep → rank → assign → persist; then EXECUTE unless asked for
-  the plan only. **EXECUTE**: next pending target → sandbox → sibling → update the plan.
+- **PLAN**: inventory → dispatch existing surfaces → rank → assign → persist; then EXECUTE unless
+  asked for the plan only. **EXECUTE**: next pending target → sandbox → sibling → update the plan.
 
 This skill decides WHICH targets and routes; siblings do the work.
 
 ## Tooling
 
-This skill is written for `rdd-plus 0.3.8`, and `rdd-plus version` prints the build present.
-Install it from the repository with `make build`, which writes `bin/rdd-plus`; put that on `PATH`,
-or use `go install github.com/alesierraalta/rdd-plus/cmd/rdd-plus@latest` once the module is
-published. Without the binary the run continues on documented fallbacks: `plan init` is replaced
-by copying [assets/test-plan-template.md](assets/test-plan-template.md) (rule 12); `plan check` by
-applying its four checks by hand — findings that are not rows, cells that cite no `path:line`,
-evidence ids that do not exist, rows that settle without a pinning test — plus the template's
-table shape, saying in the report that the gate was applied by hand; and `doctor` by deciding
-CodeGraph availability from `codegraph` and `git ls-files` instead of the capability probe.
-The run's process feedback — what paid off, what was ceremony, where a rule had to be
-reverse-engineered, and whether the method earned its keep — is recorded at the end of the run
-under Hard Rule 14 with `rdd-plus feedback --template`.
+This skill targets `rdd-plus 0.3.8`; `rdd-plus version` shows the installed build. Build with
+`make build` (which writes `bin/rdd-plus`) and put that binary on `PATH`, or use the published
+`go install github.com/alesierraalta/rdd-plus/cmd/rdd-plus@latest` fallback. Without the binary,
+copy the template for `plan init`, apply
+`plan check` by hand (table shape, findings as rows with `path:line`, existing evidence ids, and
+pinning tests), and report that the gate was manual; use CodeGraph plus `git ls-files` for `doctor`.
+At the end of every run, record process feedback with `rdd-plus feedback --template` (rule 14).
 
 ## Hard Rules
 
 1. **Risk, not the file, is the unit of decision.** Rank qualitatively
    ([references/prioritization.md](references/prioritization.md)); no numeric scores or targets.
-2. **Falsifiable evidence per selected risk**: mutation, contract, invariant, negative control,
-   differential, metamorphic, or observed state. Coverage percentage is not evidence.
+2. **Falsifiable evidence per selected risk**: before assigning a sibling, write the failure
+   hypothesis — "if <invariant> breaks, this goes wrong" — and its oracle: mutation, contract,
+   invariant, negative control, differential, metamorphic, or observed state. Coverage percentage
+   is not evidence.
 3. **Contract boundary that survives a refactor** ([references/altitude.md](references/altitude.md));
    doubles only at process boundaries.
 4. **Legacy: characterization tests first**, labeled as such. **Bug: the reddening test first.**
    The two point in opposite directions: a characterization test asserts what the code does
    today, a reddening test asserts what the contract promises. Never let one stand in for the
    other (rule 13).
-5. **THE PLAN NEVER SHRINKS.** Every ranked target keeps its row and target rung; budget decides
-   order and how far today, never what is dropped.
-6. **DEFAULT BUDGET is everything.** No user cap: every selected target runs to its target rung.
-   Stop only at a testability defect or a user cap; report the remainder.
+5. **The plan records every selected target.** Budget never deletes a row: every selected target
+   keeps its row and target rung. Budget changes order and status only, as plan tooling enforces;
+   de-scoping is `n/a` with a reason.
+6. **Budget is proportional execution.** It decides order and how far the run goes today. Every
+   selected target runs to its target rung unless an explicit user cap or testability defect stops
+   it; report the remainder. With no cap, the default is every selected target.
 7. **Routing is an instruction.** INVOKE the sibling (Skill tool, or read
    `~/.claude/skills/<name>/SKILL.md` and apply it inline where no Skill tool exists); what is
    forbidden is approximating it from memory.
 8. **No claim without execution.** Every finding and every "works" carries an evidence record
    per [references/evidence.md](references/evidence.md); `razonado` items are hypotheses.
-9. **Regression gate.** A diff is validated only when the existing suite is green, its blast-radius
-   rows ran to target rung, and `real-run-validation` drove the affected journey.
-10. **RDD receipt.** Derived from an evidence ledger row, only when a provider-issued lineage id
-    exists (`_shared/test-receipt-contract.md`); otherwise the ledger row is the record. Evidence
-    only, never authority.
+9. **Regression gate.** A diff is validated only when the existing suite is green and its
+   blast-radius rows ran to target rung. Invoke `real-run-validation` only when the diff affects
+   a critical user journey or the built artifact's wiring.
+10. **RDD receipt.** Follow `_shared/test-receipt-contract.md`: derive a receipt from the evidence
+    ledger only when a provider-issued lineage id exists; otherwise the ledger row is the record.
+    Evidence is never authority.
 11. **Findings persist with verdicts** (template "Findings"). Severity is the consequence class;
     state whether data is safe. Never re-propose a `rejected` or `wontfix` finding unless its
     cited-files fingerprint changed; cite the row when skipping.
@@ -90,23 +90,20 @@ under Hard Rule 14 with `rdd-plus feedback --template`.
     either way pins nothing, and a test that asserts the defective output is a characterization
     test (rule 4) that turns red the day someone fixes the bug, so it defends the defect instead
     of demanding its repair. Promote through `no-excess-tests`, name it in the finding row, and
-    label any characterization test as such in its own name. A finding whose probe was never
-    promoted stays `open`, reason `not pinned`.
+    label any characterization test as such in its own name. Promoted tests keep only needed
+    one-line intent, the characterization label, and the evidence ledger id; restating or stale
+    comments are cut. A finding whose probe was never promoted stays `open`, reason `not pinned`.
 
-14. **At the end of every run—including blocked, partial, or stopped-early runs—the executing agent
-records its own retrospective.** Use `mktemp` for a scratch file outside the repository, run
-`rdd-plus feedback --template` into it, fill only the existing fields (`ts`, `repo`, `plan`, `skill`,
-`build`, `paid`, `cost`, `reason`, `verdict` of `paid`, `partly`, or `ceremony`, optional `guess` and
-`freeform`), then submit with `rdd-plus feedback --file`; add no fields because the parser rejects
-unknown keys. Set `skill` to what actually ran as `<name>` or `<name> <version>`; a breakcheck run
-records `breakcheck <its version>`, not the template's default embedded test-strategy identity.
+14. **Retrospective.** At the end of every run, including blocked or partial runs, write to a
+`mktemp` scratch file outside the repository: run `rdd-plus feedback --template`, fill only its
+existing fields (`ts`, `repo`, `plan`, `skill`, `build`, `paid`, `cost`, `reason`, `verdict`, and
+optional `guess`/`freeform`), then submit with `rdd-plus feedback --file`. Use the skill that
+actually ran, including `breakcheck <version>` when applicable; add no parser fields.
 
 ## Beta retrospective
 
-Keep the full retrospective out of chat: reply with only a brief acknowledgment after the write
-succeeds. If storage fails or is uncertain, say so instead of claiming it was recorded. This record
-is the executing agent's own report about the method—not ground truth, a readiness vote, or an
-automatic change to this skill.
+Keep the retrospective out of chat: acknowledge it only after the write succeeds; if storage is
+uncertain, say so. It reports the method, not ground truth, a readiness vote, or an automatic change.
 
 ## Decision Gates
 
@@ -153,25 +150,33 @@ example `docs/testing/test-plan-reports.md` beside an existing `test-plan.md` �
 **PLAN**
 
 1. Inventory surfaces and entry points with CodeGraph when `rdd-plus doctor` reports it
-   available, otherwise with `git ls-files` plus grep: routes, CLIs, jobs, migrations,
-   ports/adapters, critical journeys.
-2. Layer sweep: invoke each layer owner in PLAN mode and take the target rows it returns
-   (its own checks): security `appsec-adversarial-auditor` · runtime and faults
-   `runtime-reliability-testing` · persistence and migrations `database-persistence-testing` ·
-   architecture `clean-architecture-audit` · e2e journeys `real-run-validation`; when the
-   surface exists: `iac-safe-auditor`, `rag-audit-evaluator`, `ai-evals-auditor`. The router
-   ranks what siblings contribute, never invents it.
+   available, otherwise with `git ls-files` plus grep: routes, handlers, CLIs, migrations,
+   workers, IaC, RAG/LLM surfaces, new dependencies, ports/adapters, and critical journeys.
+2. Dispatch only sisters whose surface exists in that inventory: security
+   `appsec-adversarial-auditor`; runtime and faults `runtime-reliability-testing`; persistence
+   `database-persistence-testing`; architecture `clean-architecture-audit`; IaC
+   `iac-safe-auditor`; RAG/LLM `rag-audit-evaluator` or `ai-evals-auditor`; and e2e
+   `real-run-validation` only for a critical journey or built-artifact wiring. Also route
+   `breakcheck` for a bounded adversarial campaign on one candidate before RDD;
+   `dependency-legitimacy` for a new third-party package; `implementation-theater` when
+   reachability is uncertain; and `silent-degradation` when no oracle or quality measure exists.
+   Use `python-testing-patterns` or `go-testing` for language-idiomatic construction when the
+   repository is Python or Go. A layer with no surface stays `n/a` with a reason.
+   Assigned-but-never-invoked remains an open routing gap; the router ranks sibling contributions
+   and never invents them.
 3. Rank ([references/prioritization.md](references/prioritization.md)).
-4. Per target: altitude, target rung L1–L5, sibling skill, verdict.
-5. Layer matrix (one row per layer plus sandbox); name anti-priorities with reasons. `plan gaps`
-   counts a row as swept when its status reads `done`, `fixed` or `closed`, and `n/a`, `na`, `none`
-   and `skipped` leave the breadth denominator: marking a layer out of scope is a decision the plan
-   records, never a silent omission. The `Skill` cell only labels what is still owed.
-6. Record the baseline (`assets/fingerprint.sh`: repo fingerprint; per-finding cited-files fingerprint) and persist to
-   the declared plan path (or `docs/testing/test-plan.md` when no path is declared). Create the file with
-   `rdd-plus plan init --path <plan>`, which writes
+4. Per target, record altitude, target rung L1–L5, failure hypothesis ("if <invariant> breaks,
+   this goes wrong"), and oracle before assigning a sibling; then record sibling skill and verdict.
+5. Layer matrix (one row per layer plus sandbox); name anti-priorities with reasons. Use only
+   `pending`, `in progress`, `done`, `blocked`, and `n/a`; a layer without a surface is `n/a` with
+   its reason. `plan gaps` counts a row as swept when its status reads `done`, `fixed` or `closed`,
+   and `n/a`, `na`, `none` and `skipped` leave the breadth denominator — marking a layer out of
+   scope is a recorded decision, never a silent omission.
+6. Record the baseline (`assets/fingerprint.sh`: repo fingerprint; per-finding cited-files fingerprint)
+   and persist to the declared plan path (or `docs/testing/test-plan.md` when no path is declared).
+   Create it with `rdd-plus plan init --path <plan>`, which writes
    [assets/test-plan-template.md](assets/test-plan-template.md) with every table in place; rows
-   start `pending`, `none` rows start `n/a`. Close the run with `rdd-plus plan check` (rule 12).
+   start `pending`, and `none` verdict rows start `n/a`. Close with `rdd-plus plan check` (rule 12).
 
 **EXECUTE**
 
@@ -206,5 +211,5 @@ precision, each confirmed one naming its pinning test; execution ratio (done / r
 
 - [references/prioritization.md](references/prioritization.md) · [references/altitude.md](references/altitude.md) ·
   [references/ordering.md](references/ordering.md) (stop rules, full routing) · [references/evidence.md](references/evidence.md) ·
-  [references/calibration.md](references/calibration.md) (`assets/seed-mutants.py`) · [references/comments.md](references/comments.md) ·
+  [references/calibration.md](references/calibration.md) (`assets/seed-mutants.py`) ·
   [assets/test-plan-template.md](assets/test-plan-template.md).

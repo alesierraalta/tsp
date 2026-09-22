@@ -62,10 +62,10 @@ list is in the plan, untested, in this order" is a professional result. Silence 
 
 ## Budget framing
 
-Every test is code maintained forever plus CI time on every run for years. It has to earn
-that. Treat the effort as a fixed budget spent top-down on the ranked list, and be willing
-to say out loud that something low on the list is not worth it — that is a decision, not
-negligence, and writing it down is what distinguishes the two.
+Every test is code maintained forever plus CI time on every run. Spend a fixed effort budget
+from the top of the ranked list, but keep every selected target's row and target rung. The
+budget changes order and how far today; an explicit user cap or testability defect stops work,
+and the remainder is reported. De-scope only as `n/a` with a reason.
 
 ---
 
@@ -80,8 +80,9 @@ The plan lives at `docs/testing/test-plan.md` by default (or the path the user n
 ```
 
 A plan nobody declares is a plan nothing clears. Rows are never deleted by budget. The stopping
-point is recorded as row status (`pending`, `in progress`, `done`, `blocked`), not as prose.
-EXECUTE mode resumes from the first `pending` row; a refreshed PLAN keeps existing statuses.
+point is recorded with the code-enforced statuses `pending`, `in progress`, `done`, `blocked`, or
+`n/a` with a reason, not invented status words or prose. EXECUTE resumes from the first `pending`
+row; a refreshed PLAN keeps existing statuses.
 
 ---
 
@@ -123,6 +124,7 @@ approximating them from memory degrades the method into generic advice.
 | Once target and risk are chosen | Invoke Sibling Skill | Purpose |
 |---|---|---|
 | High risk, needs real adversarial probing | `exploit-testing` | Layered adversarial tests (L1–L5) to actively break the implementation. |
+| Before RDD, one candidate needs a bounded adversarial campaign and readiness disposition | `breakcheck` | Attack one candidate within a bounded budget and report readiness before RDD. |
 | Property-based, stateful model-based, differential, metamorphic | `exploit-testing` | Technique catalog and runnable shapes (`Hypothesis`, shrinking, back-to-back). |
 | Operational load, latency p95/p99, soak leaks | `runtime-reliability-testing` | Open-model arrival-rate load testing (`k6`) without coordinated omission. |
 | Network faults, circuit breakers, retry jitter | `runtime-reliability-testing` | Deterministic socket fault injection with `Toxiproxy`. |
@@ -143,14 +145,14 @@ approximating them from memory degrades the method into generic advice.
 | LLM judge calibration, Cohen's Kappa, G-Eval | `ai-evals-auditor` | Symmetric pairwise positional swapping, G-Eval logprob continuous scoring, $\kappa \ge 0.70$. |
 | Autonomous agent tool accuracy & loops | `ai-evals-auditor` | Tool precision/recall, action hashing loop detection, and strict schema validation. |
 | Adversarial Red-Teaming (Promptfoo/Garak) | `ai-evals-auditor` | Direct/indirect prompt injection, crescendo attacks, and CI budget circuit breakers. |
-| No oracle, or quality is unmeasured | `silent-degradation` | Hunt silent data loss and unmeasured degradations. |
-| Might never execute in production | `implementation-theater` | Verify code is referenced and alive before spending test budget. |
-| A new third-party package appears in the plan | `dependency-legitimacy` | Audit supply chain and hallucinated packages before installation. |
+| No oracle, or quality is unmeasured | `silent-degradation` | Define an observable quality or data-loss oracle before spending test budget. |
+| Reachability is uncertain, including a no-callers result | `implementation-theater` | Check routes, reflection, plugins, jobs, and external consumers before dropping the target. |
+| A new third-party package appears in the plan | `dependency-legitimacy` | Audit the package's legitimacy and supply chain before installation. |
 | The test diff is already written and too bloated | `no-excess-tests` | Prune fragile, low-value tests and keep behavioral ones. |
-| Final end-to-end reality check of completed change | `real-run-validation` | Exercise real code with real inputs, not just passing mocks. |
+| Critical user journey or built-artifact wiring changed | `real-run-validation` | Exercise the affected real code with real inputs, not every diff or only passing mocks. |
 | Database / cache ephemeral containers | `docker-test-containers` | Spin up zero-leak ephemeral Postgres/Redis/Mongo containers. |
-| Python-specific test patterns and fixtures | `python-testing-patterns` | Idiomatic Pytest, TDD, and test structure. |
-| Go-specific teatest, golden files, coverage | `go-testing` | Idiomatic Go test conventions. |
+| Python target needs language-idiomatic construction | `python-testing-patterns` | Idiomatic Pytest fixtures, TDD, and test structure. |
+| Go target needs language-idiomatic construction | `go-testing` | Idiomatic Go tests, teatest, and golden-file conventions. |
 
 Each of these also activates on its own triggers without passing through here. This table
 is the path when starting from the strategic question: *"What should I test, and how?"*
