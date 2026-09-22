@@ -21,9 +21,8 @@ post rather than from the library's own documentation.
 1. **Never run the install to find out whether a package exists.** That is precisely how a
    squatted name gets executed. Verify against the registry first, then install.
 2. Any name not read from the library's OWN current docs is UNVERIFIED — a model's
-   suggestion, your memory, a snippet. Models hallucinate package names at measurable
-   rates and **repeat the same fabricated name across runs**, so a plausible name that
-   feels familiar is not evidence.
+   suggestion, your memory, or a snippet. Models can suggest non-existent package names,
+   so a plausible name that feels familiar is not evidence.
 3. **Existing on the registry proves nothing.** Age, publish history, download volume, a
    real linked repo and a maintainer must all agree. A brand-new package with one version
    and a plausible name is the attack, not the library.
@@ -56,17 +55,18 @@ post rather than from the library's own documentation.
 1. **G0 — do we need it?** stdlib, an existing dependency, or twenty lines of our own?
    A dependency is permanent; check `right-size` before adding one.
 2. Run the gate (`references/new-dependency-gate.md`) in order; stop at the first failure.
-3. Install with scripts disabled, pin the exact version, commit the lockfile.
-4. Run the vulnerability scan and the license check; record both.
+3. Inspect and download the artifact before installation; install only in an ephemeral isolated environment, with npm lifecycle scripts disabled as one layer. Pin the exact version and commit the lockfile.
+4. Run the complete vulnerability scan and the license check; record both.
 5. Apply the standing hardening items (`references/hardening.md`) if not already in place.
 6. Report the verdict per package with the evidence that produced it.
 
 ## Output Contract
 
 Per package: name · canonical? · registry age and publish history · linked repo matches? ·
-provenance/attestation · known vulns · license · install scripts? · **verdict**
-(legítimo / sospechoso / no verificable) with the evidence. Then the manifest and lockfile
-changes, and anything left unverified.
+artifact digest vs lockfile integrity · release tag/source commit · publisher identity and
+provenance/attestation verification · maintainer/repo changes · install-script diff · known
+vulns · license · **verdict** (legítimo / sospechoso / no verificable) with the evidence. Then
+the manifest and lockfile changes, and anything left unverified.
 
 ## References
 

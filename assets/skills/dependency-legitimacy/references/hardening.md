@@ -14,7 +14,9 @@ and every future version bump.
   changed resolved URLs, integrity hashes and registry hosts, not just version numbers.
   Yarn Berry's hardened mode validates lockfile content against the registry and is on by
   default for public PRs; enable the equivalent where your manager offers one.
-- Integrity hashes must be present for every entry. An entry without one is unverifiable.
+- Require an integrity hash for every registry-resolved entry. Local, VCS, and workspace
+  entries can legitimately lack registry integrity; verify their pinned source or commit
+  instead.
 
 ## Install scripts — the direct execution path
 
@@ -32,8 +34,9 @@ version is malicious after a maintainer account is taken over.
   CI or auth.
 - Read the changelog and the diff for anything in the direct dependency set. If there is
   no changelog and no matching git tag, that itself is the finding.
-- Prefer a short cooldown on brand-new versions of critical dependencies rather than
-  installing within hours of publication.
+- Use a risk-conditioned review trigger: a large version jump combined with a new maintainer
+  or repository ownership change and new install scripts requires mandatory review. A cooldown
+  alone proves nothing.
 - Re-run the vulnerability scan after every bump, not on a schedule.
 
 ## Phantom and unused dependencies
@@ -52,8 +55,8 @@ version is malicious after a maintainer account is taken over.
 
 - The publish/registry token is scoped and short-lived; prefer trusted publishing with
   OIDC over a long-lived token in a secret.
-- Pin GitHub Actions to a commit SHA, not a moving tag — an action is a dependency with
-  full access to your runner.
+- Pin GitHub Actions to an immutable commit SHA, not a moving tag, and verify the publisher —
+  an action is a dependency with full access to your runner.
 - The dependency install step in CI has no access to production secrets.
 
 ## Auditing an existing tree
