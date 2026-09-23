@@ -535,6 +535,23 @@ func TestRunReportsAHistoryRowItCouldNotAppend(t *testing.T) {
 	}
 }
 
+// A glob that matches no case is said out loud and stops the run before anything is created:
+// the operator needs the miss named, exit 1, and no output directory to look in.
+func TestRunWithNoMatchingCasesSaysSoAndCreatesNoOutput(t *testing.T) {
+	var log strings.Builder
+	out := filepath.Join(t.TempDir(), "results")
+	_, code := Run(Options{CasesGlob: filepath.Join(t.TempDir(), "none-*"), Out: out, Log: &log})
+	if code != 1 {
+		t.Fatalf("code = %d, want 1", code)
+	}
+	if !strings.Contains(log.String(), "no cases match") {
+		t.Fatalf("the log does not name the miss: %q", log.String())
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatalf("out exists before selection failed: %v", err)
+	}
+}
+
 // The record a run writes must not replace the verdict it earned: writing the artifacts returns the numbers
 // with the run's own exit code, so a partial run still exits as partial once its records are on disk.
 func TestWriteArtifactsKeepsTheRunExitCode(t *testing.T) {

@@ -212,8 +212,8 @@ type unit struct {
 func Run(opts Options) (Aggregate, int) {
 	opts = normalizeOptions(opts)
 	agg := Aggregate{TS: time.Now().UTC().Format(time.RFC3339), Out: opts.Out, Model: opts.Model, DryRun: opts.DryRun, Runs: opts.Runs}
-	caseDirs, found := resolveCaseDirs(opts)
-	if !found {
+	caseDirs := resolveCaseDirs(opts)
+	if len(caseDirs) == 0 {
 		return agg, 1
 	}
 	warnProvisionalScorer(opts)
@@ -244,7 +244,7 @@ func normalizeOptions(opts Options) Options {
 
 // resolveCaseDirs turns the case globs into directories. A pattern list that matches nothing is not an empty run:
 // it is said out loud, and the run stops before it writes anything.
-func resolveCaseDirs(opts Options) ([]string, bool) {
+func resolveCaseDirs(opts Options) []string {
 	var patterns []string
 	for _, g := range strings.Split(opts.CasesGlob, ",") {
 		patterns = append(patterns, resolveCasesGlob(opts.BenchDir, strings.TrimSpace(g)))
@@ -252,9 +252,9 @@ func resolveCaseDirs(opts Options) ([]string, bool) {
 	caseDirs, err := listCases(strings.Join(patterns, ","))
 	if err != nil || len(caseDirs) == 0 {
 		fmt.Fprintf(opts.Log, "no cases match %q\n", opts.CasesGlob)
-		return nil, false
+		return nil
 	}
-	return caseDirs, true
+	return caseDirs
 }
 
 // warnProvisionalScorer says so when the scorer's numbers are not final: a reader comparing runs across versions
