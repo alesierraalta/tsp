@@ -535,6 +535,21 @@ func TestRunReportsAHistoryRowItCouldNotAppend(t *testing.T) {
 	}
 }
 
+// The record a run writes must not replace the verdict it earned: writing the artifacts returns the numbers
+// with the run's own exit code, so a partial run still exits as partial once its records are on disk.
+func TestWriteArtifactsKeepsTheRunExitCode(t *testing.T) {
+	out := t.TempDir()
+	opts := Options{Out: out, DryRun: true, Log: io.Discard}
+	agg := Aggregate{Out: out, Failed: 1}
+	got, code := writeArtifacts(agg, ExitPartial, nil, opts)
+	if code != ExitPartial {
+		t.Fatalf("code = %d, want %d: the written record kept the run's own verdict", code, ExitPartial)
+	}
+	if got.Failed != agg.Failed {
+		t.Fatalf("numbers = %+v, want the run's own %+v", got, agg)
+	}
+}
+
 // The per-case result is the evidence the aggregate reads: a case whose record cannot be written is reported
 // as failed rather than counted from a file that is not there.
 func TestACaseWhoseResultCannotBeWrittenIsReportedFailed(t *testing.T) {
