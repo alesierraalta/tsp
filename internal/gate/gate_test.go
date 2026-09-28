@@ -305,3 +305,102 @@ func TestDecide(t *testing.T) {
 		})
 	}
 }
+
+// Two sessions share one checkout: session B's edits and a shell-generated file land while session
+// A's stop runs. Neither a fresh mtime nor a working-tree entry says who wrote them, so the stop's
+// only evidence about A is A's own binding and A's own transcript — nothing else decides whether A
+// hears anything, and only A's bound run is ever audited.
+func TestStopGateDoesNotAttributeAnotherSessionsEditsToThisStop(t *testing.T) {
+	now := time.Date(2026, 9, 11, 12, 0, 0, 0, time.UTC)
+	started := now.Add(-time.Hour)
+	root := "/repo"
+	twoRunPlan := "## Layer matrix\n\n| Layer | Skill | Scope | Status | Run |\n|---|---|---|---|---|\n" +
+		"| Security | `appsec-adversarial-auditor` | input | pending | run-a |\n" +
+		"| Persistence | `database-persistence-testing` | input | done | run-b |\n\n" +
+		"## Ranked targets\n\n| Target | Verdict | Status | Run |\n|---|---|---|---|---|\n" +
+		"| 1. auth | probe | pending | run-a |\n" +
+		"| 2. billing | probe | done | run-b |\n"
+	// Session B wrote these while A's turn ran: uncommitted entries and a shell-generated file with
+	// fresh metadata, all real and none attributable to A.
+	repoWithBothSessions := func() *fakeRepo {
+		return &fakeRepo{
+			root:   root,
+			status: porcelain(" M src/app.js", "?? src/from-b-shell.ts"),
+			files: map[string]time.Time{
+				"src/app.js":          now.Add(30 * time.Second),
+				"src/from-b-shell.ts": now.Add(45 * time.Second),
+			},
+			transcript: stamped(started),
+		}
+	}
+
+	t.Run("A is not bound: B's edits are never A's notice", func(t *testing.T) {
+		t.Setenv(BindingEnv, "")
+		res := Decide(Input{SessionID: "sess-a", TranscriptPath: "t"}, repoWithBothSessions().deps(now))
+		if res.Fire || res.Audit || res.Reason != "" {
+			t.Fatalf("result = %#v, want silence for an unbound stop", res)
+		}
+		if res.Entry == nil || res.Entry.Skipped != "session_plan_unbound" {
+			t.Fatalf("entry = %#v, want the unbound skip reason recorded", res.Entry)
+		}
+	})
+
+	t.Run("A is bound but its transcript never invoked a testing skill", func(t *testing.T) {
+		setBinding(t, "sess-a", root, plan.DefaultPath, "run-a")
+		repo := repoWithBothSessions()
+		repo.transcript = stamped(started, `{"input":{"file_path":"/x/.claude/skills/no-excess-tests/SKILL.md"}}`)
+		res := Decide(Input{SessionID: "sess-a", TranscriptPath: "t"}, repo.deps(now))
+		if res.Fire || res.Audit || res.Reason != "" {
+			t.Fatalf("result = %#v, want silence without an adversarial invocation", res)
+		}
+		if res.Entry == nil || res.Entry.Skipped != "" || res.Entry.Plan != plan.DefaultPath {
+			t.Fatalf("entry = %#v, want the bound plan recorded and no skip", res.Entry)
+		}
+	})
+
+	t.Run("A is bound and invoked the skill: only A's run is audited", func(t *testing.T) {
+		setBinding(t, "sess-a", root, plan.DefaultPath, "run-a")
+		repo := repoWithBothSessions()
+		repo.transcript = stamped(started, `{"name":"Skill","input":{"skill":"test-strategy"}}`)
+		repo.plan = twoRunPlan
+		res := Decide(Input{SessionID: "sess-a", TranscriptPath: "t"}, repo.deps(now))
+		if res.Fire {
+			t.Fatalf("fire = true, an audited stop must not also claim an unattributed change")
+		}
+		if !res.Audit {
+			t.Fatalf("audit = false (%s), the bound session's own run must be audited", res.Reason)
+		}
+		if res.Owed != 1 || res.Pending != 1 {
+			t.Fatalf("owed = %d, pending = %d, want A's run-a alone (1, 1); B's run must not contribute", res.Owed, res.Pending)
+		}
+		if res.Entry == nil || res.Entry.Skipped != "" || res.Entry.Plan != plan.DefaultPath {
+			t.Fatalf("entry = %#v, want the bound plan audited without a skip", res.Entry)
+		}
+	})
+
+	t.Run("shell-generated changes cannot be attributed by mtime", func(t *testing.T) {
+		mtimes := []struct {
+			name string
+			mod  time.Time
+		}{
+			{"mtime exactly at the session start", started},
+			{"mtime one second before the session start", started.Add(-time.Second)},
+			{"mtime fresh after the session started", now.Add(time.Minute)},
+			{"mtime written by a shell in the future", now.Add(time.Hour)},
+		}
+		for _, mt := range mtimes {
+			t.Run(mt.name, func(t *testing.T) {
+				t.Setenv(BindingEnv, "")
+				repo := repoWithBothSessions()
+				repo.files["src/from-b-shell.ts"] = mt.mod
+				res := Decide(Input{SessionID: "sess-a", TranscriptPath: "t"}, repo.deps(now))
+				if res.Fire {
+					t.Fatalf("fire = true, mtime %v is not proof this session authored the change", mt.mod)
+				}
+				if res.Entry == nil || res.Entry.Skipped != "session_plan_unbound" {
+					t.Fatalf("entry = %#v, want the unbound skip reason recorded", res.Entry)
+				}
+			})
+		}
+	})
+}
