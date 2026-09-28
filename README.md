@@ -330,7 +330,7 @@ For both `check` and `plan`, a relative `--path` is resolved against the worktre
 `--path` is taken as given, except in `check`, which refuses it as a usage error. This is the same
 relative resolution and containment rule used for the `planPath` declaration in `.tpp.json`.
 
-The effective plan path follows one precedence rule: an explicit `--path` wins, then `planPath` in
+For manual `tpp check` and `tpp plan *` commands, an explicit `--path` wins, then `planPath` in
 `.tpp.json` at the worktree root, then `docs/testing/test-plan.md`. Declare a scoped plan like
 this:
 
@@ -338,8 +338,9 @@ this:
 {"planPath": "docs/testing/test-plan-redis-stream-pool.md"}
 ```
 
-A malformed, unreadable or unusable declaration fails closed; it never silently falls back to the
-default. `tpp check`, the Stop-hook gate and every `plan *` command honor the same declaration.
+A malformed, unreadable or unusable declaration fails closed for these manual commands; it never
+silently falls back to the default. The Stop-hook gate ignores `.tpp.json`: it audits only the plan
+and run bound to the exact session, and stays silent without a valid binding.
 
 ```
 tpp plan init                # write the skeleton, tables and all; never overwrites silently
