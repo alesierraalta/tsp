@@ -1,6 +1,7 @@
 package gate
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -407,3 +408,163 @@ const microPlanDoc = "# Micro test plan\n\nMicro: internal/text/trim.go · touch
 	"## Evidence ledger\n\n| Id | Claim | Executed | Admit | Inputs and parameters | Observed | Digest | Normalize | Mode | Mutate | Expect | Mutation or negative control → result | Reproduction | Label |\n" +
 	"|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n" +
 	"| E1 | pinned | go test | go test ./internal/text | | ok | | | | strings.TrimSpace(s) => s @ internal/text/trim.go:7 | | edit → red | rerun | observado |\n"
+
+// The Stop audit is scoped to one run, so a binding that names no run gives the gate no scope to
+// read. It stays silent — no reason, no problem, and above all no counts borrowed from the whole
+// plan, whose rows belong to other runs — while the telemetry row says exactly why nothing was
+// audited. The whole-plan fallback is the defect this prevents: other runs' pending rows read as
+// this session's debt, other runs' finished rows as its all-clear.
+func TestDecideStaysSilentWhenTheBindingNamesNoRun(t *testing.T) {
+	r := auditRepo()
+	r.transcript = stamped(auditStart, `{"name":"Skill","input":{"skill":"test-strategy"}}`)
+	r.plan = "## Layer matrix\n\n| Layer | Skill | Scope | Status | Run |\n|---|---|---|---|---|\n" +
+		"| Security | `appsec-adversarial-auditor` | input | pending | run-a |\n\n" +
+		"## Ranked targets\n\n| Target | Verdict | Status | Run |\n|---|---|---|---|\n" +
+		"| 1. auth | probe | pending | run-a |\n"
+	setBinding(t, "sess-audit", "/repo", plan.DefaultPath)
+	res := Decide(Input{SessionID: "sess-audit", TranscriptPath: "t"}, r.deps(auditNow))
+	if res.Fire || res.Audit || res.Reason != "" || res.Problem != "" {
+		t.Fatalf("result = %#v, want silence: no fire, no audit, no reason, no problem", res)
+	}
+	if res.Owed != 0 || res.Pending != 0 {
+		t.Fatalf("owed = %d, pending = %d, want no counts: a binding without a run audits nothing", res.Owed, res.Pending)
+	}
+	if res.Entry == nil || res.Entry.Skipped != "session_run_unbound" || res.Entry.Audited {
+		t.Fatalf("entry = %#v, want skipped session_run_unbound with nothing audited", res.Entry)
+	}
+}
+
+// One worktree, two runs: the Stop audits only the rows the bound run owns. Another run's pending
+// rows are not this run's debt, and another run's settled rows are not this run's completion — the
+// counts and the reason must both come from the bound run alone.
+func TestDecideAuditsOnlyTheBoundRunAmongTwoRuns(t *testing.T) {
+	const twoRuns = "## Layer matrix\n\n| Layer | Skill | Scope | Status | Run |\n|---|---|---|---|---|\n" +
+		"| Security | `appsec-adversarial-auditor` | input | %s | run-a |\n" +
+		"| Persistence | `database-persistence-testing` | input | %s | run-b |\n\n" +
+		"## Ranked targets\n\n| Target | Verdict | Status | Run |\n|---|---|---|---|\n" +
+		"| 1. auth | probe | %s | run-a |\n" +
+		"| 2. billing | probe | %s | run-b |\n"
+	cases := []struct {
+		name        string
+		layerA      string
+		layerB      string
+		targetA     string
+		targetB     string
+		wantOwed    int
+		wantPending int
+		wantLine    string
+	}{
+		{
+			name:   "another run's pending rows are not this run's debt",
+			layerA: "done", layerB: "pending", targetA: "done", targetB: "pending",
+			wantOwed: 0, wantPending: 0, wantLine: "owes nothing",
+		},
+		{
+			name:   "only the bound run's rows count toward what is owed",
+			layerA: "pending", layerB: "pending", targetA: "done", targetB: "pending",
+			wantOwed: 1, wantPending: 0, wantLine: "1 layer(s) assigned and never invoked",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := auditRepo()
+			r.transcript = stamped(auditStart, `{"name":"Skill","input":{"skill":"test-strategy"}}`)
+			r.plan = fmt.Sprintf(twoRuns, tc.layerA, tc.layerB, tc.targetA, tc.targetB)
+			setBinding(t, "sess-audit", "/repo", plan.DefaultPath, "run-a")
+			res := Decide(Input{SessionID: "sess-audit", TranscriptPath: "t"}, r.deps(auditNow))
+			if !res.Audit {
+				t.Fatalf("audit = false (%s), want the bound run audited", res.Reason)
+			}
+			if res.Owed != tc.wantOwed || res.Pending != tc.wantPending {
+				t.Fatalf("owed = %d, pending = %d, want %d and %d from run-a's rows alone", res.Owed, res.Pending, tc.wantOwed, tc.wantPending)
+			}
+			for _, leaked := range []string{"Persistence", "2. billing"} {
+				if strings.Contains(res.Reason, leaked) {
+					t.Fatalf("reason prints run-b's row %q: %s", leaked, res.Reason)
+				}
+			}
+			if line := auditLine(res); !strings.Contains(line, tc.wantLine) {
+				t.Fatalf("auditLine = %q, want %q", line, tc.wantLine)
+			}
+		})
+	}
+}
+
+// A scope the plan cannot answer for — a run no row carries, a table with no readable Run column —
+// is reported as itself. The finished rows of other runs are never borrowed as this run's
+// all-clear: the operator line names the run problem actionably instead of claiming the plan owes
+// nothing, and the reason carries the scoped problem without printing other runs' rows.
+func TestDecideReportsTheRunScopeProblemInsteadOfOwesNothing(t *testing.T) {
+	settledOtherRun := "## Layer matrix\n\n| Layer | Skill | Scope | Status | Run |\n|---|---|---|---|---|\n" +
+		"| Security | `appsec-adversarial-auditor` | input | done | run-b |\n\n" +
+		"## Ranked targets\n\n| Target | Verdict | Status | Run |\n|---|---|---|---|\n" +
+		"| 1. auth | probe | done | run-b |\n"
+	noRunColumn := "## Layer matrix\n\n| Layer | Skill | Scope | Status |\n|---|---|---|---|\n" +
+		"| Security | `appsec-adversarial-auditor` | input | done |\n\n" +
+		"## Ranked targets\n\n| Target | Verdict | Status |\n|---|---|---|\n" +
+		"| 1. auth | probe | done |\n"
+	cases := []struct {
+		name       string
+		plan       string
+		wantLine   []string
+		wantReason []string
+	}{
+		{
+			name:       "a run no row carries",
+			plan:       settledOtherRun,
+			wantLine:   []string{`carries run "run-x"`, "gaps --all"},
+			wantReason: []string{`no row carries run "run-x"`},
+		},
+		{
+			name:       "a table with no Run column",
+			plan:       noRunColumn,
+			wantLine:   []string{"Run column", "tpp plan upgrade"},
+			wantReason: []string{"Run column"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := auditRepo()
+			r.transcript = stamped(auditStart, `{"name":"Skill","input":{"skill":"test-strategy"}}`)
+			r.plan = tc.plan
+			setBinding(t, "sess-audit", "/repo", plan.DefaultPath, "run-x")
+			res := Decide(Input{SessionID: "sess-audit", TranscriptPath: "t"}, r.deps(auditNow))
+			if !res.Audit {
+				t.Fatalf("audit = false (%s), the scope problem must be reported as an audit result", res.Reason)
+			}
+			line := auditLine(res)
+			if strings.Contains(line, "owes nothing") {
+				t.Fatalf("auditLine = %q, an unreadable scope is not nothing owed", line)
+			}
+			for _, want := range tc.wantLine {
+				if !strings.Contains(line, want) {
+					t.Fatalf("auditLine = %q, missing the actionable %q", line, want)
+				}
+			}
+			for _, want := range tc.wantReason {
+				if !strings.Contains(res.Reason, want) {
+					t.Fatalf("reason = %s, missing %q", res.Reason, want)
+				}
+			}
+		})
+	}
+}
+
+// The operator line renders the decision struct: a run-scoped audit whose scope the plan could not
+// answer for reports that scoped problem — actionable, one line, offer included — instead of
+// falling through to the all-clear claim the zero counts cannot support.
+func TestAuditLineNamesTheRunProblemInsteadOfOwesNothing(t *testing.T) {
+	res := Result{Audit: true, Reason: "x", RunProblem: `no row in docs/testing/test-plan.md carries run "run-x": tpp plan gaps --all shows every row`}
+	line := auditLine(res)
+	if strings.Contains(line, "owes nothing") {
+		t.Fatalf("auditLine = %q, an unreadable run scope is not nothing owed", line)
+	}
+	for _, want := range []string{`carries run "run-x"`, "gaps --all", "Want feedback on this run?"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("auditLine = %q, missing %q", line, want)
+		}
+	}
+	if strings.Contains(line, "\n") {
+		t.Fatalf("the operator line is one line: %q", line)
+	}
+}

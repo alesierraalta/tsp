@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -169,5 +170,55 @@ func TestEmitCarriesAUserFacingLineWhenAsked(t *testing.T) {
 	_ = json.Unmarshal(plain.Bytes(), &got2)
 	if _, ok := got2["systemMessage"]; ok {
 		t.Fatalf("an empty line must not become an empty message: %s", plain.String())
+	}
+}
+
+// Run must wire the binding directory from the log path it is handed: with the log at
+// <base>/telemetry/testing-gate.jsonl and `tpp bind` having stored the file under
+// <base>/telemetry/bindings, the hook audits from that file with no environment at all.
+func TestRunAuditsFromTheBindingStoredBesideItsLog(t *testing.T) {
+	t.Setenv(BindingEnv, "")
+	base := t.TempDir()
+	repo := filepath.Join(base, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	if out, err := exec.Command("git", "init", repo).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+	rev := exec.Command("git", "rev-parse", "--show-toplevel")
+	rev.Dir = repo
+	out, err := rev.Output()
+	if err != nil {
+		t.Fatalf("rev-parse: %v", err)
+	}
+	root := strings.TrimSpace(string(out))
+	rel := "docs/testing/test-plan.md"
+	if err := os.MkdirAll(filepath.Join(repo, filepath.Dir(rel)), 0o755); err != nil {
+		t.Fatalf("mkdir plan dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, rel), []byte(owedRuns), 0o644); err != nil {
+		t.Fatalf("write plan: %v", err)
+	}
+	transcript := filepath.Join(base, "transcript.jsonl")
+	if err := os.WriteFile(transcript, []byte(`{"name":"Skill","input":{"skill":"test-strategy"}}`+"\n"), 0o644); err != nil {
+		t.Fatalf("write transcript: %v", err)
+	}
+	logPath := filepath.Join(base, "telemetry", "testing-gate.jsonl")
+	storedBinding(t, BindingsDir(logPath), "sess-run", root, rel, "run-t1")
+	payload := `{"session_id":"sess-run","transcript_path":"` + transcript + `","cwd":"` + repo + `"}`
+	var stdout bytes.Buffer
+	if code := Run(strings.NewReader(payload), &stdout, logPath, auditNow); code != 0 {
+		t.Fatalf("Run exit = %d, want 0", code)
+	}
+	if !strings.Contains(stdout.String(), "layer(s) assigned and never invoked") {
+		t.Fatalf("stdout = %q, want the audit line from the stored binding", stdout.String())
+	}
+	row, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	if !strings.Contains(string(row), `"audited":true`) {
+		t.Fatalf("log row = %s, want the audited entry", row)
 	}
 }
