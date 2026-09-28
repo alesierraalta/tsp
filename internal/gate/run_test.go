@@ -21,16 +21,15 @@ func TestAppendEntrySealsTheIdentityFields(t *testing.T) {
 		t.Fatalf("load telemetry key: %v", err)
 	}
 	entry := &Entry{
-		TS:            "2026-09-15T12:00:00Z",
-		Session:       "session-literal",
-		Repo:          "repository-literal",
-		ChangedSource: 3,
-		SkillsLoaded:  []string{"test-strategy"},
-		Audited:       true,
-		Fired:         false,
-		Skipped:       "skipped-literal",
-		OptedOut:      true,
-		Plan:          "plan-literal",
+		TS:           "2026-09-15T12:00:00Z",
+		Session:      "session-literal",
+		Repo:         "repository-literal",
+		SkillsLoaded: []string{"test-strategy"},
+		Audited:      true,
+		Fired:        false,
+		Skipped:      "skipped-literal",
+		OptedOut:     true,
+		Plan:         "plan-literal",
 	}
 	path := filepath.Join(telemetryDir, "testing-gate.jsonl")
 	appendEntry(path, entry)
@@ -51,7 +50,7 @@ func TestAppendEntrySealsTheIdentityFields(t *testing.T) {
 	if got.Repo != key.ID("repo", entry.Repo) || got.Session != key.ID("sess", entry.Session) || got.Plan != key.ID("plan", entry.Plan) {
 		t.Fatalf("sealed identities = repo %q session %q plan %q", got.Repo, got.Session, got.Plan)
 	}
-	if got.TS != entry.TS || got.ChangedSource != entry.ChangedSource || got.Audited != entry.Audited || got.Fired != entry.Fired || got.Skipped != entry.Skipped || got.OptedOut != entry.OptedOut || !reflect.DeepEqual(got.SkillsLoaded, entry.SkillsLoaded) {
+	if got.TS != entry.TS || got.Audited != entry.Audited || got.Fired != entry.Fired || got.Skipped != entry.Skipped || got.OptedOut != entry.OptedOut || !reflect.DeepEqual(got.SkillsLoaded, entry.SkillsLoaded) {
 		t.Fatalf("decision fields changed: got %#v, want %#v", got, *entry)
 	}
 }
@@ -79,13 +78,12 @@ func TestAppendEntryWritesNoRawIdentityWhenTheSaltCannotBeLoaded(t *testing.T) {
 		t.Fatalf("write invalid salt: %v", err)
 	}
 	entry := &Entry{
-		TS:            "2026-09-15T12:00:00Z",
-		Session:       "unloadable-session",
-		Repo:          "unloadable-repository",
-		ChangedSource: 1,
-		SkillsLoaded:  []string{},
-		Fired:         true,
-		Plan:          "unloadable-plan",
+		TS:           "2026-09-15T12:00:00Z",
+		Session:      "unloadable-session",
+		Repo:         "unloadable-repository",
+		SkillsLoaded: []string{},
+		Fired:        true,
+		Plan:         "unloadable-plan",
 	}
 	path := filepath.Join(telemetryDir, "testing-gate.jsonl")
 	appendEntry(path, entry)
@@ -106,7 +104,7 @@ func TestAppendEntryWritesNoRawIdentityWhenTheSaltCannotBeLoaded(t *testing.T) {
 	if got.Repo != "" || got.Session != "" || got.Plan != "" {
 		t.Fatalf("unloadable salt retained identity: %#v", got)
 	}
-	if got.TS != entry.TS || got.ChangedSource != entry.ChangedSource || got.Fired != entry.Fired || !reflect.DeepEqual(got.SkillsLoaded, entry.SkillsLoaded) {
+	if got.TS != entry.TS || got.Fired != entry.Fired || !reflect.DeepEqual(got.SkillsLoaded, entry.SkillsLoaded) {
 		t.Fatalf("decision fields changed after salt failure: got %#v, want %#v", got, *entry)
 	}
 }
