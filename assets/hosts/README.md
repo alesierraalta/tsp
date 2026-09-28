@@ -18,9 +18,15 @@ and Pi both work this way, and Pi's payload carries the same fields Claude's doe
 `tpp gate` serves both. Wire it with `tpp sync` on Claude Code, or by merging
 `pi/settings.stop-hook.json` into Pi's settings.
 
-**Plugins.** The host loads code and gives it an event bus. OpenCode works this way:
-`opencode/tpp.ts` subscribes to `session.idle`, runs `tpp check`, and on a non-zero
-exit shows a toast and appends the report to the prompt.
+**Plugins.** The host loads code and gives it an event bus. OpenCode works this way, but its
+automatic transport is disabled until session-scoped evidence is available: `opencode/tpp.ts`
+no longer runs a check on `session.idle`, because a repo-wide check with no session binding
+behind it fails closed. The file remains a harmless adapter export so an already-copied
+plugin keeps loading, and on its own it shows no notices. If you copied the old plugin into
+`.opencode/plugin/tpp.ts` or `~/.config/opencode/plugin/`, replace or remove that copy by
+hand—`tpp sync` installs skills but does not manage copied plugin files. Manual use is
+unaffected: run `tpp check` from a shell to see what the change still owes, plan gaps
+included.
 
 A host with neither still gets everything except "what did THIS session do": `tpp check`
 reads git and the persisted plan and needs no host at all, which is also what makes it usable
@@ -33,7 +39,7 @@ from a Makefile, a pre-push script, or CI.
 | Claude Code | Stop command hook | yes: wired, run, exit code checked by `tpp doctor` |
 | Anything with a shell | `tpp check` | yes |
 | Pi | Stop command hook, Claude-compatible payload | contract read from the pi-hooks package; not run here |
-| OpenCode | `session.idle` plugin event | contract read from the OpenCode plugin docs; not run here |
+| OpenCode | plugin event, disabled (adapter export only) | contract read from the OpenCode plugin docs; not run here |
 | Codex, Gemini CLI | not implemented | their payload and output schemas are not verified here |
 
 "Not run here" means exactly that: the shape comes from each project's own documentation, and
