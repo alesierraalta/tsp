@@ -12,7 +12,7 @@ import (
 var expected = []string{
 	"appsec-adversarial-auditor", "ask-or-research", "clean-architecture-audit", "database-persistence-testing",
 	"dependency-legitimacy", "docker-test-containers", "exploit-testing", "implementation-theater",
-	"no-excess-tests", "purpose-first", "real-run-validation", "runtime-reliability-testing", "silent-degradation",
+	"no-excess-tests", "purpose-first", "rdd-plus-verifier", "real-run-validation", "runtime-reliability-testing", "silent-degradation",
 	"test-strategy",
 }
 
