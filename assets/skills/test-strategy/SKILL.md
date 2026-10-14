@@ -4,7 +4,7 @@ description: "Trigger: haz el testing, testea esto, prueba esto, test this, test
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.6.0-lean.6"
+  version: "0.6.0-lean.7"
   scope: [common]
 ---
 
@@ -25,6 +25,10 @@ source code. Spend turns on probes and tests, not on documents.
    `go test -timeout 30s`): a defect that hangs, even in a synchronous loop, must fail fast.
    Code under test usually hides more than one defect: after you pin one, keep probing every
    remaining promise and every public operation (each exported function, each command path).
+   Defects cluster: when one comes from an input class (null or a cleared field, empty, zero,
+   negative, duplicate, out of order), send that same class through every other operation that
+   carries the same data (create, update, read, export, import, retry) — the same mistake is
+   often repeated on a sibling path.
    An invariant ("never", "always", "at most") must hold after every operation that changes
    state, including refunds, undo, reset and retries: drive each one and check it afterwards.
    For equality, dedupe and lookup promises assert the relation (equivalent inputs give equal
