@@ -4,7 +4,7 @@ description: "Trigger: haz el testing, testea esto, prueba esto, test this, test
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.6.0-lean.1"
+  version: "0.6.0-lean.2"
   scope: [common]
 ---
 
@@ -21,6 +21,8 @@ source code. Spend turns on probes and tests, not on documents.
    (idempotence, round trip, parts summing to the whole), time zones and DST, concurrency, and
    every error, rejection and exit-status path. Batch many probes into one command
    (`node --input-type=module -e '...'`, a scratch `go test`) so one turn checks many inputs.
+   Bound every run in time (`node --test --test-timeout=5000`, `go test -timeout 30s`, a timeout
+   option on each test that could loop): a defect that hangs must fail fast, not block you.
 3. **The oracle is the contract, never today's output.** If a probe's result differs from what the
    contract promises, that is a defect. If you only know what the code does now, it is not a test.
 4. **Pin every defect** in the repository's own test files: one test per defect, asserting the
