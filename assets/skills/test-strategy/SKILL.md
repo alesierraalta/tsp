@@ -4,7 +4,7 @@ description: "Trigger: haz el testing, testea esto, prueba esto, test this, test
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.6.0-lean.3"
+  version: "0.6.0-lean.4"
   scope: [common]
 ---
 
@@ -25,6 +25,10 @@ source code. Spend turns on probes and tests, not on documents.
    `go test -timeout 30s`): a defect that hangs, even in a synchronous loop, must fail fast.
    Code under test usually hides more than one defect: after you pin one, keep probing every
    remaining promise and every public operation (each exported function, each command path).
+   An invariant ("never", "always", "at most") must hold after every operation that changes
+   state, including refunds, undo, reset and retries: drive each one and check it afterwards.
+   For equality, dedupe and lookup promises assert the relation (equivalent inputs give equal
+   results, `f(a) === f(b)`), not one fixed output value.
 3. **The oracle is the contract, never today's output.** If a probe's result differs from what the
    contract promises, that is a defect. If you only know what the code does now, it is not a test.
 4. **Pin every defect** in the repository's own test files: one test per defect, asserting the
