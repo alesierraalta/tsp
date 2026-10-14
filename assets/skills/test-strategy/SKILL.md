@@ -4,7 +4,7 @@ description: "Trigger: haz el testing, testea esto, prueba esto, test this, test
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.6.0-lean.4g1"
+  version: "0.6.0-lean.4g"
   scope: [common]
 ---
 
@@ -12,11 +12,8 @@ Goal: find the defects the existing green suite misses, and leave one test per d
 suite that is RED on today's code and would be GREEN once the defect is fixed. Do not change
 source code. Spend turns on probes and tests, not on documents.
 
-1. **Read the contract once, then list it.** README, doc comments, the source files, the existing
-   tests. Write a checklist to a scratch file outside the repository (`mktemp`): one line per
-   sentence of the contract that promises behaviour, and one line per public operation (each
-   exported function, method and command), including the ones no example mentions. Each line ends
-   with the test or probe that will cover it, filled in as you go.
+1. **Read the contract once.** README, doc comments, the source files, the existing tests. Write
+   down (in your head, not a file) every promise the contract makes.
 2. **Probe each promise across its input classes**, not just the documented examples: empty and
    zero, boundaries (exact limit, one past it), different spellings of what the contract treats as
    the same input, characters that are special in the data's format, malformed input, large
@@ -39,8 +36,7 @@ source code. Spend turns on probes and tests, not on documents.
    a field, type or message, check the weakest observable that proves the promise (it rejects; the
    error mentions the item), never a name you invented. The test must pass on any correct fix. Run the suite once at the end to see those tests red and
    the rest green; never delete or weaken a test to make the suite green.
-5. **Record, then finish.** Do not finish while a checklist line has no test or probe result; a
-   line you decide not to cover says why. Before writing anything, verify each candidate claim: a finding must be
+5. **Record, then finish.** Before writing anything, verify each candidate claim: a finding must be
    behavior the contract or suite promises. Drop claims about input the contract only states as a
    precondition, and drop claims about behavior any correct implementation would share. As your last write, create `docs/testing/test-plan.md` holding only this
    two tables, one finding row per pinned defect and one evidence row per finding (no other
