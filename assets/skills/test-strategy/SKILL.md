@@ -4,7 +4,7 @@ description: "Trigger: haz el testing, testea esto, prueba esto, test this, test
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.6.0-lean.4g"
+  version: "0.6.0-lean.4g2"
   scope: [common]
 ---
 
@@ -31,6 +31,10 @@ source code. Spend turns on probes and tests, not on documents.
    their results, not one fixed output value.
 3. **The oracle is the contract, never today's output.** If a probe's result differs from what the
    contract promises, that is a defect. If you only know what the code does now, it is not a test.
+   Read every promise in its strongest plain meaning: when the code satisfies only a weaker reading
+   of a sentence, that is a defect, not an ambiguity to resolve in the code's favour. A promise that
+   names no operation binds every operation that changes the state it talks about. The request
+   says where to start, never what is out of scope.
 4. **Pin every defect** in the repository's own test files: one test per defect, asserting the
    promised behaviour, so it fails now. Assert only what the contract states: when it does not name
    a field, type or message, check the weakest observable that proves the promise (it rejects; the
