@@ -4,7 +4,7 @@ description: "Trigger: haz el testing, testea esto, prueba esto, test this, test
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.6.0-lean.4"
+  version: "0.6.0-lean.6"
   scope: [common]
 ---
 
@@ -29,6 +29,14 @@ source code. Spend turns on probes and tests, not on documents.
    state, including refunds, undo, reset and retries: drive each one and check it afterwards.
    For equality, dedupe and lookup promises assert the relation (equivalent inputs give equal
    results, `f(a) === f(b)`), not one fixed output value.
+   For a promise about cost, work or retention (I/O, allocations, comparisons, retries, entries
+   kept) the probe must count the work directly at a size where the defect can show (hundreds to
+   thousands of items, or a value big enough to accumulate error), never infer it from one correct
+   output. Then check that the counter moves: run it once at one item and once at thousands — if it
+   reads the same (or zero) at both, the probe is not measuring the work: keep the measured value
+   in a sink or an accumulated total so it cannot be optimized away. For a sequence promise, drive
+   the whole sequence the contract describes — the defect often shows only on the third attempt,
+   the second rollover or a late operation, not the first.
 3. **The oracle is the contract, never today's output.** If a probe's result differs from what the
    contract promises, that is a defect. If you only know what the code does now, it is not a test.
 4. **Pin every defect** in the repository's own test files: one test per defect, asserting the
