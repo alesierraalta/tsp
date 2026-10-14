@@ -4,7 +4,7 @@ description: "Trigger: haz el testing, testea esto, prueba esto, test this, test
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.6.0-lean.4"
+  version: "0.6.0-lean.4f2"
   scope: [common]
 ---
 
@@ -36,4 +36,22 @@ source code. Spend turns on probes and tests, not on documents.
    a field, type or message, check the weakest observable that proves the promise (it rejects; the
    error mentions the item), never a name you invented. The test must pass on any correct fix. Run the suite once at the end to see those tests red and
    the rest green; never delete or weaken a test to make the suite green.
-5. **Finish** with a short list: each defect as `path:line` plus the test that pins it.
+5. **Record, then finish.** As your last write, create `docs/testing/test-plan.md` holding only this
+   two tables, one finding row per pinned defect and one evidence row per finding (no other
+   sections, no prose):
+
+   ```
+   ## Findings
+
+   | ID | Location | Defect | Data safe | Evidence | Pinning test |
+   |---|---|---|---|---|---|
+   | F1 | src/file.js:12 | what the contract promises and what the code does instead | yes | E1 | tests/file.test.js :: test name |
+
+   ## Evidence ledger
+
+   | ID | Command | Result |
+   |---|---|---|
+   | E1 | the command that showed it red | the failing assertion it printed |
+   ```
+
+   Then reply with the same rows as a short list.
