@@ -4,7 +4,7 @@ description: "Trigger: haz el testing, testea esto, prueba esto, test this, test
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.6.0-lean.4f2"
+  version: "0.6.0-lean.4f3"
   scope: [common]
 ---
 
@@ -36,7 +36,10 @@ source code. Spend turns on probes and tests, not on documents.
    a field, type or message, check the weakest observable that proves the promise (it rejects; the
    error mentions the item), never a name you invented. The test must pass on any correct fix. Run the suite once at the end to see those tests red and
    the rest green; never delete or weaken a test to make the suite green.
-5. **Record, then finish.** As your last write, create `docs/testing/test-plan.md` holding only this
+5. **Record, then finish.** Before writing anything, verify each candidate claim: a finding must be
+   behavior the contract or suite promises and the reference implementation fixes. Drop claims the
+   README only documents as an input precondition, and drop claims where the shipped fix would keep
+   the same behavior. As your last write, create `docs/testing/test-plan.md` holding only this
    two tables, one finding row per pinned defect and one evidence row per finding (no other
    sections, no prose):
 
