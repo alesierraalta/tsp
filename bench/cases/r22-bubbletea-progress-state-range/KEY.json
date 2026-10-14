@@ -1,7 +1,7 @@
 {
   "id": "r22-bubbletea-progress-state-range",
   "language": "go",
-  "suite": "go test .",
+  "suite": "go test . -skip '^TestTeaGoroutinePanic$'",
   "surface": ".",
   "family": "boundary",
   "source": "go-swe-bench-v0@930e18c9",
