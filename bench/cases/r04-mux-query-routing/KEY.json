@@ -5,7 +5,7 @@
   "surface": ".",
   "family": "contract",
   "source": "go-swe-bench-v0@2b030fc3",
-  "request": "HTTP routing must distinguish a missing resource from a disallowed method consistently across nested routers and sibling routes. Query constraints are part of resource matching; an invalid query must produce not-found rather than method-not-allowed, while a matching resource with an unsupported method must produce method-not-allowed.",
+  "request": "In a subrouter that registers several routes, a request whose path matches a registered route but whose HTTP method that route does not allow must get 405 Method Not Allowed, even when other routes of the same subrouter do not match the path at all; a path that no route matches still gets 404.",
   "defects": [
     {
       "id": "d1",

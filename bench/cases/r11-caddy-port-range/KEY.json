@@ -5,7 +5,7 @@
   "surface": ".",
   "family": "boundary",
   "source": "go-swe-bench-v0@62a72977",
-  "request": "Network address validation must enforce its maximum port count using inclusive endpoints, accepting exactly the allowed count and rejecting any larger range.",
+  "request": "A network address port range may span at most 65535 ports, counting both endpoints: a range of exactly 65535 ports must be accepted and any wider range must be rejected with an error.",
   "defects": [
     {
       "id": "d1",
