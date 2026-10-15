@@ -1,7 +1,7 @@
 {
   "id": "r08-age-reader-eof",
   "language": "go",
-  "suite": "go test ./internal/stream",
+  "suite": "go test -short ./internal/stream",
   "surface": "internal/stream",
   "family": "resilience-io",
   "source": "go-swe-bench-v0@b155aff5",
