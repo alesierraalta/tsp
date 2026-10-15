@@ -5,7 +5,7 @@
   "surface": "internal/bech32",
   "family": "input-domain",
   "source": "go-swe-bench-v0@366cc58c",
-  "request": "Bech32 decoding must reject every malformed input with a descriptive error and must never panic, for any input bytes: uppercase, non-ASCII characters anywhere in the string, and data parts too short to hold a checksum included. Valid strings must round-trip through Encode and Decode unchanged.",
+  "request": "Bech32 decoding must reject every malformed input with a descriptive error and must never panic, for any input bytes: non-ASCII characters anywhere in the string and data parts too short to hold a checksum included. Valid strings must round-trip through Encode and Decode unchanged.",
   "defects": [
     {
       "id": "d1",
