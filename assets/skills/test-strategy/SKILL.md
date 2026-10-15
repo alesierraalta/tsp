@@ -4,7 +4,7 @@ description: "Trigger: haz el testing, testea esto, prueba esto, test this, test
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.6.0-lean.17"
+  version: "0.6.0-lean.6"
   scope: [common]
 ---
 
@@ -44,9 +44,4 @@ source code. Spend turns on probes and tests, not on documents.
    a field, type or message, check the weakest observable that proves the promise (it rejects; the
    error mentions the item), never a name you invented. The test must pass on any correct fix. Run the suite once at the end to see those tests red and
    the rest green; never delete or weaken a test to make the suite green.
-5. **Before finishing, run `tsp redcheck`** with no `timeout` prefix: it bounds its own runs, and a
-   shell timeout kills it before it prints a verdict. It replays your new tests on the unmodified code and names
-   each one that fails there and each one that passes. Exit 1 means no new test fails, so nothing pins
-   a defect yet: change the input or setup until a test fails for the reason the contract names, and
-   run it again. A test it lists as passing is not evidence of a defect.
-6. **Finish** with a short list: each defect as `path:line` plus the test that pins it.
+5. **Finish** with a short list: each defect as `path:line` plus the test that pins it.
