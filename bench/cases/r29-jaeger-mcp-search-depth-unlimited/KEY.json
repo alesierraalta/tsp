@@ -5,7 +5,7 @@
   "surface": "cmd/jaeger/internal/extension/jaegerquery/internal/mcptools/internal/handlers",
   "family": "boundary",
   "source": "go-swe-bench-v0@8e52436f",
-  "request": "When the search_traces handler's maxResults is 0 (no global cap), an explicit search_depth such as 25 must reach the query service unchanged as SearchDepth 25.",
+  "request": "Trace searches with no global result cap must preserve an explicitly requested positive search depth in the query and complete without an error.",
   "defects": [
     {
       "id": "d1",

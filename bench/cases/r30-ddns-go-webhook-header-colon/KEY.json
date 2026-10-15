@@ -5,7 +5,7 @@
   "surface": "config",
   "family": "input-domain",
   "source": "go-swe-bench-v0@99c21a9e",
-  "request": "extractHeaders must parse one `name: value` header per line, splitting only at the first colon, so the input lines `a: foo`, `b: bar`, `c: foo:bar` yield exactly {a: foo, b: bar, c: foo:bar}.",
+  "request": "Webhook header parsing must produce a name-to-value mapping from newline-separated header entries, removing the spacing between each header's separator and its value while preserving colons within values.",
   "defects": [
     {
       "id": "d1",

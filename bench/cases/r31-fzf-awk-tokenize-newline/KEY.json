@@ -5,7 +5,7 @@
   "surface": "src",
   "family": "input-domain",
   "source": "go-swe-bench-v0@d3245808",
-  "request": "AWK-style Tokenize (no delimiter) must treat newline as whitespace: for the input \"  abc: \\n\\t def:  ghi  \" the first token is \"abc: \\n\\t \" with prefix length 2; with delimiter \":\" the first token is \"  abc:\" (prefix 0), and with delimiter regex \\s+ the tokens are \"  \"(0), \"abc: \\n\\t \"(2), \"def:  \"(10), \"ghi  \"(16).",
+  "request": "AWK-style tokenization must treat line breaks as whitespace alongside spaces and tabs, omitting leading whitespace from the first token while retaining its trailing whitespace and recording its starting offset. With an explicit delimiter, tokens must retain the delimiter and leading whitespace, and whitespace-delimited token offsets must reflect their positions in the original input.",
   "defects": [
     {
       "id": "d1",
