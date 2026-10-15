@@ -48,7 +48,7 @@ const (
 
 // KnownRunner reports whether name selects a runner the bench can spawn; empty means the default.
 func KnownRunner(name string) bool {
-	return name == "" || name == RunnerClaude || name == RunnerPi || name == RunnerCodex
+	return name == "" || name == RunnerClaude || name == RunnerPi || name == RunnerCodex || name == RunnerOpenCode
 }
 
 // DefaultModel is the model a runner uses when the operator does not name one: the free Pi model the
@@ -59,6 +59,8 @@ func DefaultModel(runner string) string {
 		return "haiku"
 	case RunnerCodex:
 		return "gpt-6-luna"
+	case RunnerOpenCode:
+		return "openai/gpt-6-luna"
 	}
 	return "opencode/muse-spark-1.3-contributor-free"
 }
@@ -71,6 +73,8 @@ func runnerAgent(runner string) Agent {
 		return piAgent
 	case RunnerCodex:
 		return codexAgent
+	case RunnerOpenCode:
+		return openCodeAgent
 	}
 	return claudeAgent
 }
