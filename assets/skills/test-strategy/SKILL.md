@@ -4,7 +4,7 @@ description: "Trigger: haz el testing, testea esto, prueba esto, test this, test
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.6.0-lean.6"
+  version: "0.6.0-lean.18"
   scope: [common]
 ---
 
@@ -23,6 +23,13 @@ source code. Spend turns on probes and tests, not on documents.
    (`node --input-type=module -e '...'`, a scratch `go test`) so one turn checks many inputs.
    Prefix every command with `timeout 20` and give tests a timeout (`node --test --test-timeout=5000`,
    `go test -timeout 30s`): a defect that hangs, even in a synchronous loop, must fail fast.
+   When a promise holds for a whole family of inputs (relative order, round trip, never panics,
+   parts summing to the whole, idempotence), do not pick the examples yourself: write it as a
+   property test that generates many inputs (sizes, positions, values) with a seeded random loop or
+   the language's fuzzer (`testing/quick`, `go test -fuzz`, `fast-check`) and asserts the property
+   for each. When the input must pass a validator first (checksum, signature, schema), build it
+   with the code's own encoder or constructor and then perturb it. Pin the first counterexample as
+   its own example test.
    Code under test usually hides more than one defect: after you pin one, keep probing every
    remaining promise and every public operation (each exported function, each command path).
    An invariant ("never", "always", "at most") must hold after every operation that changes
