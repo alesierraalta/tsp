@@ -1,0 +1,45 @@
+# Copyright (c) 2026 The Jaeger Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+name: FOSSA
+
+on:
+  workflow_call:
+
+# See https://github.com/ossf/scorecard/blob/main/docs/checks.md#token-permissions
+permissions:
+  contents: read
+
+jobs:
+  fossa-license-scan:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@05e31511f85b41b11d1cf0ef85d0992719546e2c # v2.21.0
+        with:
+          egress-policy: audit # TODO: change to 'egress-policy: block' after couple of runs
+
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - uses: ./.github/actions/setup-go
+
+      - name: Add GOPATH
+        run: |
+          echo "GOPATH=$(go env GOPATH)"
+          echo "GOPATH=$(go env GOPATH)" >>"$GITHUB_ENV"
+          echo "$GOPATH/bin" >>"$GITHUB_PATH"
+
+      - name: Remove the excluded development-only module before FOSSA scan
+        run: |
+          # FOSSA still discovers nested manifests under excluded paths.
+          # Remove the dev-only module that is already excluded in .fossa.yml
+          # so it cannot be auto-detected during analysis.
+          rm -rf internal/tools
+
+      - name: Run FOSSA scan and upload report
+        uses: fossa-contrib/fossa-action@d28f0c947e7406706981a62a91ecc009bcc39fd7 # v4.0.0
+        with:
+          # FOSSA Push-Only API Token
+          fossa-api-key: 304657e2357ba57b416b94e6b119131b
+          github-token: ${{ github.token }}
