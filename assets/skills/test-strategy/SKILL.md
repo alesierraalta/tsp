@@ -4,7 +4,7 @@ description: "Trigger: haz el testing, testea esto, prueba esto, test this, test
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.6.0-lean.6f"
+  version: "0.6.0-lean.11f"
   scope: [common]
 ---
 
@@ -44,6 +44,12 @@ source code. Spend turns on probes and tests, not on documents.
    a field, type or message, check the weakest observable that proves the promise (it rejects; the
    error mentions the item), never a name you invented. The test must pass on any correct fix. Run the suite once at the end to see those tests red and
    the rest green; never delete or weaken a test to make the suite green.
+   Prove each new test can go green before you keep it: copy the repository to a `mktemp -d`
+   directory, make the smallest change there that satisfies the promise, and run the test in the
+   copy. A test still red on a correct fix is wrong, not the code: its input is not in the class the
+   contract names, its harness never reaches the assertion, or it asserts more than the promise;
+   rewrite it and repeat. When a test simulates a dependency's failure, build that failure the way the
+   dependency itself reports it (its error types, constructors or helpers), never an ad-hoc value.
 5. **Record, then finish.** Before writing anything, verify each candidate claim: a finding must be
    behavior the contract or suite promises. Drop claims about input the contract only states as a
    precondition, and drop claims about behavior any correct implementation would share. As your
