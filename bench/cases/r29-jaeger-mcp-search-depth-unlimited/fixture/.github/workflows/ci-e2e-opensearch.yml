@@ -1,0 +1,65 @@
+# Copyright (c) 2026 The Jaeger Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+# Integration tests for OpenSearch storage backend, covering major versions 1.x through 3.x.
+# direct: classic tests at the storage API layer, directly instantiating the storage implementation.
+# e2e: multi-process E2E tests via the trace ingestion and query APIs.
+
+name: CIT OpenSearch
+
+on:
+  workflow_call:
+
+# See https://github.com/ossf/scorecard/blob/main/docs/checks.md#token-permissions
+permissions:  # added using https://github.com/step-security/secure-workflows
+  contents: read
+
+jobs:
+  opensearch:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+        - major: 1.x
+          distribution: opensearch
+          storage_test: direct
+        - major: 2.x
+          distribution: opensearch
+          storage_test: direct
+        - major: 2.x
+          distribution: opensearch
+          storage_test: e2e
+        - major: 3.x
+          distribution: opensearch
+          storage_test: direct
+        - major: 3.x
+          distribution: opensearch
+          storage_test: e2e
+    name: ${{ matrix.version.distribution }} ${{ matrix.version.major }} ${{ matrix.version.storage_test }}
+    steps:
+    - name: Harden Runner
+      uses: step-security/harden-runner@05e31511f85b41b11d1cf0ef85d0992719546e2c # v2.21.0
+      with:
+        egress-policy: audit # TODO: change to 'egress-policy: block' after couple of runs
+
+    - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      with:
+        submodules: true
+
+    - uses: ./.github/actions/setup-go
+
+    - name: Run ${{ matrix.version.distribution }} integration tests
+      id: test-execution
+      run: bash scripts/e2e/elasticsearch.sh ${{ matrix.version.distribution }} ${{ matrix.version.major }} ${{ matrix.version.storage_test }}
+
+    - uses: ./.github/actions/verify-metrics-snapshot
+      if: matrix.version.storage_test == 'e2e'
+      with:
+        snapshot: metrics_snapshot_opensearch
+        artifact_key: metrics_snapshot_opensearch_${{ matrix.version.major }}
+
+    - name: Upload coverage to codecov
+      uses: ./.github/actions/upload-codecov
+      with:
+        flag: ${{ matrix.version.distribution }}-${{ matrix.version.major }}-${{ matrix.version.storage_test }}

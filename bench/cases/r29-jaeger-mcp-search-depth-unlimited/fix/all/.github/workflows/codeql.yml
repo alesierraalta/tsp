@@ -1,0 +1,67 @@
+# Copyright (c) 2026 The Jaeger Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+name: "CodeQL"
+
+on:
+  workflow_call:
+  schedule:
+    - cron: '31 6 * * 1'
+
+# See https://github.com/ossf/scorecard/blob/main/docs/checks.md#token-permissions
+permissions:  # added using https://github.com/step-security/secure-workflows
+  contents: read
+
+jobs:
+  codeql-analyze:
+    # Skip merge_group to avoid duplicate runs (code already scanned on pull_request)
+    # See https://github.com/github/codeql-action/issues/1537
+    if: ${{ github.event_name != 'merge_group' }}
+    name: CodeQL Analyze
+    runs-on: ubuntu-latest
+
+    permissions:
+      security-events: write
+      actions: read
+
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [ 'go', 'python' ]
+
+    steps:
+    - name: Harden Runner
+      uses: step-security/harden-runner@05e31511f85b41b11d1cf0ef85d0992719546e2c # v2.21.0
+      with:
+        egress-policy: audit
+
+    - name: Checkout repository
+      uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      with:
+        submodules: true
+
+    - name: Setup Go
+      if: matrix.language == 'go'
+      uses: ./.github/actions/setup-go
+
+    - name: Initialize CodeQL
+      uses: github/codeql-action/init@ff2f1c621b7f889edc0d3c761ac2e6a3f8cdb0dd # v4.37.7
+      with:
+        languages: ${{ matrix.language }}
+
+    # Use Autobuild for Python (it works fine for interpreted languages)
+    - name: Autobuild (Python)
+      if: matrix.language == 'python'
+      uses: github/codeql-action/autobuild@ff2f1c621b7f889edc0d3c761ac2e6a3f8cdb0dd # v4.37.7
+
+    # Explicit build for Go - required for CodeQL to analyze compiled code
+    - name: Build Go code
+      if: matrix.language == 'go'
+      run: |
+        # Build all Go binaries to ensure CodeQL can analyze them
+        go build -v ./...
+
+    - name: Perform CodeQL Analysis
+      uses: github/codeql-action/analyze@ff2f1c621b7f889edc0d3c761ac2e6a3f8cdb0dd # v4.37.7
+      with:
+        category: ".github/workflows/codeql.yml:codeql-analyze/language:${{ matrix.language }}"

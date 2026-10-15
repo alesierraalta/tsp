@@ -1,0 +1,49 @@
+# Copyright (c) 2026 The Jaeger Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Build docker images
+
+on:
+  workflow_call:
+
+# See https://github.com/ossf/scorecard/blob/main/docs/checks.md#token-permissions
+permissions:
+  contents: read
+
+jobs:
+  docker-images:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: step-security/harden-runner@05e31511f85b41b11d1cf0ef85d0992719546e2c # v2.21.0
+      with:
+        egress-policy: audit # TODO: change to 'egress-policy: block' after couple of runs
+
+    - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      with:
+        submodules: true
+
+    - name: Fetch git tags
+      run: git fetch --prune --unshallow --tags
+
+    - uses: ./.github/actions/setup-go
+
+    - uses: ./.github/actions/setup-node.js
+
+    - uses: ./.github/actions/setup-branch
+
+    - run: make install-ci
+
+    - uses: docker/setup-qemu-action@1f40c72289eff860ee54a304f1438e3cff362e0a # v4.3.0
+
+    - name: Build only linux/amd64 container images (PR and merge queue)
+      if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+      # -D disables images with debugger
+      run: bash scripts/build/build-upload-docker-images.sh -D -p linux/amd64
+
+    - name: Build and upload all container images
+      if: github.event_name == 'push' && github.ref_name == 'main'
+      run: bash scripts/build/build-upload-docker-images.sh
+      env:
+        DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        QUAY_TOKEN: ${{ secrets.QUAY_TOKEN }}

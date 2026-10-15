@@ -1,0 +1,39 @@
+# Copyright (c) 2026 The Jaeger Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+# E2E integration tests for a two-process deployment topology:
+#   - collector (config-remote-storage-backend.yaml): receives OTLP traces,
+#     writes to in-memory storage, exposes it via the remote_storage gRPC extension.
+#   - query (config-query.yaml): no ingestion pipeline, serves the query API
+#     by reading from the collector's remote_storage gRPC endpoint.
+
+name: CIT Query
+
+on:
+  workflow_call:
+
+# See https://github.com/ossf/scorecard/blob/main/docs/checks.md#token-permissions
+permissions:  # added using https://github.com/step-security/secure-workflows
+  contents: read
+
+jobs:
+  query:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Harden Runner
+      uses: step-security/harden-runner@05e31511f85b41b11d1cf0ef85d0992719546e2c # v2.21.0
+      with:
+        egress-policy: audit # TODO: change to 'egress-policy: block' after couple of runs
+
+    - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+    - uses: ./.github/actions/setup-go
+
+    - name: Run Memory storage integration tests
+      run: |
+        STORAGE=query make jaeger-v2-storage-integration-test
+
+    - name: Upload coverage to codecov
+      uses: ./.github/actions/upload-codecov
+      with:
+        flag: query
