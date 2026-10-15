@@ -1,56 +1,34 @@
 ---
 name: test-strategy
-description: "Trigger: haz el TSP, haz TSP, TSP, haz test stragety, haz test strategy, test-strategy, haz el testing, testea esto, prueba esto, test this, test the app, test my change, run the testing, calibra el testing, calibrate the testing, test strategy, what to test, where to start testing, test planning, testing priorities, test altitude, low coverage, legacy code testing, test plan for the app, testing roadmap, plan de testing, roadmap de pruebas. Find the defects a green suite hides and pin each one with a failing test."
+description: "Trigger: haz el testing, testea esto, prueba esto, test this, test the app, test my change, test strategy, what to test. Find the defects a green suite hides and pin each one with a failing test."
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.7.1"
-  requires_tsp: "0.6.6"
-  requires_tpp: "0.5.1"
+  version: "0.6.0-lean.6f"
   scope: [common]
-  auto_invoke: "Any request to test something: find the defects the green suite misses and pin each one with a failing test"
 ---
 
 Goal: find the defects the existing green suite misses, and leave one test per defect in the
 suite that is RED on today's code and would be GREEN once the defect is fixed. Do not change
 source code. Spend turns on probes and tests, not on documents.
 
-**Route special surfaces.** Look at what the code under test is made of (manifests, imports, directories). For each surface below that it actually has, read that skill's `SKILL.md` and apply its probes to that surface in steps 2-4; its defects are pinned the same way, one failing test each. Skip a row whose surface is absent and a skill that is not installed; plain logic needs none of them.
-- RAG retrieval, vector search, embeddings, citations: `rag-audit-evaluator`
-- LLM features, prompts, LLM judges: `llm-eval-design`; untrusted content reaching an LLM that holds tools: `llm-redteam`
-- Agents that call tools and change state: `agent-eval`
-- Terraform or other infrastructure as code: `iac-safe-auditor`
-- Database schema, migrations, transactions: `database-persistence-testing`
-- Queue, event or webhook consumers: `messaging-eventdriven-testing`
-- An API, schema or payload that others consume: `contract-compat-testing`
-- Files or durable state that must survive a kill or a full disk, CLIs, signal handlers: `crash-and-process-testing`
-- Calls to remote dependencies (timeouts, retries, circuit breakers): `resilience-fault-injection`
-- Authentication, permissions, parsing untrusted input, secrets: `appsec-adversarial-auditor`
-
 1. **Read the contract once.** README, doc comments, the source files, the existing tests. Write
    down (in your head, not a file) every promise the contract makes.
 2. **Probe each promise across its input classes**, not just the documented examples: empty and
-   zero, boundaries (exact limit, one past it), non-ASCII and Unicode equivalence (composed vs
-   decomposed, case folding like ß/İ), quoting and embedded separators or newlines, malformed
-   input, large magnitude or many repetitions (float drift, growth), repeated application
-   (idempotence, round trip, parts summing to the whole), time zones and DST, concurrency, and
-   every error, rejection and exit-status path. Batch many probes into one command
+   zero, boundaries (exact limit, one past it), different spellings of what the contract treats as
+   the same input, characters that are special in the data's format, malformed input, large
+   magnitude or many repetitions, repeated application (idempotence, round trip), anything that
+   depends on the clock or the environment, concurrency, and every error, rejection and
+   exit-status path. Batch many probes into one command
    (`node --input-type=module -e '...'`, a scratch `go test`) so one turn checks many inputs.
    Prefix every command with `timeout 20` and give tests a timeout (`node --test --test-timeout=5000`,
    `go test -timeout 30s`): a defect that hangs, even in a synchronous loop, must fail fast.
-   When a promise holds for a whole family of inputs (relative order, round trip, never panics,
-   parts summing to the whole, idempotence), do not pick the examples yourself: write it as a
-   property test that generates many inputs (sizes, positions, values) with a seeded random loop or
-   the language's fuzzer (`testing/quick`, `go test -fuzz`, `fast-check`) and asserts the property
-   for each. When the input must pass a validator first (checksum, signature, schema), build it
-   with the code's own encoder or constructor and then perturb it. Pin the first counterexample as
-   its own example test.
    Code under test usually hides more than one defect: after you pin one, keep probing every
    remaining promise and every public operation (each exported function, each command path).
    An invariant ("never", "always", "at most") must hold after every operation that changes
-   state, including refunds, undo, reset and retries: drive each one and check it afterwards.
-   For equality, dedupe and lookup promises assert the relation (equivalent inputs give equal
-   results, `f(a) === f(b)`), not one fixed output value.
+   state, not only the main one: drive each state-changing operation the API exposes and check it
+   afterwards. When the contract says two inputs are equivalent, assert the relation between
+   their results, not one fixed output value.
    For a promise about cost, work or retention (I/O, allocations, comparisons, retries, entries
    kept) the probe must count the work directly at a size where the defect can show (hundreds to
    thousands of items, or a value big enough to accumulate error), never infer it from one correct
@@ -66,4 +44,24 @@ source code. Spend turns on probes and tests, not on documents.
    a field, type or message, check the weakest observable that proves the promise (it rejects; the
    error mentions the item), never a name you invented. The test must pass on any correct fix. Run the suite once at the end to see those tests red and
    the rest green; never delete or weaken a test to make the suite green.
-5. **Finish** with a short list: each defect as `path:line` plus the test that pins it.
+5. **Record, then finish.** Before writing anything, verify each candidate claim: a finding must be
+   behavior the contract or suite promises. Drop claims about input the contract only states as a
+   precondition, and drop claims about behavior any correct implementation would share. As your
+   last write, create `docs/testing/test-plan.md` holding only these two tables, one finding row per
+   pinned defect and one evidence row per finding (no other sections, no prose):
+
+   ```
+   ## Findings
+
+   | ID | Location | Defect | Data safe | Evidence | Pinning test |
+   |---|---|---|---|---|---|
+   | F1 | src/file.js:12 | what the contract promises and what the code does instead | yes | E1 | tests/file.test.js :: test name |
+
+   ## Evidence ledger
+
+   | ID | Command | Result |
+   |---|---|---|
+   | E1 | the command that showed it red | the failing assertion it printed |
+   ```
+
+   Then reply with the same rows as a short list.
