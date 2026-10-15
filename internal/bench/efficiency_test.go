@@ -1,11 +1,13 @@
 package bench
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/alesierraalta/tsp/internal/assets"
 	plancheck "github.com/alesierraalta/tsp/internal/plan"
 )
 
@@ -37,9 +39,12 @@ func TestPiArgsBenchCarriesSkillAndRecordNoteInThePrompt(t *testing.T) {
 	opts := Options{ConfigDir: "/cfg", ConfigMode: ConfigBench}
 	args := piArgs(key, opts)
 	prompt := promptArg(t, args)
+	skill, err := fs.ReadFile(assets.Skills(), "test-strategy/SKILL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, want := range []string{
-		"0.6.0-lean.6f", // the embedded skill's own bytes
-		"Goal: find the defects the existing green suite misses", // ...not a paraphrase of them
+		string(skill),                     // the embedded skill's own bytes, whatever version is embedded
 		agentPrompt(key, opts),            // the run's instruction, unchanged
 		"overrides the skill's last line", // the note that replaces the closing line
 		"The harness stores them at docs/testing/test-plan.md",
