@@ -5,7 +5,7 @@
   "surface": "cmd/jaeger/internal/extension/jaegerquery/internal/mcptools/internal/criticalpath",
   "family": "boundary",
   "source": "go-swe-bench-v0@e76ee200",
-  "request": "findLastFinishingChildSpan must select child 2 (start 100, duration 50) at returningChildStartTime 150; when child 2 instead starts at 150 with duration 0 and child 3 starts at 100 with duration 50, select child 3. For children ending at 130, 180, and 150, select the one ending at 180 without a returning bound and the one ending at 150 with bound 160; return nil for no available children or when none finishes by bound 150.",
+  "request": "Critical-path child selection must choose the latest-finishing available child whose end is at or before the returning-child start boundary and whose start is strictly before that boundary. Without a returning boundary it must choose the latest-finishing available child, and when no child is eligible it must return no child.",
   "defects": [
     {
       "id": "d1",

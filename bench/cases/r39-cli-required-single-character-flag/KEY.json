@@ -5,7 +5,7 @@
   "surface": ".",
   "family": "contract",
   "source": "go-swe-bench-v0@b98c0592",
-  "request": "Required-flag validation with an absent required StringFlag named \"n\" must return an error containing `Required flag \"n\" not set`. Required flags supplied as --requiredFlag myinput or via REQUIRED_FLAG=true, and required names slices supplied as -N asd -N qwe or -n asd -n qwe, must pass; missing requiredFlag/requiredFlagTwo must produce errors naming the missing flags when neither is supplied.",
+  "request": "Required-flag validation must reject an absent required string flag even when its name consists of a single character, and the error must identify that name as a required flag that was not set.",
   "defects": [
     {
       "id": "d1",

@@ -5,7 +5,7 @@
   "surface": "zapcore",
   "family": "input-domain",
   "source": "go-swe-bench-v0@a7613b29",
-  "request": "With EncodeLevel omitted and keys M/L/T/N/C/F/S configured, EncodeEntry for InfoLevel at 2018-06-19 16:33:42.000000099 UTC, logger \"bob\", message \"lob law\", and integer field answer=42 must return no error.",
+  "request": "JSON log entry encoding must succeed without an error when a level key is configured but no level encoder is supplied.",
   "defects": [
     {
       "id": "d1",

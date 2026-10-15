@@ -5,7 +5,7 @@
   "surface": ".",
   "family": "security",
   "source": "go-swe-bench-v0@634181ba",
-  "request": "Given local certificate address 192.0.2.1/24 and a peer with 192.0.2.2/24 and unsafe network 198.51.100.0/24, an inbound UDP packet from 192.0.2.3 to 192.0.2.1 with both ports 1 must yield ErrInvalidRemoteIP even with an inbound ProtoAny rule allowing port 1.",
+  "request": "Inbound firewall validation must reject, with an invalid-remote-IP error, a peer claiming a source address that shares its certificate address subnet but is neither its certified host address nor within its certified unsafe networks, even when a firewall rule otherwise allows the traffic.",
   "defects": [
     {
       "id": "d1",

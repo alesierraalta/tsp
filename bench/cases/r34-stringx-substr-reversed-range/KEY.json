@@ -5,7 +5,7 @@
   "surface": "core/stringx",
   "family": "boundary",
   "source": "go-swe-bench-v0@d4882c1d",
-  "request": "Substr(\"hello\", 3, 2) must return ErrInvalidStopPosition; for \"abcdefg\", (-1,4) and (100,4) return ErrInvalidStartPosition while (1,-1) and (1,100) return ErrInvalidStopPosition. Valid ranges (\"abcdefg\",1,4) and (\"\u6211\u7231\u4e2d\u56fd3000\u904d\uff0ceven more\",1,9) return \"bcd\" and \"\u7231\u4e2d\u56fd3000\u904d\" respectively, with no error.",
+  "request": "Substring ranges whose stop position precedes their start position must be rejected with the stop-position error. Valid ranges must return the corresponding substring using character positions, while out-of-bounds start and stop positions must produce their respective position errors.",
   "defects": [
     {
       "id": "d1",
