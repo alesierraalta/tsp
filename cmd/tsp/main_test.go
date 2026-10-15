@@ -75,7 +75,7 @@ func TestCLIContract(t *testing.T) {
 		{name: "bench with no subcommand exits 2", args: []string{"bench"}, wantExit: 2, wantOut: "usage: tsp"},
 		{name: "bench with an unknown subcommand exits 2", args: []string{"bench", "bogus"}, wantExit: 2, wantOut: "usage: tsp"},
 		// A runner the bench cannot spawn must be refused before it scaffolds or spawns anything.
-		{name: "bench run with an unknown runner exits 2", args: []string{"bench", "run", "--runner", "gemini"}, wantExit: 2, wantOut: "use pi, codex or claude"},
+		{name: "bench run with an unknown runner exits 2", args: []string{"bench", "run", "--runner", "gemini"}, wantExit: 2, wantOut: "use pi, opencode, codex or claude"},
 		{name: "bench score without arguments exits 2", args: []string{"bench", "score"}, wantExit: 2, wantOut: "needs --case"},
 		{name: "bench score with both workspace and plan exits 2", args: []string{"bench", "score", "--case", "c", "--workspace", "w", "--plan", "p"}, wantExit: 2, wantOut: "exactly one"},
 		{name: "bench compare without two directories exits 2", args: []string{"bench", "compare", "only-one"}, wantExit: 2, wantOut: "two result directories"},
@@ -2301,6 +2301,9 @@ func TestConfigModeForTheAgentConfigFlag(t *testing.T) {
 		{"pi", "none", bench.ConfigNone},
 		{"codex", "none", bench.ConfigNone},
 		{"codex", "", bench.ConfigNone},
+		{"opencode", "", bench.ConfigBench},
+		{"opencode", "bench", bench.ConfigBench},
+		{"opencode", "none", bench.ConfigNone},
 	}
 	for _, tt := range tests {
 		if got := configModeFor(tt.runner, tt.agentConfig); got != tt.want {
@@ -2322,6 +2325,38 @@ func TestBenchRunRefusesAConfigTheRunnerCannotHonor(t *testing.T) {
 		}
 		if entries, _ := os.ReadDir(out); len(entries) != 0 {
 			t.Errorf("bench run %v must refuse before building any config, wrote %d entries", args, len(entries))
+		}
+	}
+}
+
+// The OpenCode runner builds its own isolated home under the results directory for both arms: the skill arm
+// carries the embedded skills where OpenCode discovers them, the bare arm carries none, and neither reads the
+// operator's config.
+func TestBenchRunBuildsAnIsolatedOpenCodeConfigForEachArm(t *testing.T) {
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		t.Skip("sqlite3 is not installed")
+	}
+	data, cache := t.TempDir(), t.TempDir()
+	t.Setenv("XDG_DATA_HOME", data)
+	t.Setenv("XDG_CACHE_HOME", cache)
+	for _, dir := range []string{filepath.Join(data, "opencode"), filepath.Join(cache, "opencode")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(data, "opencode", bench.OpenCodeAuthFile), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for arm, wantSkill := range map[string]bool{"bench": true, "none": false} {
+		out := t.TempDir()
+		runBenchRun([]string{"--runner", "opencode", "--agent-config", arm, "--dry-run", "--cases", filepath.Join(t.TempDir(), "none-*"), "--out", out})
+		home := filepath.Join(out, ".opencode-"+arm+"-config", bench.IsolatedHomeDir)
+		if _, err := os.Stat(filepath.Join(home, ".local", "share", "opencode", bench.OpenCodeAuthFile)); err != nil {
+			t.Fatalf("%s arm: the isolated home must carry the login copy: %v", arm, err)
+		}
+		skill := filepath.Join(home, ".config", "opencode", "skills", "test-strategy", "SKILL.md")
+		if _, err := os.Stat(skill); (err == nil) != wantSkill {
+			t.Fatalf("%s arm: skill present = %v, want %v", arm, err == nil, wantSkill)
 		}
 	}
 }
