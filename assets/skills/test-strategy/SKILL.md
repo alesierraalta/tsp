@@ -4,7 +4,7 @@ description: "Trigger: haz el testing, testea esto, prueba esto, test this, test
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.6.0-lean.6f"
+  version: "0.6.0-lean.6f-m"
   scope: [common]
 ---
 
@@ -13,7 +13,11 @@ suite that is RED on today's code and would be GREEN once the defect is fixed. D
 source code. Spend turns on probes and tests, not on documents.
 
 1. **Read the contract once.** README, doc comments, the source files, the existing tests. Write
-   down (in your head, not a file) every promise the contract makes.
+   down (in your head, not a file) every promise the contract makes. If a mutation tester is on
+   the PATH (`gremlins` for Go), run it once on each package you study
+   (`timeout 180 gremlins unleash --workers 4 ./<package>`): every LIVED mutant is a condition no
+   existing test pins. Probe the contract at those lines first; a survivor is a hint, never a defect
+   by itself.
 2. **Probe each promise across its input classes**, not just the documented examples: empty and
    zero, boundaries (exact limit, one past it), different spellings of what the contract treats as
    the same input, characters that are special in the data's format, malformed input, large
