@@ -4,7 +4,7 @@ description: "Trigger: haz el testing, testea esto, prueba esto, test this, test
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.6.0-lean.6"
+  version: "0.6.0-lean.15"
   scope: [common]
 ---
 
@@ -44,4 +44,7 @@ source code. Spend turns on probes and tests, not on documents.
    a field, type or message, check the weakest observable that proves the promise (it rejects; the
    error mentions the item), never a name you invented. The test must pass on any correct fix. Run the suite once at the end to see those tests red and
    the rest green; never delete or weaken a test to make the suite green.
+   A new test that passes on today's code pins nothing, whatever its name says: the input or setup
+   never reached the defect. Before finishing, change it until it fails for the reason the contract
+   names (read the failure message), or report that defect as unconfirmed instead of pinned.
 5. **Finish** with a short list: each defect as `path:line` plus the test that pins it.
