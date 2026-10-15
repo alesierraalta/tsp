@@ -4,7 +4,7 @@ description: "Trigger: haz el testing, testea esto, prueba esto, test this, test
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.6.0-lean.6f"
+  version: "0.6.0-lean.13f"
   scope: [common]
 ---
 
@@ -25,6 +25,10 @@ source code. Spend turns on probes and tests, not on documents.
    `go test -timeout 30s`): a defect that hangs, even in a synchronous loop, must fail fast.
    Code under test usually hides more than one defect: after you pin one, keep probing every
    remaining promise and every public operation (each exported function, each command path).
+   When reading the code shows a defect but your probe or test still passes, the input never
+   reaches it: work backwards from the faulty statement to the state in which it gives a different
+   result than the promise, and vary the input's position, size and order until the test fails.
+   A defect you can see but have not made fail is not pinned; do not stop at a green test.
    An invariant ("never", "always", "at most") must hold after every operation that changes
    state, not only the main one: drive each state-changing operation the API exposes and check it
    afterwards. When the contract says two inputs are equivalent, assert the relation between
