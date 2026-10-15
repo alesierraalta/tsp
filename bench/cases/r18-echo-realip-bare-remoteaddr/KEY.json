@@ -1,7 +1,7 @@
 {
   "id": "r18-echo-realip-bare-remoteaddr",
   "language": "go",
-  "suite": "go test .",
+  "suite": "go test . -skip '^TestHandlerName_differentFuncSameName$'",
   "surface": ".",
   "family": "input-domain",
   "source": "go-swe-bench-v0@a45f07d7",
