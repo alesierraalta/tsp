@@ -4,7 +4,7 @@ description: "Trigger: haz el testing, testea esto, prueba esto, test this, test
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.6.0-lean.6"
+  version: "0.6.0-lean.11"
   scope: [common]
 ---
 
@@ -13,7 +13,10 @@ suite that is RED on today's code and would be GREEN once the defect is fixed. D
 source code. Spend turns on probes and tests, not on documents.
 
 1. **Read the contract once.** README, doc comments, the source files, the existing tests. Write
-   down (in your head, not a file) every promise the contract makes.
+   down (in your head, not a file) every promise the contract makes. Every turn re-sends what you
+   read, so locate before you read: list the files and search for the operations the contract
+   names; read the README whole, but read source and test files only in the ranges that hold those
+   operations (`sed -n '120,220p' f`, or a read with offset and limit), not whole files.
 2. **Probe each promise across its input classes**, not just the documented examples: empty and
    zero, boundaries (exact limit, one past it), non-ASCII and Unicode equivalence (composed vs
    decomposed, case folding like ß/İ), quoting and embedded separators or newlines, malformed
