@@ -34,6 +34,12 @@ func piAgent(ctx context.Context, ws string, key Key, opts Options) (AgentResult
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		ar.TimedOut = true
 	}
+	if opts.ConfigMode == ConfigBench {
+		// The bench arm's reply carries the record instead of the plan file. Only a reply with both
+		// tables stores one; every other reply returns an error and leaves the workspace as the agent
+		// itself delivered it, which is exactly what the unmodified runner would score.
+		_ = storeRecord(ws, ar.Result)
+	}
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
@@ -52,13 +58,19 @@ func piAgent(ctx context.Context, ws string, key Key, opts Options) (AgentResult
 // workspace's ancestors and loads no built-in extension, and a bare run (ConfigNone) disables every
 // discovered and configured skill.
 func piArgs(key Key, opts Options) []string {
-	args := []string{"-p", agentPrompt(key, opts), "--mode", "json", "--no-session"}
+	prompt := agentPrompt(key, opts)
+	skill, injected := benchSkill(opts)
+	if injected {
+		prompt = skill + "\n\n" + prompt + "\n\n" + recordNote
+	}
+	args := []string{"-p", prompt, "--mode", "json", "--no-session"}
 	if opts.Model != "" {
 		args = append(args, "--model", opts.Model)
 	}
 	if opts.ConfigDir != "" {
 		args = append(args, "--no-context-files", "--no-extensions")
-		if opts.ConfigMode == ConfigNone {
+		// A bench run now carries the skill in its prompt, so it must not also load one from disk.
+		if opts.ConfigMode == ConfigNone || injected {
 			args = append(args, "--no-skills")
 		}
 	}

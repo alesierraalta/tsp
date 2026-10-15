@@ -158,7 +158,8 @@ func TestIsolatedEnvPointsHomeAtTheConfig(t *testing.T) {
 	}
 }
 
-// Every isolated pi run ignores AGENTS.md/CLAUDE.md discovery; a bare run also disables every skill.
+// Every isolated pi run ignores AGENTS.md/CLAUDE.md discovery. A bench run now carries the skill's
+// text in its prompt, so it must not also load one from disk; a bare run disables every skill too.
 func TestPiArgsIsolateContextFilesAndSkills(t *testing.T) {
 	key := Key{ID: "c1"}
 	has := func(args []string, flag string) bool {
@@ -170,7 +171,7 @@ func TestPiArgsIsolateContextFilesAndSkills(t *testing.T) {
 		return false
 	}
 	bench := piArgs(key, Options{ConfigDir: "/cfg", ConfigMode: ConfigBench})
-	if !has(bench, "--no-context-files") || !has(bench, "--no-extensions") || has(bench, "--no-skills") {
+	if !has(bench, "--no-context-files") || !has(bench, "--no-extensions") || !has(bench, "--no-skills") {
 		t.Fatalf("bench args = %v", bench)
 	}
 	bare := piArgs(key, Options{ConfigDir: "/cfg", ConfigMode: ConfigNone})
