@@ -1541,9 +1541,9 @@ func configModeFor(runner, agentConfig string) string {
 		return bench.ConfigNone
 	case agentConfig != "":
 		return bench.ConfigCustom
-	case runner == bench.RunnerPi:
-		// A Pi run always gets a throwaway config; the runner exists so a reading is not shaped by
-		// the operator's packages, extensions, memory protocol, or MCP servers.
+	case runner == bench.RunnerPi, runner == bench.RunnerOpenCode:
+		// A Pi or OpenCode run always gets a throwaway config; the runner exists so a reading is not
+		// shaped by the operator's packages, plugins, memory protocol, or MCP servers.
 		return bench.ConfigBench
 	default:
 		return bench.ConfigInherited
@@ -1553,7 +1553,7 @@ func configModeFor(runner, agentConfig string) string {
 func runBenchRun(args []string) int {
 	fs := flag.NewFlagSet("bench run", flag.ContinueOnError)
 	cases := fs.String("cases", "bench/cases/*", "glob of case directories (each with fixture/ and KEY.json)")
-	runner := fs.String("runner", bench.RunnerPi, "agent runner: pi (default), codex (bare baseline only), or claude (last resort)")
+	runner := fs.String("runner", bench.RunnerPi, "agent runner: pi (default), opencode (OpenCode 2), codex (bare baseline only), or claude (last resort)")
 	model := fs.String("model", "", "model for the agent runs; empty uses the runner's default ("+
 		bench.DefaultModel(bench.RunnerPi)+" for pi, "+bench.DefaultModel(bench.RunnerClaude)+" for claude)")
 	escalateModel := fs.String("escalate-model", "", "rerun a case with this model, from a fresh workspace, when the first run left no new test failing on the unmodified code (tsp redcheck found no witness); cost and turns count both attempts; recorded in the provenance")
@@ -1570,12 +1570,12 @@ func runBenchRun(args []string) int {
 	retries := fs.Int("retries", 1, "retries per case on infrastructure failures (exit status, error result)")
 	retryDelay := fs.Duration("retry-delay", 60*time.Second, "pause before a retry")
 	workers := fs.Int("concurrency", 1, "cases to run side by side; the wall clock shortens, the cost does not")
-	agentConfig := fs.String("agent-config", "", "agent config directory; \"bench\" builds a throwaway one holding only the skill under test (test-strategy) (the default for --runner pi); \"none\" builds one with no skill at all, the bare-agent baseline (pi and codex; the only mode for codex)")
+	agentConfig := fs.String("agent-config", "", "agent config directory; \"bench\" builds a throwaway one holding only the skill under test (test-strategy) (the default for --runner pi and opencode); \"none\" builds one with no skill at all, the bare-agent baseline (pi, opencode and codex; the only mode for codex)")
 	if code, ok := parseFlags(fs, args); !ok {
 		return code
 	}
 	if !bench.KnownRunner(*runner) {
-		fmt.Fprintf(os.Stderr, "bench run: unknown runner %q: use %s, %s or %s\n", *runner, bench.RunnerPi, bench.RunnerCodex, bench.RunnerClaude)
+		fmt.Fprintf(os.Stderr, "bench run: unknown runner %q: use %s, %s, %s or %s\n", *runner, bench.RunnerPi, bench.RunnerOpenCode, bench.RunnerCodex, bench.RunnerClaude)
 		return 2
 	}
 	if *runner == bench.RunnerCodex && *agentConfig != "" && *agentConfig != "none" {
@@ -1598,6 +1598,22 @@ func runBenchRun(args []string) int {
 	}
 	cfgDir, skillFile := *agentConfig, filepath.Join(defaultConfigDir(), "skills", "test-strategy", "SKILL.md")
 	switch {
+	case *runner == bench.RunnerOpenCode && (cfgDir == "" || cfgDir == "bench" || cfgDir == "none"):
+		// Both OpenCode arms get their own home: OpenCode reads its config, skills, plugins and logins from
+		// the XDG directories under HOME, so the operator's are kept out by never being the run's.
+		arm := configModeFor(*runner, *agentConfig)
+		cfgDir = filepath.Join(*out, ".opencode-"+arm+"-config")
+		if err := bench.WriteOpenCodeConfig(cfgDir, bench.DefaultOpenCodeDataDir(), bench.DefaultOpenCodeCacheDir(), arm == bench.ConfigBench); err != nil {
+			fmt.Fprintln(os.Stderr, "bench config:", err)
+			return 1
+		}
+		if abs, err := filepath.Abs(cfgDir); err == nil {
+			cfgDir = abs
+		}
+		skillFile = ""
+		if arm == bench.ConfigBench {
+			skillFile = filepath.Join(cfgDir, bench.IsolatedHomeDir, ".config", "opencode", "skills", "test-strategy", "SKILL.md")
+		}
 	case configModeFor(*runner, *agentConfig) == bench.ConfigNone:
 		// The bare baseline: the operator's login, an empty home, and no skill, AGENTS.md or user config.
 		from := bench.DefaultPiConfigDir()
@@ -1644,7 +1660,7 @@ func runBenchRun(args []string) int {
 			cfgDir = abs
 		}
 	}
-	if cfgDir != "" && skillFile != "" {
+	if cfgDir != "" && skillFile != "" && *runner != bench.RunnerOpenCode {
 		skillFile = filepath.Join(cfgDir, "skills", "test-strategy", "SKILL.md")
 	}
 	_, code := bench.Run(bench.Options{
