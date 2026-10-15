@@ -4,7 +4,7 @@ description: "Trigger: haz el testing, testea esto, prueba esto, test this, test
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.6.0-lean.6"
+  version: "0.6.0-lean.14"
   scope: [common]
 ---
 
@@ -42,6 +42,9 @@ source code. Spend turns on probes and tests, not on documents.
 4. **Pin every defect** in the repository's own test files: one test per defect, asserting the
    promised behaviour, so it fails now. Assert only what the contract states: when it does not name
    a field, type or message, check the weakest observable that proves the promise (it rejects; the
-   error mentions the item), never a name you invented. The test must pass on any correct fix. Run the suite once at the end to see those tests red and
+   error mentions the item), never a name you invented. The test must pass on any correct fix.
+   Give each defect its own new test function holding only that defect's assertions: do not add it
+   as a row of an existing table whose shared check compares exact text, values or other promises,
+   because one assertion a correct fix changes discards the whole test. Run the suite once at the end to see those tests red and
    the rest green; never delete or weaken a test to make the suite green.
 5. **Finish** with a short list: each defect as `path:line` plus the test that pins it.
