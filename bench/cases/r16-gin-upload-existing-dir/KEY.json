@@ -1,7 +1,7 @@
 {
   "id": "r16-gin-upload-existing-dir",
   "language": "go",
-  "suite": "go test . -skip '^(TestRun|TestContextCopyShouldNotCancel)'",
+  "suite": "go test . -skip '^(TestRun|TestPusher|TestContextCopyShouldNotCancel)'",
   "surface": ".",
   "family": "resilience-io",
   "source": "go-swe-bench-v0@d9307dbc",

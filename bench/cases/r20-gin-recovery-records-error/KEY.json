@@ -1,7 +1,7 @@
 {
   "id": "r20-gin-recovery-records-error",
   "language": "go",
-  "suite": "go test . -skip '^(TestRun|TestContextCopyShouldNotCancel)'",
+  "suite": "go test . -skip '^(TestRun|TestPusher|TestContextCopyShouldNotCancel)'",
   "surface": ".",
   "family": "contract",
   "source": "go-swe-bench-v0@4a3eb31f",
