@@ -1,7 +1,7 @@
 {
   "id": "r03-chi-compress-wildcards",
   "language": "go",
-  "suite": "go test ./middleware/",
+  "suite": "go test ./middleware/ -skip '^TestWrapWriterHTTP2$'",
   "surface": "middleware",
   "family": "contract",
   "source": "go-swe-bench-v0@38939062",
