@@ -109,6 +109,8 @@ func writeOpenCodeSource(t *testing.T) (data, cache string) {
 	sql := "CREATE TABLE `__drizzle_migrations` (`id` integer PRIMARY KEY, `hash` text NOT NULL);" +
 		"CREATE TABLE `credential` (`id` text PRIMARY KEY, `label` text NOT NULL, `value` text NOT NULL);" +
 		"CREATE TABLE `message` (`id` text PRIMARY KEY, `body` text);" +
+		"CREATE TABLE `kv` (`key` text PRIMARY KEY, `value` text NOT NULL);" +
+		"INSERT INTO kv VALUES ('models-dev:catalog','{\"opencode-go\":{}}'),('ui:last-session','private');" +
 		"INSERT INTO __drizzle_migrations VALUES (1,'m1'),(2,'m2');" +
 		"INSERT INTO credential VALUES ('c1','openai','secret-1'),('c2','opencode','secret-2');" +
 		"INSERT INTO message VALUES ('m1','a private session');"
@@ -151,6 +153,10 @@ func TestOpenCodeConfigsCarryCredentialsAndOnlyTheEmbeddedSkills(t *testing.T) {
 			}
 			if got := sqliteScalar(t, db, "select count(*) from message"); got != "0" {
 				t.Fatalf("the operator's sessions leaked into the run: %s messages", got)
+			}
+			// OpenCode 2 routes a model only through the catalog it keeps in kv; any other kv row is the operator's.
+			if got := sqliteScalar(t, db, "select group_concat(key, ',') from kv"); got != "models-dev:catalog" {
+				t.Fatalf("kv rows = %q, want only the models catalog", got)
 			}
 			for _, rel := range []string{
 				filepath.Join(".local", "share", "opencode", OpenCodeAuthFile),

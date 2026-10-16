@@ -34,6 +34,11 @@ const (
 // projects are the operator's history and never reach a run.
 var openCodeKeptTables = []string{"__drizzle_migrations", "migration", "credential"}
 
+// openCodeCatalogKey is the one kv row a run carries: OpenCode 2 keeps the public models catalog there, not in
+// models.json, and without it a fresh database cannot route any model (provider.no-route). Every other kv row
+// is the operator's state.
+const openCodeCatalogKey = "models-dev:catalog"
+
 // openCodeAgent spawns OpenCode 2 non-interactively in the workspace and reads its JSON event stream.
 func openCodeAgent(ctx context.Context, ws string, key Key, opts Options) (AgentResult, error) {
 	cmd := exec.CommandContext(ctx, OpenCodeBin, openCodeArgs(key, opts)...)
@@ -229,6 +234,9 @@ func seedOpenCodeDB(src, dst string) error {
 		if present[table] {
 			fmt.Fprintf(&script, "INSERT INTO main.\"%s\" SELECT * FROM operator.\"%s\";\n", table, table)
 		}
+	}
+	if present["kv"] {
+		fmt.Fprintf(&script, "INSERT INTO main.kv SELECT * FROM operator.kv WHERE key = '%s';\n", openCodeCatalogKey)
 	}
 	script.WriteString("COMMIT;\nDETACH DATABASE operator;\n")
 	_ = os.Remove(dst)
