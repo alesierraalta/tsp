@@ -38,7 +38,7 @@ var openCodeKeptTables = []string{"__drizzle_migrations", "migration", "credenti
 func openCodeAgent(ctx context.Context, ws string, key Key, opts Options) (AgentResult, error) {
 	cmd := exec.CommandContext(ctx, OpenCodeBin, openCodeArgs(key, opts)...)
 	cmd.Dir = ws
-	cmd.Env = openCodeEnv(os.Environ(), opts.ConfigDir, opts.BinDir)
+	cmd.Env = inWorkspace(openCodeEnv(os.Environ(), opts.ConfigDir, opts.BinDir), ws)
 	cmd.Stdin = strings.NewReader("")
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
