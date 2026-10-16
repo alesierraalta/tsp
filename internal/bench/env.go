@@ -297,3 +297,24 @@ func DefaultPiConfigDir() string {
 	}
 	return filepath.Join(home, ".pi", "agent")
 }
+
+// inWorkspace names ws as the agent's PWD. exec sets the working directory from Cmd.Dir but leaves an explicit
+// environment's PWD alone, so the agent would inherit the bench's own PWD; agents that resolve the project from
+// PWD (OpenCode walks up from it for skills) then reached the operator's home from inside an isolated run. A nil
+// environment stays nil: exec derives PWD from Dir itself.
+func inWorkspace(env []string, ws string) []string {
+	if env == nil {
+		return nil
+	}
+	abs, err := filepath.Abs(ws)
+	if err != nil {
+		abs = ws
+	}
+	out := make([]string, 0, len(env)+1)
+	for _, e := range env {
+		if !strings.HasPrefix(e, "PWD=") {
+			out = append(out, e)
+		}
+	}
+	return append(out, "PWD="+abs)
+}

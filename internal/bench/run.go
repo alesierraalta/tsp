@@ -925,7 +925,7 @@ func claudeAgent(ctx context.Context, ws string, key Key, opts Options) (AgentRe
 	}
 	cmd := exec.CommandContext(ctx, "claude", args...)
 	cmd.Dir = ws
-	cmd.Env = agentEnv(os.Environ(), opts.ConfigDir, opts.BinDir)
+	cmd.Env = inWorkspace(agentEnv(os.Environ(), opts.ConfigDir, opts.BinDir), ws)
 	cmd.Stdin = strings.NewReader("")
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
