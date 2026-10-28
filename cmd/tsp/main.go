@@ -9,7 +9,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"regexp"
 
 	"github.com/alesierraalta/tsp/internal/admit"
 	"github.com/alesierraalta/tsp/internal/base"
@@ -95,6 +94,8 @@ commands:
   findings record defect witnesses after a TSP run; check their state at the next review
            (record [--cwd <dir>] [--suite <test command>] [--timeout <duration>])
            (check [--cwd <dir>] [--timeout <duration>])
+           (next [--cwd <dir>] [--timeout <duration>] [--json]: what the TSP loop owes now — fix, tsp,
+            done or stop; exit 0 done, 1 fix or tsp, 2 cannot judge, 3 stop: the user decides)
            (verdict F<n> rejected|wontfix --reason <why> | verdict F<n> clear)
   probe    env [dir] [--json]: report undelivered environment settings (read-only)
            arch [--base <ref>] [--json]: refuse an import edge this repository does not allow,
@@ -1162,7 +1163,7 @@ func printCheckVerdict(res check.Result) int {
 	}
 	// Nothing owed means nothing to show a human: the quiet sentence the check prints when it found no
 	// production source to answer for is its own words, not a debt.
-	if line := debtLine(res.Text); !strings.Contains(line, "nothing to check") {
+	if line := check.DebtLine(res.Text); !strings.Contains(line, "nothing to check") {
 		verdict.Debt = line
 	}
 	if verdict.Reason == "" {
@@ -1177,22 +1178,6 @@ func printCheckVerdict(res check.Result) int {
 	return res.Exit
 }
 
-// checkMetaLine matches the check's own bookkeeping: a warning about its evidence, the count of files that
-// moved, and the aside that labels plan data. They say why the check speaks, never what is owed, so a host
-// that asks a human shows the debt and not these.
-var checkMetaLine = regexp.MustCompile(`^(?:warning: |\d+ production source file\(s\) changed: |\(the names below are read from the plan file\b)`)
-
-// debtLine is the first line of the check's answer that names what this change owes.
-func debtLine(text string) string {
-	for _, line := range strings.Split(text, "\n") {
-		line = strings.TrimSpace(line)
-		if line != "" && !checkMetaLine.MatchString(line) {
-			return line
-		}
-	}
-	return ""
-}
-
 // firstLine is the first line that carries something, which is the verdict's own wording.
 func firstLine(text string) string {
 	for _, line := range strings.Split(text, "\n") {
@@ -1205,8 +1190,8 @@ func firstLine(text string) string {
 
 // runRedcheck tells a testing agent which of its new tests pin nothing: they pass on the code HEAD holds.
 func runFindings(args []string) int {
-	const help = "Usage of findings:\n  tsp findings record [--cwd <dir>] [--suite <cmd>] [--timeout <duration>]\n  tsp findings check [--cwd <dir>] [--timeout <duration>]\n  tsp findings verdict F<n> rejected|wontfix --reason <why> | verdict F<n> clear [--cwd <dir>]\nSupported suites: go test, pytest, node --test, jest, vitest run (also npx), cargo test.\nCargo witnesses must be in recognized test files (e.g. tests/), not inline unit tests.\n"
-	if len(args) == 0 || (args[0] != "record" && args[0] != "check" && args[0] != "verdict") {
+	const help = "Usage of findings:\n  tsp findings record [--cwd <dir>] [--suite <cmd>] [--since <rev>] [--timeout <duration>]\n  tsp findings check [--cwd <dir>] [--timeout <duration>]\n  tsp findings next [--cwd <dir>] [--timeout <duration>] [--json]\n  tsp findings verdict F<n> rejected|wontfix --reason <why> | verdict F<n> clear [--cwd <dir>]\nSupported suites: go test, pytest, node --test, jest, vitest run (also npx), cargo test.\nCargo witnesses must be in recognized test files (e.g. tests/), not inline unit tests.\nnext answers what the TSP loop owes now: fix, tsp, done or stop (exit 1, 1, 0, 3; 2 cannot judge).\n"
+	if len(args) == 0 || (args[0] != "record" && args[0] != "check" && args[0] != "next" && args[0] != "verdict") {
 		fmt.Fprint(os.Stderr, help)
 		if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 			return 0
@@ -1216,7 +1201,7 @@ func runFindings(args []string) int {
 	fs := flag.NewFlagSet("findings "+args[0], flag.ContinueOnError)
 	cwd := fs.String("cwd", ".", "directory inside the repository")
 	timeout := fs.Duration("timeout", 5*time.Minute, "cap for each suite run")
-	var suite, reason, id, decision string
+	var suite, since, reason, id, decision string
 	flags := args[1:]
 	if args[0] == "verdict" {
 		fs.StringVar(&reason, "reason", "", "why the finding is closed")
@@ -1224,8 +1209,13 @@ func runFindings(args []string) int {
 			id, decision, flags = args[1], args[2], args[3:]
 		}
 	}
+	asJSON := false
+	if args[0] == "next" {
+		fs.BoolVar(&asJSON, "json", false, "print the answer as one JSON object")
+	}
 	if args[0] == "record" {
 		fs.StringVar(&suite, "suite", "", "test command: go test, pytest, node --test, jest, vitest run (also npx), cargo test (tests/ witnesses, not inline unit tests); default: inferred")
+		fs.StringVar(&since, "since", "", "commit the round starts from; default: the parent of HEAD for a new loop")
 	}
 	if code, ok := parseFlags(fs, flags); !ok {
 		return code
@@ -1249,9 +1239,21 @@ func runFindings(args []string) int {
 	}
 	var out string
 	var code int
-	if args[0] == "record" {
-		out, code = findings.Record(*cwd, suite, *timeout)
-	} else {
+	switch args[0] {
+	case "record":
+		out, code = findings.Record(*cwd, suite, since, *timeout)
+	case "next":
+		answer, next := findings.Next(*cwd, *timeout)
+		if !asJSON {
+			fmt.Print(answer.Text())
+			return next
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(answer); err != nil {
+			fmt.Fprintln(os.Stderr, "tsp findings:", err)
+			return 2
+		}
+		return next
+	default:
 		out, code = findings.Check(*cwd, *timeout)
 	}
 	fmt.Print(out)
