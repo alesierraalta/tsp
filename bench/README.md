@@ -87,6 +87,40 @@ Trimming the corpus is the lever that does cost quality. Of the fifteen cases, t
 different numbers across the four skill versions measured so far; only `n01` and `n05` were
 identical every time. There is little to remove.
 
+### Manifest budgets: enforced, observed, unsupported
+
+`tpp bench run --manifest` binds a run to a sealed manifest. What the binding can and cannot
+guarantee splits three ways:
+
+- **Enforced while the agent runs.** The per-case timeout and the suite wall clock are context
+  deadlines: they bound every attempt of a case together (a retry does not reset them) and they
+  stop the case or the suite while the agent is still running. A manifest-bound run is serial
+  (`--concurrency` is refused unless it is 1) so parallel attempts cannot overshoot the suite
+  ceiling together.
+- **Observed after each response.** Cost and token ceilings (per case run and per suite) are
+  checked after each *complete* agent response, never during one: the response that crosses a
+  threshold may overshoot it by up to one response's spend. They are observed thresholds, not
+  hard caps, and nothing in the bench claims them as enforced limits. A retry spends from the
+  same case and suite budgets as the first attempt.
+- **Discovered after the call, failing closed.** Usage a backend does not report stays unknown —
+  never a measured zero. When the manifest requires that usage, the case is marked invalid, the
+  provenance records `budget_status: unsupported` with the reason, the run exits partial, and
+  `bench compare` refuses the reading. This is post-call discovery: it guarantees no *unknown*
+  spend is recorded as within budget, not that a runaway response is stopped before it is paid
+  for. A preflight promise about spend can be no better than the parsers behind it, so strict
+  enforcement is claimed nowhere it cannot be kept.
+
+Two more honesty notes travel with every manifest-bound reading:
+
+- **The turn cap is a claude feature.** `--max-turns` reaches the claude runner only; the pi
+  runner has no turn-cap flag. The budget identity therefore hashes no turn cap, and a bound pi
+  reading carries a `budget_limitations` entry saying turns are bounded only by the deadlines.
+- **The I6 post-run check invalidates.** Cases are re-verified against the manifest after the
+  run: a case changed mid-run records `instrument_valid: false`, the run exits partial, and
+  `bench compare` refuses the reading while `bench eval import` lands it `INVALID` — it can
+  never become comparable data. A reading sealed under a different manifest is refused at
+  import outright rather than relabelled.
+
 ## Scoring
 
 The runner copies `fixture/` into a fresh workspace, runs the flow under evaluation there, and

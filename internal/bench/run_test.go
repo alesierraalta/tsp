@@ -614,3 +614,260 @@ func TestSummaryNamesDefectRunAndUniqueUnitsAndPending(t *testing.T) {
 		t.Fatalf("pending precision must be none, not 0.00:\n%s", got)
 	}
 }
+
+func TestRunTimeoutIsSharedAcrossRetries(t *testing.T) {
+	caseDir := fakeCaseNamed(t, t.TempDir(), "case-a")
+	calls := 0
+	agent := func(ctx context.Context, _ string, _ Key, _ Options) (AgentResult, error) {
+		calls++
+		if calls == 1 {
+			<-ctx.Done()
+			return AgentResult{TimedOut: true}, nil
+		}
+		return AgentResult{Result: "retry ran after the case deadline"}, nil
+	}
+	Run(Options{
+		CasesGlob: caseDir, Runs: 1, Retries: 1, RetryDelay: 0,
+		Timeout: 40 * time.Millisecond, SuiteTimeout: time.Minute,
+		Out: t.TempDir(), BenchDir: t.TempDir(), Agent: agent,
+	})
+	if calls != 1 {
+		t.Fatalf("agent called %d times: a retry must not reset the case's total timeout", calls)
+	}
+}
+
+// strictCaseBench lays out a one-case benchmark a manifest-bound run can select.
+func strictCaseBench(t *testing.T) string {
+	t.Helper()
+	requireNodeAndGit(t)
+	benchDir := t.TempDir()
+	fakeCaseNamed(t, filepath.Join(benchDir, "cases"), "case-a")
+	return benchDir
+}
+
+func strictOptions(benchDir, out string, agent Agent) Options {
+	return Options{
+		StrictManifest: true, ManifestSHA256: "sha256:m", ManifestVersion: "1.0", ManifestSuite: "TEST",
+		CaseIDs: []string{"case-a"}, BudgetIdentity: "sha256:identity", Runs: 1,
+		Timeout: time.Minute, SuiteTimeout: time.Minute,
+		Out: out, BenchDir: benchDir, Agent: agent,
+	}
+}
+
+// A case whose own cost budget is spent stops right there, even when the attempt also failed:
+// the budget is the harness's own outcome (spec 5.3), not an infrastructure failure to retry,
+// and the run it ended stays a complete, scored reading.
+func TestManifestCostBudgetExhaustionBeatsAnInfraRetry(t *testing.T) {
+	benchDir := strictCaseBench(t)
+	calls := 0
+	agent := func(context.Context, string, Key, Options) (AgentResult, error) {
+		calls++
+		return AgentResult{CostUSD: 2, CostKnown: true}, fmt.Errorf("connection reset by peer")
+	}
+	opts := strictOptions(benchDir, t.TempDir(), agent)
+	opts.Retries, opts.MaxAttemptsPerCase, opts.MaxCostPerCaseRunUSD = 1, 2, 1
+	agg, code := Run(opts)
+	if calls != 1 {
+		t.Fatalf("agent called %d times: a spent budget must end the case before an infra retry", calls)
+	}
+	if len(agg.Cases) != 1 {
+		t.Fatalf("cases = %d, want the budget-exhausted case recorded", len(agg.Cases))
+	}
+	res := agg.Cases[0]
+	if !res.BudgetExhausted || res.Outcome != "budget_exhausted" {
+		t.Fatalf("case outcome = %+v, want budget_exhausted", res)
+	}
+	if res.Failed || res.Invalid {
+		t.Fatalf("a budget-exhausted case must be scored, not failed or invalid: %+v", res)
+	}
+	if !agg.BudgetExhausted || agg.Failed != 0 {
+		t.Fatalf("aggregate budget_exhausted=%t failed=%d, want the exhaustion visible and no failure", agg.BudgetExhausted, agg.Failed)
+	}
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0: every unit ran and was scored", code)
+	}
+}
+
+// Infrastructure failures are retried within the retry budget and, once it is spent, are excluded
+// from recall as failed — the opposite of a budget exhaustion, which is scored.
+func TestInfraFailuresAreRetriedThenExcludedNotBudgetExhausted(t *testing.T) {
+	benchDir := strictCaseBench(t)
+	calls := 0
+	agent := func(context.Context, string, Key, Options) (AgentResult, error) {
+		calls++
+		return AgentResult{}, fmt.Errorf("HTTP 429 rate limited")
+	}
+	opts := strictOptions(benchDir, t.TempDir(), agent)
+	opts.Retries, opts.MaxAttemptsPerCase, opts.RetryDelay = 1, 2, 0
+	agg, code := Run(opts)
+	if calls != 2 {
+		t.Fatalf("agent called %d times, want the first attempt retried once", calls)
+	}
+	res := agg.Cases[0]
+	if !res.Failed {
+		t.Fatalf("case = %+v, want failed after the retry budget", res)
+	}
+	if res.BudgetExhausted || agg.BudgetExhausted {
+		t.Fatalf("an infrastructure failure must never be recorded as budget_exhausted: %+v", res)
+	}
+	if agg.Failed != 1 || agg.Defects != 0 {
+		t.Fatalf("failed=%d defects=%d, want the failure excluded from recall", agg.Failed, agg.Defects)
+	}
+	if code != ExitPartial {
+		t.Fatalf("exit code = %d, want ExitPartial for an incomplete corpus", code)
+	}
+}
+
+// Retries spend from the same case budget as the first attempt: the manifest's token and cost
+// ceilings bound one case run, not one attempt.
+func TestRetryAttemptsShareTheCaseTokenAndCostBudget(t *testing.T) {
+	benchDir := strictCaseBench(t)
+	calls := 0
+	agent := func(context.Context, string, Key, Options) (AgentResult, error) {
+		calls++
+		return AgentResult{CostUSD: 0.6, CostKnown: true, Tokens: 100, TokensKnown: true}, fmt.Errorf("transient upstream error")
+	}
+	opts := strictOptions(benchDir, t.TempDir(), agent)
+	opts.Retries, opts.MaxAttemptsPerCase, opts.RetryDelay = 1, 2, 0
+	opts.MaxTokensPerCaseRun, opts.MaxCostPerCaseRunUSD = 150, 1
+	agg, _ := Run(opts)
+	if calls != 2 {
+		t.Fatalf("agent called %d times: the second attempt's spend must cross the shared budget", calls)
+	}
+	res := agg.Cases[0]
+	if !res.BudgetExhausted || res.Failed {
+		t.Fatalf("case = %+v, want budget_exhausted from the shared ceilings", res)
+	}
+	if res.Tokens == nil || *res.Tokens != 200 {
+		t.Fatalf("tokens = %v, want both attempts' 200 counted against one case budget", res.Tokens)
+	}
+	if res.CostUSD < 1.2-1e-9 {
+		t.Fatalf("cost = %f, want both attempts' 0.6+0.6 counted against one case budget", res.CostUSD)
+	}
+}
+
+// The suite ceiling is shared too: the attempt that pushes the suite over the line ends the case
+// and leaves the run incomplete, which is what makes the reading non-comparable afterwards.
+func TestSuiteCostCeilingCrossedByARetryEndsTheRunIncomplete(t *testing.T) {
+	benchDir := strictCaseBench(t)
+	calls := 0
+	agent := func(context.Context, string, Key, Options) (AgentResult, error) {
+		calls++
+		return AgentResult{CostUSD: 0.6, CostKnown: true, Tokens: 10, TokensKnown: true}, fmt.Errorf("transient upstream error")
+	}
+	opts := strictOptions(benchDir, t.TempDir(), agent)
+	opts.Retries, opts.MaxAttemptsPerCase, opts.RetryDelay = 1, 2, 0
+	opts.MaxCostUSD = 1
+	agg, code := Run(opts)
+	if calls != 2 {
+		t.Fatalf("agent called %d times: the retry's spend must cross the shared suite ceiling", calls)
+	}
+	if !agg.BudgetExhausted {
+		t.Fatal("suite ceiling crossing must be visible as budget_exhausted in the aggregate")
+	}
+	if code != ExitCostCeiling {
+		t.Fatalf("exit code = %d, want ExitCostCeiling: the suite stopped early on its ceiling", code)
+	}
+	if agg.Provenance.ExecutionComplete == nil || *agg.Provenance.ExecutionComplete {
+		t.Fatal("provenance must record the truncated execution as incomplete")
+	}
+}
+
+// A backend that reports no usage leaves the manifest's budgets unverifiable after the call:
+// the case is invalid with the unsupported reason, the provenance says so, and the exit code is
+// partial — the run fails closed instead of passing an unknown spend off as within budget.
+func TestManifestMissingUsageIsInvalidAndUnsupported(t *testing.T) {
+	benchDir := strictCaseBench(t)
+	calls := 0
+	agent := func(context.Context, string, Key, Options) (AgentResult, error) {
+		calls++
+		return AgentResult{Result: "answer without usage"}, nil
+	}
+	opts := strictOptions(benchDir, t.TempDir(), agent)
+	opts.MaxCostPerCaseRunUSD, opts.MaxTokensPerCaseRun = 1, 100
+	agg, code := Run(opts)
+	if calls != 1 {
+		t.Fatalf("agent called %d times: unknown usage must stop the case, not retry it", calls)
+	}
+	res := agg.Cases[0]
+	if !res.Invalid || !strings.Contains(res.InvalidReason, "usage") {
+		t.Fatalf("case = %+v, want invalid with the missing-usage reason", res)
+	}
+	if agg.Invalid != 1 {
+		t.Fatalf("invalid = %d, want the unsupported case counted invalid", agg.Invalid)
+	}
+	p := agg.Provenance
+	if p.BudgetStatus != "unsupported" || p.BudgetUnsupportedReason == "" {
+		t.Fatalf("budget status = %q (%q), want unsupported with a reason", p.BudgetStatus, p.BudgetUnsupportedReason)
+	}
+	if p.InstrumentValid == nil || *p.InstrumentValid {
+		t.Fatal("an unsupported reading must not claim a valid instrument")
+	}
+	if code != ExitPartial {
+		t.Fatalf("exit code = %d, want ExitPartial", code)
+	}
+}
+
+// A manifest case changed after the run (the I6 post-run check) invalidates the instrument: the
+// provenance records it, the exit code is partial, and the comparator refuses the reading.
+func TestPostRunCheckFailureInvalidatesProvenanceAndIsRefusedByCompare(t *testing.T) {
+	benchDir := strictCaseBench(t)
+	agent := func(context.Context, string, Key, Options) (AgentResult, error) {
+		return AgentResult{Result: "no plan in this answer", CostUSD: 0.01, CostKnown: true, Tokens: 10, TokensKnown: true}, nil
+	}
+	before := t.TempDir()
+	badOpts := strictOptions(benchDir, before, agent)
+	badOpts.PostRunCheck = func() error { return fmt.Errorf("manifest cases changed during execution: case-a") }
+	bad, badCode := Run(badOpts)
+	if badCode != ExitPartial {
+		t.Fatalf("exit code = %d, want ExitPartial after a failed post-run check", badCode)
+	}
+	if bad.Provenance.InstrumentValid == nil || *bad.Provenance.InstrumentValid {
+		t.Fatal("a failed post-run check must be recorded as an invalid instrument")
+	}
+	after := t.TempDir()
+	goodOpts := strictOptions(benchDir, after, agent)
+	goodOpts.PostRunCheck = func() error { return nil }
+	good, goodCode := Run(goodOpts)
+	if goodCode != 0 {
+		t.Fatalf("clean run exit code = %d, want 0", goodCode)
+	}
+	if good.Provenance.InstrumentValid == nil || !*good.Provenance.InstrumentValid ||
+		good.Provenance.ExecutionComplete == nil || !*good.Provenance.ExecutionComplete {
+		t.Fatalf("clean run provenance = %+v, want valid and complete", good.Provenance)
+	}
+	if _, err := Compare(before, after); err == nil || !strings.Contains(err.Error(), "instrument") {
+		t.Fatalf("a reading invalidated by the post-run check must be refused by compare, got %v", err)
+	}
+}
+
+// The budget identity no longer claims a turn cap, and the provenance says plainly which runner
+// can enforce one: pi cannot, so a manifest-bound pi reading carries the limitation.
+func TestTurnCapLimitationIsRecordedForPiOnly(t *testing.T) {
+	benchDir := strictCaseBench(t)
+	agent := func(context.Context, string, Key, Options) (AgentResult, error) {
+		return AgentResult{Result: "no plan", CostKnown: true, TokensKnown: true}, nil
+	}
+	provenanceFor := func(runner string) Provenance {
+		opts := strictOptions(benchDir, t.TempDir(), agent)
+		opts.Runner = runner
+		agg, _ := Run(opts)
+		return agg.Provenance
+	}
+	hasTurnCapNote := func(p Provenance) bool {
+		for _, limitation := range p.BudgetLimitations {
+			if strings.Contains(limitation, "turn cap") {
+				return true
+			}
+		}
+		return false
+	}
+	pi := provenanceFor(RunnerPi)
+	if !hasTurnCapNote(pi) {
+		t.Fatalf("pi limitations = %v, want the unenforced turn cap named", pi.BudgetLimitations)
+	}
+	claude := provenanceFor(RunnerClaude)
+	if hasTurnCapNote(claude) {
+		t.Fatalf("claude limitations = %v, the claude runner enforces the turn cap", claude.BudgetLimitations)
+	}
+}
