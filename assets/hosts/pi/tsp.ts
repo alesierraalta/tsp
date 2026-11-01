@@ -10,7 +10,7 @@
 
 import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -26,7 +26,7 @@ export interface RegisteredTool {
 
 export type TppDispatch =
   | { kind: "check"; rest: string[] } | { kind: "feedback-summary" }
-  | { kind: "doctor"; mode: "auto" | "gentle" } | { kind: "help"; reason: string };
+  | { kind: "doctor"; mode: "auto" | "gentle" } | { kind: "run" } | { kind: "help"; reason: string };
 
 // The Gentle-owned tools registered by gentle-pi, by exact name — not any gentle_* prefix.
 const GENTLE_TOOLS = new Set(["gentle_odd_phase", "gentle_review", "gentle_review_capture", "gentle_review_capture_group", "gentle_review_scope"]);
@@ -38,7 +38,7 @@ export function observesGentleSession(tools: readonly RegisteredTool[]): boolean
   return tools.some((t) => GENTLE_TOOLS.has(t.name) || (t.sourceInfo?.path ?? "").split(/[\\/]+/).some((s) => GENTLE_DIRS.has(s)));
 }
 
-const HELP = "Usage: /tsp check [--path <plan.md>] [--suite \"<test command>\"] [--no-test-needed \"<reason>\"] · /tsp feedback --summary · /tsp doctor [--mode auto|gentle]";
+const HELP = "Usage: /tsp check [--path <plan.md>] [--suite \"<test command>\"] [--no-test-needed \"<reason>\"] · /tsp feedback --summary · /tsp doctor [--mode auto|gentle] · /tsp run";
 
 /** Splits arguments on whitespace, keeping a single- or double-quoted span as one word; null when a quote is left open. */
 function splitArgs(raw: string): string[] | null {
@@ -73,6 +73,7 @@ export function parseTppCommand(rawArgs: string): TppDispatch {
   switch (head) {
     case undefined: return { kind: "help", reason: "no subcommand" };
     case "check": return { kind: "check", rest };
+    case "run": return rest.length === 0 ? { kind: "run" } : { kind: "help", reason: "run takes no arguments" };
     case "feedback":
       return rest.length === 1 && rest[0] === "--summary" ? { kind: "feedback-summary" } : { kind: "help", reason: "feedback supports only --summary" };
     case "doctor": {
@@ -91,6 +92,7 @@ export function buildArgv(d: TppDispatch, cwd: string): string[] {
     case "check": return ["check", "--cwd", cwd, ...d.rest];
     case "feedback-summary": return ["feedback", "--summary"];
     case "doctor": return ["doctor", "--mode", d.mode];
+    case "run":
     case "help": return [];
   }
 }
@@ -127,16 +129,48 @@ export interface TppDeps {
   exec: ExecTpp;
   notify: (message: string, type?: "info" | "warning" | "error") => void;
   setStatus?: (text: string | undefined) => void; // status-bar writer; called only when hasUI
+  send?: (text: string) => void; // sends a user message to the session, as /tsp run does
+  save?: (text: string) => string | undefined; // keeps a report too long for a toast; defaults to a private temp file
 }
 
 const MAX_NOTICE = 1200; // a notification is a toast, not a terminal
-const notice = (text: string): string => (text.trim().length <= MAX_NOTICE ? text.trim() : text.trim().slice(0, MAX_NOTICE) + "…");
+
+let spillDir: string | undefined;
+let spilled = 0;
+/** Writes a report too long for a toast where it can be read whole: its own private file, one per report; undefined when it cannot be written. */
+export function spill(text: string): string | undefined {
+  try {
+    spillDir ??= mkdtempSync(join(tmpdir(), "tsp-report-"));
+    const file = join(spillDir, `report-${++spilled}.txt`);
+    writeFileSync(file, text, { mode: 0o600 });
+    return file;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The text a toast carries: all of it when it fits, else its start and where the whole report was saved. */
+const notice = (text: string, save: (text: string) => string | undefined = spill): string => {
+  const whole = text.trim();
+  if (whole.length <= MAX_NOTICE) return whole;
+  const file = save(whole);
+  return `${whole.slice(0, MAX_NOTICE)}…${file === undefined ? "" : `\n(full report: ${file})`}`;
+};
 
 /** Runs one invocation; every render is guarded by hasUI so headless sessions still get the child process. */
 export async function runTppCommand(rawArgs: string, deps: TppDeps): Promise<void> {
   const d = parseTppCommand(rawArgs);
   if (d.kind === "help") {
     if (deps.hasUI) deps.notify(`${d.reason}. ${HELP}`, "warning");
+    return;
+  }
+  if (d.kind === "run") {
+    // The same request accepting the offer sends. A delegated child has nobody to run it for: the primary session does.
+    if (deps.env.GENTLE_PI_AGENTS_CHILD === "1") {
+      if (deps.hasUI) deps.notify("tsp run starts a TSP run in the primary session, not in a delegated child", "warning");
+      return;
+    }
+    deps.send?.(TSP_PROMPT);
     return;
   }
   const observed = observesGentleSession(deps.tools);
@@ -146,7 +180,7 @@ export async function runTppCommand(rawArgs: string, deps: TppDeps): Promise<voi
     outcome = await deps.exec(buildArgv(d, deps.cwd), { cwd: deps.cwd, env: childEnv(deps.env, d, observed) });
   } catch (error) {
     if (deps.hasUI) {
-      deps.notify(notice(`tsp: ${error instanceof Error ? error.message : String(error)}`), "error");
+      deps.notify(notice(`tsp: ${error instanceof Error ? error.message : String(error)}`, deps.save), "error");
       deps.setStatus?.("tsp: failed");
     }
     return;
@@ -154,7 +188,7 @@ export async function runTppCommand(rawArgs: string, deps: TppDeps): Promise<voi
   if (deps.hasUI) {
     const output = outcome.stdout.trim() || outcome.stderr.trim();
     const ok = outcome.code === 0;
-    deps.notify(notice(output || `tsp ${label}: ${ok ? "ok" : `exited ${outcome.code}`}`), ok ? "info" : "error");
+    deps.notify(notice(output || `tsp ${label}: ${ok ? "ok" : `exited ${outcome.code}`}`, deps.save), ok ? "info" : "error");
     const suffix = observed && d.kind === "doctor" ? " · gentle session observed" : "";
     deps.setStatus?.(`tsp ${label}: ${ok ? "ok" : `exit ${outcome.code}`}${suffix}`);
   }
@@ -364,8 +398,9 @@ export const NO_RUN_DEBT_PREFIX = "no TSP run is on record for this branch";
 
 /** The offer's decisions, written to the session with appendEntry so they follow its branch through reload, resume and fork. */
 const STATE_TYPE = "tsp-state";
+const STATUS_KEY = "tsp";
 const REQUIRED_TYPE = "tsp-required"; // the custom message that asks a session without a UI for the TSP run
-interface SavedState { v: 1; declined: string[]; ranOn: string[]; lastFix: string; pending: string; own?: OwnMessage }
+interface SavedState { v: 1; declined: string[]; ranOn: string[]; lastFix: string; pending: string; own?: OwnMessage; status?: string }
 const isStrings = (value: unknown): value is string[] => Array.isArray(value) && value.every((item) => typeof item === "string");
 
 /** The state the newest "tsp-state" entry of the branch recorded; undefined when there is none or it is not this version's shape. */
@@ -373,11 +408,11 @@ export function savedState(entries: readonly unknown[]): SavedState | undefined 
   const entry = [...entries].reverse().find((e) => (e as { type?: unknown; customType?: unknown } | null)?.type === "custom" && (e as { customType?: unknown }).customType === STATE_TYPE);
   const data = (entry as { data?: unknown } | undefined)?.data;
   if (typeof data !== "object" || data === null) return undefined;
-  const { v, declined, ranOn, lastFix, pending, own } = data as Record<string, unknown>;
+  const { v, declined, ranOn, lastFix, pending, own, status } = data as Record<string, unknown>;
   if (v !== 1 || !isStrings(declined) || !isStrings(ranOn) || typeof lastFix !== "string" || typeof pending !== "string") return undefined;
   const ownShape = own as Partial<OwnMessage> | undefined;
   if (own !== undefined && !(typeof ownShape?.prompt === "string" && (ownShape.kind === "feedback" || ownShape.kind === "fix" || ownShape.kind === "round"))) return undefined;
-  return { v: 1, declined, ranOn, lastFix, pending, ...(ownShape ? { own: ownShape as OwnMessage } : {}) };
+  return { v: 1, declined, ranOn, lastFix, pending, ...(ownShape ? { own: ownShape as OwnMessage } : {}), ...(typeof status === "string" && status !== "" ? { status } : {}) };
 }
 
 /** What changed in the repository since a turn began: an opaque snapshot taken at its start, and the paths that differ at its end. */
@@ -453,7 +488,7 @@ type Notify = (message: string, type?: "info" | "warning" | "error") => void;
 const REVIEW_TYPE = { 0: "info", 1: "warning" } as const;
 
 /** What the loop sends the agent next ("" for nothing) and, for a fix answer, the tree and message that identify it. */
-export interface LoopStep { message: string; fix: string }
+export interface LoopStep { message: string; fix: string; status?: string | null } // status: undefined leaves the status line alone, null clears it
 const NO_STEP: LoopStep = { message: "", fix: "" };
 
 /**
@@ -496,14 +531,27 @@ export async function reviewFindings(cwd: string, env: Readonly<Record<string, s
     const terminal = reply.next === "done" || reply.next === "stop" || reply.next === "error";
     const shownLines = [reply.review, ...list(reply.lines), ...(terminal ? [message] : [reply.reason, ...list(reply.notes)])];
     notify(notice(shownLines.filter((s): s is string => typeof s === "string" && s !== "").join("\n")), reply.next === "stop" || reply.next === "error" ? "warning" : "info");
+    const count = list(reply.lines).length;
+    const status = loopStatus(reply.next, count);
     if (reply.next === "fix") {
       const tree = typeof reply.tree === "string" ? reply.tree : "";
-      return { message: `${FIX_LEAD}\n\n${message}`, fix: tree === "" ? "" : `${tree}\n${message}` };
+      return { message: `${FIX_LEAD}\n\n${message}`, fix: tree === "" ? "" : `${tree}\n${message}`, status };
     }
-    return { message: reply.next === "tsp" ? `${ROUND_LEAD}${message}` : "", fix: "" };
+    return { message: reply.next === "tsp" ? `${ROUND_LEAD}${message}` : "", fix: "", status };
   } catch (error) {
     notify(notice(`tsp: ${error instanceof Error ? error.message : String(error)}`), "error");
     return NO_STEP;
+  }
+}
+
+/** What the status line shows for the loop's answer; null clears it because the loop is done. */
+function loopStatus(next: string, findings: number): string | null {
+  switch (next) {
+    case "fix": return findings > 0 ? `TSP: ${findings} to fix` : "TSP: fix";
+    case "tsp": return "TSP: next round";
+    case "stop": return "TSP: needs your decision";
+    case "done": return null;
+    default: return "TSP: findings error";
   }
 }
 
@@ -554,11 +602,26 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): void {
   let feedbackRun = false;
   let fixRun = false;
   let pending = "";
+  let status: string | undefined; // what the status line shows, kept with the session so a resume shows it again
   let lastFix = ""; // the fix answer the agent was last sent: the same one again after its fix run means it changed nothing
   // A user's message that merely starts like one of the extension's own is the user's: it never runs the loop.
   let own: OwnMessage | undefined;
   // The state that outlives a runtime. A delegated child has no session of its own to keep it in.
-  const snapshot = (): SavedState => ({ v: 1, declined: [...declined].sort(), ranOn: [...ranOn].sort(), lastFix, pending, ...(own ? { own } : {}) });
+  const snapshot = (): SavedState => ({ v: 1, declined: [...declined].sort(), ranOn: [...ranOn].sort(), lastFix, pending, ...(own ? { own } : {}), ...(status ? { status } : {}) });
+  /** Sets the status line (undefined clears it). Only a session with a UI of its own has one. */
+  const show = (ctx: ExtensionContext, text: string | undefined) => {
+    if (!ctx.hasUI || child) return;
+    status = text;
+    ctx.ui.setStatus(STATUS_KEY, text);
+  };
+  const statusOfVerdict = (v: Verdict): string | undefined => {
+    switch (v.decision) {
+      case DECISION_REQUIRED: return "TSP: required";
+      case DECISION_ASK: return "TSP: owed";
+      case DECISION_ERROR: return "TSP: policy unreadable";
+      default: return undefined;
+    }
+  };
   let written = JSON.stringify(snapshot());
   const persist = () => {
     if (child) return;
@@ -577,7 +640,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): void {
     let state: SavedState | undefined;
     try { state = savedState(ctx.sessionManager.getBranch()); } catch { state = undefined; }
     declined.clear(); ranOn.clear();
-    lastFix = state?.lastFix ?? ""; pending = state?.pending ?? ""; own = state?.own;
+    lastFix = state?.lastFix ?? ""; pending = state?.pending ?? ""; own = state?.own; status = state?.status;
     state?.declined.forEach((p) => declined.add(p));
     state?.ranOn.forEach((b) => ranOn.add(b));
     written = JSON.stringify(snapshot());
@@ -586,6 +649,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): void {
     const interrupted = pending !== "";
     pending = ""; own = undefined;
     if (interrupted && ctx.hasUI && !child) ctx.ui.notify(notice(`a TSP loop step was interrupted when the session ended and was not replayed: say "${TSP_PROMPT}" to start a new round`), "warning");
+    if (status && ctx.hasUI && !child) ctx.ui.setStatus(STATUS_KEY, status); // from the session, never from tsp: a check can run the suite
     persist();
   });
   pi.on("before_agent_start", async (event, ctx) => {
@@ -643,9 +707,11 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): void {
       if (tspRun) { const name = branch(ctx.cwd); if (name !== "") ranOn.add(name); }
       const notify: Notify = (message, type) => ctx.ui.notify(message, type);
       const step = await reviewFindings(ctx.cwd, env, exec, notify, tspRun);
+      if (step.status !== undefined) show(ctx, step.status ?? undefined);
       if (fixRun && step.fix !== "" && step.fix === lastFix) {
         // The fix run left the tree and the items as they were: sending the same fix again would never end.
         lastFix = "";
+        show(ctx, "TSP: needs your decision");
         notify(notice("the fix run changed nothing tsp findings next can see: the TSP loop stops here and needs your decision"), "warning");
         return;
       }
@@ -671,6 +737,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): void {
       return;
     }
     if (verdict === undefined) return;
+    show(ctx, statusOfVerdict(verdict));
     if (verdict.decision === DECISION_ERROR) {
       // A policy that cannot be read may mean a required run was skipped: silence would hide exactly that.
       if (!errorNotified) {
@@ -712,12 +779,13 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): void {
 export default function (pi: ExtensionAPI, offer: OfferOptions = {}) {
   registerOffer(pi, offer);
   const register = (name: "tsp" | "tpp") => pi.registerCommand(name, {
-    description: `${name} check · feedback --summary · doctor [--mode auto|gentle] in this session`,
+    description: `${name} check · feedback --summary · doctor [--mode auto|gentle] · run in this session`,
     handler: (args: string, ctx: ExtensionCommandContext) =>
       runTppCommand(args, {
         tools: pi.getAllTools(), cwd: ctx.cwd, env: process.env, hasUI: ctx.hasUI, exec: execTpp,
         notify: (message, type) => ctx.ui.notify(message, type),
         setStatus: (text) => ctx.ui.setStatus("tsp", text),
+        send: (text) => pi.sendUserMessage(text),
       }),
   });
   register("tsp");

@@ -28,6 +28,7 @@ const fillers = Array.from({ length: 8 }, () => text());
 const textOf = (m) => (typeof m.content === "string" ? m.content : String(m.content?.[0]?.text ?? ""));
 const offers = (r) => r.ui.filter((u) => u.method === "select" && String(u.title).startsWith(OFFER));
 const tspRuns = (r) => r.users.filter((u) => u === TSP_PROMPT).length;
+const statuses = (r) => r.ui.filter((u) => u.method === "setStatus").map((u) => u.statusText);
 const tspAsked = (r) => r.seen.filter((m) => m.text.startsWith(TSP_PROMPT)).length; // what reached the model: a user message or a continuation
 const checks = (r) => r.tspCalls.filter((c) => c.startsWith("check")).length;
 
@@ -41,6 +42,10 @@ const CASES = [
     prompts: ["change it", "change it again", "now another file"], answer: () => "No", want: (r) => offers(r).length === 2 },
   { name: "a No survives a resume of the session (--continue)", script: [edit("src/add.js", 1), text()], prompts: ["change it"], answer: () => "No",
     then: { script: [edit("src/add.js", 2), text()], prompts: ["change it again"] }, want: (r) => offers(r).length === 1 && r.settled === 2 },
+  { name: "the status line shows what is owed once the offer is raised", script: [edit("src/add.js"), text()], prompts: ["change it"], answer: () => "No",
+    want: (r) => statuses(r).at(-1) === "TSP: owed" },
+  { name: "/tsp run starts a TSP run from the command line of the session", dirty: { "src/add.js": "export const add = (a, b) => a + b // earlier work\n" },
+    script: [text("tsp ran"), ...fillers], prompts: ["/tsp run"], answer: () => "No", want: (r) => tspRuns(r) === 1 && offers(r).length === 0 },
   { name: "no second offer for edits made during the TSP run itself", script: [edit("src/add.js"), text(), edit("src/other.js"), text(), ...fillers],
     prompts: ["change it"], answer: () => "Sí", want: (r) => offers(r).length === 1 && tspRuns(r) === 1 },
   { name: "no offer after an aborted run", script: [edit("src/add.js"), { hang: true }], prompts: ["change it"], abortAfterTool: true, answer: () => "No",

@@ -6,7 +6,7 @@ import { mock, test } from "node:test";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as ext from "./tsp.ts";
@@ -126,13 +126,15 @@ test("the observation rides only the doctor child, only when observed, and mutat
 });
 
 // A harness recording what the extension would do, without spawning anything.
-function harness({ tools = [], hasUI = true, outcome = { stdout: "ok\n", stderr: "", code: 0 } } = {}) {
-  const rec = { exec: [], notify: [], status: [] };
+function harness({ tools = [], hasUI = true, env = { PATH: "/usr/bin" }, outcome = { stdout: "ok\n", stderr: "", code: 0 } } = {}) {
+  const rec = { exec: [], notify: [], status: [], sent: [], saved: [] };
   const deps = {
-    tools, cwd: "/w", env: { PATH: "/usr/bin" }, hasUI,
+    tools, cwd: "/w", env, hasUI,
     exec: async (argv, opts) => { rec.exec.push({ argv, opts }); return outcome; },
     notify: (message, type) => rec.notify.push({ message, type }),
     setStatus: (text) => rec.status.push(text),
+    send: (text) => rec.sent.push(text),
+    save: (text) => { rec.saved.push(text); return `/saved/${rec.saved.length}.txt`; },
   };
   return { deps, rec };
 }
@@ -200,7 +202,7 @@ const errorVerdict = (reason) => ({ stdout: JSON.stringify({ decision: "error", 
 function offerHarness(opts = {}) {
   const { hasUI = true, optedOut = false, env = {}, findings = {}, head = () => "abc123", check = askVerdict("run m1: layers swept: 1 of 3"), watch = { begin: async () => undefined, changed: async () => [] }, restore = [], branch = () => "feat/x" } = opts;
   const answer = "answer" in opts ? opts.answer : "Sí"; // undefined means the user dismissed the question
-  const asked = [], sent = [], calls = [], notes = [], saved = [];
+  const asked = [], sent = [], calls = [], notes = [], saved = [], statuses = [];
   // findings maps a findings subcommand to the child it answers with; a missing one answers exit 0, no output.
   // check is the pre-offer `tsp check --json` the offer derives its verdict from; the default names one run to plan.
   const exec = async (argv, o) => {
@@ -225,6 +227,7 @@ function offerHarness(opts = {}) {
   const ctx = { hasUI, cwd: "/repo", sessionManager: { getBranch: () => restore }, ui: {
     select: async (title, options) => { asked.push({ title, options }); return answer; },
     notify: (message, type) => notes.push({ message, type }),
+    setStatus: (_key, text) => statuses.push(text),
   } };
   const run = async (prompt, edits, { aborted = false } = {}) => {
     await handlers.before_agent_start?.({ type: "before_agent_start", messageType: "user", prompt }, ctx);
@@ -246,7 +249,7 @@ function offerHarness(opts = {}) {
     await handlers.agent_settled({ type: "agent_settled", aborted: outcome === "aborted" }, ctx);
     return passes;
   };
-  return { asked, sent, calls, notes, saved, run, start, runToSettle };
+  return { asked, sent, calls, notes, saved, statuses, run, start, runToSettle };
 }
 
 // The check's argv: one object of output, the turn's own base commit, and one --paths per path.
@@ -1123,4 +1126,105 @@ test("with a UI agent_before_settle continues nothing: the offer stays in agent_
   const h = offerHarness({ check: requiredVerdict("no test was added or changed with it") });
   assert.deepEqual(await h.runToSettle("change a", [["edit", "a.go"]]), [undefined, undefined]);
   assert.deepEqual(h.sent, ["haz el TSP"], "the interactive run is still started by the message the offer has always sent");
+});
+
+// The state of TSP is visible in the session, a run starts from /tsp run, and a long report can be read whole (#348).
+test("/tsp run starts the same run as accepting the offer, and runs no child process", async () => {
+  assert.deepEqual(parseTppCommand("run"), { kind: "run" });
+  assert.equal(parseTppCommand("run now").kind, "help");
+  const h = harness();
+  await runTppCommand("run", h.deps);
+  assert.deepEqual(h.rec.sent, ["haz el TSP"]);
+  assert.deepEqual(h.rec.exec, []);
+  assert.deepEqual(buildArgv({ kind: "run" }, "/w"), []);
+});
+
+test("/tsp run in a delegated child starts nothing and says why", async () => {
+  const h = harness({ env: { GENTLE_PI_AGENTS_CHILD: "1" } });
+  await runTppCommand("run", h.deps);
+  assert.deepEqual(h.rec.sent, []);
+  assert.match(h.rec.notify[0].message, /primary session/);
+});
+
+test("the usage line names /tsp run", async () => {
+  const h = harness();
+  await runTppCommand("nope", h.deps);
+  assert.match(h.rec.notify[0].message, /\/tsp run/);
+});
+
+test("a report longer than a toast is saved whole and the toast says where", async () => {
+  const long = "line of the report\n".repeat(200);
+  const h = harness({ outcome: { stdout: long, stderr: "", code: 0 } });
+  await runTppCommand("check", h.deps);
+  assert.deepEqual(h.rec.saved, [long.trim()], "the whole report is what was saved");
+  assert.match(h.rec.notify[0].message, /…\n\(full report: \/saved\/1\.txt\)$/);
+  assert.ok(h.rec.notify[0].message.length < 1300);
+  const short = harness();
+  await runTppCommand("check", short.deps);
+  assert.deepEqual(short.rec.saved, [], "a report that fits a toast is not written anywhere");
+  assert.doesNotMatch(short.rec.notify[0].message, /full report/);
+});
+
+test("spill writes each long report to its own private file", () => {
+  const first = ext.spill("first report");
+  const second = ext.spill("second report");
+  assert.notEqual(first, second);
+  assert.equal(readFileSync(first, "utf8"), "first report");
+  assert.equal(readFileSync(second, "utf8"), "second report");
+  assert.equal(statSync(first).mode & 0o777, 0o600);
+  rmSync(join(first, ".."), { recursive: true, force: true });
+});
+
+const statusOf = (h) => h.statuses.at(-1);
+
+test("the status line follows the repository's verdict and clears when nothing is owed", async () => {
+  const cases = [[askVerdict("no test was added or changed with it"), "TSP: owed"], [requiredVerdict("no test was added or changed with it"), "TSP: required"], [errorVerdict("cannot read the policy"), "TSP: policy unreadable"], [noneVerdict(), undefined]];
+  for (const [check, expected] of cases) {
+    const h = offerHarness({ check, answer: "No" });
+    await h.run("change a", [["edit", "/repo/a.go"]]);
+    assert.equal(h.statuses.length, 1, JSON.stringify(check).slice(0, 40));
+    assert.equal(statusOf(h), expected, JSON.stringify(check).slice(0, 40));
+  }
+});
+
+test("the status line follows the TSP loop: findings to fix, the next round, a decision for the user, done", async () => {
+  const reply = (next, lines = []) => ({ stdout: JSON.stringify({ next, review: "review", reason: "reason", message: "m", lines }), stderr: "", code: 1 });
+  const cases = [[reply("fix", ["a", "b"]), "TSP: 2 to fix"], [reply("fix"), "TSP: fix"], [reply("tsp"), "TSP: next round"], [reply("stop"), "TSP: needs your decision"], [reply("done"), undefined]];
+  for (const [next, expected] of cases) {
+    const h = offerHarness({ findings: { next } });
+    await h.run("haz el TSP", []);
+    assert.equal(statusOf(h), expected, next.stdout.slice(0, 30));
+    assert.equal(h.statuses.length, 1);
+  }
+});
+
+test("a turn that decided nothing leaves the status line alone", async () => {
+  const h = offerHarness();
+  await h.run("explain it", [["read", "/repo/a.go"]]);
+  assert.deepEqual(h.statuses, []);
+});
+
+test("the status line comes back with the session and is not asked of tsp at startup", async () => {
+  const first = offerHarness({ check: askVerdict("no test was added or changed with it"), answer: "No" });
+  await first.run("change a", [["edit", "/repo/a.go"]]);
+  const resumed = offerHarness({ restore: first.saved });
+  await resumed.start("resume");
+  assert.equal(statusOf(resumed), "TSP: owed");
+  assert.deepEqual(resumed.calls, [], "starting a session must not run tsp: a check can run the suite");
+  const fresh = offerHarness({ restore: [] });
+  await fresh.start("startup");
+  assert.deepEqual(fresh.statuses, []);
+});
+
+test("the status line is never written without a UI or by a delegated child, and a tsp that cannot run does not fail the turn", async () => {
+  const noUI = offerHarness({ hasUI: false, check: askVerdict("x") });
+  await noUI.run("change a", [["edit", "/repo/a.go"]]);
+  assert.deepEqual(noUI.statuses, []);
+  const child = offerHarness({ env: { GENTLE_PI_AGENTS_CHILD: "1" } });
+  await child.run("change a", [["edit", "/repo/a.go"]]);
+  assert.deepEqual(child.statuses, []);
+  const broken = offerHarness({ check: new Error("spawn tsp ENOENT") });
+  await broken.run("change a", [["edit", "/repo/a.go"]]);
+  assert.deepEqual(broken.statuses, [], "an install that cannot answer says nothing about what is owed");
+  assert.deepEqual(broken.asked, []);
 });
