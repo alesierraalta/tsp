@@ -1064,6 +1064,11 @@ test("state is saved only when it changes", async () => {
 test("the sentence the extension matches to tell the no-run debt is the one tsp check prints", () => {
   assert.equal(ext.NO_RUN_DEBT_PREFIX, "no TSP run is on record for this branch");
   assert.ok(NO_RUN_DEBT.startsWith(ext.NO_RUN_DEBT_PREFIX));
+  // The Go side of the shared literal, read from its source: a Go test here would make `tsp check --base` pick `go test`
+  // for the whole range and never run this suite.
+  const source = readFileSync(new URL("../../../internal/check/check.go", import.meta.url), "utf8");
+  assert.ok(source.includes(`const noRunDebt = "${ext.NO_RUN_DEBT_PREFIX}`), "internal/check prints another sentence for the no-run debt: change both sides together");
+  assert.ok(!source.includes(`const noWitnessDebt = "${ext.NO_RUN_DEBT_PREFIX}`), "the untested-change debt must not open with the no-run sentence");
 });
 
 // A session without a UI has nobody to ask, so a required run continues the same run through agent_before_settle (#347).
