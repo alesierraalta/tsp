@@ -198,9 +198,9 @@ const errorVerdict = (reason) => ({ stdout: JSON.stringify({ decision: "error", 
 // chat when the repository left that to the human; "Sí" sends the identity prompt "haz el TSP" as if the user typed
 // it. Every collaborator is faked: no Pi, no files, no git.
 function offerHarness(opts = {}) {
-  const { hasUI = true, optedOut = false, env = {}, findings = {}, head = () => "abc123", check = askVerdict("run m1: layers swept: 1 of 3"), watch = { begin: async () => undefined, changed: async () => [] } } = opts;
+  const { hasUI = true, optedOut = false, env = {}, findings = {}, head = () => "abc123", check = askVerdict("run m1: layers swept: 1 of 3"), watch = { begin: async () => undefined, changed: async () => [] }, restore = [], branch = () => "feat/x" } = opts;
   const answer = "answer" in opts ? opts.answer : "Sí"; // undefined means the user dismissed the question
-  const asked = [], sent = [], calls = [], notes = [];
+  const asked = [], sent = [], calls = [], notes = [], saved = [];
   // findings maps a findings subcommand to the child it answers with; a missing one answers exit 0, no output.
   // check is the pre-offer `tsp check --json` the offer derives its verdict from; the default names one run to plan.
   const exec = async (argv, o) => {
@@ -219,9 +219,10 @@ function offerHarness(opts = {}) {
     getAllTools: () => [],
     on: (event, handler) => { handlers[event] = handler; },
     sendUserMessage: (text) => sent.push(text),
+    appendEntry: (customType, data) => saved.push({ type: "custom", customType, data }),
   };
-  tppExtension(pi, { optedOut: () => optedOut, env, exec, head, watch });
-  const ctx = { hasUI, cwd: "/repo", ui: {
+  tppExtension(pi, { optedOut: () => optedOut, env, exec, head, watch, branch });
+  const ctx = { hasUI, cwd: "/repo", sessionManager: { getBranch: () => restore }, ui: {
     select: async (title, options) => { asked.push({ title, options }); return answer; },
     notify: (message, type) => notes.push({ message, type }),
   } };
@@ -234,7 +235,8 @@ function offerHarness(opts = {}) {
     }
     await handlers.agent_settled({ type: "agent_settled", aborted }, ctx);
   };
-  return { asked, sent, calls, notes, run };
+  const start = (reason = "startup") => handlers.session_start?.({ type: "session_start", reason }, ctx);
+  return { asked, sent, calls, notes, saved, run, start };
 }
 
 // The check's argv: one object of output, the turn's own base commit, and one --paths per path.
@@ -947,4 +949,106 @@ test("a delegated child session does not watch the repository", async () => {
   await h.run("change a", [["edit", "a.go"]]);
   assert.equal(began, 0);
   assert.deepEqual(h.asked, []);
+});
+
+// The offer keeps its decisions with the session branch, so a reload, a resume or a fork does not forget them (#346).
+const NO_RUN_DEBT = "no TSP run is on record for this branch: run the testing discipline (\"haz el TSP\"), record tsp check --no-test-needed \"<reason>\" when this change warrants no run, or add .no-testing-gate when this repository does not warrant it";
+const NO_TEST_DEBT = "no test was added or changed with it: run the testing discipline (\"haz el TSP\")";
+const stateEntry = (data) => ({ type: "custom", customType: "tsp-state", data });
+
+test("a path declined before a resume is not offered again after it", async () => {
+  const first = offerHarness({ answer: "No" });
+  await first.run("change a", [["edit", "/repo/src/a.go"]]);
+  assert.equal(first.asked.length, 1);
+  const second = offerHarness({ restore: first.saved, answer: "No" });
+  await second.start("resume");
+  await second.run("change a again", [["edit", "/repo/src/a.go"]]);
+  assert.equal(second.asked.length, 0, "a decline answers one question for as long as the branch lives");
+  await second.run("change b", [["edit", "/repo/src/b.go"]]);
+  assert.equal(second.asked.length, 1, "a file nobody answered about is still asked");
+});
+
+test("the latest state entry on the branch wins, and a session without one starts empty", async () => {
+  const entries = [stateEntry({ v: 1, declined: ["/repo/src/a.go"], ranOn: [], lastFix: "", pending: "" }), { type: "message" }, stateEntry({ v: 1, declined: ["/repo/src/b.go"], ranOn: [], lastFix: "", pending: "" })];
+  const latest = offerHarness({ restore: entries });
+  await latest.start("fork");
+  await latest.run("change a", [["edit", "/repo/src/a.go"]]);
+  assert.equal(latest.asked.length, 1, "the older entry no longer applies");
+  const fresh = offerHarness({ restore: [] });
+  await fresh.start("startup");
+  await fresh.run("change a", [["edit", "/repo/src/a.go"]]);
+  assert.equal(fresh.asked.length, 1);
+});
+
+test("state written by another version, or corrupted, is ignored without a word", async () => {
+  for (const data of [{ v: 2, declined: ["/repo/a.go"] }, "garbage", null, 7, { v: 1, declined: "/repo/a.go" }, { v: 1, declined: [1, 2], ranOn: [], lastFix: "", pending: "" }, { v: 1 }]) {
+    const h = offerHarness({ restore: [stateEntry(data)] });
+    await h.start("resume");
+    await h.run("change a", [["edit", "/repo/a.go"]]);
+    assert.equal(h.asked.length, 1, JSON.stringify(data));
+    assert.deepEqual(h.notes, [], JSON.stringify(data));
+  }
+});
+
+test("a loop step that was waiting when the session ended is dropped with one notice, never sent twice", async () => {
+  const h = offerHarness({ restore: [stateEntry({ v: 1, declined: [], ranOn: [], lastFix: "", pending: "haz el TSP — next round" })] });
+  await h.start("resume");
+  assert.equal(h.notes.length, 1);
+  assert.match(h.notes[0].message, /interrupted/);
+  assert.deepEqual(h.sent, [], "a step from a session that ended is not replayed");
+  assert.equal(h.saved.at(-1).data.pending, "", "the interruption is recorded as settled, so the next resume stays quiet");
+  await h.run("explain it", [["read", "/repo/a.go"]]);
+  assert.deepEqual(h.sent, []);
+});
+
+test("a TSP run on record for the branch stops the no-run question from repeating after an uncommitted run", async () => {
+  const run = offerHarness({ check: askVerdict(NO_RUN_DEBT) });
+  await run.run("haz el TSP", [["edit", "/repo/src/a.go"]]);
+  await run.run("one more change", [["edit", "/repo/src/b.go"]]);
+  assert.deepEqual(run.asked, [], "the TSP run happened on this branch; asking again is the repetition #342 describes");
+  const other = offerHarness({ check: askVerdict(NO_RUN_DEBT), branch: () => "other" });
+  await other.start();
+  await other.run("haz el TSP", [["edit", "/repo/src/a.go"]]);
+  const elsewhere = offerHarness({ check: askVerdict(NO_RUN_DEBT), branch: () => "feat/y", restore: other.saved });
+  await elsewhere.start("resume");
+  await elsewhere.run("change b", [["edit", "/repo/src/b.go"]]);
+  assert.equal(elsewhere.asked.length, 1, "a run on another branch says nothing about this one");
+});
+
+test("the marker silences only the no-run debt, never an untested change or a required run", async () => {
+  const untested = offerHarness({ check: askVerdict(NO_TEST_DEBT) });
+  await untested.run("haz el TSP", [["edit", "/repo/src/a.go"]]);
+  await untested.run("change b", [["edit", "/repo/src/b.go"]]);
+  assert.equal(untested.asked.length, 1, "a change with no test owes a run whether or not TSP ran before");
+  const required = offerHarness({ check: requiredVerdict(NO_RUN_DEBT) });
+  await required.run("haz el TSP", [["edit", "/repo/src/a.go"]]);
+  required.sent.length = 0;
+  await required.run("change b", [["edit", "/repo/src/b.go"]]);
+  assert.deepEqual(required.sent, ["haz el TSP"], "when the repository requires the run it is not the offer's to withhold");
+});
+
+test("the run marker survives a resume", async () => {
+  const first = offerHarness({ check: askVerdict(NO_RUN_DEBT) });
+  await first.run("haz el TSP", [["edit", "/repo/src/a.go"]]);
+  const second = offerHarness({ check: askVerdict(NO_RUN_DEBT), restore: first.saved });
+  await second.start("resume");
+  await second.run("change b", [["edit", "/repo/src/b.go"]]);
+  assert.deepEqual(second.asked, []);
+});
+
+test("state is saved only when it changes", async () => {
+  const h = offerHarness({ answer: "No" });
+  await h.run("explain it", [["read", "/repo/a.go"]]);
+  await h.run("explain it again", [["read", "/repo/a.go"]]);
+  assert.equal(h.saved.length, 0, "a turn that decided nothing writes nothing");
+  await h.run("change a", [["edit", "/repo/src/a.go"]]);
+  const afterDecline = h.saved.length;
+  assert.ok(afterDecline >= 1);
+  await h.run("change a once more", [["edit", "/repo/src/a.go"]]);
+  assert.equal(h.saved.length, afterDecline, "the same decline is not written twice");
+});
+
+test("the sentence the extension matches to tell the no-run debt is the one tsp check prints", () => {
+  assert.equal(ext.NO_RUN_DEBT_PREFIX, "no TSP run is on record for this branch");
+  assert.ok(NO_RUN_DEBT.startsWith(ext.NO_RUN_DEBT_PREFIX));
 });

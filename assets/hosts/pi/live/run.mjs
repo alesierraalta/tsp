@@ -36,6 +36,8 @@ const CASES = [
     want: (r) => tspRuns(r) === 1 },
   { name: "answering No is remembered for those files, not for others", script: [edit("src/add.js", 1), text(), edit("src/add.js", 2), text(), edit("src/other.js"), text()],
     prompts: ["change it", "change it again", "now another file"], answer: () => "No", want: (r) => offers(r).length === 2 },
+  { name: "a No survives a resume of the session (--continue)", script: [edit("src/add.js", 1), text()], prompts: ["change it"], answer: () => "No",
+    then: { script: [edit("src/add.js", 2), text()], prompts: ["change it again"] }, want: (r) => offers(r).length === 1 && r.settled === 2 },
   { name: "no second offer for edits made during the TSP run itself", script: [edit("src/add.js"), text(), edit("src/other.js"), text(), ...fillers],
     prompts: ["change it"], answer: () => "Sí", want: (r) => offers(r).length === 1 && tspRuns(r) === 1 },
   { name: "no offer after an aborted run", script: [edit("src/add.js"), { hang: true }], prompts: ["change it"], abortAfterTool: true, answer: () => "No",
@@ -77,14 +79,18 @@ function sandbox(c) {
   return { dir, repo, log, env };
 }
 
-const PI_FLAGS = ["--no-extensions", ...(process.env.PI_LIVE_WITHOUT_TSP ? [] : ["--extension", join(PI_DIR, "tsp.ts")]), "--extension", join(HERE, "scripted-model.ts"),
-  "--provider", "scripted", "--model", "script", "--no-context-files", "--no-skills", "--no-session"];
+const BASE_FLAGS = ["--no-extensions", ...(process.env.PI_LIVE_WITHOUT_TSP ? [] : ["--extension", process.env.PI_LIVE_EXTENSION ?? join(PI_DIR, "tsp.ts")]), "--extension", join(HERE, "scripted-model.ts"),
+  "--provider", "scripted", "--model", "script", "--no-context-files", "--no-skills"];
+/** A case with `then` runs a second Pi process on the same stored session (--continue): what survives a resume. */
+const piFlags = (sb, { persist = false, cont = false } = {}) =>
+  [...BASE_FLAGS, ...(persist ? ["--session-dir", join(sb.dir, "sessions"), ...(cont ? ["--continue"] : [])] : ["--no-session"])];
+const scriptEnv = (sb, c) => ({ ...sb.env, PI_LIVE_SCRIPT: JSON.stringify(c.script) });
 
 /** One RPC session: send each prompt, answer dialogs, and wait for the extension to go quiet after the run settles. */
-function runRpc(c, sb) {
+function runRpc(c, sb, session) {
   return new Promise((done) => {
     const r = { ui: [], users: [], events: new Set(), settled: 0, aborted: [], tspCalls: [] };
-    const p = spawn("pi", ["--mode", "rpc", ...PI_FLAGS], { cwd: sb.repo, env: sb.env });
+    const p = spawn("pi", ["--mode", "rpc", ...piFlags(sb, session)], { cwd: sb.repo, env: scriptEnv(sb, c) });
     let buf = "", last = Date.now(), queue = [...c.prompts], busy = false, asked = 0;
     const send = (o) => p.stdin.write(JSON.stringify(o) + "\n");
     p.stdout.on("data", (d) => {
@@ -115,7 +121,7 @@ function runRpc(c, sb) {
 function runJson(c, sb) {
   return new Promise((done) => {
     const r = { ui: [], users: [], events: new Set(), settled: 0, aborted: [], tspCalls: [] };
-    const p = spawn("pi", ["-p", c.prompts[0], "--mode", "json", ...PI_FLAGS], { cwd: sb.repo, env: sb.env, stdio: ["ignore", "pipe", "pipe"] });
+    const p = spawn("pi", ["-p", c.prompts[0], "--mode", "json", ...piFlags(sb)], { cwd: sb.repo, env: scriptEnv(sb, c), stdio: ["ignore", "pipe", "pipe"] });
     let buf = "";
     p.stdout.on("data", (d) => {
       buf += d;
@@ -145,7 +151,12 @@ let failed = 0;
 const seenEvents = new Set(), seenUiKeys = new Set(), seenMethods = new Set();
 for (const c of CASES.filter((x) => !filter || x.name.includes(filter))) {
   const sb = sandbox(c);
-  const r = await (c.mode === "json" ? runJson : runRpc)(c, sb);
+  const phases = [c, ...(c.then ? [{ ...c, ...c.then }] : [])];
+  let r;
+  for (const [i, phase] of phases.entries()) {
+    const part = await (phase.mode === "json" ? runJson : runRpc)(phase, sb, { persist: phases.length > 1, cont: i > 0 });
+    r = r ? { ...part, ui: [...r.ui, ...part.ui], users: [...r.users, ...part.users], events: new Set([...r.events, ...part.events]), settled: r.settled + part.settled, aborted: [...r.aborted, ...part.aborted] } : part;
+  }
   // A case only counts when the session ran AND the repository really changed: a sed that matched nothing would fake a gap.
   r.changed = execFileSync("git", ["-C", sb.repo, "status", "--porcelain"], { encoding: "utf8" });
   const ran = r.settled > 0 && r.changed.includes("src/");

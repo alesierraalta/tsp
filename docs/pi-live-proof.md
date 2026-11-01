@@ -9,6 +9,7 @@ Pinned: Pi 1.4.0 (`pi --version`), extension at `assets/hosts/pi/tsp.ts` on bran
 | An `edit`/`write` of non-test source produces the offer | pass |
 | Answering "Sí" sends "haz el TSP" as a user message in the same session | pass |
 | Answering "No" is remembered for those files; a different file is offered again | pass |
+| A "No" survives resuming the stored session with `--continue` (second Pi process) | pass; the same case fails on the extension before #346 (offered twice) |
 | Edits made during the TSP run itself produce no second offer | pass |
 | No offer after an aborted run (`agent_settled.aborted = true`) | pass |
 | No offer, and no `tsp` call at all, with `.no-testing-gate` | pass |

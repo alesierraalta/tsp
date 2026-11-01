@@ -13,7 +13,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 /** Protocol with internal/mode (Go); mode.VerifiedGentleSignal accepts only this exact pair. */
 export const GENTLE_OBSERVATION_ENV = "TPP_GENTLE_OBSERVATION";
@@ -328,6 +328,7 @@ export interface OfferOptions {
   exec?: ExecTpp; // defaults to the tsp binary
   head?: (cwd: string) => string; // the commit a turn starts from; defaults to asking git
   watch?: RepoWatch; // what changed in the repository during a turn; defaults to asking git
+  branch?: (cwd: string) => string; // the branch checked out; defaults to asking git
 }
 
 /** The commit this turn starts from, or "" when it cannot be read: a repository with no commit yet owes nothing. */
@@ -343,6 +344,39 @@ export function headAt(cwd: string): string {
   } catch {
     return "";
   }
+}
+
+/** The branch checked out at cwd, or "" when it cannot be read or HEAD is detached. */
+export function branchAt(cwd: string): string {
+  try {
+    return execFileSync("git", ["-C", cwd, "branch", "--show-current"], { cwd: tmpdir(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true }).trim();
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * The opening of the sentence `tsp check` prints for a tested change that has no TSP run on record for its branch (the
+ * sentence for a change with no test opens differently). A TSP run that ended uncommitted cannot be booked, so the
+ * extension remembers it itself and withholds only this question; internal/check pins the same words.
+ */
+export const NO_RUN_DEBT_PREFIX = "no TSP run is on record for this branch";
+
+/** The offer's decisions, written to the session with appendEntry so they follow its branch through reload, resume and fork. */
+const STATE_TYPE = "tsp-state";
+interface SavedState { v: 1; declined: string[]; ranOn: string[]; lastFix: string; pending: string; own?: OwnMessage }
+const isStrings = (value: unknown): value is string[] => Array.isArray(value) && value.every((item) => typeof item === "string");
+
+/** The state the newest "tsp-state" entry of the branch recorded; undefined when there is none or it is not this version's shape. */
+export function savedState(entries: readonly unknown[]): SavedState | undefined {
+  const entry = [...entries].reverse().find((e) => (e as { type?: unknown; customType?: unknown } | null)?.type === "custom" && (e as { customType?: unknown }).customType === STATE_TYPE);
+  const data = (entry as { data?: unknown } | undefined)?.data;
+  if (typeof data !== "object" || data === null) return undefined;
+  const { v, declined, ranOn, lastFix, pending, own } = data as Record<string, unknown>;
+  if (v !== 1 || !isStrings(declined) || !isStrings(ranOn) || typeof lastFix !== "string" || typeof pending !== "string") return undefined;
+  const ownShape = own as Partial<OwnMessage> | undefined;
+  if (own !== undefined && !(typeof ownShape?.prompt === "string" && (ownShape.kind === "feedback" || ownShape.kind === "fix" || ownShape.kind === "round"))) return undefined;
+  return { v: 1, declined, ranOn, lastFix, pending, ...(ownShape ? { own: ownShape as OwnMessage } : {}) };
 }
 
 /** What changed in the repository since a turn began: an opaque snapshot taken at its start, and the paths that differ at its end. */
@@ -504,9 +538,11 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): void {
   const exec = opts.exec ?? execTpp;
   const head = opts.head ?? headAt;
   const watch = opts.watch ?? gitWatch;
+  const branch = opts.branch ?? branchAt;
   const child = env.GENTLE_PI_AGENTS_CHILD === "1";
   const edited = new Set<string>(); // source paths changed in the current run
   const declined = new Set<string>(); // absolute paths the user already said No to: one file is one decision however it was named
+  const ranOn = new Set<string>(); // branches where a TSP run ended in this session: its record may be missing if the run left the tree dirty
   let turnHead = ""; // the commit this turn started from: what --since reads the work unit against
   let began: unknown; // the repository as the turn found it: what the paths changed during the turn are measured against
   let staleNotified = false; // a tsp too old to answer is reported once, not once per turn
@@ -519,10 +555,37 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): void {
   let lastFix = ""; // the fix answer the agent was last sent: the same one again after its fix run means it changed nothing
   // A user's message that merely starts like one of the extension's own is the user's: it never runs the loop.
   let own: OwnMessage | undefined;
+  // The state that outlives a runtime. A delegated child has no session of its own to keep it in.
+  const snapshot = (): SavedState => ({ v: 1, declined: [...declined].sort(), ranOn: [...ranOn].sort(), lastFix, pending, ...(own ? { own } : {}) });
+  let written = JSON.stringify(snapshot());
+  const persist = () => {
+    if (child) return;
+    const state = snapshot();
+    const text = JSON.stringify(state);
+    if (text === written) return;
+    written = text;
+    pi.appendEntry(STATE_TYPE, state);
+  };
   const send = (prompt: string, kind: OwnMessage["kind"]) => {
     own = { prompt, kind };
+    persist();
     pi.sendUserMessage(prompt);
   };
+  pi.on("session_start", (_event, ctx) => {
+    let state: SavedState | undefined;
+    try { state = savedState(ctx.sessionManager.getBranch()); } catch { state = undefined; }
+    declined.clear(); ranOn.clear();
+    lastFix = state?.lastFix ?? ""; pending = state?.pending ?? ""; own = state?.own;
+    state?.declined.forEach((p) => declined.add(p));
+    state?.ranOn.forEach((b) => ranOn.add(b));
+    written = JSON.stringify(snapshot());
+    // A step that was waiting when the session ended belongs to a conversation that is gone: replaying it would
+    // start a TSP round nobody asked for today, so it is dropped and the user is told how to begin again.
+    const interrupted = pending !== "";
+    pending = ""; own = undefined;
+    if (interrupted && ctx.hasUI && !child) ctx.ui.notify(notice(`a TSP loop step was interrupted when the session ended and was not replayed: say "${TSP_PROMPT}" to start a new round`), "warning");
+    persist();
+  });
   pi.on("before_agent_start", async (event, ctx) => {
     edited.clear();
     turnHead = head(ctx.cwd);
@@ -533,6 +596,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): void {
     if (user && !feedbackRun) pending = "";
     fixRun = mine === "fix";
     tspRun = !feedbackRun && !fixRun && user && (mine === "round" || isTspRequest(event.prompt));
+    persist();
     // Last, so the flags above are set before this waits: a delegated child has nobody to ask and never watches.
     began = child ? undefined : await watch.begin(ctx.cwd).catch(() => undefined);
   });
@@ -542,7 +606,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): void {
     const path = (event.input as { path?: unknown }).path;
     if ((event.toolName === "edit" || event.toolName === "write") && !event.isError && typeof path === "string" && isSourcePath(path)) edited.add(path);
   });
-  pi.on("agent_settled", async (event, ctx) => {
+  const settle = async (event: { aborted: boolean }, ctx: ExtensionContext): Promise<void> => {
     // The paths this turn edited, unfiltered: what the repository requires is read before a remembered
     // decline is applied, because a decline answers one question and cannot silence a later policy.
     const fresh = [...edited];
@@ -551,11 +615,13 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): void {
     began = undefined;
     if (event.aborted || child || !ctx.hasUI || optedOut(ctx.cwd)) { pending = ""; return; }
     if (feedbackRun) {
-      if (pending !== "") send(pending, loopKind(pending));
+      const next = pending;
       pending = "";
+      if (next !== "") send(next, loopKind(next));
       return;
     }
     if (tspRun || fixRun) {
+      if (tspRun) { const name = branch(ctx.cwd); if (name !== "") ranOn.add(name); }
       const notify: Notify = (message, type) => ctx.ui.notify(message, type);
       const step = await reviewFindings(ctx.cwd, env, exec, notify, tspRun);
       if (fixRun && step.fix !== "" && step.fix === lastFix) {
@@ -604,6 +670,9 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): void {
       pi.sendUserMessage(TSP_PROMPT);
       return;
     }
+    // A TSP run already ended on this branch and only its record is missing: the same question again is the repetition of #342.
+    const name = branch(ctx.cwd);
+    if (verdict.debt.startsWith(NO_RUN_DEBT_PREFIX) && name !== "" && ranOn.has(name)) return;
     const undecided = fresh.filter((p) => !declined.has(resolve(ctx.cwd, p)));
     if (undecided.length === 0) return;
     const owed = verdict.named ? verdict.debt : verdict.reason;
@@ -615,6 +684,9 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): void {
     } else if (answer === OFFER_NO) {
       fresh.forEach((p) => declined.add(resolve(ctx.cwd, p)));
     }
+  };
+  pi.on("agent_settled", async (event, ctx) => {
+    try { await settle(event, ctx); } finally { persist(); }
   });
 }
 
