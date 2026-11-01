@@ -676,7 +676,8 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): void {
   // Nobody can be asked without a UI, so a repository that requires the run gets it as a continuation of the same run;
   // an ask is the human's question and stays unasked. Once per turn: the pass that follows the continuation finds it done.
   pi.on("agent_before_settle", async (event, ctx) => {
-    if (ctx.hasUI || child || headlessAsked || event.outcome !== "completed" || optedOut(ctx.cwd)) return undefined;
+    // A run that is already a TSP run (asked for, or its agent loaded the skill) is the run the repository requires.
+    if (ctx.hasUI || child || headlessAsked || tspRun || fixRun || feedbackRun || event.outcome !== "completed" || optedOut(ctx.cwd)) return undefined;
     headlessAsked = true;
     const paths = [...edited];
     const known = new Set(paths.map((p) => resolve(ctx.cwd, p)));

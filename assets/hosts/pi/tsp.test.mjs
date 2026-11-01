@@ -1233,3 +1233,15 @@ test("the status line is never written without a UI or by a delegated child, and
   assert.deepEqual(broken.statuses, [], "an install that cannot answer says nothing about what is owed");
   assert.deepEqual(broken.asked, []);
 });
+
+test("without a UI a TSP run the user asked for is not followed by another request when it edits source", async () => {
+  for (const prompt of ["haz el TSP", '<skill name="test-strategy" location="/x/test-strategy/SKILL.md">\nbody\n</skill>']) {
+    const h = headless();
+    const passes = await h.runToSettle(prompt, [["edit", "internal/retry/retry.go"]]);
+    assert.deepEqual(passes, [undefined, undefined], "the run in progress is the run the repository requires");
+    assert.deepEqual(h.calls, [], "and nothing is asked of tsp for it");
+  }
+  const loaded = headless();
+  const [first] = await loaded.runToSettle("review the change", [["read", "/home/u/.pi/agent/skills/test-strategy/SKILL.md"], ["edit", "internal/retry/retry.go"]]);
+  assert.equal(first, undefined, "a run whose agent loaded the skill is a TSP run whatever started it");
+});
