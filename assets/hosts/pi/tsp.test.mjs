@@ -236,7 +236,17 @@ function offerHarness(opts = {}) {
     await handlers.agent_settled({ type: "agent_settled", aborted }, ctx);
   };
   const start = (reason = "startup") => handlers.session_start?.({ type: "session_start", reason }, ctx);
-  return { asked, sent, calls, notes, saved, run, start };
+  // A turn the way Pi ends it: before_agent_start, the tool results, then agent_before_settle twice (the second pass is
+  // what follows a continuation) and agent_settled. The answers of both passes are returned.
+  const runToSettle = async (prompt, edits, { outcome = "completed" } = {}) => {
+    await handlers.before_agent_start?.({ type: "before_agent_start", messageType: "user", prompt }, ctx);
+    for (const [toolName, path] of edits) await handlers.tool_result({ type: "tool_result", toolName, input: toolName === "bash" ? { command: path } : { path }, isError: false, content: [] }, ctx);
+    const passes = [];
+    for (let i = 0; i < 2; i++) passes.push(await handlers.agent_before_settle?.({ type: "agent_before_settle", entries: [], continue: false, outcome }, ctx));
+    await handlers.agent_settled({ type: "agent_settled", aborted: outcome === "aborted" }, ctx);
+    return passes;
+  };
+  return { asked, sent, calls, notes, saved, run, start, runToSettle };
 }
 
 // The check's argv: one object of output, the turn's own base commit, and one --paths per path.
@@ -1051,4 +1061,66 @@ test("state is saved only when it changes", async () => {
 test("the sentence the extension matches to tell the no-run debt is the one tsp check prints", () => {
   assert.equal(ext.NO_RUN_DEBT_PREFIX, "no TSP run is on record for this branch");
   assert.ok(NO_RUN_DEBT.startsWith(ext.NO_RUN_DEBT_PREFIX));
+});
+
+// A session without a UI has nobody to ask, so a required run continues the same run through agent_before_settle (#347).
+const headless = (opts = {}) => offerHarness({ hasUI: false, check: requiredVerdict("no test was added or changed with it"), ...opts });
+
+test("without a UI a required verdict continues the run once with the TSP request", async () => {
+  const h = headless();
+  const [first, second] = await h.runToSettle("add a retry limit", [["edit", "internal/retry/retry.go"]]);
+  assert.equal(first.continue, true);
+  assert.equal(first.entries.length, 1);
+  assert.equal(first.entries[0].type, "custom_message");
+  assert.equal(first.entries[0].display, true);
+  assert.match(first.entries[0].content, /^haz el TSP/);
+  assert.match(first.entries[0].content, /a verified Gentle session is active/, "the request says why the repository requires it");
+  assert.equal(second, undefined, "the pass that follows the continuation asks for nothing more");
+  assert.deepEqual(h.calls, [{ argv: CHECK(["internal/retry/retry.go"]), cwd: "/repo" }]);
+  assert.deepEqual(h.sent, [], "nothing is sent as a user message: the run continues in place");
+  assert.deepEqual(h.asked, []);
+});
+
+test("without a UI an ask, a none or an error verdict continues nothing", async () => {
+  for (const check of [askVerdict("no test was added or changed with it"), noneVerdict(), errorVerdict("cannot read the policy")]) {
+    const h = headless({ check });
+    const passes = await h.runToSettle("add a retry limit", [["edit", "internal/retry/retry.go"]]);
+    assert.deepEqual(passes, [undefined, undefined], JSON.stringify(check).slice(0, 50));
+  }
+});
+
+test("without a UI a run that was aborted or failed, a child, an opt-out and a turn that changed nothing continue nothing and run no check", async () => {
+  const cases = [
+    [headless(), [["edit", "a.go"]], { outcome: "aborted" }],
+    [headless(), [["edit", "a.go"]], { outcome: "error" }],
+    [headless({ env: { GENTLE_PI_AGENTS_CHILD: "1" } }), [["edit", "a.go"]], {}],
+    [headless({ optedOut: true }), [["edit", "a.go"]], {}],
+    [headless(), [["read", "a.go"]], {}],
+    [headless(), [["edit", "README.md"]], {}],
+  ];
+  for (const [h, edits, opts] of cases) {
+    assert.deepEqual(await h.runToSettle("change a", edits, opts), [undefined, undefined]);
+    assert.deepEqual(h.calls, []);
+  }
+});
+
+test("without a UI each user turn gets its own continuation", async () => {
+  const h = headless();
+  const [one] = await h.runToSettle("change a", [["edit", "a.go"]]);
+  const [two] = await h.runToSettle("change b", [["edit", "b.go"]]);
+  assert.equal(one.continue, true);
+  assert.equal(two.continue, true);
+});
+
+test("without a UI a change made outside edit and write is required too", async () => {
+  const h = headless({ watch: { begin: async () => "snapshot", changed: async () => ["/repo/internal/retry/retry.go"] } });
+  const [first] = await h.runToSettle("tidy", [["bash", "gofmt -w internal/retry/retry.go"]]);
+  assert.equal(first.continue, true);
+  assert.deepEqual(h.calls, [{ argv: CHECK(["/repo/internal/retry/retry.go"]), cwd: "/repo" }]);
+});
+
+test("with a UI agent_before_settle continues nothing: the offer stays in agent_settled", async () => {
+  const h = offerHarness({ check: requiredVerdict("no test was added or changed with it") });
+  assert.deepEqual(await h.runToSettle("change a", [["edit", "a.go"]]), [undefined, undefined]);
+  assert.deepEqual(h.sent, ["haz el TSP"], "the interactive run is still started by the message the offer has always sent");
 });

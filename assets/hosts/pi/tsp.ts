@@ -364,6 +364,7 @@ export const NO_RUN_DEBT_PREFIX = "no TSP run is on record for this branch";
 
 /** The offer's decisions, written to the session with appendEntry so they follow its branch through reload, resume and fork. */
 const STATE_TYPE = "tsp-state";
+const REQUIRED_TYPE = "tsp-required"; // the custom message that asks a session without a UI for the TSP run
 interface SavedState { v: 1; declined: string[]; ranOn: string[]; lastFix: string; pending: string; own?: OwnMessage }
 const isStrings = (value: unknown): value is string[] => Array.isArray(value) && value.every((item) => typeof item === "string");
 
@@ -543,6 +544,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): void {
   const edited = new Set<string>(); // source paths changed in the current run
   const declined = new Set<string>(); // absolute paths the user already said No to: one file is one decision however it was named
   const ranOn = new Set<string>(); // branches where a TSP run ended in this session: its record may be missing if the run left the tree dirty
+  let headlessAsked = false; // this turn already weighed a required run without a UI: one continuation at most
   let turnHead = ""; // the commit this turn started from: what --since reads the work unit against
   let began: unknown; // the repository as the turn found it: what the paths changed during the turn are measured against
   let staleNotified = false; // a tsp too old to answer is reported once, not once per turn
@@ -588,6 +590,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): void {
   });
   pi.on("before_agent_start", async (event, ctx) => {
     edited.clear();
+    headlessAsked = false;
     turnHead = head(ctx.cwd);
     const user = event.messageType === "user";
     const mine = user && own !== undefined && (event.prompt ?? "").trim() === own.prompt.trim() ? own.kind : undefined;
@@ -605,6 +608,22 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): void {
     if (!event.isError && submitsFeedback(event.toolName, event.input, event.content)) feedbackGiven = true;
     const path = (event.input as { path?: unknown }).path;
     if ((event.toolName === "edit" || event.toolName === "write") && !event.isError && typeof path === "string" && isSourcePath(path)) edited.add(path);
+  });
+  // Nobody can be asked without a UI, so a repository that requires the run gets it as a continuation of the same run;
+  // an ask is the human's question and stays unasked. Once per turn: the pass that follows the continuation finds it done.
+  pi.on("agent_before_settle", async (event, ctx) => {
+    if (ctx.hasUI || child || headlessAsked || event.outcome !== "completed" || optedOut(ctx.cwd)) return undefined;
+    headlessAsked = true;
+    const paths = [...edited];
+    const known = new Set(paths.map((p) => resolve(ctx.cwd, p)));
+    for (const path of await watch.changed(ctx.cwd, began, turnHead).catch(() => [] as string[])) {
+      if (!known.has(path)) { known.add(path); paths.push(path); }
+    }
+    if (paths.length === 0) return undefined;
+    const verdict = await checkVerdict(ctx.cwd, env, exec, paths, turnHead);
+    if (verdict === undefined || verdict === "stale" || verdict.decision !== DECISION_REQUIRED) return undefined;
+    const why = verdict.reason === "" ? "the repository requires it" : verdict.reason;
+    return { entries: [{ type: "custom_message" as const, customType: REQUIRED_TYPE, content: `${ROUND_LEAD}${why}`, display: true }], continue: true };
   });
   const settle = async (event: { aborted: boolean }, ctx: ExtensionContext): Promise<void> => {
     // The paths this turn edited, unfiltered: what the repository requires is read before a remembered

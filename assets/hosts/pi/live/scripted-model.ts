@@ -4,7 +4,10 @@
 //   { "tool": "write", "args": { ... } }   ask Pi to run a tool, then continue with the next step
 //   { "hang": true }                       never answer; ends as aborted when Pi aborts the run
 // A script that runs out answers "script exhausted", so a run the script did not plan is visible.
+// When PI_LIVE_SEEN names a file, each request appends what reached the model last ({ role, text }): the only way to see a
+// message an extension added at agent_before_settle, which Pi does not announce as a message event.
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import { appendFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 type Step = { text: string } | { tool: string; args: Record<string, unknown> } | { hang: true };
@@ -22,7 +25,12 @@ export default function (pi: ExtensionAPI) {
     apiKey: "scripted",
     api: "scripted-api",
     models: [{ id: "script", name: "script", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 4096 }],
-    streamSimple(model, _context, options) {
+    streamSimple(model, context, options) {
+      if (process.env.PI_LIVE_SEEN) {
+        const last: any = context.messages.at(-1);
+        const text = typeof last?.content === "string" ? last.content : String(last?.content?.[0]?.text ?? "");
+        appendFileSync(process.env.PI_LIVE_SEEN, JSON.stringify({ role: last?.role ?? "", text: text.slice(0, 120) }) + "\n");
+      }
       const stream = createAssistantMessageEventStream();
       const step: Step = steps[next++] ?? { text: "script exhausted" };
       const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };

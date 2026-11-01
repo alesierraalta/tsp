@@ -24,8 +24,11 @@ const edit = (path, n = 1) => ({ tool: "write", args: { path, content: `export c
 const text = (t = "ok") => ({ text: t });
 const fillers = Array.from({ length: 8 }, () => text());
 
+/** The text of a user message or of a custom message an extension added (a continuation), whatever shape Pi gives its content. */
+const textOf = (m) => (typeof m.content === "string" ? m.content : String(m.content?.[0]?.text ?? ""));
 const offers = (r) => r.ui.filter((u) => u.method === "select" && String(u.title).startsWith(OFFER));
 const tspRuns = (r) => r.users.filter((u) => u === TSP_PROMPT).length;
+const tspAsked = (r) => r.seen.filter((m) => m.text.startsWith(TSP_PROMPT)).length; // what reached the model: a user message or a continuation
 const checks = (r) => r.tspCalls.filter((c) => c.startsWith("check")).length;
 
 /** Each case: what it sets up, what the model does, and the behaviour wanted. */
@@ -44,8 +47,8 @@ const CASES = [
     want: (r) => offers(r).length === 0 },
   { name: "no offer with .no-testing-gate", files: { ".no-testing-gate": "" }, script: [edit("src/add.js"), text()], prompts: ["change it"], answer: () => "No",
     want: (r) => offers(r).length === 0 && checks(r) === 0 },
-  { name: "no offer and no tsp call without a UI", mode: "json", script: [edit("src/add.js"), text()], prompts: ["change it"],
-    want: (r) => checks(r) === 0 },
+  { name: "no offer and no TSP request without a UI when the verdict is ask", mode: "json", script: [edit("src/add.js"), text()], prompts: ["change it"],
+    want: (r) => offers(r).length === 0 && tspAsked(r) === 0 },
   { name: "a required verdict runs TSP without asking (UI session)", files: { ".tsp.json": '{"gate":"always"}\n' }, script: [edit("src/add.js"), text(), ...fillers],
     prompts: ["change it"], answer: () => "No", want: (r) => offers(r).length === 0 && tspRuns(r) === 1 },
   { name: "offer fires for a source change made by sed -i through bash", script: [{ tool: "bash", args: { command: "sed -i 's/a + b/a + b + 0/' src/add.js" } }, text()],
@@ -55,8 +58,8 @@ const CASES = [
     prompts: ["change it"], answer: () => "No", want: (r) => offers(r).length === 1 },
   { name: "no offer for a file that was dirty before the turn and not touched by it", dirty: { "src/add.js": "export const add = (a, b) => a + b // earlier work\n" },
     script: [text("nothing to change")], prompts: ["explain it"], answer: () => "No", want: (r) => offers(r).length === 0 && checks(r) === 0 },
-  { name: "a required verdict without a UI asks the model to run TSP", gap: "#347", mode: "json", files: { ".tsp.json": '{"gate":"always"}\n' },
-    script: [edit("src/add.js"), text(), ...fillers], prompts: ["change it"], want: (r) => tspRuns(r) === 1 },
+  { name: "a required verdict without a UI asks the model to run TSP, once", mode: "json", files: { ".tsp.json": '{"gate":"always"}\n' },
+    script: [edit("src/add.js"), text(), ...fillers], prompts: ["change it"], want: (r) => tspAsked(r) === 1 },
 ];
 
 function sandbox(c) {
@@ -84,7 +87,7 @@ const BASE_FLAGS = ["--no-extensions", ...(process.env.PI_LIVE_WITHOUT_TSP ? [] 
 /** A case with `then` runs a second Pi process on the same stored session (--continue): what survives a resume. */
 const piFlags = (sb, { persist = false, cont = false } = {}) =>
   [...BASE_FLAGS, ...(persist ? ["--session-dir", join(sb.dir, "sessions"), ...(cont ? ["--continue"] : [])] : ["--no-session"])];
-const scriptEnv = (sb, c) => ({ ...sb.env, PI_LIVE_SCRIPT: JSON.stringify(c.script) });
+const scriptEnv = (sb, c) => ({ ...sb.env, PI_LIVE_SCRIPT: JSON.stringify(c.script), PI_LIVE_SEEN: join(sb.dir, "seen.jsonl") });
 
 /** One RPC session: send each prompt, answer dialogs, and wait for the extension to go quiet after the run settles. */
 function runRpc(c, sb, session) {
@@ -102,7 +105,7 @@ function runRpc(c, sb, session) {
         if (o.type === "extension_ui_request") {
           r.ui.push(o);
           if (["select", "confirm", "input", "editor"].includes(o.method)) send({ type: "extension_ui_response", id: o.id, value: c.answer(asked++, o) });
-        } else if (o.type === "message_start" && o.message?.role === "user") r.users.push(String(o.message.content?.[0]?.text ?? ""));
+        } else if (o.type === "message_start" && (o.message?.role === "user" || o.message?.customType)) r.users.push(textOf(o.message));
         else if (o.type === "tool_execution_end" && c.abortAfterTool) send({ type: "abort" });
         else if (o.type === "agent_settled") { r.settled++; r.aborted.push(o.aborted); busy = false; }
       }
@@ -129,7 +132,7 @@ function runJson(c, sb) {
         const line = buf.slice(0, i); buf = buf.slice(i + 1);
         let o; try { o = JSON.parse(line); } catch { continue; }
         r.events.add(o.type);
-        if (o.type === "message_start" && o.message?.role === "user") r.users.push(String(o.message.content?.[0]?.text ?? ""));
+        if (o.type === "message_start" && (o.message?.role === "user" || o.message?.customType)) r.users.push(textOf(o.message));
         if (o.type === "agent_settled") { r.settled++; r.aborted.push(o.aborted); }
       }
     });
@@ -139,9 +142,10 @@ function runJson(c, sb) {
   });
 }
 
-function readCalls(log) {
-  try { return readFileSync(log, "utf8").split("\n").filter(Boolean); } catch { return []; }
+function readLines(path) {
+  try { return readFileSync(path, "utf8").split("\n").filter(Boolean); } catch { return []; }
 }
+const readCalls = readLines;
 
 const filter = process.argv[2];
 const piVersion = execFileSync("pi", ["--version"], { encoding: "utf8" }).trim();
@@ -158,6 +162,7 @@ for (const c of CASES.filter((x) => !filter || x.name.includes(filter))) {
     r = r ? { ...part, ui: [...r.ui, ...part.ui], users: [...r.users, ...part.users], events: new Set([...r.events, ...part.events]), settled: r.settled + part.settled, aborted: [...r.aborted, ...part.aborted] } : part;
   }
   // A case only counts when the session ran AND the repository really changed: a sed that matched nothing would fake a gap.
+  r.seen = readLines(join(sb.dir, "seen.jsonl")).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } });
   r.changed = execFileSync("git", ["-C", sb.repo, "status", "--porcelain"], { encoding: "utf8" });
   const ran = r.settled > 0 && r.changed.includes("src/");
   const wanted = ran && c.want(r);

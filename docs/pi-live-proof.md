@@ -13,14 +13,14 @@ Pinned: Pi 1.4.0 (`pi --version`), extension at `assets/hosts/pi/tsp.ts` on bran
 | Edits made during the TSP run itself produce no second offer | pass |
 | No offer after an aborted run (`agent_settled.aborted = true`) | pass |
 | No offer, and no `tsp` call at all, with `.no-testing-gate` | pass |
-| No offer, and no `tsp` call at all, without a UI (`--mode json`) | pass |
+| No offer and no TSP request without a UI (`--mode json`) when the verdict is `ask` | pass |
 | A `required` verdict (`.tsp.json` `"gate":"always"`) runs TSP without asking | pass |
 | Source changed by `sed -i` through the `bash` tool produces the offer | pass (gap closed by #345; it was a known gap) |
 | Source changed by another process during the turn (what a delegated worker does) produces the offer | pass (gap closed by #345) |
 | A file that was already dirty before the turn and not touched by it produces no offer | pass |
-| A `required` verdict in a session without a UI asks the model to run TSP | **known gap, #347** |
+| A `required` verdict in a session without a UI (`--mode json`) puts "haz el TSP — …" in front of the model exactly once | pass (gap closed by #347; fails on the extension before it) |
 
-The remaining gap is a row of the harness with a `gap` marker: it starts failing as `GAP CLOSED` when its fix lands. The two #345 rows were gaps until the extension began reading the repository (`gitWatch`) and the markers were removed with that change.
+No gap is open. The three rows that were known gaps (#345 twice, #347) carried a `gap` marker in the harness, which fails as `GAP CLOSED` when the wanted behaviour appears; each marker was removed with the change that closed it.
 
 ## Events and payloads observed
 
@@ -28,7 +28,12 @@ The remaining gap is a row of the harness with a `gap` marker: it starts failing
 - `agent_settled` carries `{ type, aborted }`. `aborted` is `true` after an `abort` command.
 - The offer is `extension_ui_request` with `method: "select"`, `id`, `title` (`"¿Quieres hacer TSP?"` followed by the debt line) and `options` (`["Sí","No"]`). Other methods seen: `notify` (fields `message`, `notifyType`).
 - The extension raises the question from inside its `agent_settled` handler, so the RPC client receives the `select` request in the same millisecond as, and before, the `agent_settled` event; the handler stays blocked until the client answers.
-- In `--mode json` the same lifecycle events fire (`before_agent_start`, `agent_before_settle`, `agent_settled`) with `hasUI = false`; the extension then calls nothing.
+- In `--mode json` the same lifecycle events fire (`before_agent_start`, `agent_before_settle`, `agent_settled`) with `hasUI = false`.
+- A message an extension adds at `agent_before_settle` (a `custom_message` entry with `continue: true`) makes Pi send one more request to the model, but Pi does not announce it as a message event: the harness sees it through what the scripted model received.
+
+## Sessions without a UI
+
+Since #347 the extension acts there in one case only: when `tsp check --json` answers `required` (a `.tsp.json` `"gate":"always"`, or a verified Gentle session) for the source changed in a completed turn, it adds one `custom_message` ("haz el TSP — <why>") with `continue: true` at `agent_before_settle`, once per user turn. It does not ask when the verdict is `ask` (that is the human's question), does nothing in a delegated child, with `.no-testing-gate`, after an aborted or failed run, or when the turn changed no source, and it does not run the findings loop or request feedback, which need the UI. The check is still run in those sessions, so `tsp` is called once per turn that changed source.
 
 ## The blind spot and whether an event closes it
 
