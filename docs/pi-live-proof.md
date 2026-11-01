@@ -1,6 +1,6 @@
 # Pi TSP extension: live-session proof
 
-Pinned: Pi 1.4.0 (`pi --version`), extension at `assets/hosts/pi/tsp.ts` on commit `80b2812d` (main after PR #344), `tsp` built from the same tree. Harness: [assets/hosts/pi/live/](../assets/hosts/pi/live/README.md). The model is scripted, so every result below comes from Pi's real runtime and the real extension, not from a mock of either.
+Pinned: Pi 1.4.0 (`pi --version`), extension at `assets/hosts/pi/tsp.ts` on branch `feat/pi-extension-v2` (base `80b2812d`, main after PR #344), `tsp` built from the same tree. Harness: [assets/hosts/pi/live/](../assets/hosts/pi/live/README.md). The model is scripted, so every result below comes from Pi's real runtime and the real extension, not from a mock of either.
 
 ## What was observed
 
@@ -14,11 +14,12 @@ Pinned: Pi 1.4.0 (`pi --version`), extension at `assets/hosts/pi/tsp.ts` on comm
 | No offer, and no `tsp` call at all, with `.no-testing-gate` | pass |
 | No offer, and no `tsp` call at all, without a UI (`--mode json`) | pass |
 | A `required` verdict (`.tsp.json` `"gate":"always"`) runs TSP without asking | pass |
-| Source changed by `sed -i` through the `bash` tool produces the offer | **known gap, #345** |
-| Source changed by another process during the turn (what a delegated worker does) produces the offer | **known gap, #345** |
+| Source changed by `sed -i` through the `bash` tool produces the offer | pass (gap closed by #345; it was a known gap) |
+| Source changed by another process during the turn (what a delegated worker does) produces the offer | pass (gap closed by #345) |
+| A file that was already dirty before the turn and not touched by it produces no offer | pass |
 | A `required` verdict in a session without a UI asks the model to run TSP | **known gap, #347** |
 
-The three gaps are rows of the harness with a `gap` marker: each starts failing as `GAP CLOSED` when its fix lands.
+The remaining gap is a row of the harness with a `gap` marker: it starts failing as `GAP CLOSED` when its fix lands. The two #345 rows were gaps until the extension began reading the repository (`gitWatch`) and the markers were removed with that change.
 
 ## Events and payloads observed
 
@@ -32,7 +33,7 @@ The three gaps are rows of the harness with a `gap` marker: each starts failing 
 
 No Pi event reports what a shell command changed: `tool_result` and `tool_execution_end` for `bash` carry the command and its output only. Delegated workers run as separate `pi --mode rpc` processes, the extension disables itself there, and the parent sees only the subagent tool result. Edits made inside a `codemode` script do reach `tool_result` as nested `edit` calls, so that route is not a gap.
 
-The supported way to close it is not an event but a read: at `agent_settled`, compare the repository with a snapshot taken at `before_agent_start` and let `tsp check --json --paths ... --since <head>` answer (#345). `tsp check --json` without `--paths` already reports a `sed -i` change, and `--since <commit>` reports a unit already committed.
+The supported way to close it is not an event but a read: at `agent_settled`, compare the repository with a snapshot taken at `before_agent_start` and let `tsp check --json --paths ... --since <head>` answer. The extension does this since #345 (`gitWatch`), and the live harness shows the offer for a `sed -i` and for a write by another process. `tsp check --json` without `--paths` already reports a `sed -i` change, and `--since <commit>` reports a unit already committed.
 
 ## Limits of this proof
 

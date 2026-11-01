@@ -9,9 +9,10 @@
 // authority is never called; UI writes are guarded by ctx.hasUI.
 
 import { execFile, execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 
 /** Protocol with internal/mode (Go); mode.VerifiedGentleSignal accepts only this exact pair. */
@@ -161,8 +162,10 @@ export async function runTppCommand(rawArgs: string, deps: TppDeps): Promise<voi
 
 // The TSP offer. When a run ends after the agent edited source code, and the repository still owes that change
 // a test, Pi runs TSP on its own when the repository says so and asks in the chat when the repository left the
-// decision open; "Sí" sends "haz el TSP" as if the user typed it, which invokes the test-strategy skill. Only edit
-// and write results are seen, so a change made through a shell command is not noticed. `tsp check --json` is the
+// decision open; "Sí" sends "haz el TSP" as if the user typed it, which invokes the test-strategy skill. The paths come
+// from two sources: the edit and write results of this session, and what changed in the repository during the turn
+// (a snapshot at its start against the tree at its end), so a shell command, a formatter or a delegated worker is
+// noticed too. Where git cannot answer, only the edit and write results are used. `tsp check --json` is the
 // criterion and the policy: it answers for the paths this run touched AND for the commit the turn started from,
 // because a turn that commits its work unit leaves a clean tree the check alone would read as nothing changed.
 // Its verdict names the decision — required means the repository declared the run, ask means it left that to the
@@ -324,6 +327,7 @@ export interface OfferOptions {
   env?: Readonly<Record<string, string | undefined>>; // defaults to process.env
   exec?: ExecTpp; // defaults to the tsp binary
   head?: (cwd: string) => string; // the commit a turn starts from; defaults to asking git
+  watch?: RepoWatch; // what changed in the repository during a turn; defaults to asking git
 }
 
 /** The commit this turn starts from, or "" when it cannot be read: a repository with no commit yet owes nothing. */
@@ -340,6 +344,75 @@ export function headAt(cwd: string): string {
     return "";
   }
 }
+
+/** What changed in the repository since a turn began: an opaque snapshot taken at its start, and the paths that differ at its end. */
+export interface RepoWatch {
+  begin(cwd: string): Promise<unknown>;
+  changed(cwd: string, began: unknown, since: string): Promise<string[]>;
+}
+
+const GIT_TIMEOUT_MS = 5_000;
+const MAX_WATCHED_FILES = 500; // a tree this dirty cannot be told apart cheaply: the edit and write results stay in charge
+const MAX_HASHED_BYTES = 256 * 1024; // a larger file is told apart by size and modification time
+
+function runGit(cwd: string, args: string[]): Promise<string> {
+  return new Promise((resolveOut, reject) => {
+    // Run outside the checkout and name the repository with -C, as headAt does.
+    execFile("git", ["-C", cwd, ...args], { cwd: tmpdir(), encoding: "utf8", timeout: GIT_TIMEOUT_MS, maxBuffer: MAX_CHILD_OUTPUT, windowsHide: true },
+      (error, stdout) => (error ? reject(error) : resolveOut(String(stdout))));
+  });
+}
+
+function fingerprint(path: string): string {
+  try {
+    const info = statSync(path);
+    if (!info.isFile()) return "not-a-file";
+    return info.size > MAX_HASHED_BYTES ? `${info.size}:${info.mtimeMs}` : createHash("sha1").update(readFileSync(path)).digest("hex");
+  } catch {
+    return "absent";
+  }
+}
+
+interface TreeSnapshot { root: string; files: Map<string, string> }
+
+/** The dirty files of the repository holding cwd, each with a fingerprint; undefined where git cannot answer or the tree is too dirty. */
+async function snapshotTree(cwd: string): Promise<TreeSnapshot | undefined> {
+  try {
+    const root = (await runGit(cwd, ["rev-parse", "--show-toplevel"])).trim();
+    if (root === "") return undefined;
+    const status = await runGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"]);
+    const names = status.split("\0").filter((entry) => entry.length > 3).map((entry) => entry.slice(3));
+    if (names.length > MAX_WATCHED_FILES) return undefined;
+    return { root, files: new Map(names.map((name) => [name, fingerprint(join(root, name))])) };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The real watch. A file counts as changed in the turn when it is dirty now with another fingerprint than at the start
+ * (so debt left by earlier work is never attributed to this turn), or when a commit made during the turn touched it.
+ * Without a snapshot from the start of the turn nothing can be told apart, so it reports nothing. Ignored files never
+ * appear in git's status, and only source files (not tests, docs or config) are returned, as absolute paths.
+ */
+export const gitWatch: RepoWatch = {
+  begin: snapshotTree,
+  async changed(cwd, began, since) {
+    const before = (began as TreeSnapshot | undefined)?.files;
+    if (before === undefined) return [];
+    const now = await snapshotTree(cwd);
+    if (now === undefined) return [];
+    const names = new Set<string>();
+    for (const [name, print] of now.files) if (before.get(name) !== print) names.add(name);
+    if (since !== "") {
+      const head = (await runGit(now.root, ["rev-parse", "HEAD"])).trim();
+      if (head !== since) {
+        for (const name of (await runGit(now.root, ["diff", "--name-only", "-z", "--no-renames", since, head])).split("\0")) if (name !== "") names.add(name);
+      }
+    }
+    return [...names].filter(isSourcePath).map((name) => join(now.root, name));
+  },
+};
 
 type Notify = (message: string, type?: "info" | "warning" | "error") => void;
 const REVIEW_TYPE = { 0: "info", 1: "warning" } as const;
@@ -430,10 +503,12 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): void {
   const env = opts.env ?? process.env;
   const exec = opts.exec ?? execTpp;
   const head = opts.head ?? headAt;
+  const watch = opts.watch ?? gitWatch;
   const child = env.GENTLE_PI_AGENTS_CHILD === "1";
   const edited = new Set<string>(); // source paths changed in the current run
-  const declined = new Set<string>(); // paths the user already said No to
+  const declined = new Set<string>(); // absolute paths the user already said No to: one file is one decision however it was named
   let turnHead = ""; // the commit this turn started from: what --since reads the work unit against
+  let began: unknown; // the repository as the turn found it: what the paths changed during the turn are measured against
   let staleNotified = false; // a tsp too old to answer is reported once, not once per turn
   let errorNotified = false; // a policy that could not be read is reported once, without becoming debt
   let tspRun = false;
@@ -448,7 +523,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): void {
     own = { prompt, kind };
     pi.sendUserMessage(prompt);
   };
-  pi.on("before_agent_start", (event, ctx) => {
+  pi.on("before_agent_start", async (event, ctx) => {
     edited.clear();
     turnHead = head(ctx.cwd);
     const user = event.messageType === "user";
@@ -458,6 +533,8 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): void {
     if (user && !feedbackRun) pending = "";
     fixRun = mine === "fix";
     tspRun = !feedbackRun && !fixRun && user && (mine === "round" || isTspRequest(event.prompt));
+    // Last, so the flags above are set before this waits: a delegated child has nobody to ask and never watches.
+    began = child ? undefined : await watch.begin(ctx.cwd).catch(() => undefined);
   });
   pi.on("tool_result", (event, ctx) => {
     if (!feedbackRun && !fixRun && !event.isError && loadsTspSkill(event.toolName, event.input, ctx.cwd)) tspRun = true;
@@ -470,6 +547,8 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): void {
     // decline is applied, because a decline answers one question and cannot silence a later policy.
     const fresh = [...edited];
     edited.clear();
+    const startedWith = began;
+    began = undefined;
     if (event.aborted || child || !ctx.hasUI || optedOut(ctx.cwd)) { pending = ""; return; }
     if (feedbackRun) {
       if (pending !== "") send(pending, loopKind(pending));
@@ -490,6 +569,11 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): void {
       if (request !== "") { pending = step.message; send(request, "feedback"); }
       else if (step.message !== "") send(step.message, loopKind(step.message));
       return;
+    }
+    // What the edit and write results missed: a shell command, a formatter or a delegated worker changed it.
+    const known = new Set(fresh.map((p) => resolve(ctx.cwd, p)));
+    for (const path of await watch.changed(ctx.cwd, startedWith, turnHead).catch(() => [] as string[])) {
+      if (!known.has(path)) { known.add(path); fresh.push(path); }
     }
     if (fresh.length === 0) return;
     const verdict = await checkVerdict(ctx.cwd, env, exec, fresh, turnHead);
@@ -520,7 +604,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): void {
       pi.sendUserMessage(TSP_PROMPT);
       return;
     }
-    const undecided = fresh.filter((p) => !declined.has(p));
+    const undecided = fresh.filter((p) => !declined.has(resolve(ctx.cwd, p)));
     if (undecided.length === 0) return;
     const owed = verdict.named ? verdict.debt : verdict.reason;
     if (owed === "") return;
@@ -529,7 +613,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): void {
       declined.clear();
       pi.sendUserMessage(TSP_PROMPT);
     } else if (answer === OFFER_NO) {
-      fresh.forEach((p) => declined.add(p));
+      fresh.forEach((p) => declined.add(resolve(ctx.cwd, p)));
     }
   });
 }

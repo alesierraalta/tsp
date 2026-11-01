@@ -5,6 +5,11 @@ import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as ext from "./tsp.ts";
 import tppExtension, {
   FEEDBACK_LEAD,
   GENTLE_OBSERVATION_ENV,
@@ -193,7 +198,7 @@ const errorVerdict = (reason) => ({ stdout: JSON.stringify({ decision: "error", 
 // chat when the repository left that to the human; "Sí" sends the identity prompt "haz el TSP" as if the user typed
 // it. Every collaborator is faked: no Pi, no files, no git.
 function offerHarness(opts = {}) {
-  const { hasUI = true, optedOut = false, env = {}, findings = {}, head = () => "abc123", check = askVerdict("run m1: layers swept: 1 of 3") } = opts;
+  const { hasUI = true, optedOut = false, env = {}, findings = {}, head = () => "abc123", check = askVerdict("run m1: layers swept: 1 of 3"), watch = { begin: async () => undefined, changed: async () => [] } } = opts;
   const answer = "answer" in opts ? opts.answer : "Sí"; // undefined means the user dismissed the question
   const asked = [], sent = [], calls = [], notes = [];
   // findings maps a findings subcommand to the child it answers with; a missing one answers exit 0, no output.
@@ -215,7 +220,7 @@ function offerHarness(opts = {}) {
     on: (event, handler) => { handlers[event] = handler; },
     sendUserMessage: (text) => sent.push(text),
   };
-  tppExtension(pi, { optedOut: () => optedOut, env, exec, head });
+  tppExtension(pi, { optedOut: () => optedOut, env, exec, head, watch });
   const ctx = { hasUI, cwd: "/repo", ui: {
     select: async (title, options) => { asked.push({ title, options }); return answer; },
     notify: (message, type) => notes.push({ message, type }),
@@ -824,4 +829,122 @@ test("a feedback submission whose failure a pipe hid is not taken as recorded", 
   await h.run("haz el TSP", [["bash", "tsp feedback --file /tmp/tsp-fb.txt 2>&1 | tail -1", false, "feedback: verdict is empty\n"]]);
   assert.equal(h.sent.length, 1);
   assert.ok(h.sent[0].startsWith(FEEDBACK_LEAD), "tail exited 0 but tsp recorded nothing, so the request still goes out");
+});
+
+// The offer decides from what changed in the repository during the turn, whoever changed it (#345).
+const gitIn = (repo, ...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+function tempRepo(t, files) {
+  const repo = mkdtempSync(join(tmpdir(), "tsp-watch-"));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  gitIn(repo, "init", "-q"); gitIn(repo, "config", "user.email", "t@example.test"); gitIn(repo, "config", "user.name", "t");
+  for (const [name, body] of Object.entries(files)) { mkdirSync(join(repo, name, ".."), { recursive: true }); writeFileSync(join(repo, name), body); }
+  gitIn(repo, "add", "-A"); gitIn(repo, "commit", "-qm", "init");
+  return repo;
+}
+
+test("the watch reports a source file changed by a shell command, and not one that was already dirty before the turn", async (t) => {
+  const repo = tempRepo(t, { "a.go": "package a\n", "b.go": "package b\n" });
+  writeFileSync(join(repo, "b.go"), "package b // dirty before the turn\n");
+  const began = await ext.gitWatch.begin(repo);
+  writeFileSync(join(repo, "a.go"), "package a // sed -i\n");
+  assert.deepEqual(await ext.gitWatch.changed(repo, began, gitIn(repo, "rev-parse", "HEAD")), [join(repo, "a.go")]);
+});
+
+test("a file that was dirty before the turn and is changed again during it is reported", async (t) => {
+  const repo = tempRepo(t, { "b.go": "package b\n" });
+  writeFileSync(join(repo, "b.go"), "package b // first\n");
+  const began = await ext.gitWatch.begin(repo);
+  writeFileSync(join(repo, "b.go"), "package b // second\n");
+  assert.deepEqual(await ext.gitWatch.changed(repo, began, gitIn(repo, "rev-parse", "HEAD")), [join(repo, "b.go")]);
+});
+
+test("a new source file is reported; tests, docs and ignored files never are", async (t) => {
+  const repo = tempRepo(t, { ".gitignore": "gen/\n", "a.go": "package a\n" });
+  const began = await ext.gitWatch.begin(repo);
+  for (const [name, body] of Object.entries({ "new.go": "package a\n", "a_test.go": "package a\n", "README.md": "# x\n", "gen/out.go": "package gen\n", "web/app.test.ts": "x\n" })) {
+    mkdirSync(join(repo, name, ".."), { recursive: true }); writeFileSync(join(repo, name), body);
+  }
+  assert.deepEqual(await ext.gitWatch.changed(repo, began, gitIn(repo, "rev-parse", "HEAD")), [join(repo, "new.go")]);
+});
+
+test("a work unit committed during the turn is still reported, once", async (t) => {
+  const repo = tempRepo(t, { "a.go": "package a\n" });
+  const since = gitIn(repo, "rev-parse", "HEAD");
+  const began = await ext.gitWatch.begin(repo);
+  writeFileSync(join(repo, "a.go"), "package a // committed by the turn\n");
+  gitIn(repo, "commit", "-qam", "unit");
+  assert.deepEqual(await ext.gitWatch.changed(repo, began, since), [join(repo, "a.go")]);
+});
+
+test("from a subdirectory the paths are still absolute and rooted at the repository", async (t) => {
+  const repo = tempRepo(t, { "pkg/p.go": "package p\n", "other/x.go": "package x\n" });
+  const cwd = join(repo, "pkg");
+  const began = await ext.gitWatch.begin(cwd);
+  writeFileSync(join(repo, "other/x.go"), "package x // changed\n");
+  assert.deepEqual(await ext.gitWatch.changed(cwd, began, gitIn(repo, "rev-parse", "HEAD")), [join(repo, "other/x.go")]);
+});
+
+test("where git cannot answer the watch reports nothing instead of guessing", async (t) => {
+  const notARepo = mkdtempSync(join(tmpdir(), "tsp-watch-none-"));
+  t.after(() => rmSync(notARepo, { recursive: true, force: true }));
+  assert.equal(await ext.gitWatch.begin(notARepo), undefined);
+  assert.equal(await ext.gitWatch.begin(join(notARepo, "missing")), undefined);
+  assert.deepEqual(await ext.gitWatch.changed(notARepo, undefined, ""), [], "no snapshot at the start of the turn means earlier debt could not be told apart");
+  const repo = tempRepo(t, { "a.go": "package a\n" });
+  writeFileSync(join(repo, "a.go"), "package a // dirty\n");
+  assert.deepEqual(await ext.gitWatch.changed(repo, undefined, gitIn(repo, "rev-parse", "HEAD")), [], "a dirty tree without a starting snapshot is not this turn's debt");
+});
+
+test("a tree with too many changed files is not watched", async (t) => {
+  const repo = tempRepo(t, { "a.go": "package a\n" });
+  for (let i = 0; i <= 600; i++) writeFileSync(join(repo, `gen${i}.go`), "package a\n");
+  assert.equal(await ext.gitWatch.begin(repo), undefined);
+});
+
+test("source changed outside edit and write (a shell command, a formatter, a delegated worker) is offered like an edit", async () => {
+  const h = offerHarness({ watch: { begin: async () => "snapshot", changed: async () => ["/repo/internal/retry/retry.go"] } });
+  await h.run("tidy the retry loop", [["bash", "sed -i 's/a/b/' internal/retry/retry.go"]]);
+  assert.deepEqual(h.calls, [{ argv: CHECK(["/repo/internal/retry/retry.go"]), cwd: "/repo" }]);
+  assert.equal(h.asked.length, 1);
+  assert.deepEqual(h.sent, ["haz el TSP"]);
+});
+
+test("a file seen by both the edit result and the watch is asked about once", async () => {
+  const h = offerHarness({ watch: { begin: async () => "snapshot", changed: async () => ["/repo/src/a.go", "/repo/src/b.go"] } });
+  await h.run("change a and b", [["edit", "src/a.go"]]);
+  assert.deepEqual(h.calls, [{ argv: CHECK(["src/a.go", "/repo/src/b.go"]), cwd: "/repo" }]);
+});
+
+test("a No given to a path stays given when the watch names the same file with its absolute path", async () => {
+  const h = offerHarness({ answer: "No", watch: { begin: async () => "snapshot", changed: async (_cwd, _began, _since) => ["/repo/src/a.go"] } });
+  await h.run("change a", [["edit", "src/a.go"]]);
+  await h.run("change a again by a script", [["bash", "./fix.sh"]]);
+  assert.equal(h.asked.length, 1, "the same file is the same decision, however it was named");
+});
+
+test("a watch that fails leaves the edit and write paths in charge", async () => {
+  for (const watch of [
+    { begin: async () => { throw new Error("git is gone"); }, changed: async () => [] },
+    { begin: async () => "snapshot", changed: async () => { throw new Error("git is gone"); } },
+  ]) {
+    const h = offerHarness({ watch });
+    await h.run("change a", [["edit", "a.go"]]);
+    assert.deepEqual(h.calls, [{ argv: CHECK(["a.go"]), cwd: "/repo" }]);
+    assert.equal(h.asked.length, 1);
+  }
+});
+
+test("a run with no edit result and nothing changed in the repository stays silent", async () => {
+  const h = offerHarness({ watch: { begin: async () => "snapshot", changed: async () => [] } });
+  await h.run("explain the retry loop", [["read", "internal/retry/retry.go"]]);
+  assert.deepEqual(h.calls, []);
+  assert.deepEqual(h.asked, []);
+});
+
+test("a delegated child session does not watch the repository", async () => {
+  let began = 0;
+  const h = offerHarness({ env: { GENTLE_PI_AGENTS_CHILD: "1" }, watch: { begin: async () => { began++; return "snapshot"; }, changed: async () => ["/repo/a.go"] } });
+  await h.run("change a", [["edit", "a.go"]]);
+  assert.equal(began, 0);
+  assert.deepEqual(h.asked, []);
 });

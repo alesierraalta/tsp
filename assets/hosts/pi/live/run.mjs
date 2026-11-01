@@ -46,11 +46,13 @@ const CASES = [
     want: (r) => checks(r) === 0 },
   { name: "a required verdict runs TSP without asking (UI session)", files: { ".tsp.json": '{"gate":"always"}\n' }, script: [edit("src/add.js"), text(), ...fillers],
     prompts: ["change it"], answer: () => "No", want: (r) => offers(r).length === 0 && tspRuns(r) === 1 },
-  { name: "offer fires for a source change made by sed -i through bash", gap: "#345", script: [{ tool: "bash", args: { command: "sed -i 's/a + b/a + b + 0/' src/add.js" } }, text()],
+  { name: "offer fires for a source change made by sed -i through bash", script: [{ tool: "bash", args: { command: "sed -i 's/a + b/a + b + 0/' src/add.js" } }, text()],
     prompts: ["change it"], answer: () => "No", want: (r) => offers(r).length === 1 },
-  { name: "offer fires for a source change made by another process (a delegated worker)", gap: "#345",
+  { name: "offer fires for a source change made by another process (a delegated worker)",
     script: [{ tool: "bash", args: { command: "node -e \"require('fs').writeFileSync('src/add.js','export const add=(a,b)=>a+b+1\\n')\"" } }, text()],
     prompts: ["change it"], answer: () => "No", want: (r) => offers(r).length === 1 },
+  { name: "no offer for a file that was dirty before the turn and not touched by it", dirty: { "src/add.js": "export const add = (a, b) => a + b // earlier work\n" },
+    script: [text("nothing to change")], prompts: ["explain it"], answer: () => "No", want: (r) => offers(r).length === 0 && checks(r) === 0 },
   { name: "a required verdict without a UI asks the model to run TSP", gap: "#347", mode: "json", files: { ".tsp.json": '{"gate":"always"}\n' },
     script: [edit("src/add.js"), text(), ...fillers], prompts: ["change it"], want: (r) => tspRuns(r) === 1 },
 ];
@@ -65,6 +67,7 @@ function sandbox(c) {
   const git = (...a) => execFileSync("git", ["-C", repo, ...a], { stdio: "ignore" });
   git("init", "-q"); git("config", "user.email", "live@example.test"); git("config", "user.name", "live");
   git("add", "-A"); git("commit", "-qm", "init");
+  for (const [name, body] of Object.entries(c.dirty ?? {})) writeFileSync(join(repo, name), body); // left uncommitted: earlier work
   // A logging wrapper: the extension runs `tsp` from PATH, and this is how a silent extension is told from a broken one.
   writeFileSync(join(bin, "tsp"), `#!/bin/sh\nprintf '%s\\n' "$*" >> "${log}"\nexec "${TSP_BIN}" "$@"\n`);
   chmodSync(join(bin, "tsp"), 0o755);
