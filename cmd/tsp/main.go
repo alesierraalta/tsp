@@ -117,7 +117,8 @@ commands:
            (--template | --file <path> | --summary | --pending | --mark-reviewed <token>)
   telemetry the local usage ledger: report one host run, read back what tsp measured
            (record | reads one host event as JSON on stdin, validated against a closed allow-list;
-            stats | export read the ledger back)
+            stats [--json] | reads the ledger back: counts, nonzero-exit rates, p50/p95, cache hit;
+            export [--format jsonl|csv] | writes the ledger back verbatim or as flattened CSV)
   version  print the version
 
   killmatrix  revert each production hunk the change added and report the hunks no test kills.

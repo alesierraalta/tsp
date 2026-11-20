@@ -103,8 +103,21 @@ interesting line in the ledger.
 
 ## `host_run` events
 
-One per agent run, written by a host adapter through `tsp telemetry record`. The adapter mints the
-`run_id`, exports it as `TSP_RUN_ID` to every tsp it spawns, and sends the run's usage on settle.
+One per agent run. Two adapters write them:
+
+- **Pi** (`assets/hosts/pi/tsp.ts`): when the extension detects a TSP run it mints a `run_id`
+  (`tsp-<epoch ms>-<hex>`), exports it as `TSP_RUN_ID` to every tsp it spawns, accumulates the
+  usage of each assistant message, tool calls by name, tool errors and compactions, and sends one
+  event through `tsp telemetry record` on settle. A declined or dismissed offer is sent with
+  `offer` set and no `run_id`.
+- **Claude Code** (the `tsp gate` Stop hook): when the session transcript evidences a TSP run, the
+  gate reads the transcript usage (`input_tokens`, `output_tokens`, `cache_read_input_tokens`,
+  `cache_creation_input_tokens`, deduplicated by message id), tool calls by name, tool errors,
+  model and wall time, and notes one event with source `claude`. A per-session cursor, named by a
+  hash, makes a later Stop count only the turns added since. The gate's decision, stdout and exit
+  are unchanged. `compactions`, `subagents`, `first_tsp_ms`, `cost_usd` and `offer` stay absent.
+
+Other hosts send the same shape:
 
 ```sh
 printf '%s' "$event" | tsp telemetry record
@@ -163,15 +176,50 @@ A refusal names the field, never the value that was sent:
 tsp telemetry record: model must match ^[A-Za-z0-9._:/@-]{1,128}$
 ```
 
-## Using the ledger
+## Domain events
 
-The file is newline-delimited JSON, so any reader works:
+Written by tsp itself from the results it already computed. Counts are absent when not measured.
+
+`check` (one per `tsp check`):
+
+| Field | Meaning |
+|---|---|
+| `decision` | The gate level check settled on. |
+| `exit` | Check's exit code. |
+| `reason` | Closed category: `witness`, `pins_nothing`, `no_witness`, `no_run`, `waived`, `opt_out`, `no_source`, `plan_open`, `plan_done`, `plan_micro`, `error`. |
+| `suite` | The runner that ran (`go test`, `node --test`, ...), never its arguments. |
+| `runners` | The runners the changed languages call for. A runner here that `suite` is not names a suite that did not run. |
+| `languages` | Extensions (without the dot) of the changed production files. |
+| `files`, `lines` | Changed production files, and their added plus removed lines. |
+| `test_files`, `red`, `pins_nothing`, `new_code` | Changed test files; new tests failing on the unmodified code; new tests passing on it; witnesses only the change's new code can run. |
+| `waiver`, `opt_out` | Present and `true` when the verdict came from a waiver or an opt-out. |
+
+`finding` (one per `tsp findings record`, `verdict`, `check`): `action` (`record`, `verdict`, `check`),
+`class` (a known defect family only; a refused class is never kept), `verdict`, `count`.
+
+`plan` (one per `tsp plan init`, `micro`, `add-finding`, `add-evidence`, `admit`, `check`): `action`,
+`findings`, `evidence`, `problems`.
+
+## Reading the ledger
+
+`tsp telemetry stats [--json]` groups the events by tsp version and skill identity and prints:
+events and distinct runs; per subcommand its count, nonzero exits and their rate, and p50/p95
+duration (nearest rank); the check decision distribution; the blocked rate (check `exit` 2 or
+`reason` `error`); host totals of input, output, cache read and cache write tokens and the cache hit
+`cache_read / (input + cache_read + cache_write)` over the host runs that measured all three; turns
+and tool calls per host run; the offer distribution; and tokens per pinned red test (host tokens of
+the runs whose check events have `red > 0`, over their summed `red`). A nonzero exit is not always
+an error: check and redcheck answer with exit 1. Malformed lines (not JSON, not an object, or a
+`schema` other than 1) are counted and reported, never dropped silently. Reading works while the
+feature is off.
+
+`tsp telemetry export --format jsonl|csv` writes the valid lines verbatim, or as CSV with one column
+per dotted field (sorted header; arrays and the `tools` map are JSON in their cell), for correlation
+in any external tool. An unknown format exits 2.
+
+The file itself is newline-delimited JSON, so any reader works:
 
 ```sh
 jq -c 'select(.kind == "command") | {name, sub, exit, duration_ms}' \
   "$(tsp status --json | jq -r .stateRoot)/telemetry/events.jsonl"
 ```
-
-`tsp telemetry stats` and `tsp telemetry export` read the ledger back (grouped by tsp and skill
-version, with durations, failure rates and cache hit rates); until they land, the file is the
-interface.
