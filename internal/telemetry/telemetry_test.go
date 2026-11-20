@@ -17,6 +17,7 @@ const sampleUsage = `usage: tsp <command> [flags]
 commands:
   plan     write the skeleton and check the contract
            (init | check | gaps | add-finding)
+           [--path <path>] [--run <slug>] [--before] [--b] [--a] [--turns] [-h]
   feedback record an honest process report
            (--template | --file <path> | --summary)
   telemetry the local usage ledger
@@ -44,7 +45,7 @@ func TestFlagNamesKeepsNamesOnly(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := FlagNames(tc.args)
+			got := FlagNames(sampleUsage, "plan", tc.args)
 			if len(got) != len(tc.want) {
 				t.Fatalf("FlagNames(%v) = %v, want %v", tc.args, got, tc.want)
 			}
@@ -222,3 +223,27 @@ func TestFlushOffTouchesNothing(t *testing.T) {
 }
 
 func int64p(value int64) *int64 { return &value }
+
+// D1: only a command the usage text dispatches becomes a command name.
+func TestNewCommandUnknownName(t *testing.T) {
+	command := NewCommand(sampleUsage, "/etc/secret-plan", nil, 2, 0)
+	if command.Name != "unknown" {
+		t.Fatalf("NewCommand name = %q, want unknown", command.Name)
+	}
+}
+
+// D3: a dash-prefixed VALUE is not a flag name unless the command's usage documents that name.
+func TestNewCommandFlagsOnlyDocumentedNames(t *testing.T) {
+	command := NewCommand(sampleUsage, "feedback", []string{"--file", "-private", "--summary"}, 0, 0)
+	if len(command.Flags) != 2 || command.Flags[0] != "file" || command.Flags[1] != "summary" {
+		t.Fatalf("flags = %v, want only the documented [file summary]", command.Flags)
+	}
+}
+
+// D8: usage prose is not a subcommand; only the explicit allow-list is.
+func TestNewCommandSubcommandIsNotAUsageWord(t *testing.T) {
+	command := NewCommand(sampleUsage, "telemetry", []string{"reads"}, 2, 0)
+	if command.Sub != "" {
+		t.Fatalf("sub = %q, want empty for a usage prose word", command.Sub)
+	}
+}

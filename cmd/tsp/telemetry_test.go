@@ -244,3 +244,165 @@ func TestTelemetryConcurrentWritersKeepWholeLines(t *testing.T) {
 		t.Fatalf("got %d command events from %d concurrent runs", got, n)
 	}
 }
+
+// telemetryRunConfig runs with only XDG_CONFIG_HOME set, so the state root is whatever the default
+// resolution answers and the legacy-migration path is the one under test.
+func telemetryRunConfig(t *testing.T, bin, configDir string, args ...string) (string, string, int) {
+	t.Helper()
+	cmd := exec.Command(bin, args...)
+	env := make([]string, 0, len(os.Environ())+4)
+	for _, entry := range os.Environ() {
+		if strings.HasPrefix(entry, "TSP_HOME=") || strings.HasPrefix(entry, "TPP_HOME=") ||
+			strings.HasPrefix(entry, "RDD_PLUS_HOME=") || strings.HasPrefix(entry, "XDG_CONFIG_HOME=") ||
+			strings.HasPrefix(entry, "TSP_RUN_ID=") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	cmd.Env = append(env, "XDG_CONFIG_HOME="+configDir, "TSP_HOME=", "TPP_HOME=", "RDD_PLUS_HOME=", "TSP_RUN_ID=")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	var ee *exec.ExitError
+	switch {
+	case err == nil:
+		return stdout.String(), stderr.String(), 0
+	case errors.As(err, &ee):
+		return stdout.String(), stderr.String(), ee.ExitCode()
+	}
+	t.Fatalf("run %v: %v", args, err)
+	return "", "", -1
+}
+
+// D1: an argument that is not a dispatched command is never stored as the command name.
+func TestTelemetryUnknownCommandName(t *testing.T) {
+	bin := buildCLI(t)
+	home := t.TempDir()
+	enableTelemetry(t, bin, home)
+	secret := "/etc/secret-private-plan"
+	if _, _, code := telemetryRun(t, bin, home, "", nil, secret); code != 2 {
+		t.Fatalf("unknown command exit = %d, want 2", code)
+	}
+	commands := eventsOfKind(readEvents(t, home), "command")
+	if len(commands) != 1 {
+		t.Fatalf("got %d command events, want 1", len(commands))
+	}
+	command := commands[0]["command"].(map[string]any)
+	if command["name"] != "unknown" {
+		t.Errorf("command name = %v, want unknown", command["name"])
+	}
+	raw, _ := os.ReadFile(ledgerPath(home))
+	if strings.Contains(string(raw), "secret-private") {
+		t.Errorf("ledger carries the unknown argument:\n%s", raw)
+	}
+}
+
+// D8: a usage prose word is not a nested subcommand.
+func TestTelemetrySubcommandIsNotAUsageWord(t *testing.T) {
+	bin := buildCLI(t)
+	home := t.TempDir()
+	enableTelemetry(t, bin, home)
+	if _, _, code := telemetryRun(t, bin, home, "", nil, "telemetry", "reads"); code != 2 {
+		t.Fatalf("telemetry reads exit = %d, want 2", code)
+	}
+	commands := eventsOfKind(readEvents(t, home), "command")
+	if len(commands) != 1 {
+		t.Fatalf("got %d command events, want 1", len(commands))
+	}
+	command := commands[0]["command"].(map[string]any)
+	if command["name"] != "telemetry" {
+		t.Errorf("command name = %v, want telemetry", command["name"])
+	}
+	if sub, ok := command["sub"]; ok {
+		t.Errorf("command sub = %v, want absent for an undocumented word", sub)
+	}
+}
+
+// D9: a waiver that could not be written is an error, not a recorded waiver.
+func TestTelemetryFailedWaiverIsAnError(t *testing.T) {
+	bin := buildCLI(t)
+	home := t.TempDir()
+	enableTelemetry(t, bin, home)
+	repo := pathsRepo(t, "main.go")
+	writeIn(t, repo, "main.go", "package sample\n\nfunc F() int { return 2 }\n")
+	if err := os.Mkdir(filepath.Join(repo, ".tsp-waiver.json"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	telemetryRunIn(t, repo, bin, home, "", nil, "check", "--cwd", ".", "--no-test-needed", "no test warranted")
+	checks := eventsOfKind(readEvents(t, home), "check")
+	if len(checks) != 1 {
+		t.Fatalf("got %d check events, want 1", len(checks))
+	}
+	body := checks[0]["check"].(map[string]any)
+	if body["reason"] != "error" {
+		t.Errorf("reason = %v, want error after a failed waiver write", body["reason"])
+	}
+	if waiver, ok := body["waiver"]; ok && waiver != false {
+		t.Errorf("waiver = %v, want absent or false after a failed write", waiver)
+	}
+}
+
+// D10: with telemetry never enabled, reading the gate must not migrate a legacy root or create one.
+func TestTelemetryOffNeverMigratesTheStateRoot(t *testing.T) {
+	bin := buildCLI(t)
+	configDir := t.TempDir()
+	legacy := filepath.Join(configDir, "tpp")
+	if err := os.MkdirAll(legacy, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"schemaVersion":1}`
+	if err := os.WriteFile(filepath.Join(legacy, "state.json"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, errOut, code := telemetryRunConfig(t, bin, configDir, "version")
+	if code != 0 || out == "" || errOut != "" {
+		t.Fatalf("version = %d %q %q, want 0, a version and no stderr", code, out, errOut)
+	}
+	info, err := os.Lstat(legacy)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("legacy tpp root changed: %v %v", info, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(legacy, "state.json")); err != nil || string(got) != body {
+		t.Fatalf("legacy state = %q, %v", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(configDir, "tsp")); !os.IsNotExist(err) {
+		t.Fatalf("telemetry off created a tsp root: %v", err)
+	}
+}
+
+// D11: a corrupt state file reads as telemetry off, silently, and never changes the run.
+func TestTelemetryCorruptStateIsSilentlyOff(t *testing.T) {
+	bin := buildCLI(t)
+	configDir := t.TempDir()
+	root := filepath.Join(configDir, "tsp")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "state.json"), []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, errOut, code := telemetryRunConfig(t, bin, configDir, "version")
+	if code != 0 || out == "" || errOut != "" {
+		t.Fatalf("version with corrupt state = %d %q %q, want 0, a version and no stderr", code, out, errOut)
+	}
+}
+
+// D12: TSP_RUN_ID is stored only when it is an identifier; anything else stays absent.
+func TestTelemetryRunIDMustBeAnIdentifier(t *testing.T) {
+	bin := buildCLI(t)
+	home := t.TempDir()
+	enableTelemetry(t, bin, home)
+	secret := "bad id/with private text"
+	telemetryRun(t, bin, home, "", []string{"TSP_RUN_ID=" + secret}, "version")
+	commands := eventsOfKind(readEvents(t, home), "command")
+	if len(commands) != 1 {
+		t.Fatalf("got %d command events, want 1", len(commands))
+	}
+	if runID, ok := commands[0]["run_id"]; ok {
+		t.Errorf("run_id = %v, want absent for a value outside the pattern", runID)
+	}
+	raw, _ := os.ReadFile(ledgerPath(home))
+	if strings.Contains(string(raw), "private text") {
+		t.Errorf("ledger carries the invalid run id:\n%s", raw)
+	}
+}

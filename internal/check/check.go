@@ -330,10 +330,14 @@ func Run(cwd string, d Deps) (res Result) {
 		return res
 	}
 	if planErr != nil && d.Waive != "" {
-		res := recordWaiver(root, files, d)
+		res, recorded := recordWaiver(root, files, d)
 		res.Files = files
-		res.ReasonCode = ReasonWaived
-		res.Waiver = true
+		if recorded {
+			res.ReasonCode = ReasonWaived
+			res.Waiver = true
+		} else {
+			res.ReasonCode = ReasonError
+		}
 		res.Text = warn + scope + changedLine(files) + "\n" + res.Text
 		return res
 	}
@@ -346,10 +350,14 @@ func Run(cwd string, d Deps) (res Result) {
 			return res
 		}
 		if d.Waive != "" {
-			res := recordWaiver(root, files, d)
+			res, recorded := recordWaiver(root, files, d)
 			res.Files = files
-			res.ReasonCode = ReasonWaived
-			res.Waiver = true
+			if recorded {
+				res.ReasonCode = ReasonWaived
+				res.Waiver = true
+			} else {
+				res.ReasonCode = ReasonError
+			}
 			res.Text = warn + scope + changedLine(files) + "\n" + res.Text
 			return res
 		}
@@ -696,16 +704,18 @@ func changeFingerprint(root string, files []string, d Deps) string {
 	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }
 
-func recordWaiver(root string, files []string, d Deps) Result {
+// recordWaiver writes the waiver and reports whether it was actually recorded: a failed write is
+// not a waiver, so the caller must report an error instead of a decided change.
+func recordWaiver(root string, files []string, d Deps) (Result, bool) {
 	w := waiver{Fingerprint: changeFingerprint(root, files, d), Files: files, Reason: d.Waive, Recorded: time.Now().UTC().Format(time.RFC3339)}
 	body, err := json.MarshalIndent(w, "", "  ")
 	if err == nil {
 		err = os.WriteFile(filepath.Join(root, WaiverName), append(body, '\n'), 0o644)
 	}
 	if err != nil {
-		return Result{Exit: 1, Text: "the waiver could not be recorded: " + err.Error()}
+		return Result{Exit: 1, Text: "the waiver could not be recorded: " + err.Error()}, false
 	}
-	return Result{Text: "recorded in " + WaiverName + ": " + d.Waive + "\ncommit it with the change so the reviewer sees why there is no test; editing the code again voids it"}
+	return Result{Text: "recorded in " + WaiverName + ": " + d.Waive + "\ncommit it with the change so the reviewer sees why there is no test; editing the code again voids it"}, true
 }
 
 // waived reports whether the recorded waiver covers exactly the change in the tree now.
@@ -843,28 +853,33 @@ func runnersFor(languages []string) []string {
 	return out
 }
 
-// suiteName reduces the suite command to its runner name, which is the only part a telemetry reader
-// can compare across repositories.
+// knownSuiteRunners is the closed list of runner command names a suite may report. A telemetry
+// reader compares these across repositories, so the caller's own command and any path stay out.
+var knownSuiteRunners = []string{
+	"go test",
+	"pytest",
+	"node --test",
+	"jest",
+	"vitest run",
+	"cargo test",
+	"npx jest",
+	"npx vitest run",
+}
+
+// suiteName reduces the suite command to a known runner name, or "other". A suite the list does not
+// know is still a measurement, but its text may be a path or a private command, so only "other" is
+// kept.
 func suiteName(suite string) string {
-	words := strings.Fields(suite)
-	if len(words) == 0 {
+	normalized := strings.Join(strings.Fields(suite), " ")
+	if normalized == "" {
 		return ""
 	}
-	switch words[0] {
-	case "go":
-		return "go test"
-	case "cargo":
-		return "cargo test"
-	case "node":
-		return "node --test"
-	case "vitest":
-		return "vitest run"
-	case "npx":
-		if len(words) > 1 {
-			return words[1]
+	for _, runner := range knownSuiteRunners {
+		if normalized == runner || strings.HasPrefix(normalized, runner+" ") {
+			return runner
 		}
 	}
-	return words[0]
+	return "other"
 }
 
 // changedLineCount adds the added and removed lines of the changed production files. A tracked file

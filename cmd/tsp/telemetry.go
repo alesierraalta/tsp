@@ -234,10 +234,11 @@ func runTelemetryRecord(args []string) int {
 		fmt.Fprintln(os.Stderr, "tsp telemetry record:", err)
 		return 2
 	}
-	enabled, err := feature.Enabled(feature.TelemetryID)
+	enabled, err := feature.EnabledReadOnly(feature.TelemetryID)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "tsp telemetry record:", err)
-		return 1
+		// An unreadable state reads as telemetry off, silently: the host's own call must not fail
+		// because a local toggle file cannot be trusted.
+		return 0
 	}
 	if !enabled {
 		// A valid host event is accepted while telemetry is off, and accepted means silence: the

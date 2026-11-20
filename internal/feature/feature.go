@@ -81,11 +81,21 @@ func Get(id string) (Feature, bool) {
 
 // Enabled answers the persisted toggle; a state with no entry answers the feature's Default.
 func Enabled(id string) (bool, error) {
+	return enabled(id, state.Load)
+}
+
+// EnabledReadOnly answers the persisted toggle without resolving the state root by migration. A
+// caller that must not move or create anything reads through here.
+func EnabledReadOnly(id string) (bool, error) {
+	return enabled(id, state.LoadReadOnly)
+}
+
+func enabled(id string, load func() (*state.State, error)) (bool, error) {
 	declaration, ok := Get(id)
 	if !ok {
 		return false, unknownFeature(id)
 	}
-	current, err := state.Load()
+	current, err := load()
 	if err != nil {
 		return false, err
 	}

@@ -178,12 +178,15 @@ type Run struct {
 	err      error
 }
 
-// Begin reads the telemetry gate once, before the subcommand runs. It never fails: a gate that
-// cannot be read is reported by the run's Flush, so a broken state file costs one stderr line and
-// still cannot change the command's exit code.
+// Begin reads the telemetry gate once, before the subcommand runs, without migrating or creating
+// anything: an opted-out machine must stay exactly as it was. An unreadable state is not a reason to
+// change a command, so it reads as off and silently loses only the events it could not gate.
 func Begin() Run {
-	enabled, err := feature.Enabled(feature.TelemetryID)
-	return Run{recorded: enabled, err: err}
+	enabled, err := feature.EnabledReadOnly(feature.TelemetryID)
+	if err != nil {
+		return Run{recorded: false}
+	}
+	return Run{recorded: enabled}
 }
 
 // Flush is Begin's answer plus the one write the run makes: it stamps the buffered events and the
@@ -216,6 +219,11 @@ func (r Run) Flush(base Base, command Command) error {
 	repo := pseudonym(key, "repo", gitCommonDir())
 	machine := pseudonym(key, "machine", hostname())
 	runID := strings.TrimSpace(os.Getenv(RunIDEnv))
+	if !identityRe.MatchString(runID) {
+		// The host's environment is not the ledger's schema: a value outside the identifier pattern
+		// stays absent instead of being copied raw.
+		runID = ""
+	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	for i := range events {
 		stamp(&events[i], base, key, runID, repo, machine, now)

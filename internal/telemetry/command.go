@@ -9,15 +9,15 @@ import (
 
 // NewCommand describes one run of one subcommand: its name, the documented sub it ran, the flag
 // names it was given, its exit code and its wall time. usage is the CLI's own usage text, so the
-// documented subcommands are never duplicated here.
+// dispatched commands, their documented subcommands and their flag names are never duplicated here.
 func NewCommand(usage, name string, args []string, exit int, duration time.Duration) Command {
 	if duration < 0 {
 		duration = 0
 	}
 	return Command{
-		Name:       name,
+		Name:       CommandName(usage, name),
 		Sub:        Subcommand(usage, name, args),
-		Flags:      FlagNames(args),
+		Flags:      FlagNames(usage, name, args),
 		Exit:       exit,
 		DurationMS: duration.Milliseconds(),
 	}
@@ -30,15 +30,40 @@ var flagNameRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,39}$`)
 // commandHeaderRe matches one entry of the main usage text: two spaces, the command name, a space.
 var commandHeaderRe = regexp.MustCompile(`^  ([a-z][a-z0-9-]*)\s`)
 
-// subcommandGroupRe matches one parenthesized list of alternatives inside a usage entry.
-var subcommandGroupRe = regexp.MustCompile(`\(([^()]*)\)`)
+// flagTokenRe matches a flag the usage text documents, long or short, anywhere in a command's entry.
+var flagTokenRe = regexp.MustCompile(`(?:^|[\s(\[,])--?([a-z][a-z0-9-]{0,39})(?:\s|$|=|[,)\]])`)
 
-// FlagNames answers the NAMES of the flags in args, in the order given, deduplicated. A token
-// starting with '-' is a flag candidate; the name is what remains after stripping the dashes and
-// cutting at '=', and it is kept only when it has the shape of a flag name. Scanning stops at "--",
-// after which everything is a positional argument. Values never reach the ledger, because no token
-// that is not a flag is read.
-func FlagNames(args []string) []string {
+// documentedSubcommands is the explicit allow-list of nested subcommands. A word the usage prose
+// merely mentions is not here, so `tsp telemetry reads` can never record `reads`.
+var documentedSubcommands = map[string][]string{
+	"probe":     {"env", "arch", "quality"},
+	"bench":     {"run", "score", "history", "compare", "rescore", "adjudicate", "gate", "verify-oracle"},
+	"plan":      {"init", "check", "gaps", "upgrade", "add-finding", "add-evidence", "admit", "count", "export"},
+	"findings":  {"record", "check", "next", "verdict"},
+	"telemetry": {"record", "stats", "export"},
+	"feature":   {"list", "enable", "disable"},
+}
+
+// CommandName answers the dispatched command name. Anything the usage text does not list as a
+// command is "unknown", so an argument the CLI never dispatched is never stored as a name.
+func CommandName(usage, name string) string {
+	for line := range strings.SplitSeq(usage, "\n") {
+		header := commandHeaderRe.FindStringSubmatch(line)
+		if header != nil && header[1] == name {
+			return name
+		}
+	}
+	return "unknown"
+}
+
+// FlagNames answers the NAMES of the flags in args that the command's usage text documents, in the
+// order given, deduplicated. A token starting with '-' is a flag candidate; the name is what remains
+// after stripping the dashes and cutting at '=', and it is kept only when it has the shape of a flag
+// name AND the command's usage documents it. That second rule is what keeps a dash-prefixed VALUE
+// such as `--file -private` from becoming a flag named `private`. Scanning stops at "--", after
+// which everything is a positional argument.
+func FlagNames(usage, name string, args []string) []string {
+	documented := documentedFlags(usage, name)
 	names := make([]string, 0, len(args))
 	for _, arg := range args {
 		if arg == "--" {
@@ -51,7 +76,7 @@ func FlagNames(args []string) []string {
 		if cut := strings.IndexByte(name, '='); cut >= 0 {
 			name = name[:cut]
 		}
-		if !flagNameRe.MatchString(name) || slices.Contains(names, name) {
+		if !flagNameRe.MatchString(name) || !documented[name] || slices.Contains(names, name) {
 			continue
 		}
 		names = append(names, name)
@@ -59,75 +84,71 @@ func FlagNames(args []string) []string {
 	return names
 }
 
-// Subcommand answers the nested subcommand of one run, and "" when the usage text does not document
-// args[0] as one. Only a value the usage's own `(a | b | c)` list names is ever recorded, so a
-// positional path or a run slug can never land in the field.
-func Subcommand(usage, name string, args []string) string {
+// Subcommand answers the nested subcommand of one run, and "" when name does not have args[0] in
+// its explicit documented allow-list. A positional path, a run slug or a word from the usage prose
+// can never land in the field.
+func Subcommand(_ string, name string, args []string) string {
 	if len(args) == 0 {
 		return ""
 	}
 	candidate := args[0]
-	if !flagNameRe.MatchString(candidate) {
+	if !flagNameRe.MatchString(candidate) || !slices.Contains(documentedSubcommands[name], candidate) {
 		return ""
 	}
-	if slices.Contains(documentedSubcommands(usage, name), candidate) {
-		return candidate
-	}
-	return ""
+	return candidate
 }
 
-// documentedSubcommands reads one command's entry in the usage text and answers the non-flag
-// alternatives of its parenthesized lists: plan's "(init | check | ...)", findings' lists. Flag
-// alternatives such as feedback's "(--template | --file <path>)" name no subcommand and are skipped.
-func documentedSubcommands(usage, name string) []string {
-	var subcommands []string
-	for _, entry := range usageEntries(usage, name) {
-		for _, group := range subcommandGroupRe.FindAllStringSubmatch(entry, -1) {
-			for alternative := range strings.SplitSeq(group[1], "|") {
-				fields := strings.Fields(alternative)
-				if len(fields) == 0 {
-					continue
-				}
-				word := fields[0]
-				if !flagNameRe.MatchString(word) || slices.Contains(subcommands, word) {
-					continue
-				}
-				subcommands = append(subcommands, word)
-			}
+// documentedFlags reads the flag names the usage text documents for one command: every line that
+// starts with the command and the indented continuation lines under it, plus the shared flag blocks
+// whose header names the command.
+func documentedFlags(usage, name string) map[string]bool {
+	flags := map[string]bool{}
+	collect := func(line string) {
+		for _, match := range flagTokenRe.FindAllStringSubmatch(line, -1) {
+			flags[match[1]] = true
 		}
 	}
-	return subcommands
+	lines := strings.Split(usage, "\n")
+	commandLine := regexp.MustCompile(`^(?: {0}|  )` + regexp.QuoteMeta(name) + `(?:\s|$|\[)`)
+	for i := 0; i < len(lines); i++ {
+		if !commandLine.MatchString(lines[i]) {
+			continue
+		}
+		collect(lines[i])
+		for j := i + 1; j < len(lines); j++ {
+			if strings.TrimSpace(lines[j]) == "" || !strings.HasPrefix(lines[j], " ") {
+				break
+			}
+			collect(lines[j])
+		}
+	}
+	// "flags shared by gate, setup, ...:" documents the same names for every command it lists.
+	for i, line := range lines {
+		if !strings.HasPrefix(line, "flags ") || !strings.HasSuffix(strings.TrimSpace(line), ":") {
+			continue
+		}
+		if !sharedBlockNames(line, name) {
+			continue
+		}
+		for j := i + 1; j < len(lines); j++ {
+			if strings.TrimSpace(lines[j]) == "" || !strings.HasPrefix(lines[j], " ") {
+				break
+			}
+			collect(lines[j])
+		}
+	}
+	return flags
 }
 
-// usageEntries answers the lines one command's usage entry occupies: its header line and every
-// following indented line, up to a blank line or the next command's header.
-func usageEntries(usage, name string) []string {
-	var entries []string
-	var current *[]string
-	flush := func() {
-		if current != nil {
-			entries = append(entries, strings.Join(*current, "\n"))
-			current = nil
+// sharedBlockNames reports whether a "flags ... by a, b, c:" header lists this command.
+func sharedBlockNames(header, name string) bool {
+	header = strings.TrimSuffix(strings.TrimSpace(header), ":")
+	for _, field := range strings.FieldsFunc(header, func(r rune) bool {
+		return r == ',' || r == ' ' || r == ':'
+	}) {
+		if field == name {
+			return true
 		}
 	}
-	for line := range strings.SplitSeq(usage, "\n") {
-		if header := commandHeaderRe.FindStringSubmatch(line); header != nil {
-			flush()
-			if header[1] == name {
-				lines := []string{line}
-				current = &lines
-			}
-			continue
-		}
-		if current == nil {
-			continue
-		}
-		if strings.TrimSpace(line) == "" || !strings.HasPrefix(line, "    ") {
-			flush()
-			continue
-		}
-		*current = append(*current, line)
-	}
-	flush()
-	return entries
+	return false
 }

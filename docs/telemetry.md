@@ -58,7 +58,9 @@ zero means "measured, none".
 
 `tsp telemetry record` enforces this with a closed shape: an unknown key, free text, a negative
 number, an out-of-bounds map or array, or trailing data after the JSON object is refused with exit
-2 and nothing is written.
+2 and no `host_run` is written. The refusal still produces its own `command` event (name
+`telemetry`, sub `record`, exit 2), because every tsp invocation records what it did; refusing the
+host event never refuses the record of the attempt.
 
 ## Envelope
 
@@ -70,7 +72,7 @@ Every line carries the same envelope.
 | `schema` | int | Line-format version; currently `1`. A reader refuses a version it does not know. |
 | `source` | string | Who produced the event: `tsp`, `pi`, `claude` or `opencode`. |
 | `kind` | string | `command`, `host_run`, and the domain kinds (`check`, `finding`, `plan`). |
-| `run_id` | string, absent | The run this event belongs to, minted by the host and passed in `TSP_RUN_ID`. Absent when unset — never an empty string. |
+| `run_id` | string, absent | The run this event belongs to, minted by the host and passed in `TSP_RUN_ID`. Kept only when it matches `^[A-Za-z0-9._:-]{1,128}$`; absent when unset or outside that pattern — never an empty string. |
 | `version` | string | The tsp release that wrote the line. |
 | `commit` | string | The revision behind that build (`<sha>` or `<sha>+dirty`, `unknown` when the build carries none). |
 | `skill` | string | Identity of the embedded test-strategy skill, `<name> <version>`, or `unknown`. |
@@ -91,9 +93,9 @@ One per tsp invocation, written by `tsp` itself.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `name` | string | The subcommand: `check`, `plan`, `telemetry`, `version`, … |
-| `sub` | string, absent | The nested subcommand, and only when the CLI's own usage text documents `name sub`. `plan check` records `check`; a positional path or run slug is never a `sub`. |
-| `flags` | array of string, absent | The flag **names** given, in order, deduplicated. `--path=secret/x.md` contributes `path`; the value and any positional argument never appear. Scanning stops at `--`. |
+| `name` | string | The dispatched subcommand: `check`, `plan`, `telemetry`, `version`, … An argument the CLI did not dispatch is recorded as `unknown`, never as the argument itself. |
+| `sub` | string, absent | The nested subcommand, and only when it is on the explicit documented allow-list for `name` (`plan check` records `check`). A usage prose word, positional path or run slug is never a `sub`. |
+| `flags` | array of string, absent | The flag **names** given that the command's own usage text documents, in order, deduplicated. `--path=secret/x.md` contributes `path`; the value and any positional argument never appear, and a dash-prefixed value such as `--file -private` contributes `file` only. Scanning stops at `--`. |
 | `exit` | int | The process exit code the command returned. |
 | `duration_ms` | int | Wall-clock milliseconds for the subcommand. |
 
@@ -168,7 +170,7 @@ a different denominator can compute it.
 | Code | Meaning |
 |---|---|
 | 0 | Accepted. Silent on stdout and stderr. With telemetry off, accepted and nothing kept. |
-| 2 | Refused: a usage error, or an event outside the closed shape. Nothing was written. |
+| 2 | Refused: a usage error, or an event outside the closed shape. No `host_run` was written; the invocation's own `command` event remains. |
 
 A refusal names the field, never the value that was sent:
 
@@ -187,7 +189,7 @@ Written by tsp itself from the results it already computed. Counts are absent wh
 | `decision` | The gate level check settled on. |
 | `exit` | Check's exit code. |
 | `reason` | Closed category: `witness`, `pins_nothing`, `no_witness`, `no_run`, `waived`, `opt_out`, `no_source`, `plan_open`, `plan_done`, `plan_micro`, `error`. |
-| `suite` | The runner that ran (`go test`, `node --test`, ...), never its arguments. |
+| `suite` | The closed runner name that ran (`go test`, `pytest`, `node --test`, `jest`, `vitest run`, `cargo test`, `npx jest`, `npx vitest run`), or `other`; never the caller's command or a path. |
 | `runners` | The runners the changed languages call for. A runner here that `suite` is not names a suite that did not run. |
 | `languages` | Extensions (without the dot) of the changed production files. |
 | `files`, `lines` | Changed production files, and their added plus removed lines. |
