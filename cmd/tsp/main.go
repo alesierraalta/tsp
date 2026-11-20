@@ -30,6 +30,7 @@ import (
 	"github.com/alesierraalta/tsp/internal/sanitize"
 	"github.com/alesierraalta/tsp/internal/state"
 	"github.com/alesierraalta/tsp/internal/sync"
+	"github.com/alesierraalta/tsp/internal/telemetry"
 	"github.com/alesierraalta/tsp/internal/tui"
 	"github.com/alesierraalta/tsp/internal/update"
 	"io"
@@ -114,6 +115,9 @@ commands:
   tui      interactive menu over status, feature toggles, and the sync dry-run plan
   feedback record an honest process report on the method itself, read all reports, or review pending reports
            (--template | --file <path> | --summary | --pending | --mark-reviewed <token>)
+  telemetry the local usage ledger: report one host run, read back what tsp measured
+           (record | reads one host event as JSON on stdin, validated against a closed allow-list;
+            stats | export read the ledger back)
   version  print the version
 
   killmatrix  revert each production hunk the change added and report the hunks no test kills.
@@ -264,65 +268,104 @@ func main() {
 	if code, ok := bench.RunClaudeShim(); ok {
 		os.Exit(code)
 	}
-	if len(os.Args) < 2 {
-		fmt.Fprint(os.Stderr, usage)
-		os.Exit(2)
+	os.Exit(run(os.Args[1:]))
+}
+
+// telemetryBase names the build and the skill every ledger event is stamped with. It is read here
+// because internal/telemetry imports neither buildinfo nor feedback.
+func telemetryBase() telemetry.Base {
+	return telemetry.Base{
+		Version: buildinfo.Version,
+		Commit:  buildinfo.Revision(),
+		Skill:   feedback.EmbeddedSkillIdentity(),
 	}
-	switch os.Args[1] {
+}
+
+// run is the one dispatch: it reads the telemetry gate, times the subcommand, lets it exit exactly
+// as it did before, and then makes the run's single telemetry write. The gate is read before the
+// command runs, so `tsp feature enable telemetry` is not itself recorded. A telemetry failure never
+// changes the exit code or stdout; it costs exactly one stderr line.
+func run(args []string) int {
+	gate := telemetry.Begin()
+	started := time.Now()
+	code := dispatch(args)
+	elapsed := time.Since(started)
+	var command telemetry.Command
+	if len(args) > 0 {
+		command = telemetry.NewCommand(usage, args[0], args[1:], code, elapsed)
+	} else {
+		// No subcommand was named, so no name is recorded; the run's own time still gets stamped.
+		command = telemetry.Command{Exit: code, DurationMS: elapsed.Milliseconds()}
+	}
+	if err := gate.Flush(telemetryBase(), command); err != nil {
+		fmt.Fprintln(os.Stderr, "tsp telemetry:", err)
+	}
+	return code
+}
+
+// dispatch is the subcommand table: one arm per command, no behavior of its own.
+func dispatch(args []string) int {
+	if len(args) < 1 {
+		fmt.Fprint(os.Stderr, usage)
+		return 2
+	}
+	switch args[0] {
 	case "probe":
-		os.Exit(runProbe(os.Args[2:]))
+		return runProbe(args[1:])
 	case "gate":
-		os.Exit(runGate(os.Args[2:]))
+		return runGate(args[1:])
 	case "bind":
-		os.Exit(runBind(os.Args[2:]))
+		return runBind(args[1:])
 	case "setup":
-		os.Exit(runSetup(os.Args[2:]))
+		return runSetup(args[1:])
 	case "sync":
-		os.Exit(runSync(os.Args[2:]))
+		return runSync(args[1:])
 	case "uninstall":
-		os.Exit(runUninstall(os.Args[2:]))
+		return runUninstall(args[1:])
 	case "restore":
-		os.Exit(runRestore(os.Args[2:]))
+		return runRestore(args[1:])
 	case "repair":
-		os.Exit(runRepair(os.Args[2:]))
+		return runRepair(args[1:])
 	case "doctor":
-		os.Exit(runDoctor(os.Args[2:]))
+		return runDoctor(args[1:])
 	case "bench":
-		os.Exit(runBench(os.Args[2:]))
+		return runBench(args[1:])
 	case "pin":
-		os.Exit(runPin(os.Args[2:]))
+		return runPin(args[1:])
 	case "plan":
-		os.Exit(runPlan(os.Args[2:]))
+		return runPlan(args[1:])
 	case "check":
-		os.Exit(runCheck(os.Args[2:]))
+		return runCheck(args[1:])
 	case "redcheck":
-		os.Exit(runRedcheck(os.Args[2:]))
+		return runRedcheck(args[1:])
 	case "verify":
-		os.Exit(runVerify(os.Args[2:]))
+		return runVerify(args[1:])
 	case "mutate":
-		os.Exit(runMutate(os.Args[2:]))
+		return runMutate(args[1:])
 	case "scan":
-		os.Exit(runScan(os.Args[2:]))
+		return runScan(args[1:])
 	case "findings":
-		os.Exit(runFindings(os.Args[2:]))
+		return runFindings(args[1:])
 	case "status":
-		os.Exit(runStatus(os.Args[2:]))
+		return runStatus(args[1:])
 	case "killmatrix":
-		os.Exit(runKillmatrix(os.Args[2:]))
+		return runKillmatrix(args[1:])
 	case "update":
-		os.Exit(runUpdate(os.Args[2:]))
+		return runUpdate(args[1:])
 	case "feature":
-		os.Exit(runFeature(os.Args[2:]))
+		return runFeature(args[1:])
 	case "tui":
-		os.Exit(runTUI(os.Args[2:]))
+		return runTUI(args[1:])
 	case "feedback":
-		os.Exit(runFeedback(os.Args[2:]))
+		return runFeedback(args[1:])
+	case "telemetry":
+		return runTelemetry(args[1:])
 	case "version":
 		fmt.Println(buildinfo.String())
-		os.Exit(0)
+		return 0
 	default:
 		fmt.Fprint(os.Stderr, usage)
-		os.Exit(2)
+		return 2
 	}
 }
 
@@ -3166,6 +3209,7 @@ func replayFindings(path string, timeout time.Duration) (problems, unproven []st
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- the command is the reproduction the plan row itself claims; it is read from the plan, never from a request
 		cmd := exec.CommandContext(ctx, "sh", "-c", command)
 		// A reproduction is written the way a row is: from the repository root, not from the plan's own
 		// directory, which is where a relative command would not find what it names.
