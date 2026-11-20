@@ -1,14 +1,25 @@
 package telemetry
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alesierraalta/tsp/internal/feature"
+	"github.com/alesierraalta/tsp/internal/filelock"
 )
+
+// hashedID is the shape the cursor stores: a sha256 hex prefix of the last message id, never the id
+// itself. The test computes it independently so the contract is the format, not the helper.
+func hashedID(id string) string {
+	sum := sha256.Sum256([]byte(id))
+	return hex.EncodeToString(sum[:16])
+}
 
 // claudeTranscript is a real-shaped Claude Code transcript: one user prompt, one assistant message
 // Claude wrote as three separate JSONL lines (each repeating the same message.id and the same
@@ -213,6 +224,162 @@ func TestCaptureClaudeWithoutAssistantTurnsWritesNothing(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(home, DirName)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("capture without turns created %s (err %v)", filepath.Join(home, DirName), err)
 	}
+}
+
+// A model the record allow-list would refuse is not a model: the transcript may carry prose here, so
+// the field stays absent instead of persisting what the pattern refuses.
+func TestParseTranscriptOmitsModelOutsideTheRecordPattern(t *testing.T) {
+	transcript, err := ParseTranscript(strings.NewReader(strings.Join([]string{
+		`{"type":"assistant","timestamp":"2026-01-01T00:00:01Z","message":{"id":"msg_1","model":"claude sonnet with spaces","usage":{"input_tokens":5,"output_tokens":1},"content":[]}}`,
+		`{"type":"assistant","timestamp":"2026-01-01T00:00:02Z","message":{"id":"msg_2","model":"claude-haiku-4","usage":{"input_tokens":1,"output_tokens":1},"content":[]}}`,
+	}, "\n") + "\n"))
+	if err != nil {
+		t.Fatalf("parse transcript: %v", err)
+	}
+	if len(transcript.Turns) != 2 {
+		t.Fatalf("turns = %d, want 2", len(transcript.Turns))
+	}
+	if transcript.Turns[0].Model != "" {
+		t.Fatalf("turn model = %q, want absent: it does not match the record pattern", transcript.Turns[0].Model)
+	}
+	if transcript.Turns[1].Model != "claude-haiku-4" {
+		t.Fatalf("turn model = %q, want the valid model kept", transcript.Turns[1].Model)
+	}
+	// The first valid model the transcript carries is what the run reports; the refused one is not.
+	if transcript.HostEvent("sess-claude-raw").Host.Model != "claude-haiku-4" {
+		t.Fatalf("host model = %q, want only the model the record pattern accepts", transcript.HostEvent("sess-claude-raw").Host.Model)
+	}
+}
+
+// A negative or fractional counter was never measured: it stays absent and is never summed, while
+// the turn and its valid counters survive.
+func TestParseTranscriptOmitsNegativeAndFractionalUsage(t *testing.T) {
+	transcript, err := ParseTranscript(strings.NewReader(
+		`{"type":"assistant","timestamp":"2026-01-01T00:00:01Z","message":{"id":"msg_1","model":"claude-sonnet-4","usage":{"input_tokens":-5,"output_tokens":3,"cache_read_input_tokens":1.5,"cache_creation_input_tokens":4},"content":[]}}` + "\n"))
+	if err != nil {
+		t.Fatalf("parse transcript: %v", err)
+	}
+	if len(transcript.Turns) != 1 {
+		t.Fatalf("turns = %d, want the turn kept with only its valid counters", len(transcript.Turns))
+	}
+	tokens := transcript.Turns[0].Tokens
+	if tokens.Input != nil || tokens.CacheRead != nil {
+		t.Fatalf("tokens = %+v, want the negative and fractional counters absent", tokens)
+	}
+	if tokens.Output == nil || *tokens.Output != 3 || tokens.CacheWrite == nil || *tokens.CacheWrite != 4 {
+		t.Fatalf("tokens = %+v, want the valid counters kept", tokens)
+	}
+	host := transcript.HostEvent("sess-claude-raw").Host
+	if host.Tokens == nil || host.Tokens.Input != nil || host.Tokens.CacheRead != nil {
+		t.Fatalf("run tokens = %+v, want only the measured counters summed", host.Tokens)
+	}
+	if host.Tokens.Output == nil || *host.Tokens.Output != 3 {
+		t.Fatalf("run tokens = %+v, want output 3", host.Tokens)
+	}
+	if len(host.PerTurn) != 1 || host.PerTurn[0].Input != nil {
+		t.Fatalf("per_turn = %+v, want the refused counter absent there too", host.PerTurn)
+	}
+}
+
+// The cursor body is a high-water mark, not a copy of the transcript: it carries only a hash of the
+// last message id, and the next Stop aligns by hashing the transcript's ids the same way.
+func TestCaptureClaudeStoresOnlyAHashedCursorBody(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("TSP_HOME", home)
+	takeBuffer()
+	if _, err := feature.Set(feature.TelemetryID, true); err != nil {
+		t.Fatal(err)
+	}
+	if counted, err := CaptureClaude("sess-claude-raw", strings.NewReader(claudeTranscript())); err != nil || !counted {
+		t.Fatalf("capture = %v, %v; want true, nil", counted, err)
+	}
+	takeBuffer()
+	dir := filepath.Join(home, DirName)
+	body, err := os.ReadFile(cursorPath(dir, "sess-claude-raw"))
+	if err != nil {
+		t.Fatalf("read cursor: %v", err)
+	}
+	if strings.Contains(string(body), "msg_2") {
+		t.Fatalf("cursor body carries the raw last message id: %s", body)
+	}
+	if !strings.Contains(string(body), hashedID("msg_2")) {
+		t.Fatalf("cursor body = %s, want the hash of the last message id %q", body, hashedID("msg_2"))
+	}
+}
+
+// A cursor holding a hash of a message the transcript still carries aligns there, whatever its turn
+// count says: the hash is the high-water mark, not a positional guess.
+func TestCaptureClaudeAlignsOnTheHashedCursor(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("TSP_HOME", home)
+	takeBuffer()
+	if _, err := feature.Set(feature.TelemetryID, true); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(home, DirName)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := cursorPath(dir, "sess-claude-raw")
+	if err := os.WriteFile(path, []byte(`{"turns":0,"last_hash":"`+hashedID("msg_1")+`"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	counted, err := CaptureClaude("sess-claude-raw", strings.NewReader(claudeTranscript()))
+	if err != nil || !counted {
+		t.Fatalf("capture = %v, %v; want true, nil", counted, err)
+	}
+	events := takeBuffer()
+	if len(events) != 1 || events[0].Host == nil {
+		t.Fatalf("capture events = %+v, want one host_run", events)
+	}
+	host := events[0].Host
+	if host.Turns == nil || *host.Turns != 1 || host.Tokens == nil || host.Tokens.Input == nil || *host.Tokens.Input != 3 {
+		t.Fatalf("capture host = %+v, want only msg_2 counted once", host)
+	}
+}
+
+// The cursor's read-modify-write is serialized: while another Stop holds the cursor lock, this one
+// waits, so a racing Stop cannot read the same high-water mark and count the same turns again.
+func TestCaptureClaudeWaitsForTheCursorLock(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("TSP_HOME", home)
+	takeBuffer()
+	if _, err := feature.Set(feature.TelemetryID, true); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(home, DirName)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	holder, err := os.OpenFile(cursorLockPath(cursorPath(dir, "sess-claude-raw")), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := filelock.Lock(holder); err != nil {
+		holder.Close()
+		t.Skipf("no cross-process file lock on this platform: %v", err)
+	}
+	defer func() { filelock.Unlock(holder); holder.Close() }()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = CaptureClaude("sess-claude-raw", strings.NewReader(claudeTranscript()))
+	}()
+	select {
+	case <-done:
+		t.Fatal("capture finished while another Stop held the cursor lock: the cursor is not serialized")
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err := filelock.Unlock(holder); err != nil {
+		t.Fatalf("release cursor lock: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("capture never finished after the cursor lock was released")
+	}
+	takeBuffer()
 }
 
 // Without the raw session id there is no key for the cursor, so the run cannot be counted without

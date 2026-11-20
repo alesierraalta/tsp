@@ -122,6 +122,69 @@ func TestTelemetryGateRecordsClaudeUsageOnlyOnce(t *testing.T) {
 	}
 }
 
+// Two Stops that race over one session and one transcript count its turns once in total: the cursor
+// is read, advanced and written under one exclusive lock, so the loser sees the advanced cursor.
+func TestTelemetryGateConcurrentStopsCountTurnsOnce(t *testing.T) {
+	bin := buildCLI(t)
+	home := t.TempDir()
+	enableTelemetry(t, bin, home)
+	dir := t.TempDir()
+	transcript := filepath.Join(dir, "transcript.jsonl")
+	writeClaudeTranscript(t, transcript, claudeGateTranscript())
+	payload := gatePayload("sess-claude-1", transcript, dir)
+
+	type result struct {
+		out, errOut string
+		code        int
+		err         error
+	}
+	run := func(logName string) result {
+		cmd := exec.Command(bin, "gate")
+		cmd.Env = append(os.Environ(), "TSP_HOME="+home, "TPP_HOME=", "RDD_PLUS_HOME=", "TSP_RUN_ID=",
+			"TESTING_GATE_LOG="+filepath.Join(dir, logName))
+		cmd.Stdin = strings.NewReader(payload)
+		var stdout, stderr strings.Builder
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		err := cmd.Run()
+		var ee *exec.ExitError
+		code := 0
+		if errors.As(err, &ee) {
+			code = ee.ExitCode()
+			err = nil
+		}
+		return result{out: stdout.String(), errOut: stderr.String(), code: code, err: err}
+	}
+
+	results := make(chan result, 2)
+	start := make(chan struct{})
+	for _, name := range []string{"gate-a.jsonl", "gate-b.jsonl"} {
+		go func(name string) {
+			<-start
+			results <- run(name)
+		}(name)
+	}
+	close(start)
+	for i := 0; i < 2; i++ {
+		if got := <-results; got.err != nil || got.code != 0 || got.out != "" {
+			t.Fatalf("concurrent gate stop = %d %q %q (%v), want 0 and no stdout", got.code, got.out, got.errOut, got.err)
+		}
+	}
+
+	total := 0.0
+	for _, event := range eventsOfKind(readEvents(t, home), "host_run") {
+		host, ok := event["host"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if turns, ok := host["turns"].(float64); ok {
+			total += turns
+		}
+	}
+	if total != 2.0 {
+		t.Fatalf("concurrent Stops counted %v turns in total, want the transcript's 2 counted once", total)
+	}
+}
+
 // Telemetry off writes nothing at all: no ledger, no salt, and no cursor either.
 func TestTelemetryGateOffWritesNothing(t *testing.T) {
 	bin := buildCLI(t)

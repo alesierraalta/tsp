@@ -9,10 +9,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/alesierraalta/tsp/internal/feature"
+	"github.com/alesierraalta/tsp/internal/filelock"
 )
 
 // Turn is one distinct assistant message of a Claude Code transcript: its tokens are counted once
@@ -50,12 +52,38 @@ type transcriptLine struct {
 	} `json:"message"`
 }
 
-// transcriptUse is one assistant message's usage, as Claude reports it.
+// transcriptUse is one assistant message's usage, as Claude reports it. Each counter decodes
+// leniently: a value the package cannot count as a non-negative integer was never measured, so it
+// stays absent instead of turning a whole turn into a parse failure or a negative total.
 type transcriptUse struct {
-	Input      *int64 `json:"input_tokens"`
-	Output     *int64 `json:"output_tokens"`
-	CacheRead  *int64 `json:"cache_read_input_tokens"`
-	CacheWrite *int64 `json:"cache_creation_input_tokens"`
+	Input      transcriptCount `json:"input_tokens"`
+	Output     transcriptCount `json:"output_tokens"`
+	CacheRead  transcriptCount `json:"cache_read_input_tokens"`
+	CacheWrite transcriptCount `json:"cache_creation_input_tokens"`
+}
+
+// transcriptCount is one wire counter reduced to what may be persisted: a non-negative integer, or
+// nothing. Decoding never fails, because an uncountable field is an absent measurement, not a
+// reason to drop the message that carried it.
+type transcriptCount struct {
+	value *int64
+}
+
+// UnmarshalJSON keeps a non-negative integer and drops everything else: a negative, a fraction, a
+// string that is not an integer, null and an absent field all read as not measured.
+func (c *transcriptCount) UnmarshalJSON(data []byte) error {
+	c.value = nil
+	text := strings.TrimSpace(string(data))
+	if text == "" || text == "null" {
+		return nil
+	}
+	text = strings.Trim(text, `"`)
+	value, err := strconv.ParseInt(text, 10, 64)
+	if err != nil || value < 0 {
+		return nil
+	}
+	c.value = &value
+	return nil
 }
 
 // transcriptBlock is the only part of a content block this package reads: a tool call's name and a
@@ -115,19 +143,19 @@ func (t *Transcript) consumeLine(line string, byID map[string]int, current int) 
 			}
 		}
 		if index < 0 {
-			t.Turns = append(t.Turns, Turn{ID: parsed.Message.ID, Model: parsed.Message.Model, Start: stamp, End: stamp})
+			t.Turns = append(t.Turns, Turn{ID: parsed.Message.ID, Model: transcriptModel(parsed.Message.Model), Start: stamp, End: stamp})
 			index = len(t.Turns) - 1
 			if parsed.Message.ID != "" {
 				byID[parsed.Message.ID] = index
 			}
 			fresh = true
 			if t.Model == "" && parsed.Message.Model != "" {
-				t.Model = parsed.Message.Model
+				t.Model = transcriptModel(parsed.Message.Model)
 			}
 		}
 		turn := &t.Turns[index]
 		if turn.Model == "" && parsed.Message.Model != "" {
-			turn.Model = parsed.Message.Model
+			turn.Model = transcriptModel(parsed.Message.Model)
 		}
 		if fresh && parsed.Message.Usage != nil {
 			turn.Tokens = parsed.Message.Usage.tokens()
@@ -174,9 +202,19 @@ func (t *Transcript) consumeLine(line string, byID map[string]int, current int) 
 	}
 }
 
-// tokens converts the wire usage into this package's count shape, keeping every measured zero.
+// tokens converts the wire usage into this package's count shape, keeping every measured zero and
+// dropping every counter the wire could not state as a non-negative integer.
 func (u *transcriptUse) tokens() Tokens {
-	return Tokens{Input: u.Input, Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite}
+	return Tokens{Input: u.Input.value, Output: u.Output.value, CacheRead: u.CacheRead.value, CacheWrite: u.CacheWrite.value}
+}
+
+// transcriptModel keeps a model the record allow-list would accept and drops anything else, so a
+// transcript cannot smuggle free text into the model field `tsp telemetry record` refuses.
+func transcriptModel(model string) string {
+	if model == "" || !modelRe.MatchString(model) {
+		return ""
+	}
+	return model
 }
 
 // parseTranscriptBlocks decodes the array-shaped content Claude writes. A string content (a user
@@ -292,11 +330,19 @@ func addCount(dst **int64, src *int64) {
 }
 
 // cursor is the per-session high-water mark that keeps repeated Stops from counting the same turns
-// twice: the number of turns already counted and the id of the last one, so an append-only
-// transcript can be aligned even if its earlier lines were rewritten.
+// twice: the number of turns already counted and a hash of the last one's message id, so an
+// append-only transcript can be aligned even if its earlier lines were rewritten. Only the hash is
+// stored: the cursor body is a position, never a copy of what the host wrote.
 type cursor struct {
-	Turns int64  `json:"turns"`
-	Last  string `json:"last,omitempty"`
+	Turns    int64  `json:"turns"`
+	LastHash string `json:"last_hash,omitempty"`
+}
+
+// hashMessageID answers the cursor's position for one message id. A hash prefix is enough to name a
+// line and carries no content.
+func hashMessageID(id string) string {
+	sum := sha256.Sum256([]byte(id))
+	return hex.EncodeToString(sum[:16])
 }
 
 // CaptureClaude notes one host_run for the transcript turns this session has not been counted for
@@ -323,21 +369,37 @@ func CaptureClaude(session string, transcript io.Reader) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return false, fmt.Errorf("create telemetry directory: %w", err)
+	}
 	path := cursorPath(dir, session)
+	// The whole read-modify-write is one critical section: a Stop that read the cursor before its
+	// sibling advanced it would count the same turns again.
+	unlock, err := lockCursor(path)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
 	fresh := parsed.after(readCursor(path))
 	if len(fresh.Turns) == 0 {
 		return false, nil
 	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return false, fmt.Errorf("create telemetry directory: %w", err)
-	}
-	// The cursor moves before the event is noted: a ledger line lost to a failed flush is cheaper
-	// than counting the same turn again on the next Stop.
-	if err := writeCursor(path, cursor{Turns: int64(len(parsed.Turns)), Last: parsed.Turns[len(parsed.Turns)-1].ID}); err != nil {
+	// The cursor moves before the event is noted, and the lock is still held: a ledger line lost to a
+	// failed flush is cheaper than counting the same turn again on the next Stop.
+	if err := writeCursor(path, cursor{Turns: int64(len(parsed.Turns)), LastHash: lastMessageHash(parsed)}); err != nil {
 		return false, err
 	}
 	Note(fresh.HostEvent(session))
 	return true, nil
+}
+
+// lastMessageHash answers the cursor position for the transcript's last turn, and "" when that turn
+// carries no message id: a hash of emptiness would name every id-less turn.
+func lastMessageHash(t Transcript) string {
+	if len(t.Turns) == 0 || t.Turns[len(t.Turns)-1].ID == "" {
+		return ""
+	}
+	return hashMessageID(t.Turns[len(t.Turns)-1].ID)
 }
 
 // cursorPath hashes the raw session id: the telemetry directory never carries the host's own
@@ -345,6 +407,30 @@ func CaptureClaude(session string, transcript io.Reader) (bool, error) {
 func cursorPath(dir, session string) string {
 	sum := sha256.Sum256([]byte(session))
 	return filepath.Join(dir, "cursor-"+hex.EncodeToString(sum[:8])+".json")
+}
+
+// cursorLockPath is the file beside the cursor that serializes the read-modify-write of two Stops of
+// the same session. It is hidden so a cursor-* listing still counts one file per session.
+func cursorLockPath(path string) string {
+	return filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".lock")
+}
+
+// lockCursor takes the exclusive lock a Stop holds from the cursor read to the event note. A
+// platform with no cross-process lock proceeds unlocked: the atomic replace still keeps the cursor
+// whole, and losing the measurement is worse than an unserialized one.
+func lockCursor(path string) (func(), error) {
+	file, err := os.OpenFile(cursorLockPath(path), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("open telemetry cursor lock: %w", err)
+	}
+	if err := filelock.Lock(file); err != nil {
+		file.Close()
+		if lockUnavailable(err) {
+			return func() {}, nil
+		}
+		return nil, fmt.Errorf("lock telemetry cursor: %w", err)
+	}
+	return func() { filelock.Unlock(file); file.Close() }, nil
 }
 
 // readCursor answers the stored high-water mark, and an absent or unreadable one as the zero
@@ -361,19 +447,38 @@ func readCursor(path string) cursor {
 	return stored
 }
 
-// writeCursor stores the high-water mark for the next Stop.
+// writeCursor stores the high-water mark for the next Stop. The body goes to a temp file in the same
+// directory and is renamed onto the cursor, so a concurrent reader sees either the old cursor or the
+// new one, never a torn body.
 func writeCursor(path string, stored cursor) error {
 	body, err := json.Marshal(stored)
 	if err != nil {
 		return fmt.Errorf("encode telemetry cursor: %w", err)
 	}
-	if err := os.WriteFile(path, body, 0600); err != nil {
+	temp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("create telemetry cursor: %w", err)
+	}
+	name := temp.Name()
+	defer os.Remove(name)
+	if err := temp.Chmod(0600); err != nil {
+		temp.Close()
+		return fmt.Errorf("protect telemetry cursor: %w", err)
+	}
+	if _, err := temp.Write(body); err != nil {
+		temp.Close()
 		return fmt.Errorf("write telemetry cursor: %w", err)
+	}
+	if err := temp.Close(); err != nil {
+		return fmt.Errorf("write telemetry cursor: %w", err)
+	}
+	if err := os.Rename(name, path); err != nil {
+		return fmt.Errorf("replace telemetry cursor: %w", err)
 	}
 	return nil
 }
 
-// after answers the turns this cursor has not counted. A cursor whose last id the transcript no
+// after answers the turns this cursor has not counted. A cursor whose last id hash the transcript no
 // longer carries cannot be aligned, so it claims nothing new rather than risk double counting.
 func (t Transcript) after(stored cursor) Transcript {
 	if len(t.Turns) == 0 {
@@ -381,10 +486,10 @@ func (t Transcript) after(stored cursor) Transcript {
 	}
 	start := 0
 	switch {
-	case stored.Last != "":
+	case stored.LastHash != "":
 		found := -1
 		for i := range t.Turns {
-			if t.Turns[i].ID == stored.Last {
+			if t.Turns[i].ID != "" && hashMessageID(t.Turns[i].ID) == stored.LastHash {
 				found = i
 				break
 			}
