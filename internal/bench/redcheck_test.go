@@ -334,11 +334,11 @@ func TestFalsifyJudgesOnlyTheTestsAChangeAddsToAPackageBaseCannotBuild(t *testin
 // whose own tests fail does not get the base tree's build failure blamed on code it lacks.
 func TestWitnessNeedsChangedTestsAndAPassingChange(t *testing.T) {
 	dir := redCheckRepo(t)
-	if got, err := witness(dir, "go test -count=1 ./...", nil, time.Minute, "undefined: x", true); got != nil || err != nil {
+	if got, err := witness(dir, "go test -count=1 ./...", nil, time.Minute, "undefined: x", redBudget); got != nil || err != nil {
 		t.Fatalf("witness without changed tests = %v, want nil", got)
 	}
 	writeFile(t, dir, "broken_test.go", "package rc\n\nimport \"testing\"\n\nfunc TestBroken(t *testing.T) { t.Fatal(\"red\") }\n")
-	if got, err := witness(dir, "go test -count=1 ./...", []string{"broken_test.go"}, time.Minute, "undefined: x", true); got != nil || err != nil {
+	if got, err := witness(dir, "go test -count=1 ./...", []string{"broken_test.go"}, time.Minute, "undefined: x", redBudget); got != nil || err != nil {
 		t.Fatalf("witness with a failing change = %v, want nil", got)
 	}
 }
@@ -555,6 +555,38 @@ func TestLinkDependenciesGivesTheBaseTreeTheInstalledModules(t *testing.T) {
 	}
 }
 
+// #499 verifier, through the range: an unchanged test that sets package state is what lets a new test pass in the whole
+// package. The budgeted run selects only the new test, so it runs without that setup and fails. The change's own code runs
+// it the same way and it fails there too, so the red only shows that the test needs its package. It is no witness.
+func TestRangeCheckDoesNotCountATestThatOnlyFailsWithoutItsSetup(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real git and go runner")
+	}
+	dir := t.TempDir()
+	writeFile(t, dir, "go.mod", "module scratch\n\ngo 1.21\n")
+	writeFile(t, dir, "scratch.go", "package scratch\n")
+	writeFile(t, dir, "a_setup_test.go", "package scratch\n\nimport \"testing\"\n\nvar ready bool\n\nfunc TestSetup(t *testing.T) { ready = true }\n")
+	for _, args := range [][]string{{"init", "-q"}, {"config", "user.email", "t@example.com"}, {"config", "user.name", "t"}} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	commitAll(t, dir, "base")
+	writeFile(t, dir, "dep_test.go", "package scratch\n\nimport \"testing\"\n\nfunc TestDep(t *testing.T) {\n\tif !ready {\n\t\tt.Fatal(\"ready is not set\")\n\t}\n}\n")
+	writeFile(t, dir, "scratch.go", "package scratch\n\nfunc Extra() int { return 1 }\n")
+	commitAll(t, dir, "dep")
+	rep, err := RedCheckRange(dir, "", "HEAD~1", []string{"scratch.go", "dep_test.go"}, 2*time.Minute)
+	if err != nil {
+		t.Fatalf("RedCheckRange: %v", err)
+	}
+	if len(rep.Red) != 0 {
+		t.Fatalf("red = %v: TestDep fails only without TestSetup, so it is not a witness", rep.Red)
+	}
+	if len(rep.Unjudged) != 1 || rep.Unjudged[0].Test != "scratch.TestDep" || !strings.Contains(rep.Unjudged[0].Reason, "without the package's other tests") {
+		t.Fatalf("unjudged = %+v, want scratch.TestDep named with the isolation reason", rep.Unjudged)
+	}
+}
+
 // #499 guard, written after the helper: the budget narrows a go test run to the names the testing package reports, a
 // Test, Example or Fuzz function with nothing lower case after the prefix. A method, a helper, TestMain and a file that
 // is not a Go test file are not names a run selects.
@@ -614,6 +646,22 @@ func TestRangeCheckFailsClosedWhenItsSuiteOutlivesTheDeadline(t *testing.T) {
 	}
 }
 
+// #499 guard: the run that confirms a red on the change's own code is bounded like the others. The change's code is the
+// only one that starts slowly, so only that run outlives the deadline: the verdict must be a timeout, never a red.
+func TestRangeCheckFailsClosedWhenTheConfirmationOutlivesTheDeadline(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real git and go runner")
+	}
+	dir := redCheckRepo(t)
+	writeFile(t, dir, "agent_test.go", "package rc\n\nimport \"testing\"\n\nfunc TestOrderIsSorted(t *testing.T) {\n\tif Order() != \"abc\" {\n\t\tt.Fatal(Order())\n\t}\n}\n")
+	writeFile(t, dir, "order.go", "package rc\n\nimport \"time\"\n\nfunc init() { time.Sleep(time.Minute) }\n\nfunc Order() string { return \"abc\" }\n\nfunc Len() int { return len(Order()) }\n")
+	commitAll(t, dir, "change")
+	rep, err := RedCheckRange(dir, "", "HEAD~1", []string{"agent_test.go"}, 10*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "could not be judged (timed out after 10s)") {
+		t.Fatalf("a red the change's own code cannot confirm within the deadline must not be judged: err = %v, red = %v", err, rep.Red)
+	}
+}
+
 // #499: a package slower than the deadline must not hide the test the change adds. The base run and the candidate run
 // name only the changed tests, so an existing test that outlives the deadline is never run to reach them.
 func TestRangeCheckJudgesARedTestInAPackageSlowerThanTheDeadline(t *testing.T) {
@@ -625,6 +673,8 @@ func TestRangeCheckJudgesARedTestInAPackageSlowerThanTheDeadline(t *testing.T) {
 	writeFile(t, dir, "a_slow_test.go", "package rc\n\nimport (\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestSlowSetup(t *testing.T) {\n\ttime.Sleep(time.Minute)\n}\n")
 	commitAll(t, dir, "slow package")
 	writeFile(t, dir, "agent_test.go", "package rc\n\nimport \"testing\"\n\nfunc TestOrderIsSorted(t *testing.T) {\n\tif Order() != \"abc\" {\n\t\tt.Fatal(Order())\n\t}\n}\n")
+	// The change also fixes the defect the test pins, so the change's own code passes it: a red is a witness only when it does.
+	writeFile(t, dir, "order.go", "package rc\n\nfunc Order() string { return \"abc\" }\n\nfunc Len() int { return len(Order()) }\n")
 	commitAll(t, dir, "change")
 	rep, err := RedCheckRange(dir, "", "HEAD~1", []string{"agent_test.go"}, 10*time.Second)
 	if err != nil {
@@ -648,8 +698,11 @@ func TestRangeCheckJudgesAnExistingTestTheChangeEdits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RedCheckRange: %v", err)
 	}
-	if want := []string{"example.com/rc.TestLen"}; !reflect.DeepEqual(rep.Red, want) {
-		t.Fatalf("red = %v, want %v: an existing test the change edited must be judged", rep.Red, want)
+	if len(rep.Red) != 0 {
+		t.Fatalf("red = %v: TestLen also fails on the change's own code, so it is not a witness", rep.Red)
+	}
+	if len(rep.Unjudged) != 1 || rep.Unjudged[0].Test != "example.com/rc.TestLen" {
+		t.Fatalf("unjudged = %+v, want example.com/rc.TestLen: an existing test the change edited must be judged, not dropped by the budget", rep.Unjudged)
 	}
 }
 

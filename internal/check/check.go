@@ -79,6 +79,7 @@ type Witness struct {
 	PinsNothing []string
 	NewCode     []string
 	Base        string
+	Unjudged    []string
 }
 
 const optOutName = ".no-testing-gate"
@@ -664,9 +665,9 @@ func witnessVerdict(root string, files []string, d Deps) Result {
 		return Result{ReasonCode: ReasonWitness, TestFiles: witness.TestFiles, Red: witness.Red, PinsNothing: witness.PinsNothing, NewCode: witness.NewCode, Text: fmt.Sprintf("%d name(s) this change adds and the base commit does not define, so these tests witness it by not compiling without it: %s", len(w.NewCode), strings.Join(w.NewCode, ", "))}
 	}
 	if len(w.Red) == 0 {
-		return Result{Exit: 1, ReasonCode: ReasonPinsNothing, TestFiles: witness.TestFiles, Red: witness.Red, PinsNothing: witness.PinsNothing, NewCode: witness.NewCode, Text: "no new test fails on " + where + ", so none of them pins a defect: change the input or setup until a test fails for the reason the contract names, or run tsp redcheck to see each test"}
+		return Result{Exit: 1, ReasonCode: ReasonPinsNothing, TestFiles: witness.TestFiles, Red: witness.Red, PinsNothing: witness.PinsNothing, NewCode: witness.NewCode, Text: "no new test fails on " + where + ", so none of them pins a defect: change the input or setup until a test fails for the reason the contract names, or run tsp redcheck to see each test" + unjudgedNote(w.Unjudged)}
 	}
-	return Result{ReasonCode: ReasonWitness, TestFiles: witness.TestFiles, Red: witness.Red, PinsNothing: witness.PinsNothing, NewCode: witness.NewCode, Text: fmt.Sprintf("%d new test(s) fail on %s: %s", len(w.Red), where, strings.Join(w.Red, ", "))}
+	return Result{ReasonCode: ReasonWitness, TestFiles: witness.TestFiles, Red: witness.Red, PinsNothing: witness.PinsNothing, NewCode: witness.NewCode, Text: fmt.Sprintf("%d new test(s) fail on %s: %s", len(w.Red), where, strings.Join(w.Red, ", ")) + unjudgedNote(w.Unjudged)}
 }
 
 // WitnessCounts is the content-free shape of what the red check saw: how many test files, how many
@@ -683,6 +684,14 @@ func WitnessCounts(w Witness) Result {
 func witnessCount(n int) *int64 {
 	value := int64(n)
 	return &value
+}
+
+// unjudgedNote names the new tests the gate could not stand behind, each with the reason it gives.
+func unjudgedNote(unjudged []string) string {
+	if len(unjudged) == 0 {
+		return ""
+	}
+	return "; not judged alone: " + strings.Join(unjudged, "; ")
 }
 
 // waiver is what --no-test-needed records: a person's reason, bound to the content of the changed
@@ -767,9 +776,13 @@ func redCheck(root, suite, base string, candidate []string) (Witness, error) {
 	if base != "" {
 		rep, err = bench.RedCheckRange(root, suite, base, candidate, 5*time.Minute)
 	} else {
-		rep, err = bench.RedCheck(root, suite, 5*time.Minute)
+		rep, err = bench.RedCheckGate(root, suite, 5*time.Minute)
 	}
-	return Witness{TestFiles: rep.TestFiles, Red: rep.Red, PinsNothing: rep.PinsNothing, NewCode: rep.NewCode, Base: base}, err
+	w := Witness{TestFiles: rep.TestFiles, Red: rep.Red, PinsNothing: rep.PinsNothing, NewCode: rep.NewCode, Base: base}
+	for _, u := range rep.Unjudged {
+		w.Unjudged = append(w.Unjudged, u.Test+" ("+u.Reason+")")
+	}
+	return w, err
 }
 
 // ignoredPlanWarning names the one thing check cannot see by reading the file: a plan path git will

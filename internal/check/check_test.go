@@ -583,6 +583,40 @@ func TestBaseModeAsksForAWitnessEvenWhenThePlanOwes(t *testing.T) {
 	}
 }
 
+// #499 verifier, through the gate: an unchanged setup test makes a new test pass in the whole package, and the budgeted
+// range run calls that test red on its own. The gate must block the range rather than read that red as a pinned defect.
+func TestBaseModeDoesNotPassARedThatOnlyFailsWithoutItsSetup(t *testing.T) {
+	dir := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-c", "user.email=t@t", "-c", "user.name=t"}, args...)...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	write := func(rel, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, rel), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git("init", "-q")
+	write("go.mod", "module scratch\n\ngo 1.21\n")
+	write("scratch.go", "package scratch\n")
+	write("a_setup_test.go", "package scratch\n\nimport \"testing\"\n\nvar ready bool\n\nfunc TestSetup(t *testing.T) { ready = true }\n")
+	git("add", ".")
+	git("commit", "-qm", "base")
+	write("dep_test.go", "package scratch\n\nimport \"testing\"\n\nfunc TestDep(t *testing.T) {\n\tif !ready {\n\t\tt.Fatal(\"ready is not set\")\n\t}\n}\n")
+	write("scratch.go", "package scratch\n\nfunc Extra() int { return 1 }\n")
+	git("add", ".")
+	git("commit", "-qm", "dep")
+	res := Run(dir, Deps{Base: "HEAD~1", Gentle: func() bool { return false }})
+	if res.Exit == 0 || strings.Contains(res.Text, "new test(s) fail") {
+		t.Fatalf("exit = %d, want the range blocked: a test that fails only without its setup is not a witness:\n%s", res.Exit, res.Text)
+	}
+}
+
 // #499: a suite the deadline ended has not judged the change. The gate blocks and says so, instead of reading the run it
 // finished as "no new test fails", and a witness that run did report is not counted either.
 func TestBaseModeNamesATimeoutAsCouldNotBeJudged(t *testing.T) {
