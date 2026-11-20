@@ -642,6 +642,12 @@ func witnessVerdict(root string, files []string, d Deps) Result {
 	}
 	w, err := d.RedCheck(root)
 	if err != nil {
+		// A suite the deadline ended already reads "could not be judged (timed out after ...)", so the verdict
+		// says it once, in that form.
+		var timedOut *bench.SuiteTimeoutError
+		if errors.As(err, &timedOut) {
+			return Result{Exit: 1, ReasonCode: ReasonError, Text: "the new tests " + err.Error()}
+		}
 		return Result{Exit: 1, ReasonCode: ReasonError, Text: "the new tests could not be judged: " + err.Error()}
 	}
 	witness := WitnessCounts(w)

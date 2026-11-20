@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"os"
 	"os/exec"
@@ -14,6 +17,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/alesierraalta/tsp/internal/hookcmd"
 )
@@ -29,6 +34,18 @@ type RedCheckReport struct {
 	// NewCode names the identifiers the changed tests reference and the base commit does not define. They are
 	// the reason a package a change introduces cannot be judged by running its tests against base at all.
 	NewCode []string `json:"new_code,omitempty"`
+}
+
+// SuiteTimeoutError is the answer a red check gives when the deadline ended one of its suite runs. The run reported
+// only the tests it finished, and a test it never reached has no outcome: no verdict on it can say that it passes, or
+// that no new test fails.
+type SuiteTimeoutError struct {
+	Suite   string
+	Timeout time.Duration
+}
+
+func (e *SuiteTimeoutError) Error() string {
+	return fmt.Sprintf("could not be judged (timed out after %s): the suite %q did not finish, so a test it never reached has no outcome", e.Timeout, e.Suite)
 }
 
 // RedCheck runs the tests added or changed in the repository holding dir against the code its HEAD commit
@@ -62,15 +79,23 @@ func RedCheckRange(dir, suite, base string, changed []string, timeout time.Durat
 	return redCheckAt(dir, suite, base, tests, timeout)
 }
 
+// redCheckAt is what RedCheck, RedCheckAt and RedCheckRange ask. Its runs are budgeted: they name only the changed Go
+// tests, so the deadline covers the tests that matter.
 func redCheckAt(dir, suite, rev string, agentFiles []string, timeout time.Duration) (RedCheckReport, error) {
-	rep, _, _, _, err := redCheckDetail(dir, suite, rev, agentFiles, timeout)
+	rep, _, _, _, err := redCheckRun(dir, suite, rev, agentFiles, timeout, true)
 	return rep, err
 }
 
-// redCheckDetail is redCheckAt with the two outcome maps it compares: the tests rev's own code ran, and the
-// same tests with the change's files. Falsify needs the first map to tell a new test from an existing one,
-// which the report alone cannot say.
+// redCheckDetail is the unbudgeted red check, with the two outcome maps it compares: the tests rev's own code ran, and
+// the same tests with the change's files. Falsify needs the first map to tell a new test from an existing one, which the
+// report alone cannot say, so its runs stay whole: every test the package holds is in both maps.
 func redCheckDetail(dir, suite, rev string, agentFiles []string, timeout time.Duration) (rep RedCheckReport, before, after map[string]bool, out string, err error) {
+	return redCheckRun(dir, suite, rev, agentFiles, timeout, false)
+}
+
+// redCheckRun is the red check. A budgeted run names only the changed Go tests, so the deadline covers the tests that
+// matter; an unbudgeted run keeps the package whole.
+func redCheckRun(dir, suite, rev string, agentFiles []string, timeout time.Duration, budgeted bool) (rep RedCheckReport, before, after map[string]bool, out string, err error) {
 	root, head, files, err := redCheckTree(dir, rev, agentFiles)
 	if err != nil {
 		return rep, nil, nil, "", err
@@ -90,7 +115,7 @@ func redCheckDetail(dir, suite, rev string, agentFiles []string, timeout time.Du
 	}
 	rep.Suite = suite
 	run := runFiles(root, files)
-	before, after, out, err = runSuites(head, root, run, suite, timeout)
+	before, after, out, err = runSuites(head, root, run, suite, timeout, budgeted)
 	if err != nil {
 		return rep, before, after, out, err
 	}
@@ -98,13 +123,17 @@ func redCheckDetail(dir, suite, rev string, agentFiles []string, timeout time.Du
 	// Without one outcome per test name (a build failure, a runner the parser cannot read) nothing is known about
 	// any single test, and a failed build must never read as a red witness.
 	if _, wholeSuite := after["suite"]; len(after) == 0 || (len(after) == 1 && wholeSuite) {
-		return rep, before, after, out, noOutcomes(&rep, root, suite, files, timeout, out)
+		return rep, before, after, out, noOutcomes(&rep, root, suite, files, timeout, out, budgeted)
 	}
 	// One package that does not build at base hides inside an aggregate run: its tests never report, so they cannot
 	// fail, and the other packages keep the report looking judged. A test that cannot be built at base cannot pass
 	// there either, so it is a witness when the change itself compiles and passes it.
 	if len(rep.Red) == 0 && strings.Contains(out, "[build failed]") {
-		if packages := witness(root, suite, files, timeout, out); len(packages) > 0 {
+		packages, err := witness(root, suite, files, timeout, out, budgeted)
+		if err != nil {
+			return rep, before, after, out, err
+		}
+		if len(packages) > 0 {
 			rep.NewCode = packages
 			return rep, before, after, out, nil
 		}
@@ -178,27 +207,102 @@ func inNestedModule(root, dir string) bool {
 	return false
 }
 
-// runSuites runs the suite at HEAD and again with the change's test files: the two outcomes judgeTests compares.
-func runSuites(head, root string, files []string, suite string, timeout time.Duration) (before, after map[string]bool, out string, err error) {
-	before, _, _, _ = perTest(head, suite, timeout)
-	after, _, out, err = testsOn(head, "", root, files, suite, timeout)
-	return before, after, out, err
+// runSuites runs the suite at HEAD and again with the change's test files: the two outcomes judgeTests compares. A
+// budgeted pair names only the changed tests, and a run the deadline ends is no answer: a test it never reached has no
+// outcome, so the caller gets the timeout instead of a partial set of outcomes that reads as "nothing fails".
+func runSuites(head, root string, files []string, suite string, timeout time.Duration, budgeted bool) (before, after map[string]bool, out string, err error) {
+	only := budgetNames(budgeted, root, files)
+	base, _ := perTestRun(head, suite, timeout, only)
+	before = base.tests
+	if base.timedOut {
+		return before, nil, base.out, &SuiteTimeoutError{Suite: suite, Timeout: timeout}
+	}
+	dir, err := stage(head, "", root, files)
+	if err != nil {
+		return before, nil, "", err
+	}
+	defer os.RemoveAll(dir)
+	run, err := perTestRun(dir, suite, timeout, only, files...)
+	after, out = run.tests, run.out
+	if err != nil {
+		return before, after, out, err
+	}
+	if run.timedOut {
+		return before, after, out, &SuiteTimeoutError{Suite: suite, Timeout: timeout}
+	}
+	return before, after, out, nil
+}
+
+// budgetNames are the tests a budgeted run selects by name. An unbudgeted run selects none, so its package runs whole.
+func budgetNames(budgeted bool, root string, files []string) []string {
+	if !budgeted {
+		return nil
+	}
+	return changedGoTests(root, files)
+}
+
+// changedGoTests names the top-level tests the changed Go test files declare, which go test -run selects by name: a
+// Test, Example or Fuzz function. A test an edit touched keeps its name, so a table test a row was added to is named
+// here too, and the budget never filters out a test the change edited.
+func changedGoTests(root string, files []string) []string {
+	seen := map[string]bool{}
+	var names []string
+	for _, f := range files {
+		if !strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), filepath.Join(root, filepath.FromSlash(f)), nil, parser.SkipObjectResolution)
+		if err != nil {
+			continue
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || !isGoTestName(fn.Name.Name) || seen[fn.Name.Name] {
+				continue
+			}
+			seen[fn.Name.Name] = true
+			names = append(names, fn.Name.Name)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+// isGoTestName reads a name the way the testing package does: the prefix alone, or the prefix then a character that is
+// not lower case. TestMain is the runner's entry point, not a test it reports.
+func isGoTestName(name string) bool {
+	if name == "TestMain" {
+		return false
+	}
+	for _, prefix := range []string{"Test", "Example", "Fuzz"} {
+		rest, ok := strings.CutPrefix(name, prefix)
+		if !ok {
+			continue
+		}
+		r, _ := utf8.DecodeRuneInString(rest)
+		return rest == "" || !unicode.IsLower(r)
+	}
+	return false
 }
 
 // witness names the packages whose changed tests the base commit cannot build, when the change's own code
-// compiles and passes them.
-func witness(root, suite string, files []string, timeout time.Duration, out string) []string {
+// compiles and passes them. A run of the change's own code that the deadline ends names none, and says why.
+func witness(root, suite string, files []string, timeout time.Duration, out string, budgeted bool) ([]string, error) {
 	if len(files) == 0 {
-		return nil
+		return nil, nil
 	}
-	return newCodeWitness(root, suite, files, timeout, out)
+	return newCodeWitness(root, suite, files, timeout, out, budgeted)
 }
 
 // noOutcomes reports the new-code witness a build failure names, or why the suite yielded no per-test outcome.
 // A package the change creates cannot compile at base: its tests name symbols base never defined. That is a
 // witness only when the change's own code compiles the same tests.
-func noOutcomes(rep *RedCheckReport, root, suite string, files []string, timeout time.Duration, out string) error {
-	if packages := witness(root, suite, files, timeout, out); len(packages) > 0 {
+func noOutcomes(rep *RedCheckReport, root, suite string, files []string, timeout time.Duration, out string, budgeted bool) error {
+	packages, err := witness(root, suite, files, timeout, out, budgeted)
+	if err != nil {
+		return err
+	}
+	if len(packages) > 0 {
 		rep.NewCode = packages
 		return nil
 	}
@@ -340,14 +444,20 @@ func inlineNameInFile(root, p string, failures map[string]bool) string {
 // newCodeWitness names the packages whose changed tests cannot be built from the base commit at all. The answer
 // needs the change's own code to compile and pass those same tests, so a test that is broken against the change
 // too stays unjudgeable instead of being excused.
-func newCodeWitness(root, suite string, files []string, timeout time.Duration, baseOut string) []string {
-	own, _, _, err := perTest(root, suite, timeout, files...)
-	if err != nil || !everyTestPasses(own) {
-		return nil
+func newCodeWitness(root, suite string, files []string, timeout time.Duration, baseOut string, budgeted bool) ([]string, error) {
+	own, err := perTestRun(root, suite, timeout, budgetNames(budgeted, root, files), files...)
+	if err != nil {
+		return nil, nil
+	}
+	if own.timedOut {
+		return nil, &SuiteTimeoutError{Suite: suite, Timeout: timeout}
+	}
+	if !everyTestPasses(own.tests) {
+		return nil, nil
 	}
 	packages := packagesNamedByFailure(files, baseOut)
 	sort.Strings(packages)
-	return packages
+	return packages, nil
 }
 
 // everyTestPasses reports whether the change's own code ran each of its tests and all of them

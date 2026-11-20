@@ -58,6 +58,13 @@ func perTestCommand(suite string) (argv []string, parser func(string) map[string
 
 // runCapture runs argv in dir and returns the exit code with the complete combined output.
 func runCapture(dir string, argv []string, timeout time.Duration) (int, string) {
+	code, out, _ := runCaptureTimed(dir, argv, timeout)
+	return code, out
+}
+
+// runCaptureTimed is runCapture, and it also reports whether the deadline ended the run. A process the deadline kills
+// has no exit status of its own, and its output stops wherever the kill found it: that is not a report of the suite.
+func runCaptureTimed(dir string, argv []string, timeout time.Duration) (code int, out string, timedOut bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	// A repository interpreter under /tmp must remain visible in staged runs.
@@ -75,19 +82,20 @@ func runCapture(dir string, argv []string, timeout time.Duration) (int, string) 
 	var buf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &buf, &buf
 	err := runBounded(cmd)
-	code := 0
+	code = 0
 	if err != nil {
 		code = -1
 		if ee := (&exec.ExitError{}); errors.As(err, &ee) {
 			code = ee.ExitCode()
 		}
+		timedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
 	}
 	if data, e := os.ReadFile(report); e == nil {
 		_ = os.Remove(report)
 		buf.WriteString("\n")
 		buf.Write(data)
 	}
-	return code, buf.String()
+	return code, buf.String(), timedOut
 }
 
 // goValueFlags are the go test and build flags whose value may be the next word, so that word is
@@ -157,6 +165,39 @@ func withTestPackages(argv, testFiles []string) []string {
 	}
 	out := append(append([]string{}, argv[:at]...), extra...)
 	return append(out, argv[at:]...)
+}
+
+// withTestNames narrows a go test argv to the named tests, so a budget covers the tests a change added or edited
+// rather than every test in the packages it names. Names are top-level tests: a subtest runs with its parent. A suite
+// that already selects its tests with -run keeps its own selection, and no names leave the argv as it was.
+func withTestNames(argv, names []string) []string {
+	if len(names) == 0 || len(argv) < 3 || hasGoFlag(argv, "-run") {
+		return argv
+	}
+	quoted := make([]string, len(names))
+	for i, name := range names {
+		quoted[i] = regexp.QuoteMeta(name)
+	}
+	out := append([]string{}, argv[:3]...)
+	out = append(out, "-run", "^("+strings.Join(quoted, "|")+")$")
+	return append(out, argv[3:]...)
+}
+
+// hasGoFlag reports whether a go test argv sets the flag before any -args, under either spelling of its name.
+func hasGoFlag(argv []string, flag string) bool {
+	for _, word := range argv {
+		if word == "-args" || word == "--args" {
+			break
+		}
+		if !strings.HasPrefix(word, "-") {
+			continue
+		}
+		name, _, _ := strings.Cut(word, "=")
+		if goFlagName(name) == flag {
+			return true
+		}
+	}
+	return false
 }
 
 // goPatternsCover reports whether relative package patterns (., ./x, ./x/, ./x/..., ./...) include dir.
@@ -306,30 +347,48 @@ func PerTest(dir, suite string, timeout time.Duration) (map[string]bool, int, st
 // format yields the single entry "suite". A suite the splitter cannot read is refused before it runs.
 // Go and pytest suites also run agent tests outside their scoped paths.
 func perTest(dir, suite string, timeout time.Duration, testFiles ...string) (map[string]bool, int, string, error) {
+	run, err := perTestRun(dir, suite, timeout, nil, testFiles...)
+	return run.tests, run.code, run.out, err
+}
+
+// suiteRun is one run of a suite: the outcome each test reported, and whether the deadline ended the run. A run the
+// deadline ended reported only the tests it had finished, so its outcomes are no verdict on the rest of the suite.
+type suiteRun struct {
+	tests    map[string]bool
+	code     int
+	out      string
+	timedOut bool
+}
+
+// perTestRun is perTest with the deadline's outcome. only names the tests a Go run selects with -run; nil runs the
+// suite whole, as perTest always has, and the other runners are never narrowed.
+func perTestRun(dir, suite string, timeout time.Duration, only []string, testFiles ...string) (suiteRun, error) {
 	argv, parser, err := perTestCommand(suite)
 	if err != nil {
-		return nil, -1, "", err
+		return suiteRun{code: -1}, err
 	}
 	if argv == nil {
-		return nil, -1, "", nil
+		return suiteRun{code: -1}, nil
 	}
 	if argv[0] == "go" && len(argv) > 1 && argv[1] == "test" {
-		argv = withTestPackages(argv, testFiles)
+		argv = withTestNames(withTestPackages(argv, testFiles), only)
 	} else if argv[0] == "pytest" {
 		argv = withPythonTestFiles(dir, argv, testFiles, 1)
 	} else if len(argv) > 2 && argv[1] == "-m" && argv[2] == "pytest" {
 		argv = withPythonTestFiles(dir, argv, testFiles, 3)
 	}
-	code, out := runCapture(dir, argv, timeout)
+	code, out, timedOut := runCaptureTimed(dir, argv, timeout)
+	run := suiteRun{code: code, out: out, timedOut: timedOut}
 	if parser == nil {
-		return map[string]bool{"suite": code == 0}, code, out, nil
+		run.tests = map[string]bool{"suite": code == 0}
+		return run, nil
 	}
-	tests := parser(out)
-	if len(tests) == 0 {
+	run.tests = parser(out)
+	if len(run.tests) == 0 {
 		// A build failure or an empty run: the whole suite stands as one result.
-		tests = map[string]bool{"suite": code == 0}
+		run.tests = map[string]bool{"suite": code == 0}
 	}
-	return tests, code, out, nil
+	return run, nil
 }
 
 // Jest and Vitest share assertionResults. Combined output can include diagnostics.

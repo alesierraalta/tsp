@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -302,15 +303,42 @@ func TestRangeCheckJudgesARecordedRoundWithoutTheAgentFileList(t *testing.T) {
 	}
 }
 
+// #499 guard for tsp redcheck --falsify: a change whose test cannot build at base names its package as new code, and the
+// verdicts cover only the tests the change adds. The package's other tests ran at HEAD, so they are not new, and falsify
+// needs HEAD's whole outcome map to tell them apart.
+func TestFalsifyJudgesOnlyTheTestsAChangeAddsToAPackageBaseCannotBuild(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real git and go runner")
+	}
+	dir := redCheckRepo(t)
+	writeFile(t, dir, "order.go", "package rc\n\nfunc Order() string { return \"cab\" }\n\nfunc Len() int { return len(Order()) }\n\nfunc Seats() int { return 4 }\n")
+	writeFile(t, dir, "seats_test.go", "package rc\n\nimport \"testing\"\n\nfunc TestSeats(t *testing.T) {\n\tif Seats() != 4 {\n\t\tt.Fatal(Seats())\n\t}\n}\n")
+	commitAll(t, dir, "change")
+	red, before, _, _, err := redCheckDetail(dir, "go test -count=1 .", "HEAD~1", []string{"seats_test.go"}, 2*time.Minute)
+	if err != nil {
+		t.Fatalf("redCheckDetail: %v", err)
+	}
+	if want := []string{"."}; !reflect.DeepEqual(red.NewCode, want) {
+		t.Fatalf("new code = %v, want %v", red.NewCode, want)
+	}
+	got, _, err := falsifyVerdicts(dir, []string{"seats_test.go"}, red, before, 2*time.Minute)
+	if err != nil {
+		t.Fatalf("falsifyVerdicts: %v", err)
+	}
+	if want := []FalsifyVerdict{{Test: "example.com/rc.TestSeats", Verdict: FalsifyWitness}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("verdicts = %+v, want %+v: TestLen ran at HEAD, so it is not a test the change adds", got, want)
+	}
+}
+
 // witness keeps the record path's rule: without a changed test file there is nothing to excuse, and a change
 // whose own tests fail does not get the base tree's build failure blamed on code it lacks.
 func TestWitnessNeedsChangedTestsAndAPassingChange(t *testing.T) {
 	dir := redCheckRepo(t)
-	if got := witness(dir, "go test -count=1 ./...", nil, time.Minute, "undefined: x"); got != nil {
+	if got, err := witness(dir, "go test -count=1 ./...", nil, time.Minute, "undefined: x", true); got != nil || err != nil {
 		t.Fatalf("witness without changed tests = %v, want nil", got)
 	}
 	writeFile(t, dir, "broken_test.go", "package rc\n\nimport \"testing\"\n\nfunc TestBroken(t *testing.T) { t.Fatal(\"red\") }\n")
-	if got := witness(dir, "go test -count=1 ./...", []string{"broken_test.go"}, time.Minute, "undefined: x"); got != nil {
+	if got, err := witness(dir, "go test -count=1 ./...", []string{"broken_test.go"}, time.Minute, "undefined: x", true); got != nil || err != nil {
 		t.Fatalf("witness with a failing change = %v, want nil", got)
 	}
 }
@@ -524,5 +552,139 @@ func TestLinkDependenciesGivesTheBaseTreeTheInstalledModules(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(plain, "node_modules")); err == nil {
 		t.Fatal("linked node_modules that do not exist in the worktree")
+	}
+}
+
+// #499 guard, written after the helper: the budget narrows a go test run to the names the testing package reports, a
+// Test, Example or Fuzz function with nothing lower case after the prefix. A method, a helper, TestMain and a file that
+// is not a Go test file are not names a run selects.
+func TestChangedGoTestsNamesWhatGoTestRunsByName(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "a_test.go", "package a\n\nimport \"testing\"\n\n"+
+		"func TestOne(t *testing.T) {}\n"+
+		"func Test(t *testing.T) {}\n"+
+		"func Testing(t *testing.T) {}\n"+
+		"func TestMain(m *testing.M) {}\n"+
+		"func ExampleOne() {}\n"+
+		"func FuzzOne(f *testing.F) {}\n"+
+		"func helper() {}\n"+
+		"type T struct{}\n"+
+		"func (T) TestMethod(t *testing.T) {}\n")
+	writeFile(t, dir, "notes.txt", "func TestNotGo() {}\n")
+	got := changedGoTests(dir, []string{"a_test.go", "missing_test.go", "notes.txt"})
+	if want := []string{"ExampleOne", "FuzzOne", "Test", "TestOne"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("names = %v, want %v", got, want)
+	}
+}
+
+// #499 guard, written after the helper: a go test run is narrowed only when the suite does not select its own tests. A
+// suite with -run keeps that selection, and no names leave the argv as it was.
+func TestWithTestNamesKeepsTheSuitesOwnSelection(t *testing.T) {
+	argv := []string{"go", "test", "-json", "-count=1", "./pkg"}
+	want := []string{"go", "test", "-json", "-run", "^(TestA|TestB)$", "-count=1", "./pkg"}
+	if got := withTestNames(argv, []string{"TestA", "TestB"}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("narrowed argv = %q, want %q", got, want)
+	}
+	if got := withTestNames(argv, nil); !reflect.DeepEqual(got, argv) {
+		t.Fatalf("no names changed the argv: %q", got)
+	}
+	own := []string{"go", "test", "-json", "-run=TestOwn", "./pkg"}
+	if got := withTestNames(own, []string{"TestA"}); !reflect.DeepEqual(got, own) {
+		t.Fatalf("a suite's own -run was overridden: %q", got)
+	}
+}
+
+// #499: a suite the deadline ends has reported only the tests it finished. Judged as a whole, a new test that never
+// ran reads as absent, and the gate answers "no new test fails" about a test it never executed. The run must name the
+// deadline instead, so the unreached test cannot be read as passing.
+func TestRangeCheckFailsClosedWhenItsSuiteOutlivesTheDeadline(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real git and go runner")
+	}
+	dir := redCheckRepo(t)
+	// TestAFastPin finishes first and passes on the base commit. TestZSlowRed is the defect's witness, but it runs past
+	// the deadline, so only the first test reports.
+	writeFile(t, dir, "agent_test.go", "package rc\n\nimport (\n\t\"testing\"\n\t\"time\"\n)\n\n"+
+		"func TestAFastPin(t *testing.T) {}\n\n"+
+		"func TestZSlowRed(t *testing.T) {\n\ttime.Sleep(time.Minute)\n\tif Order() != \"abc\" {\n\t\tt.Fatal(Order())\n\t}\n}\n")
+	commitAll(t, dir, "change")
+	rep, err := RedCheckRange(dir, "", "HEAD~1", []string{"agent_test.go"}, 10*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "could not be judged (timed out after 10s)") {
+		t.Fatalf("a suite the deadline ended must not be judged: err = %v, red = %v, pins nothing = %v", err, rep.Red, rep.PinsNothing)
+	}
+}
+
+// #499: a package slower than the deadline must not hide the test the change adds. The base run and the candidate run
+// name only the changed tests, so an existing test that outlives the deadline is never run to reach them.
+func TestRangeCheckJudgesARedTestInAPackageSlowerThanTheDeadline(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real git and go runner")
+	}
+	dir := redCheckRepo(t)
+	// The file sorts before the change's, so a run of the whole package spends the deadline on it.
+	writeFile(t, dir, "a_slow_test.go", "package rc\n\nimport (\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestSlowSetup(t *testing.T) {\n\ttime.Sleep(time.Minute)\n}\n")
+	commitAll(t, dir, "slow package")
+	writeFile(t, dir, "agent_test.go", "package rc\n\nimport \"testing\"\n\nfunc TestOrderIsSorted(t *testing.T) {\n\tif Order() != \"abc\" {\n\t\tt.Fatal(Order())\n\t}\n}\n")
+	commitAll(t, dir, "change")
+	rep, err := RedCheckRange(dir, "", "HEAD~1", []string{"agent_test.go"}, 10*time.Second)
+	if err != nil {
+		t.Fatalf("a new test in a package slower than the deadline must still be judged: %v", err)
+	}
+	if want := []string{"example.com/rc.TestOrderIsSorted"}; !reflect.DeepEqual(rep.Red, want) {
+		t.Fatalf("red = %v, want %v (pins nothing: %v)", rep.Red, want, rep.PinsNothing)
+	}
+}
+
+// #499 guard: the budget names the tests a change touches, so an existing test the change edits keeps its name and is
+// judged. A row added to a table test that already passed at base is the case a name filter would drop.
+func TestRangeCheckJudgesAnExistingTestTheChangeEdits(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real git and go runner")
+	}
+	dir := redCheckRepo(t)
+	writeFile(t, dir, "order_test.go", "package rc\n\nimport \"testing\"\n\nfunc TestLen(t *testing.T) {\n\tfor _, want := range []int{3, 4} {\n\t\tif Len() != want {\n\t\t\tt.Fatal(Len())\n\t\t}\n\t}\n}\n")
+	commitAll(t, dir, "change")
+	rep, err := RedCheckRange(dir, "", "HEAD~1", []string{"order_test.go"}, 2*time.Minute)
+	if err != nil {
+		t.Fatalf("RedCheckRange: %v", err)
+	}
+	if want := []string{"example.com/rc.TestLen"}; !reflect.DeepEqual(rep.Red, want) {
+		t.Fatalf("red = %v, want %v: an existing test the change edited must be judged", rep.Red, want)
+	}
+}
+
+// #499 guard: the budget is a Go concern. A pytest suite still runs its changed files whole, so its verdicts are the
+// ones it gave before the budget existed.
+func TestRangeCheckKeepsANonGoSuiteWholeAsBefore(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs pytest")
+	}
+	if err := exec.Command("python3", "-m", "pytest", "--version").Run(); err != nil {
+		t.Skip("pytest not installed")
+	}
+	dir := t.TempDir()
+	writeFile(t, dir, "app/__init__.py", "")
+	writeFile(t, dir, "app/order.py", "def order():\n    return 'cab'\n")
+	writeFile(t, dir, "tests/test_order.py", "from app.order import order\n\ndef test_len():\n    assert len(order()) == 3\n")
+	for _, args := range [][]string{
+		{"init", "-q"}, {"config", "user.email", "t@example.com"}, {"config", "user.name", "t"},
+		{"add", "-A"}, {"commit", "-qm", "base"},
+	} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	writeFile(t, dir, "tests/test_order.py", "from app.order import order\n\ndef test_len():\n    assert len(order()) == 3\n\n"+
+		"def test_sorted():\n    assert order() == 'abc'\n\ndef test_letters():\n    assert set(order()) == set('abc')\n")
+	commitAll(t, dir, "change")
+	rep, err := RedCheckRange(dir, "", "HEAD~1", []string{"tests/test_order.py"}, 2*time.Minute)
+	if err != nil {
+		t.Fatalf("RedCheckRange: %v", err)
+	}
+	if want := []string{"tests/test_order.py::test_sorted"}; !reflect.DeepEqual(rep.Red, want) {
+		t.Fatalf("red = %v, want %v (pins nothing: %v)", rep.Red, want, rep.PinsNothing)
+	}
+	if want := []string{"tests/test_order.py::test_letters"}; !reflect.DeepEqual(rep.PinsNothing, want) {
+		t.Fatalf("pins nothing = %v, want %v", rep.PinsNothing, want)
 	}
 }

@@ -8,7 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/alesierraalta/tsp/internal/bench"
 	"github.com/alesierraalta/tsp/internal/plan"
 )
 
@@ -578,6 +580,25 @@ func TestBaseModeAsksForAWitnessEvenWhenThePlanOwes(t *testing.T) {
 	res := Run(".", Deps{Git: repo.deps().Git, RedCheck: repo.deps().RedCheck, ReadFile: repo.deps().ReadFile, Exists: repo.deps().Exists, Base: "origin/main"})
 	if res.Exit != 0 || !strings.Contains(res.Text, "the plan document is not consulted") || !strings.Contains(res.Text, "1 new test(s) fail on HEAD's code") {
 		t.Fatalf("exit = %d, want 0 with the range's witness verdict:\n%s", res.Exit, res.Text)
+	}
+}
+
+// #499: a suite the deadline ended has not judged the change. The gate blocks and says so, instead of reading the run it
+// finished as "no new test fails", and a witness that run did report is not counted either.
+func TestBaseModeNamesATimeoutAsCouldNotBeJudged(t *testing.T) {
+	repo := &fakeRepo{
+		root:     "/r",
+		plan:     owing,
+		diffOut:  "src/app.js\x00tests/app.test.js\x00",
+		witness:  Witness{TestFiles: []string{"tests/app.test.js"}, Red: []string{"rejects empty"}},
+		judgeErr: &bench.SuiteTimeoutError{Suite: "go test -count=1 ./app", Timeout: 5 * time.Minute},
+	}
+	res := Run(".", Deps{Git: repo.deps().Git, RedCheck: repo.deps().RedCheck, ReadFile: repo.deps().ReadFile, Exists: repo.deps().Exists, Base: "origin/main"})
+	if res.Exit != 1 || !strings.Contains(res.Text, "the new tests could not be judged (timed out after 5m0s)") {
+		t.Fatalf("exit = %d, want 1 naming the timeout:\n%s", res.Exit, res.Text)
+	}
+	if strings.Contains(res.Text, "no new test fails") || strings.Contains(res.Text, "new test(s) fail") {
+		t.Fatalf("a suite the deadline ended was read as a verdict:\n%s", res.Text)
 	}
 }
 
