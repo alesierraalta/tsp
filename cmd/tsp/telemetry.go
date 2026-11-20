@@ -36,6 +36,11 @@ Exit 0: read or accepted; 1: the ledger could not be read; 2: usage error or a r
 wrote nothing.
 `
 
+// telemetryDocumentation is every help text the CLI prints: the main usage plus the commands with
+// their own help. Command events derive their documented flag names from this one bundle, so a flag
+// that is documented only in a subcommand's help is still a known name.
+var telemetryDocumentation = strings.Join([]string{usage, probeHelp, qualityHelp, findingsHelp, telemetryHelp}, "\n\n")
+
 // runTelemetry is the `tsp telemetry` command. An unknown subcommand is a usage error, not a
 // refusal of data, so it exits 2 with the command's own usage.
 func runTelemetry(args []string) int {
@@ -190,7 +195,7 @@ func runTelemetryExport(args []string) int {
 			return 2
 		}
 	}
-	path, err := telemetry.Path()
+	path, err := telemetry.PathReadOnly()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "tsp telemetry export:", err)
 		return 1

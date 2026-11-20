@@ -25,6 +25,9 @@ commands:
   version  print the version
 `
 
+// sampleCommands is the dispatch table's own names, the one source of truth for a command name.
+var sampleCommands = []string{"plan", "feedback", "telemetry", "version"}
+
 // A flag name is a name: values, positional arguments and anything after "--" never reach the
 // ledger, an unknown shape is dropped, and a repeat is recorded once.
 func TestFlagNamesKeepsNamesOnly(t *testing.T) {
@@ -85,7 +88,7 @@ func TestSubcommandOnlyRecordsDocumentedWords(t *testing.T) {
 
 // NewCommand carries the wall time and exit code unchanged and derives the rest from the usage text.
 func TestNewCommandDescribesTheRun(t *testing.T) {
-	command := NewCommand(sampleUsage, "plan", []string{"check", "--path=x.md"}, 3, 1500*1000*1000)
+	command := NewCommand(sampleUsage, sampleCommands, "plan", []string{"check", "--path=x.md"}, 3, 1500*1000*1000)
 	if command.Name != "plan" || command.Sub != "check" || command.Exit != 3 || command.DurationMS != 1500 {
 		t.Fatalf("NewCommand = %+v", command)
 	}
@@ -226,7 +229,7 @@ func int64p(value int64) *int64 { return &value }
 
 // D1: only a command the usage text dispatches becomes a command name.
 func TestNewCommandUnknownName(t *testing.T) {
-	command := NewCommand(sampleUsage, "/etc/secret-plan", nil, 2, 0)
+	command := NewCommand(sampleUsage, sampleCommands, "/etc/secret-plan", nil, 2, 0)
 	if command.Name != "unknown" {
 		t.Fatalf("NewCommand name = %q, want unknown", command.Name)
 	}
@@ -234,7 +237,7 @@ func TestNewCommandUnknownName(t *testing.T) {
 
 // D3: a dash-prefixed VALUE is not a flag name unless the command's usage documents that name.
 func TestNewCommandFlagsOnlyDocumentedNames(t *testing.T) {
-	command := NewCommand(sampleUsage, "feedback", []string{"--file", "-private", "--summary"}, 0, 0)
+	command := NewCommand(sampleUsage, sampleCommands, "feedback", []string{"--file", "-private", "--summary"}, 0, 0)
 	if len(command.Flags) != 2 || command.Flags[0] != "file" || command.Flags[1] != "summary" {
 		t.Fatalf("flags = %v, want only the documented [file summary]", command.Flags)
 	}
@@ -242,7 +245,7 @@ func TestNewCommandFlagsOnlyDocumentedNames(t *testing.T) {
 
 // D8: usage prose is not a subcommand; only the explicit allow-list is.
 func TestNewCommandSubcommandIsNotAUsageWord(t *testing.T) {
-	command := NewCommand(sampleUsage, "telemetry", []string{"reads"}, 2, 0)
+	command := NewCommand(sampleUsage, sampleCommands, "telemetry", []string{"reads"}, 2, 0)
 	if command.Sub != "" {
 		t.Fatalf("sub = %q, want empty for a usage prose word", command.Sub)
 	}

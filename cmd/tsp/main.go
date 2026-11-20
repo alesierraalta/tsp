@@ -240,7 +240,7 @@ plan admit [--path <path>] [--execute] [--sandbox] [--sandbox-image <image>] [--
             --record writes the freshly observed digest back into the named rows and requires
             --execute, because a dry run makes no observation to pin; exit 1 when any row is
             refused or a digest cannot be written)
-check [--cwd .] [--path <path>] [--since <commit>] [--json]
+check [--cwd .] [--path <path>] [--since <commit>] [--paths <path>] [--json]
 status [--json]
 update [--check]  --check only checks and refreshes the cache; it never installs
 restore [--id <backup-id>] [--dry-run]   (default: the latest backup)
@@ -293,7 +293,7 @@ func run(args []string) int {
 	elapsed := time.Since(started)
 	var command telemetry.Command
 	if len(args) > 0 {
-		command = telemetry.NewCommand(usage, args[0], args[1:], code, elapsed)
+		command = telemetry.NewCommand(telemetryDocumentation, dispatchedCommandNames(), args[0], args[1:], code, elapsed)
 	} else {
 		// No subcommand was named, so no name is recorded; the run's own time still gets stamped.
 		command = telemetry.Command{Exit: code, DurationMS: elapsed.Milliseconds()}
@@ -304,70 +304,69 @@ func run(args []string) int {
 	return code
 }
 
+// dispatchedCommand is one entry of the one table dispatch and telemetry share: the name a run is
+// recorded under and the arm it runs. Keeping them together is what makes a dispatched command always
+// a known name, instead of a second hand list that can drift.
+type dispatchedCommand struct {
+	name string
+	run  func([]string) int
+}
+
+var dispatchedCommands = []dispatchedCommand{
+	{"probe", runProbe},
+	{"gate", runGate},
+	{"bind", runBind},
+	{"setup", runSetup},
+	{"sync", runSync},
+	{"uninstall", runUninstall},
+	{"restore", runRestore},
+	{"repair", runRepair},
+	{"doctor", runDoctor},
+	{"bench", runBench},
+	{"pin", runPin},
+	{"plan", runPlan},
+	{"check", runCheck},
+	{"redcheck", runRedcheck},
+	{"verify", runVerify},
+	{"mutate", runMutate},
+	{"scan", runScan},
+	{"findings", runFindings},
+	{"status", runStatus},
+	{"killmatrix", runKillmatrix},
+	{"update", runUpdate},
+	{"feature", runFeature},
+	{"tui", runTUI},
+	{"feedback", runFeedback},
+	{"telemetry", runTelemetry},
+	{"version", func([]string) int {
+		fmt.Println(buildinfo.String())
+		return 0
+	}},
+}
+
+// dispatchedCommandNames answers the table's names in table order; command events use the same slice
+// dispatch matches against.
+func dispatchedCommandNames() []string {
+	names := make([]string, 0, len(dispatchedCommands))
+	for _, command := range dispatchedCommands {
+		names = append(names, command.name)
+	}
+	return names
+}
+
 // dispatch is the subcommand table: one arm per command, no behavior of its own.
 func dispatch(args []string) int {
 	if len(args) < 1 {
 		fmt.Fprint(os.Stderr, usage)
 		return 2
 	}
-	switch args[0] {
-	case "probe":
-		return runProbe(args[1:])
-	case "gate":
-		return runGate(args[1:])
-	case "bind":
-		return runBind(args[1:])
-	case "setup":
-		return runSetup(args[1:])
-	case "sync":
-		return runSync(args[1:])
-	case "uninstall":
-		return runUninstall(args[1:])
-	case "restore":
-		return runRestore(args[1:])
-	case "repair":
-		return runRepair(args[1:])
-	case "doctor":
-		return runDoctor(args[1:])
-	case "bench":
-		return runBench(args[1:])
-	case "pin":
-		return runPin(args[1:])
-	case "plan":
-		return runPlan(args[1:])
-	case "check":
-		return runCheck(args[1:])
-	case "redcheck":
-		return runRedcheck(args[1:])
-	case "verify":
-		return runVerify(args[1:])
-	case "mutate":
-		return runMutate(args[1:])
-	case "scan":
-		return runScan(args[1:])
-	case "findings":
-		return runFindings(args[1:])
-	case "status":
-		return runStatus(args[1:])
-	case "killmatrix":
-		return runKillmatrix(args[1:])
-	case "update":
-		return runUpdate(args[1:])
-	case "feature":
-		return runFeature(args[1:])
-	case "tui":
-		return runTUI(args[1:])
-	case "feedback":
-		return runFeedback(args[1:])
-	case "telemetry":
-		return runTelemetry(args[1:])
-	case "version":
-		fmt.Println(buildinfo.String())
-		return 0
-	default:
-		fmt.Fprint(os.Stderr, usage)
-		return 2
+	for _, command := range dispatchedCommands {
+		if command.name == args[0] {
+			return command.run(args[1:])
+		}
 	}
+	fmt.Fprint(os.Stderr, usage)
+	return 2
 }
 
 func runProbe(args []string) int {
@@ -1360,10 +1359,12 @@ func firstLine(text string) string {
 }
 
 // runRedcheck tells a testing agent which of its new tests pin nothing: they pass on the code HEAD holds.
+// findingsHelp is the findings command's own usage: its subcommands and the flags each documents.
+const findingsHelp = "Usage of findings:\n  tsp findings record [--cwd <dir>] [--suite <cmd>] [--since <rev>] [--class <familia>] [--timeout <duration>]\n  tsp findings check [--cwd <dir>] [--timeout <duration>]\n  tsp findings next [--cwd <dir>] [--timeout <duration>] [--json]\n  tsp findings verdict F<n> rejected|wontfix --reason <why> | verdict F<n> clear [--cwd <dir>]\nSupported suites: go test, pytest, node --test, jest, vitest run (also npx), cargo test.\nCargo witnesses must be in recognized test files (e.g. tests/), not inline unit tests.\n--class remembers the class of the witnesses this round pins for this repository; a record without it remembers nothing.\nnext answers what the TSP loop owes now: fix, tsp, done or stop (exit 1, 1, 0, 3; 2 cannot judge).\n"
+
 func runFindings(args []string) int {
-	const help = "Usage of findings:\n  tsp findings record [--cwd <dir>] [--suite <cmd>] [--since <rev>] [--class <familia>] [--timeout <duration>]\n  tsp findings check [--cwd <dir>] [--timeout <duration>]\n  tsp findings next [--cwd <dir>] [--timeout <duration>] [--json]\n  tsp findings verdict F<n> rejected|wontfix --reason <why> | verdict F<n> clear [--cwd <dir>]\nSupported suites: go test, pytest, node --test, jest, vitest run (also npx), cargo test.\nCargo witnesses must be in recognized test files (e.g. tests/), not inline unit tests.\n--class remembers the class of the witnesses this round pins for this repository; a record without it remembers nothing.\nnext answers what the TSP loop owes now: fix, tsp, done or stop (exit 1, 1, 0, 3; 2 cannot judge).\n"
 	if len(args) == 0 || (args[0] != "record" && args[0] != "check" && args[0] != "next" && args[0] != "verdict") {
-		fmt.Fprint(os.Stderr, help)
+		fmt.Fprint(os.Stderr, findingsHelp)
 		if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 			return 0
 		}
@@ -1406,7 +1407,7 @@ func runFindings(args []string) int {
 		return code
 	}
 	if fs.NArg() != 0 || *timeout <= 0 {
-		fmt.Fprint(os.Stderr, help)
+		fmt.Fprint(os.Stderr, findingsHelp)
 		return 2
 	}
 	var out string

@@ -169,6 +169,26 @@ func Path() (string, error) {
 	return filepath.Join(dir, LedgerFile), nil
 }
 
+// DirReadOnly answers the telemetry directory under the state root without migrating a legacy root,
+// creating a directory or writing an alias. Reading the ledger must not move a machine that never
+// opted in.
+func DirReadOnly() (string, error) {
+	root, err := state.RootReadOnly()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(root, DirName), nil
+}
+
+// PathReadOnly answers the ledger path read-only; it creates nothing and migrates nothing.
+func PathReadOnly() (string, error) {
+	dir, err := DirReadOnly()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, LedgerFile), nil
+}
+
 // Run is one process's telemetry: the gate as it stood before the command ran, plus the events the
 // command noted. Reading the gate up front is what makes `tsp feature enable telemetry` the first
 // recorded run and not one recorded after the fact, and what keeps `disable` from erasing its own

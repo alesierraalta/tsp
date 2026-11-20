@@ -406,3 +406,77 @@ func TestTelemetryRunIDMustBeAnIdentifier(t *testing.T) {
 		t.Errorf("ledger carries the invalid run id:\n%s", raw)
 	}
 }
+
+// D14: every command the main dispatch accepts records its own name, not unknown.
+func TestTelemetryDispatchedCommandIsAlwaysNamed(t *testing.T) {
+	bin := buildCLI(t)
+	home := t.TempDir()
+	enableTelemetry(t, bin, home)
+	telemetryRunIn(t, t.TempDir(), bin, home, "", nil, "pin", "--path", "plan.md")
+	commands := eventsOfKind(readEvents(t, home), "command")
+	if len(commands) != 1 {
+		t.Fatalf("got %d command events, want 1", len(commands))
+	}
+	command := commands[0]["command"].(map[string]any)
+	if command["name"] != "pin" {
+		t.Errorf("command name = %v, want pin", command["name"])
+	}
+}
+
+// D15: the flags each subcommand's own help text documents are recorded, while an undocumented
+// dash-prefixed value stays out.
+func TestTelemetryFlagsFromEveryHelpText(t *testing.T) {
+	bin := buildCLI(t)
+	home := t.TempDir()
+	enableTelemetry(t, bin, home)
+	dir := t.TempDir()
+	telemetryRunIn(t, dir, bin, home, "", nil, "check", "--cwd", dir, "--paths", "a.go")
+	telemetryRunIn(t, dir, bin, home, "", nil, "probe", "quality", "--cwd", dir, "--max-complexity", "5")
+	telemetryRunIn(t, dir, bin, home, "", nil, "findings", "record", "--cwd", dir, "--class", "security", "--since", "HEAD~1")
+	telemetryRunIn(t, dir, bin, home, "", nil, "feedback", "--file", "-private")
+
+	commands := eventsOfKind(readEvents(t, home), "command")
+	if len(commands) != 4 {
+		t.Fatalf("got %d command events, want 4", len(commands))
+	}
+	want := [][]string{
+		{"cwd", "paths"},
+		{"cwd", "max-complexity"},
+		{"cwd", "class", "since"},
+		{"file"},
+	}
+	for i, expected := range want {
+		command := commands[i]["command"].(map[string]any)
+		raw, _ := json.Marshal(command["flags"])
+		var got []string
+		_ = json.Unmarshal(raw, &got)
+		if strings.Join(got, ",") != strings.Join(expected, ",") {
+			t.Errorf("command %d flags = %v, want %v", i, got, expected)
+		}
+	}
+}
+
+// D16: reading stats or exporting the ledger resolves a legacy state root without migrating it.
+func TestTelemetryReadsTheLedgerWithoutMigrating(t *testing.T) {
+	bin := buildCLI(t)
+	configDir := t.TempDir()
+	legacy := filepath.Join(configDir, "tpp")
+	if err := os.MkdirAll(legacy, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"schemaVersion":1}`
+	if err := os.WriteFile(filepath.Join(legacy, "state.json"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"telemetry", "stats"}, {"telemetry", "export", "--format", "jsonl"}} {
+		if _, errOut, code := telemetryRunConfig(t, bin, configDir, args...); code != 0 {
+			t.Fatalf("%v = %d: %s", args, code, errOut)
+		}
+	}
+	if got, err := os.ReadFile(filepath.Join(legacy, "state.json")); err != nil || string(got) != body {
+		t.Fatalf("legacy state = %q, %v", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(configDir, "tsp")); !os.IsNotExist(err) {
+		t.Fatalf("reading the ledger created a tsp root: %v", err)
+	}
+}

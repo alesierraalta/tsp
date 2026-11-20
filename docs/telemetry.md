@@ -95,7 +95,7 @@ One per tsp invocation, written by `tsp` itself.
 |---|---|---|
 | `name` | string | The dispatched subcommand: `check`, `plan`, `telemetry`, `version`, … An argument the CLI did not dispatch is recorded as `unknown`, never as the argument itself. |
 | `sub` | string, absent | The nested subcommand, and only when it is on the explicit documented allow-list for `name` (`plan check` records `check`). A usage prose word, positional path or run slug is never a `sub`. |
-| `flags` | array of string, absent | The flag **names** given that the command's own usage text documents, in order, deduplicated. `--path=secret/x.md` contributes `path`; the value and any positional argument never appear, and a dash-prefixed value such as `--file -private` contributes `file` only. Scanning stops at `--`. |
+| `flags` | array of string, absent | The flag **names** given that the command's own usage and help texts document, in order, deduplicated. `--path=secret/x.md` contributes `path`; the value and any positional argument never appear, and a dash-prefixed value such as `--file -private` contributes `file` only. Scanning stops at `--`. A value that is itself a documented flag word can be recorded as a flag name; no user text can. |
 | `exit` | int | The process exit code the command returned. |
 | `duration_ms` | int | Wall-clock milliseconds for the subcommand. |
 

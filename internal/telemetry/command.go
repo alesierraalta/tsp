@@ -8,16 +8,17 @@ import (
 )
 
 // NewCommand describes one run of one subcommand: its name, the documented sub it ran, the flag
-// names it was given, its exit code and its wall time. usage is the CLI's own usage text, so the
-// dispatched commands, their documented subcommands and their flag names are never duplicated here.
-func NewCommand(usage, name string, args []string, exit int, duration time.Duration) Command {
+// names it was given, its exit code and its wall time. commands is the dispatch table's own names,
+// so a command the CLI accepts is never recorded as unknown; help is every help text the CLI prints,
+// so the documented subcommands and flag names are never duplicated here.
+func NewCommand(help string, commands []string, name string, args []string, exit int, duration time.Duration) Command {
 	if duration < 0 {
 		duration = 0
 	}
 	return Command{
-		Name:       CommandName(usage, name),
-		Sub:        Subcommand(usage, name, args),
-		Flags:      FlagNames(usage, name, args),
+		Name:       CommandName(commands, name),
+		Sub:        Subcommand(help, name, args),
+		Flags:      FlagNames(help, name, args),
 		Exit:       exit,
 		DurationMS: duration.Milliseconds(),
 	}
@@ -26,9 +27,6 @@ func NewCommand(usage, name string, args []string, exit int, duration time.Durat
 // flagNameRe is the shape a flag NAME must have to be recorded: a lowercase identifier, never a
 // value. A token like "-1" (a negative argument), "-" or "--Definition=x" is dropped with it.
 var flagNameRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,39}$`)
-
-// commandHeaderRe matches one entry of the main usage text: two spaces, the command name, a space.
-var commandHeaderRe = regexp.MustCompile(`^  ([a-z][a-z0-9-]*)\s`)
 
 // flagTokenRe matches a flag the usage text documents, long or short, anywhere in a command's entry.
 var flagTokenRe = regexp.MustCompile(`(?:^|[\s(\[,])--?([a-z][a-z0-9-]{0,39})(?:\s|$|=|[,)\]])`)
@@ -44,14 +42,11 @@ var documentedSubcommands = map[string][]string{
 	"feature":   {"list", "enable", "disable"},
 }
 
-// CommandName answers the dispatched command name. Anything the usage text does not list as a
-// command is "unknown", so an argument the CLI never dispatched is never stored as a name.
-func CommandName(usage, name string) string {
-	for line := range strings.SplitSeq(usage, "\n") {
-		header := commandHeaderRe.FindStringSubmatch(line)
-		if header != nil && header[1] == name {
-			return name
-		}
+// CommandName answers the dispatched command name. commands is the same table dispatch uses, so a
+// command the CLI accepts is always known and an argument it never dispatched is "unknown".
+func CommandName(commands []string, name string) string {
+	if slices.Contains(commands, name) {
+		return name
 	}
 	return "unknown"
 }
@@ -109,7 +104,7 @@ func documentedFlags(usage, name string) map[string]bool {
 		}
 	}
 	lines := strings.Split(usage, "\n")
-	commandLine := regexp.MustCompile(`^(?: {0}|  )` + regexp.QuoteMeta(name) + `(?:\s|$|\[)`)
+	commandLine := regexp.MustCompile(`^(?: {0}|  )(?:tsp )?` + regexp.QuoteMeta(name) + `(?:\s|$|\[)`)
 	for i := 0; i < len(lines); i++ {
 		if !commandLine.MatchString(lines[i]) {
 			continue

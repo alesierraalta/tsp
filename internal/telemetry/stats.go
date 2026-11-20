@@ -84,7 +84,7 @@ type OfferCount struct {
 // Stats reads the ledger at Path and aggregates it. A missing ledger is an empty report, not an
 // error: nothing has been recorded yet, and that is a valid answer.
 func Stats() (Report, error) {
-	path, err := Path()
+	path, err := PathReadOnly()
 	if err != nil {
 		return Report{}, err
 	}
