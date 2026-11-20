@@ -238,6 +238,61 @@ func TestRedCheckReadsPytestTestByTest(t *testing.T) {
 	}
 }
 
+// #499: RedCheck runs each package whole, as it did before the gate began naming tests. The gate's range check names the
+// changed tests, so a test that asserts state an unchanged setup test leaves behind fails when it runs alone. Here the
+// setup runs first, so the new test passes on the code HEAD holds and pins nothing instead of being a witness.
+func TestRedCheckRunsTheWholePackageSoASetupTestStillRuns(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs go test")
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go not installed")
+	}
+	dir := t.TempDir()
+	writeFile(t, dir, "go.mod", "module scratch\n\ngo 1.21\n")
+	writeFile(t, dir, "scratch.go", "package scratch\n")
+	writeFile(t, dir, "a_setup_test.go", "package scratch\n\nimport \"testing\"\n\nvar ready bool\n\nfunc TestSetup(t *testing.T) { ready = true }\n")
+	for _, args := range [][]string{{"init", "-q"}, {"config", "user.email", "t@example.com"}, {"config", "user.name", "t"}} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	commitAll(t, dir, "base")
+	writeFile(t, dir, "dep_test.go", "package scratch\n\nimport \"testing\"\n\nfunc TestDep(t *testing.T) {\n\tif !ready {\n\t\tt.Fatal(\"ready is not set\")\n\t}\n}\n")
+	rep, err := RedCheck(dir, "", 2*time.Minute)
+	if err != nil {
+		t.Fatalf("RedCheck: %v", err)
+	}
+	if len(rep.Red) != 0 {
+		t.Fatalf("red = %v: TestDep passes once the package's TestSetup has run, so it is not a witness", rep.Red)
+	}
+	if want := []string{"scratch.TestDep"}; !reflect.DeepEqual(rep.PinsNothing, want) {
+		t.Fatalf("pins nothing = %v, want %v", rep.PinsNothing, want)
+	}
+}
+
+// #499: the cargo inline check runs the suite too. A run the deadline ends has reported only what it finished, so the
+// check cannot say whether a Rust unit test failed: the verdict is a timeout, never a reading of partial output. The
+// stand-in cargo sleeps on its first run and exits at once after that, so only the check's own run outlives the cap.
+func TestRedCheckFailsClosedWhenTheCargoCheckOutlivesTheDeadline(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs a shell stand-in for cargo")
+	}
+	bin := t.TempDir()
+	ran := filepath.Join(bin, "ran")
+	script := "#!/bin/sh\nif [ -e '" + ran + "' ]; then exit 0; fi\n: > '" + ran + "'\nsleep 30\n"
+	if err := os.WriteFile(filepath.Join(bin, "cargo"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	dir := redCheckRepo(t)
+	writeFile(t, dir, "agent_test.go", "package rc\n\nimport \"testing\"\n\nfunc TestAgent(t *testing.T) {}\n")
+	_, err := RedCheck(dir, "cargo test --quiet", time.Second)
+	if err == nil || !strings.Contains(err.Error(), "could not be judged (timed out after 1s)") {
+		t.Fatalf("a cargo check the deadline ends must be a timeout, not a reading of partial output: err = %v", err)
+	}
+}
+
 // commitAll records the working tree as a commit, so a range check has a real base to compare against.
 func commitAll(t *testing.T, dir, message string) {
 	t.Helper()
@@ -334,11 +389,11 @@ func TestFalsifyJudgesOnlyTheTestsAChangeAddsToAPackageBaseCannotBuild(t *testin
 // whose own tests fail does not get the base tree's build failure blamed on code it lacks.
 func TestWitnessNeedsChangedTestsAndAPassingChange(t *testing.T) {
 	dir := redCheckRepo(t)
-	if got, err := witness(dir, "go test -count=1 ./...", nil, time.Minute, "undefined: x", redBudget); got != nil || err != nil {
+	if got, err := witness(dir, "go test -count=1 ./...", nil, time.Minute, "undefined: x", redWhole); got != nil || err != nil {
 		t.Fatalf("witness without changed tests = %v, want nil", got)
 	}
 	writeFile(t, dir, "broken_test.go", "package rc\n\nimport \"testing\"\n\nfunc TestBroken(t *testing.T) { t.Fatal(\"red\") }\n")
-	if got, err := witness(dir, "go test -count=1 ./...", []string{"broken_test.go"}, time.Minute, "undefined: x", redBudget); got != nil || err != nil {
+	if got, err := witness(dir, "go test -count=1 ./...", []string{"broken_test.go"}, time.Minute, "undefined: x", redWhole); got != nil || err != nil {
 		t.Fatalf("witness with a failing change = %v, want nil", got)
 	}
 }
