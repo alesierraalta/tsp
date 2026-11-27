@@ -164,8 +164,14 @@ Both are checked here before the analysis, as a gate rather than a postmortem:
 
 ## Deviations
 
-None yet. From here on, a deviation is appended with its date, its reason, and what it changes, before the run it
-affects; the decision rule and the measures are never revised after the numbers are seen.
+**D1 (2026-11-27, before any number existed).** The first launch died after 3 h 55 m when the machine rebooted;
+`/tmp` is tmpfs, so the results root, the sealed binary and the job log were lost together. No case-run's numbers
+survived and nothing registered here changes: the study restarts from zero, its results root now lives on the
+real disk, and the launcher runs arms A and B one case per invocation so a reboot costs at most one case. Arm C
+skips a pair whose record is already done, and moves a stale record aside instead of nesting the new run inside it.
+
+From here on, a deviation is appended with its date, its reason, and what it changes, before the run it affects;
+the decision rule and the measures are never revised after the numbers are seen.
 
 ## Spend
 
