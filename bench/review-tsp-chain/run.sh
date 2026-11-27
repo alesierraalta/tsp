@@ -2,7 +2,9 @@
 # bench/review-tsp-chain/run.sh — launch the three arms of the review vs TSP vs chain protocol (#510,
 # docs/testing/review-tsp-chain-protocol.md).
 #
-#   usage: run.sh <results-root> <model> [cases-glob]      (default glob: bench/cases/*)
+#   usage: run.sh <results-root> <model> [cases-glob] [jobs]
+#
+#          (default glob: the registered 24 cases; default jobs: 1)
 #
 # What it runs, into <results-root>:
 #
@@ -35,7 +37,16 @@
 # all N runs of the one case it is given.
 #
 # A failed bench invocation does not abort the study (a failed run is excluded from the analysis, not fatal):
-# it is counted, the study continues, and the counts per arm are printed at the end.
+# it is counted, the study continues, the pool is not aborted, and the counts per arm are printed at the end.
+#
+# `jobs` is how many units run at once. The registered grid is 216 agent runs (24 cases x 3 runs x 3 arms) of
+# 150-350 s each, which is ~15 h end to end, and the unit is independent of every other unit: each one
+# scaffolds its own workspace and clones its own agent config, so running several at once changes wall clock
+# and nothing else — the model is free here, so it changes no cost either. A unit is one case for arms A and B
+# and one (case, run index) pair for arm C, exactly the invocations the sequential loop made. The unit lists
+# are still built before anything runs, so the skip tests decide what enters the pool as they decided what the
+# loop ran, and every count in the summary is read off the artifacts afterwards: the units are separate
+# processes and keep no shared counter, so two units finishing at once cannot corrupt the summary.
 #
 # Analyze afterwards, exactly:
 #
@@ -46,7 +57,7 @@
 
 set -uo pipefail
 
-usage="usage: run.sh <results-root> <model> [cases-glob]  (default glob: bench/cases/*)"
+usage="usage: run.sh <results-root> <model> [cases-glob] [jobs]  (default glob: the registered cases, default jobs: 1)"
 runs_per_arm=3
 
 die() {
@@ -63,9 +74,17 @@ REGISTERED_CASES='bench/cases/h04-testify-notcontains-noncontainer-message*,benc
 root=$1
 model=$2
 pattern=${3:-$REGISTERED_CASES}
+jobs=${4-1}
 
 [ -n "$root" ] || die "empty results root: $usage"
 [ -n "$model" ] || die "empty model: $usage"
+
+# `jobs` is the width of the pool, so it is a positive integer and nothing else: a count of units that is not a
+# count (empty, negative, `4x`) would otherwise reach xargs as a flag or a width the study cannot honour.
+case "$jobs" in
+'' | *[!0-9]*) die "jobs must be a positive integer, got '$jobs': $usage" ;;
+esac
+[ "$jobs" -ge 1 ] || die "jobs must be a positive integer, got '$jobs': $usage"
 
 # A study resumes into the root it was launched into, so an existing root is not refused: a launcher that
 # refuses to resume makes every reboot start the corpus over. What the old refusal protected against — a stale
@@ -85,6 +104,7 @@ elif [ -e "$root" ]; then
 fi
 
 command -v tsp >/dev/null 2>&1 || die "tsp is not on PATH; build it from a clean commit of main and put it there"
+command -v xargs >/dev/null 2>&1 || die "xargs is not on PATH; it is the pool the study's units run through"
 
 shopt -s nullglob
 # `--cases` takes a comma-separated list of globs (`internal/bench/run.go` splits on ","), so the pattern the
@@ -110,8 +130,8 @@ fi
 
 mkdir -p "$root/A" "$root/B" "$root/C" || die "could not create the arm directories under $root"
 
-printf 'run.sh: root %s, model %s, %d case(s) from %s, %d run(s) per arm\n' \
-	"$root" "$model" "${#cases[@]}" "$pattern" "$runs_per_arm"
+printf 'run.sh: root %s, model %s, %d case(s) from %s, %d run(s) per arm, jobs %d\n' \
+	"$root" "$model" "${#cases[@]}" "$pattern" "$runs_per_arm" "$jobs"
 
 # result_ok <path>: that result.json exists and holds neither `"failed": true` nor `"invalid": true`. No JSON
 # parser is available in POSIX sh, so this is a grep on the two booleans the analysis excludes a run by; it is
@@ -163,59 +183,144 @@ arm_cases() {
 	printf '%d %d' "$ran" "$failed"
 }
 
-# --- arm A: review -----------------------------------------------------------------------------------------
+# --- the pool ----------------------------------------------------------------------------------------------
+
+# run_ab <arm> <case-name> <case-dir>: one unit of the A/B pool, one case of one arm. The two arms share no
+# artifact — A writes <root>/A, B writes <root>/B — so they are pooled together; the unit is the same invocation
+# the sequential loop made, flags and all.
+run_ab() {
+	local arm=$1 case_name=$2 dir=$3 arm_root bench_exit=0
+	case "$arm" in
+	A)
+		arm_root="$root/A"
+		printf 'arm A: %s: tsp bench run --runner review --as-change --model %s --runs %d --cases %s --out %s --bench-dir %s\n' \
+			"$case_name" "$model" "$runs_per_arm" "$dir" "$arm_root" "$root/bench"
+		tsp bench run --runner review --as-change --model "$model" --runs "$runs_per_arm" \
+			--cases "$dir" --out "$arm_root" --bench-dir "$root/bench"
+		bench_exit=$?
+		;;
+	B)
+		arm_root="$root/B"
+		printf 'arm B: %s: tsp bench run --runner pi --agent-config bench --as-change --model %s --runs %d --cases %s --out %s --bench-dir %s\n' \
+			"$case_name" "$model" "$runs_per_arm" "$dir" "$arm_root" "$root/bench"
+		tsp bench run --runner pi --agent-config bench --as-change --model "$model" --runs "$runs_per_arm" \
+			--cases "$dir" --out "$arm_root" --bench-dir "$root/bench"
+		bench_exit=$?
+		;;
+	esac
+	# Recorded, not fatal, and never `set -e`: a case the bench fails still leaves the earlier cases' runs on
+	# disk, and the counts come from what exists rather than from one exit status.
+	if [ "$bench_exit" -ne 0 ]; then
+		printf 'arm %s: %s: bench exited %d; the pool continues with the other units\n' \
+			"$arm" "$case_name" "$bench_exit"
+	fi
+	return 0
+}
+
+# run_chain <case-name> <run> <case-dir> <findings>: one (case, run index) pair of arm C, exactly the invocation
+# the sequential loop made, with its output moved from <tmp>/<case>/1 to <root>/C/<case>/<run>.
+run_chain() {
+	local case_name=$1 run=$2 dir=$3 findings=$4 tmp bench_exit=0
+	tmp=$(mktemp -d) || {
+		printf 'arm C: %s run %d: no temporary output dir could be created\n' "$case_name" "$run"
+		return 0
+	}
+	printf 'arm C: %s run %d: tsp bench run --runner pi --agent-config bench --as-change --model %s --cases %s --runs 1 --pin-from %s --out %s --bench-dir %s\n' \
+		"$case_name" "$run" "$model" "$dir" "$findings" "$tmp" "$root/bench"
+	tsp bench run --runner pi --agent-config bench --as-change --model "$model" --cases "$dir" --runs 1 \
+		--pin-from "$findings" --out "$tmp" --bench-dir "$root/bench"
+	bench_exit=$?
+	if [ "$bench_exit" -ne 0 ]; then
+		printf 'arm C: %s run %d: bench exited %d; its output is kept in %s and the pair counts as failed\n' \
+			"$case_name" "$run" "$bench_exit" "$tmp"
+		return 0
+	fi
+	mkdir -p "$root/C/$case_name" || {
+		printf 'arm C: %s run %d: %s could not be created; its output is kept in %s\n' \
+			"$case_name" "$run" "$root/C/$case_name" "$tmp"
+		return 0
+	}
+	# A pair that is not done but already holds a directory here is a stale record from an earlier launch (an
+	# invalid or failed result). Plain `mv` would put the fresh run *inside* that directory, which leaves the
+	# stale result.json as the pair's record and nests one level deeper on every relaunch; the stale record is
+	# moved into this invocation's evidence dir rather than deleted, because deleting a study's artifacts is not
+	# this script's decision. Each pair is its own unit, so two units of the same case never contend for this
+	# path: they hold different run indices.
+	if [ -d "$root/C/$case_name/$run" ]; then
+		if ! mv "$root/C/$case_name/$run" "$tmp/stale-$case_name-$run"; then
+			printf 'arm C: %s run %d: the stale record at %s/%s could not be moved aside; its output is kept in %s\n' \
+				"$case_name" "$run" "$root/C/$case_name" "$run" "$tmp"
+			return 0
+		fi
+		printf 'arm C: %s run %d: stale record from an earlier launch moved to %s\n' \
+			"$case_name" "$run" "$tmp/stale-$case_name-$run"
+	fi
+	if mv "$tmp/$case_name/1" "$root/C/$case_name/$run"; then
+		return 0
+	fi
+	# The per-pair output dir is left in place: its aggregate.json, summary.md and workspace are the evidence
+	# that the pair ran, and deleting a study's own artifacts is not this script's decision.
+	printf 'arm C: %s run %d: %s/1 could not be moved to %s/%s; its output is kept in %s\n' \
+		"$case_name" "$run" "$tmp/$case_name" "$root/C/$case_name" "$run" "$tmp"
+	return 0
+}
+
+# A unit is one shell command line and runs in a fresh bash: its functions and the three values every unit reads
+# are exported, so a unit stays a call instead of a re-quoting of the bench command line.
+export root model runs_per_arm
+export -f run_ab run_chain
+
+# pool <unit>... — run every unit through `jobs` concurrent shells. -0 keeps a unit line one argument whatever
+# spacing its paths carry, -n 1 gives each unit one process, and -P is the width. An empty list starts nothing
+# rather than one command with no arguments. The pool's own exit status is ignored on purpose: a unit reports
+# its bench exit itself, an exit code of 255 from a unit would otherwise stop xargs mid-corpus, and the counts
+# come from the artifacts rather than from the pool.
+pool() {
+	[ "$#" -gt 0 ] || return 0
+	printf '%s\0' "$@" | xargs -0 -n 1 -P "$jobs" bash -c
+	return 0
+}
+
+# --- arms A and B: one unit per case, listed first and run together -------------------------------------------
+#
+# The list is built before the pool runs, so the skip test still decides what enters it, and the invocation that
+# already finished is still the one left out. A's units are listed before B's to keep the arm order the study
+# reads its output in.
 
 mkdir -p "$root/bench" || die "$root/bench could not be created"
 
+ab_units=()
 a_skip=0
-for dir in "${cases[@]}"; do
-	case_name=$(basename "$dir")
-	if arm_done "$root/A" "$case_name" "$runs_per_arm"; then
-		a_skip=$((a_skip + 1))
-		printf 'arm A: %s: skipped (already done)\n' "$case_name"
-		continue
-	fi
-	printf 'arm A: %s: tsp bench run --runner review --as-change --model %s --runs %d --cases %s --out %s --bench-dir %s\n' \
-		"$case_name" "$model" "$runs_per_arm" "$dir" "$root/A" "$root/bench"
-	tsp bench run --runner review --as-change --model "$model" --runs "$runs_per_arm" \
-		--cases "$dir" --out "$root/A" --bench-dir "$root/bench"
-	a_exit=$?
-	# Recorded, not fatal, and never `set -e`: a case the bench fails still leaves the earlier cases' runs on
-	# disk, and the counts come from what exists rather than from one exit status.
-	if [ "$a_exit" -ne 0 ]; then
-		printf 'arm A: %s: bench exited %d; the loop continues with the next case\n' "$case_name" "$a_exit"
-	fi
-done
-read -r a_run a_failed <<<"$(arm_cases "$root/A")"
-
-# --- arm B: TSP alone --------------------------------------------------------------------------------------
-
 b_skip=0
-for dir in "${cases[@]}"; do
-	case_name=$(basename "$dir")
-	if arm_done "$root/B" "$case_name" "$runs_per_arm"; then
-		b_skip=$((b_skip + 1))
-		printf 'arm B: %s: skipped (already done)\n' "$case_name"
-		continue
-	fi
-	printf 'arm B: %s: tsp bench run --runner pi --agent-config bench --as-change --model %s --runs %d --cases %s --out %s --bench-dir %s\n' \
-		"$case_name" "$model" "$runs_per_arm" "$dir" "$root/B" "$root/bench"
-	tsp bench run --runner pi --agent-config bench --as-change --model "$model" --runs "$runs_per_arm" \
-		--cases "$dir" --out "$root/B" --bench-dir "$root/bench"
-	b_exit=$?
-	if [ "$b_exit" -ne 0 ]; then
-		printf 'arm B: %s: bench exited %d; the loop continues with the next case\n' "$case_name" "$b_exit"
-	fi
+for arm in A B; do
+	for dir in "${cases[@]}"; do
+		case_name=$(basename "$dir")
+		if arm_done "$root/$arm" "$case_name" "$runs_per_arm"; then
+			if [ "$arm" = A ]; then
+				a_skip=$((a_skip + 1))
+			else
+				b_skip=$((b_skip + 1))
+			fi
+			printf 'arm %s: %s: skipped (already done)\n' "$arm" "$case_name"
+			continue
+		fi
+		ab_units+=("run_ab $arm $(printf '%q' "$case_name") $(printf '%q' "$dir")")
+	done
 done
+pool ${ab_units[@]+"${ab_units[@]}"}
+read -r a_run a_failed <<<"$(arm_cases "$root/A")"
 read -r b_run b_failed <<<"$(arm_cases "$root/B")"
 
-# --- arm C: chain, one invocation per (case, run index) ----------------------------------------------------
+# --- arm C: chain, one unit per (case, run index), listed only after A and B finished ----------------------
 
-c_run=0
 c_skip=0
 c_done=0
-c_failed=0
+c_units=()
+c_keys=()
 
+# C's list is built here, after both pools, and not beside A's: a C unit pins that pair's reviewers.jsonl, which
+# an A unit still in flight would not have written yet. The list is built before its pool runs, so the skip test
+# and the "nothing to pin" test decide what enters it exactly as they decided what the loop ran.
 for dir in "${cases[@]}"; do
 	case_name=$(basename "$dir")
 	run=1
@@ -235,59 +340,24 @@ for dir in "${cases[@]}"; do
 			run=$((run + 1))
 			continue
 		fi
-		tmp=$(mktemp -d) || {
-			c_failed=$((c_failed + 1))
-			printf 'arm C: %s run %d: no temporary output dir could be created\n' "$case_name" "$run"
-			run=$((run + 1))
-			continue
-		}
-		printf 'arm C: %s run %d: tsp bench run --runner pi --agent-config bench --as-change --model %s --cases %s --runs 1 --pin-from %s --out %s --bench-dir %s\n' \
-			"$case_name" "$run" "$model" "$dir" "$findings" "$tmp" "$root/bench"
-		tsp bench run --runner pi --agent-config bench --as-change --model "$model" --cases "$dir" --runs 1 \
-			--pin-from "$findings" --out "$tmp" --bench-dir "$root/bench"
-		c_exit=$?
-		if [ "$c_exit" -ne 0 ]; then
-			c_failed=$((c_failed + 1))
-			printf 'arm C: %s run %d: bench exited %d; its output is kept in %s and the pair counts as failed\n' \
-				"$case_name" "$run" "$c_exit" "$tmp"
-			run=$((run + 1))
-			continue
-		fi
-		mkdir -p "$root/C/$case_name" || {
-			c_failed=$((c_failed + 1))
-			printf 'arm C: %s run %d: %s could not be created; its output is kept in %s\n' \
-				"$case_name" "$run" "$root/C/$case_name" "$tmp"
-			run=$((run + 1))
-			continue
-		}
-		# A pair that is not done but already holds a directory here is a stale record from an earlier launch (an
-		# invalid or failed result). Plain `mv` would put the fresh run *inside* that directory, which leaves the
-		# stale result.json as the pair's record and nests one level deeper on every relaunch; the stale record
-		# is moved into this invocation's evidence dir rather than deleted, because deleting a study's artifacts
-		# is not this script's decision.
-		if [ -d "$root/C/$case_name/$run" ]; then
-			if ! mv "$root/C/$case_name/$run" "$tmp/stale-$case_name-$run"; then
-				c_failed=$((c_failed + 1))
-				printf 'arm C: %s run %d: the stale record at %s/%s could not be moved aside; its output is kept in %s\n' \
-					"$case_name" "$run" "$root/C/$case_name" "$run" "$tmp"
-				run=$((run + 1))
-				continue
-			fi
-			printf 'arm C: %s run %d: stale record from an earlier launch moved to %s\n' \
-				"$case_name" "$run" "$tmp/stale-$case_name-$run"
-		fi
-		if mv "$tmp/$case_name/1" "$root/C/$case_name/$run"; then
-			c_run=$((c_run + 1))
-		else
-			c_failed=$((c_failed + 1))
-			printf 'arm C: %s run %d: %s/1 could not be moved to %s/%s; its output is kept in %s\n' \
-				"$case_name" "$run" "$tmp/$case_name" "$root/C/$case_name" "$run" "$tmp"
-		fi
-		# The per-pair output dir is left in place: its aggregate.json, summary.md and workspace are the
-		# evidence that the pair ran, and deleting a study's own artifacts is not this script's decision.
+		c_units+=("run_chain $(printf '%q' "$case_name") $run $(printf '%q' "$dir") $(printf '%q' "$findings")")
+		c_keys+=("$case_name $run")
 		run=$((run + 1))
 	done
 done
+pool ${c_units[@]+"${c_units[@]}"}
+
+# A pair's count comes from its artifact, like the whole-corpus arms': an enqueued pair whose result.json is on
+# disk with neither `"failed": true` nor `"invalid": true` ran, and one without it did not. The units are
+# separate processes and keep no counter to hand back, and a count read off the artifacts afterwards cannot be
+# corrupted by two units finishing at once.
+c_run=0
+for key in ${c_keys[@]+"${c_keys[@]}"}; do
+	if pair_done "$root/C" "${key%% *}" "${key##* }"; then
+		c_run=$((c_run + 1))
+	fi
+done
+c_failed=$(( ${#c_keys[@]} - c_run ))
 
 # --- summary -----------------------------------------------------------------------------------------------
 
