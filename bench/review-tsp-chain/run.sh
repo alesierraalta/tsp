@@ -46,9 +46,13 @@ die() {
 
 [ $# -ge 2 ] || die "$usage"
 
+# The protocol's corpus: 22 seeded defects plus 2 clean controls, the same cases as #372. It is the default because
+# `bench/cases/*` selects all 209 cases of the bench: nine days of runs, and not the registered reading.
+REGISTERED_CASES='bench/cases/h04-testify-notcontains-noncontainer-message*,bench/cases/h06-ent-like-pattern-escape*,bench/cases/h10-gokit-generic-atomic-alignment*,bench/cases/h12-gomicro-plan-delegate-notify-recovery*,bench/cases/h20-chi-request-pattern-subrouter*,bench/cases/h22-beszel-battery-name-invalid-utf8*,bench/cases/h28-zap-atomiclevel-form-content-type*,bench/cases/r01-age-bech32-unicode*,bench/cases/r05-validator-uuid-case*,bench/cases/r08-age-reader-eof*,bench/cases/r11-caddy-port-range*,bench/cases/r12-memos-webhook-unspecified*,bench/cases/r16-gin-upload-existing-dir*,bench/cases/r17-echo-gzip-encoding-case*,bench/cases/r24-compose-relay-already-connected*,bench/cases/r25-asdf-git-update-diverged*,bench/cases/r27-esbuild-mangle-label-try-loop*,bench/cases/r29-jaeger-mcp-search-depth-unlimited*,bench/cases/r33-zap-json-no-level-encoder*,bench/cases/r34-stringx-substr-reversed-range*,bench/cases/r37-filebrowser-directory-upload-hook*,bench/cases/r38-jaeger-criticalpath-inclusive-child*,bench/cases/c01-clean-allocate*,bench/cases/g05-clean-backoff*'
+
 root=$1
 model=$2
-pattern=${3:-bench/cases/*}
+pattern=${3:-$REGISTERED_CASES}
 
 [ -n "$root" ] || die "empty results root: $usage"
 [ -n "$model" ] || die "empty model: $usage"
@@ -68,8 +72,14 @@ fi
 command -v tsp >/dev/null 2>&1 || die "tsp is not on PATH; build it from a clean commit of main and put it there"
 
 shopt -s nullglob
-# shellcheck disable=SC2206 # the third argument is a glob on purpose: it is expanded here, per case.
-matches=( $pattern )
+# `--cases` takes a comma-separated list of globs (`internal/bench/run.go` splits on ","), so the pattern the
+# study passes is split the same way here and every piece is expanded on its own. A single glob still works.
+matches=()
+IFS=',' read -r -a pieces <<<"$pattern"
+for piece in "${pieces[@]}"; do
+	# shellcheck disable=SC2206 # each piece is a glob on purpose: it is expanded here, per case.
+	matches+=( $piece )
+done
 cases=()
 for dir in ${matches[@]+"${matches[@]}"}; do
 	if [ -d "$dir" ] && [ -f "$dir/KEY.json" ]; then
@@ -78,6 +88,10 @@ for dir in ${matches[@]+"${matches[@]}"}; do
 done
 
 [ ${#cases[@]} -gt 0 ] || die "no case directories (a directory holding KEY.json) match $pattern"
+if [ ${#cases[@]} -ne 24 ]; then
+	printf 'warning: %d cases selected, the protocol registers 24: this reading is a pilot, not the registered corpus\n' \
+		"${#cases[@]}" >&2
+fi
 
 mkdir -p "$root/A" "$root/B" "$root/C" || die "could not create the arm directories under $root"
 
