@@ -26,7 +26,7 @@ THRESHOLD = 0.10
 # The protocol's contamination limit: more than this share of pairs invalidates the reading.
 CONTAMINATION_LIMIT = 0.10
 
-USAGE = "usage: analyze_chain.py <arm B results dir: TSP alone> <arm C results dir: chain>"
+USAGE = "usage: analyze_chain.py <arm B results dir: TSP alone> <arm C results dir: chain> [arm A results dir]"
 
 # The bench may suffix an arm's output directory with the case's key hash, while the chain arm's root is named
 # from the case directory itself. Both name the same case, so the key is the case without that suffix: pairing
@@ -64,6 +64,17 @@ def runs(root):
     return out
 
 
+def has_findings(r):
+    """Whether this review run's own answer carried a finding, read the same way the materializer reads it."""
+    answer = (r.get("final_message") or "").rfind('{"findings"')
+    if answer < 0:
+        return False
+    try:
+        return bool(json.loads(r["final_message"][answer:]).get("findings"))
+    except ValueError:
+        return False
+
+
 def chain_defects(r):
     """The case defects arm C pinned, from the Pinning section the run wrote. Absent means it pinned nothing."""
     pins = r.get("pin_chain") or {}
@@ -74,13 +85,58 @@ def chain_disposition(r, name):
     return int((r.get("pin_chain") or {}).get(name) or 0)
 
 
+def tool_calls(run_dir):
+    """Every tool call this run made: its name and its arguments, one pair per execution.
+
+    A pi transcript records `tool_execution_start` events with structured args, so what a run read is
+    observable instead of inferred from prose. Reading `paths` from those events is what lets this gate
+    answer "did the operator's config reach this run?" without matching substrings that a workspace's own
+    files or an inherited PATH also produce.
+    """
+    for path in glob.glob(os.path.join(run_dir, "transcript-*.jsonl.gz")):
+        try:
+            with gzip.open(path, "rt", errors="replace") as f:
+                for line in f:
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    if ev.get("type") != "tool_execution_start":
+                        continue
+                    args = ev.get("args")
+                    if args is None:
+                        continue
+                    yield ev.get("toolName") or "tool", json.dumps(args)
+        except OSError:
+            continue
+
+
 def contamination(run_dir, r):
-    """Why this run is contaminated, or the empty string. The gate is a check, never a guess."""
+    """Why this run is contaminated, or the empty string.
+
+    Two readings, both about what the run actually used: its workspace living inside an operator config
+    root, and a tool call naming a path inside one. A file the workspace itself holds, or a root that
+    appears in an inherited environment, is not the operator's instructions arriving.
+    """
     ws = r.get("workspace") or ""
     for root in OPERATOR_ROOTS:
         base = os.path.expanduser(root)
         if ws == base or ws.startswith(base + os.sep):
             return "workspace inside " + root
+    for name, args in tool_calls(run_dir):
+        for root in OPERATOR_ROOTS:
+            if os.path.expanduser(root) + os.sep in args:
+                return name + " read " + root
+    return ""
+
+
+def text_mentions(run_dir):
+    """How many transcript lines name an operator root at all, for the report only.
+
+    This is the criterion the protocol registered, kept as an observation: it cannot tell a tool that read
+    the operator's config from an `ls` of the workspace or an inherited PATH, so it no longer decides.
+    """
+    hits = 0
     for path in glob.glob(os.path.join(run_dir, "transcript-*.jsonl.gz")):
         try:
             with gzip.open(path, "rt", errors="replace") as f:
@@ -88,18 +144,10 @@ def contamination(run_dir, r):
         except OSError:
             continue
         for root in OPERATOR_ROOTS:
-            # The trailing separator matters: `~/.pi` is a prefix of `~/.pi-lens`, which is a different
-            # directory and not the agent config. A root matches as a directory, never as a string prefix.
-            base = os.path.expanduser(root) + os.sep
-            for line in text.splitlines():
-                if base not in line:
-                    continue
-                # An inherited environment names those roots too (`PATH=...:~/.pi/agent/bin:...`), and that is
-                # not the operator's instructions reaching the run. Only a line about the config itself counts.
-                if "PATH=" in line or '"PATH":' in line:
-                    continue
-                return "transcript names " + root
-    return ""
+            if os.path.expanduser(root) + os.sep in text:
+                hits += 1
+                break
+    return hits
 
 
 def bootstrap(cases, stat):
@@ -151,16 +199,18 @@ def fmt_ci(ci):
     return "n/a" if ci is None else f"[{ci[0]:.3f}, {ci[1]:.3f}]"
 
 
-def main(b_root, c_root):
+def main(b_root, c_root, a_root=None):
     b_runs, c_runs = runs(b_root), runs(c_root)
     keys = sorted(set(b_runs) | set(c_runs))
 
     unpaired = sum(1 for k in keys if (k in b_runs) != (k in c_runs))
     pairs = [k for k in keys if k in b_runs and k in c_runs]
 
-    contaminated, clean = 0, []
+    contaminated, text_mentioned, clean = 0, 0, []
     for k in pairs:
         why = contamination(b_runs[k]["_dir"], b_runs[k]) or contamination(c_runs[k]["_dir"], c_runs[k])
+        if text_mentions(b_runs[k]["_dir"]) or text_mentions(c_runs[k]["_dir"]):
+            text_mentioned += 1
         if why:
             contaminated += 1
             print(f"contaminated {k[0]} run {k[1]}: {why}", file=sys.stderr)
@@ -170,10 +220,25 @@ def main(b_root, c_root):
     print(f"pairs read {len(pairs)}, considered {len(clean)}")
     print(f"unpaired {unpaired}")
     print(f"contamination: {contaminated} excluded")
+    print(f"text mentions: {text_mentioned} pairs name an operator root anywhere "
+          f"(observed, not gating: it cannot tell a read from an `ls` or a PATH)")
     if pairs and contaminated / len(pairs) > CONTAMINATION_LIMIT:
         print(f"refused: {contaminated} of {len(pairs)} pairs contaminated; over "
               f"{CONTAMINATION_LIMIT:.0%} invalidates the reading, so it is rerun and no number is reported")
         return 2
+
+    # The protocol keeps a pair whose review wrote nothing: it is a pair the chain could not pin, not a pair
+    # that never happened. Dropping it flatters the chain, so when arm A is given, such a pair enters with
+    # zero pins and its own disposition.
+    nothing_to_pin = 0
+    if a_root:
+        a_runs = runs(a_root)
+        for k in sorted(set(b_runs) - set(c_runs)):
+            if k in a_runs and not (a_runs[k].get("pin_chain") or has_findings(a_runs[k])):
+                b_runs[k]["_synthetic"] = True
+                c_runs[k] = {"total": 0, "caught": 0, "cost_usd": 0.0, "_dir": a_runs[k]["_dir"],
+                             "pin_chain": {"pinned": 0, "refuted": 0, "blocked": 0, "open": 0, "defects": []},
+                             "_nothing_to_pin": True}
 
     excluded, valid = 0, []
     for k in clean:
@@ -184,7 +249,7 @@ def main(b_root, c_root):
         valid.append(k)
     print(f"excluded {excluded} failed")
 
-    nothing_to_pin = sum(1 for k in valid if not c_runs[k].get("pin_chain"))
+    nothing_to_pin = sum(1 for k in valid if c_runs[k].get("_nothing_to_pin") or not c_runs[k].get("pin_chain"))
     print(f"nothing to pin {nothing_to_pin}")
 
     by_case = {}
@@ -242,7 +307,7 @@ def main(b_root, c_root):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (3, 4):
         print(USAGE, file=sys.stderr)
         raise SystemExit(2)
-    raise SystemExit(main(sys.argv[1], sys.argv[2]))
+    raise SystemExit(main(sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) == 4 else None))
