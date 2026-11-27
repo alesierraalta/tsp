@@ -28,9 +28,21 @@ CONTAMINATION_LIMIT = 0.10
 
 USAGE = "usage: analyze_chain.py <arm B results dir: TSP alone> <arm C results dir: chain>"
 
+# The bench may suffix an arm's output directory with the case's key hash, while the chain arm's root is named
+# from the case directory itself. Both name the same case, so the key is the case without that suffix: pairing
+# on the spelling would report every pair as unpaired, which is what happened before this line existed.
+CASE_HASH = re.compile(r"-[0-9a-f]{12}$")
+
+
+def case_key(name):
+    return CASE_HASH.sub("", name)
+
 # Operator config roots: a study workspace inside one of these has loaded something the arm was not given.
+# Operator config roots: a study workspace inside one of these, or a transcript naming one of them, has
+# loaded something the arm was not given. The criterion is the PATH, never a bare file or skill name: a fixture
+# repository has its own CLAUDE.md and may well mention engram or rtk, and flagging that would refuse a clean
+# reading for the repository's own contents - which is exactly what happened the first time this ran.
 OPERATOR_ROOTS = ("~/.claude", "~/.pi", "~/.codex", "~/.agents")
-OPERATOR_RE = re.compile(r"\b(branch-isolation|codegraph|engram|rtk)\b|claude\.md", re.IGNORECASE)
 
 # A case's row carries everything a resample needs: the two pin counts, the defects it holds, and both costs.
 B_PIN, C_PIN, TOTAL, B_COST, C_COST = range(5)
@@ -48,7 +60,7 @@ def runs(root):
             print(f"unreadable {path}: {e}", file=sys.stderr)
             continue
         r["_dir"] = os.path.dirname(path)
-        out[(os.path.basename(case_dir), int(run_dir))] = r
+        out[(case_key(os.path.basename(case_dir)), int(run_dir))] = r
     return out
 
 
@@ -72,11 +84,21 @@ def contamination(run_dir, r):
     for path in glob.glob(os.path.join(run_dir, "transcript-*.jsonl.gz")):
         try:
             with gzip.open(path, "rt", errors="replace") as f:
-                found = OPERATOR_RE.search(f.read())
+                text = f.read()
         except OSError:
             continue
-        if found:
-            return "transcript names " + found.group(0)
+        for root in OPERATOR_ROOTS:
+            # The trailing separator matters: `~/.pi` is a prefix of `~/.pi-lens`, which is a different
+            # directory and not the agent config. A root matches as a directory, never as a string prefix.
+            base = os.path.expanduser(root) + os.sep
+            for line in text.splitlines():
+                if base not in line:
+                    continue
+                # An inherited environment names those roots too (`PATH=...:~/.pi/agent/bin:...`), and that is
+                # not the operator's instructions reaching the run. Only a line about the config itself counts.
+                if "PATH=" in line or '"PATH":' in line:
+                    continue
+                return "transcript names " + root
     return ""
 
 

@@ -146,7 +146,54 @@ class ContaminationGate(unittest.TestCase):
             write_run(b, case, 1, caught=1, pin_chain=False)
             write_run(c, case, 1, defects=["d"])
         write_run(c, "c00", 1, defects=["d"],
-                  transcript="loaded the branch-isolation skill and made a worktree")
+                  transcript="loaded " + os.path.join(HOME, ".claude", "skills", "branch-isolation", "SKILL.md"))
+        code, _, text = verdict(b, c)
+        self.assertEqual(code, 0)
+        self.assertIn("contamination: 1 excluded", text)
+
+    def test_a_fixture_listing_its_own_claude_md_is_not_contamination(self):
+        # A workspace has its own CLAUDE.md, and an `ls` in the transcript names it. Only the operator's config
+        # path is evidence that the operator's instructions reached the run.
+        b, c = tempfile.mkdtemp(), tempfile.mkdtemp()
+        for i in range(20):
+            case = f"c{i:02d}"
+            write_run(b, case, 1, caught=1, pin_chain=False)
+            write_run(c, case, 1, defects=["d"], transcript="ls -la: -rw-r--r-- 1 ale ale 3135 CLAUDE.md")
+        code, _, text = verdict(b, c)
+        self.assertEqual(code, 0)
+        self.assertIn("contamination: 0 excluded", text)
+
+    def test_an_inherited_path_naming_the_root_is_not_contamination(self):
+        # Every pi run inherits PATH with ~/.pi/agent/bin in it; that says nothing about what it read.
+        b, c = tempfile.mkdtemp(), tempfile.mkdtemp()
+        for i in range(20):
+            case = f"c{i:02d}"
+            write_run(b, case, 1, caught=1, pin_chain=False)
+            write_run(c, case, 1, defects=["d"],
+                      transcript="PATH=/usr/bin:" + os.path.join(HOME, ".pi", "agent", "bin") + ":/usr/local/bin")
+        code, _, text = verdict(b, c)
+        self.assertEqual(code, 0)
+        self.assertIn("contamination: 0 excluded", text)
+
+    def test_a_directory_that_merely_starts_with_a_root_is_not_contamination(self):
+        # `~/.pi-lens` is not `~/.pi`: a prefix match refused a clean reading once already.
+        b, c = tempfile.mkdtemp(), tempfile.mkdtemp()
+        for i in range(20):
+            case = f"c{i:02d}"
+            write_run(b, case, 1, caught=1, pin_chain=False)
+            write_run(c, case, 1, defects=["d"],
+                      transcript="cache at " + os.path.join(HOME, ".pi-lens", "projects", "x.json"))
+        code, _, text = verdict(b, c)
+        self.assertEqual(code, 0)
+        self.assertIn("contamination: 0 excluded", text)
+
+    def test_a_transcript_naming_the_operator_config_is_contamination(self):
+        b, c = tempfile.mkdtemp(), tempfile.mkdtemp()
+        for i in range(20):
+            case = f"c{i:02d}"
+            write_run(b, case, 1, caught=1, pin_chain=False)
+            write_run(c, case, 1, defects=["d"])
+        write_run(c, "c00", 1, defects=["d"], transcript="read " + os.path.join(HOME, ".claude", "skills", "x", "SKILL.md"))
         code, _, text = verdict(b, c)
         self.assertEqual(code, 0)
         self.assertIn("contamination: 1 excluded", text)
@@ -156,7 +203,8 @@ class ContaminationGate(unittest.TestCase):
         for i in range(4):
             case = f"c{i:02d}"
             write_run(b, case, 1, caught=1, pin_chain=False)
-            write_run(c, case, 1, defects=["d"], transcript="engram memory protocol")
+            write_run(c, case, 1, defects=["d"],
+                      transcript="the protocol lives in " + os.path.join(HOME, ".agents", "engram", "protocol.md"))
         code, _, text = verdict(b, c)
         self.assertEqual(code, 2)
         self.assertIn("invalidates the reading", text)
@@ -171,6 +219,21 @@ class ContaminationGate(unittest.TestCase):
         code, _, text = verdict(b, c)
         self.assertEqual(code, 0)
         self.assertIn("contamination: 1 excluded", text)
+
+class CaseIdentity(unittest.TestCase):
+    def test_a_case_pairs_whatever_suffix_the_arm_wrote(self):
+        # The bench may suffix an output directory with the case's key hash, and the chain arm's own root is
+        # named from the case directory. Both are the same case, so pairing must not depend on the spelling.
+        b, c = tempfile.mkdtemp(), tempfile.mkdtemp()
+        for i in range(20):
+            case = f"c{i:02d}"
+            write_run(b, case + "-b7f1a2c3d4e5", 1, caught=0, pin_chain=False)
+            write_run(c, case, 1, defects=["d"])
+        code, v, text = verdict(b, c)
+        self.assertEqual(code, 0)
+        self.assertIn("unpaired 0", text)
+        self.assertIn("cases: 20", text)
+        self.assertIn("chain pins more", v)
 
 
 if __name__ == "__main__":
