@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# bench/review-tsp-chain/run.sh — launch the three arms of the review vs TSP vs chain protocol (#510,
+# docs/testing/review-tsp-chain-protocol.md).
+#
+#   usage: run.sh <results-root> <model> [cases-glob]      (default glob: bench/cases/*)
+#
+# What it runs, into a fresh <results-root>:
+#
+#   arm A, review   <root>/A   tsp bench run --runner review --as-change --model M --runs 3 --cases <glob>
+#   arm B, TSP      <root>/B   tsp bench run --runner pi --agent-config bench --as-change --model M --runs 3
+#                              --cases <glob>
+#   arm C, chain    <root>/C   tsp bench run --runner pi --agent-config bench --as-change --model M
+#                              --cases <one case dir> --runs 1 --pin-from <that pair's reviewers.jsonl>
+#
+# The pairing rule, and why C is not one invocation. The protocol pairs C with A per case **and per run
+# index**: C can only pin what the review actually wrote on that same run. But `--pin-from` is one fixed
+# path, not a template — internal/bench/run.go hands it to PinPrompt(opts.PinFrom) once per run with no case
+# or run index substituted into it — so a single `--runs 3` invocation of C would pin run 1's findings three
+# times over every case. C therefore runs pair by pair: one invocation per (case, run index) with `--runs 1`
+# and that pair's findings file, and the pair's output is moved from <tmp>/<case>/1 to <root>/C/<case>/<run>
+# so the run index in C is A's run index rather than a constant 1.
+#
+# A pair whose review wrote no finding (missing or empty <root>/A/<case>/<run>/reviewers.jsonl) is skipped and
+# reported as `nothing to pin`, which is what the protocol records for it: the script never invents an empty
+# pin file to keep the grid rectangular.
+#
+# A failed bench invocation does not abort the study (a failed run is excluded from the analysis, not fatal):
+# it is counted, the study continues, and the counts per arm are printed at the end.
+#
+# Analyze afterwards, exactly:
+#
+#   python3 bench/review-tsp-chain/analyze_chain.py "$root/B" "$root/C"
+#
+#   Every arm passes --bench-dir <root>/bench so the study writes its own history.jsonl instead of appending
+#   rows to the repository's tracked bench/history.jsonl: 74 invocations would otherwise dirty a versioned file.
+
+set -uo pipefail
+
+usage="usage: run.sh <results-root> <model> [cases-glob]  (default glob: bench/cases/*)"
+runs_per_arm=3
+
+die() {
+	printf 'run.sh: %s\n' "$*" >&2
+	exit 2
+}
+
+[ $# -ge 2 ] || die "$usage"
+
+root=$1
+model=$2
+pattern=${3:-bench/cases/*}
+
+[ -n "$root" ] || die "empty results root: $usage"
+[ -n "$model" ] || die "empty model: $usage"
+
+# A study is launched into a fresh root: an existing non-empty root would mix two readings in one arm layout
+# (and would let a stale reviewers.jsonl stand in for a finding the new review never made). An existing empty
+# directory is accepted; an existing non-directory is not, because the arms need to mkdir inside it.
+if [ -d "$root" ]; then
+	first_entry=$(find "$root" -mindepth 1 -maxdepth 1 -print -quit)
+	if [ -n "$first_entry" ]; then
+		die "refusing to start: $root already exists and is not empty; a study is launched into a fresh root"
+	fi
+elif [ -e "$root" ]; then
+	die "refusing to start: $root exists and is not a directory; a study is launched into a fresh root"
+fi
+
+command -v tsp >/dev/null 2>&1 || die "tsp is not on PATH; build it from a clean commit of main and put it there"
+
+shopt -s nullglob
+# shellcheck disable=SC2206 # the third argument is a glob on purpose: it is expanded here, per case.
+matches=( $pattern )
+cases=()
+for dir in ${matches[@]+"${matches[@]}"}; do
+	if [ -d "$dir" ] && [ -f "$dir/KEY.json" ]; then
+		cases+=("$dir")
+	fi
+done
+
+[ ${#cases[@]} -gt 0 ] || die "no case directories (a directory holding KEY.json) match $pattern"
+
+mkdir -p "$root/A" "$root/B" "$root/C" || die "could not create the arm directories under $root"
+
+printf 'run.sh: root %s, model %s, %d case(s) from %s, %d run(s) per arm\n' \
+	"$root" "$model" "${#cases[@]}" "$pattern" "$runs_per_arm"
+
+# case_produced <arm-root> <case>: the arm left at least one readable result for that case. Read from the
+# artifacts rather than from the exit code, because a bench run can exit non-zero and still have written most
+# of its cases, and the counts are meant to say what exists.
+case_produced() {
+	local path
+	for path in "$1/$2"/*/result.json; do
+		[ -f "$path" ] && return 0
+	done
+	return 1
+}
+
+# arm_cases <arm-root>: "<run> <failed>" over the globbed cases of one whole-corpus arm.
+arm_cases() {
+	local ran=0 failed=0 dir
+	for dir in "${cases[@]}"; do
+		if case_produced "$1" "$(basename "$dir")"; then
+			ran=$((ran + 1))
+		else
+			failed=$((failed + 1))
+		fi
+	done
+	printf '%d %d' "$ran" "$failed"
+}
+
+# --- arm A: review -----------------------------------------------------------------------------------------
+
+mkdir -p "$root/bench" || die "$root/bench could not be created"
+printf 'arm A: tsp bench run --runner review --as-change --model %s --runs %d --cases %s --out %s --bench-dir %s\n' \
+	"$model" "$runs_per_arm" "$pattern" "$root/A" "$root/bench"
+tsp bench run --runner review --as-change --model "$model" --runs "$runs_per_arm" \
+	--cases "$pattern" --out "$root/A" --bench-dir "$root/bench"
+a_exit=$?
+read -r a_run a_failed <<<"$(arm_cases "$root/A")"
+
+# --- arm B: TSP alone --------------------------------------------------------------------------------------
+
+printf 'arm B: tsp bench run --runner pi --agent-config bench --as-change --model %s --runs %d --cases %s --out %s --bench-dir %s\n' \
+	"$model" "$runs_per_arm" "$pattern" "$root/B" "$root/bench"
+tsp bench run --runner pi --agent-config bench --as-change --model "$model" --runs "$runs_per_arm" \
+	--cases "$pattern" --out "$root/B" --bench-dir "$root/bench"
+b_exit=$?
+read -r b_run b_failed <<<"$(arm_cases "$root/B")"
+
+# --- arm C: chain, one invocation per (case, run index) ----------------------------------------------------
+
+c_run=0
+c_skip=0
+c_failed=0
+
+for dir in "${cases[@]}"; do
+	case_name=$(basename "$dir")
+	run=1
+	while [ "$run" -le "$runs_per_arm" ]; do
+		findings="$root/A/$case_name/$run/reviewers.jsonl"
+		# `-s` covers both "the review wrote no file" and "the review wrote an empty one": neither holds a
+		# finding, and the protocol records that pair as nothing to pin rather than pinning air.
+		if [ ! -s "$findings" ]; then
+			c_skip=$((c_skip + 1))
+			printf 'arm C: %s run %d: nothing to pin (%s missing or empty)\n' "$case_name" "$run" "$findings"
+			run=$((run + 1))
+			continue
+		fi
+		tmp=$(mktemp -d) || {
+			c_failed=$((c_failed + 1))
+			printf 'arm C: %s run %d: no temporary output dir could be created\n' "$case_name" "$run"
+			run=$((run + 1))
+			continue
+		}
+		printf 'arm C: %s run %d: tsp bench run --runner pi --agent-config bench --as-change --model %s --cases %s --runs 1 --pin-from %s --out %s --bench-dir %s\n' \
+			"$case_name" "$run" "$model" "$dir" "$findings" "$tmp" "$root/bench"
+		tsp bench run --runner pi --agent-config bench --as-change --model "$model" --cases "$dir" --runs 1 \
+			--pin-from "$findings" --out "$tmp" --bench-dir "$root/bench"
+		c_exit=$?
+		if [ "$c_exit" -ne 0 ]; then
+			c_failed=$((c_failed + 1))
+			printf 'arm C: %s run %d: bench exited %d; its output is kept in %s and the pair counts as failed\n' \
+				"$case_name" "$run" "$c_exit" "$tmp"
+			run=$((run + 1))
+			continue
+		fi
+		mkdir -p "$root/C/$case_name" || {
+			c_failed=$((c_failed + 1))
+			printf 'arm C: %s run %d: %s could not be created; its output is kept in %s\n' \
+				"$case_name" "$run" "$root/C/$case_name" "$tmp"
+			run=$((run + 1))
+			continue
+		}
+		if mv "$tmp/$case_name/1" "$root/C/$case_name/$run"; then
+			c_run=$((c_run + 1))
+		else
+			c_failed=$((c_failed + 1))
+			printf 'arm C: %s run %d: %s/1 could not be moved to %s/%s; its output is kept in %s\n' \
+				"$case_name" "$run" "$tmp/$case_name" "$root/C/$case_name" "$run" "$tmp"
+		fi
+		# The per-pair output dir is left in place: its aggregate.json, summary.md and workspace are the
+		# evidence that the pair ran, and deleting a study's own artifacts is not this script's decision.
+		run=$((run + 1))
+	done
+done
+
+# --- summary -----------------------------------------------------------------------------------------------
+
+printf '\nsummary (%d case(s) from %s, model %s)\n' "${#cases[@]}" "$pattern" "$model"
+printf 'arm A (review): cases run %d, skipped 0, failed %d (bench exit %d)\n' \
+	"$a_run" "$a_failed" "$a_exit"
+printf 'arm B (tsp):    cases run %d, skipped 0, failed %d (bench exit %d)\n' \
+	"$b_run" "$b_failed" "$b_exit"
+printf 'arm C (chain):  pairs run %d, skipped %d, failed %d (one invocation per case and run index)\n' \
+	"$c_run" "$c_skip" "$c_failed"
+printf 'analyze: python3 bench/review-tsp-chain/analyze_chain.py %q %q\n' "$root/B" "$root/C"

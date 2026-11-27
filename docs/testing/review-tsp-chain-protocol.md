@@ -143,6 +143,12 @@ whenever any of these changes: the runner or its prompt, the matcher, TSP's reco
   The script and its tests are committed on this branch **before** the analysis is run, and its output is the
   only pinning number reported. It uses only the Python standard library.
 
+The three arms are launched by `bench/review-tsp-chain/run.sh <results-root> <model>`, which writes A, B and C
+under that fresh root. C is launched pair by pair, one invocation per case and run index, because `--pin-from`
+takes one fixed path rather than a per-case or per-run template (`internal/bench/run.go` passes it to
+`PinPrompt`), so each pair's output is moved to C's own `<case>/<run>` instead. A pair whose review wrote no
+finding is skipped and recorded as `nothing to pin`; the script never fakes a pin to keep the grid rectangular.
+
 ## Contamination checks (pre-registered, not discovered later)
 
 #372 lost an arm to two leaks that were found after the fact: the operator's `HOME` (a run loaded
