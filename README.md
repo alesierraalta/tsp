@@ -1277,9 +1277,10 @@ make build
   bench-results/results/<run>
 ```
 
-`bench compare` ends with a verdict on the caught difference: a 95% Wilson/Newcombe interval, and
-whether it includes zero ("within noise"). For example, 16/18 vs 15/18 at three runs per case is within
-noise (-0.295 to +0.187). Since test-strategy 0.7 writes no plan, readings without one show the plan-only
+`bench compare` ends with a verdict on the caught difference: a 95% case-clustered bootstrap interval,
+and whether it includes zero ("within noise"). The case is the unit, not the defect-run: repetitions of a
+case re-measure the same ground, so the interval does not narrow when `--runs` rises. For example,
+16/18 vs 15/18 over 18 cases is within noise (-0.167 to +0.000). Since test-strategy 0.7 writes no plan, readings without one show the plan-only
 metrics (reported, recall, no plan, light, micro, false positives, precision) as `-`, and caught is the
 measure to read; the stored history rows keep their numbers.
 

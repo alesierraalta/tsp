@@ -3,6 +3,7 @@ package bench
 import (
 	"fmt"
 	"math"
+	"math/rand"
 	"slices"
 	"strconv"
 	"strings"
@@ -68,24 +69,184 @@ func hasPlans(a Aggregate) bool {
 	return len(a.Cases) == 0 // legacy aggregates without case observations are unknown
 }
 
-// CaughtDifference uses Wilson bounds combined by Newcombe's unpaired method.
-// Defect-runs are treated as independent; repeated/correlated cases warrant caution.
+// CaughtDifference bounds the caught difference by resampling cases, not defect-runs.
+//
+// The case is the cluster: every run of one case, and every defect inside it, measures the same
+// ground, so a second run widens the denominator without adding an independent observation — the
+// same count Aggregate.Caught warns about. Resampling cases with all their runs keeps the interval
+// width a property of how many cases the corpus draws from, which is the question a comparison
+// between two arms asks. A bound over defect-runs answered a narrower question and got narrower as
+// --runs rose, turning repetition into significance.
 func (c Comparison) CaughtDifference() string {
-	a, b := c.Before, c.After
-	if a.Defects == 0 || b.Defects == 0 {
-		return "caught difference: unavailable (no defect-run denominator)."
+	if len(c.Before.Cases) == 0 || len(c.After.Cases) == 0 {
+		return "caught difference: unavailable (no per-case observations to cluster)."
 	}
-	p, q := float64(a.Caught)/float64(a.Defects), float64(b.Caught)/float64(b.Defects)
-	al, au := wilson(a.Caught, a.Defects)
-	bl, bu := wilson(b.Caught, b.Defects)
-	d := q - p
-	low := d - math.Hypot(q-bl, au-p)
-	high := d + math.Hypot(bu-q, p-al)
+	clusters := clusterCases(c.Before, c.After)
+	if len(clusters.cases) == 0 || clusters.before.defects == 0 || clusters.after.defects == 0 {
+		msg := "caught difference: unavailable (no defect-run denominator"
+		if clusters.excluded > 0 {
+			msg += fmt.Sprintf("; %d case%s excluded", clusters.excluded, plural(clusters.excluded))
+		}
+		return msg + ")."
+	}
+	if len(clusters.cases) < caughtMinCases {
+		return fmt.Sprintf("caught difference: unavailable (a case-clustered interval needs at least %d cases; %d scored, %d excluded).", caughtMinCases, len(clusters.cases), clusters.excluded)
+	}
+	low, high := clusters.bounds()
 	verdict := "outside noise"
 	if low <= 0 && high >= 0 {
 		verdict = "within noise"
 	}
-	return fmt.Sprintf("caught difference %d/%d vs %d/%d is %s (95%% Wilson/Newcombe interval: %+.3f to %+.3f).", a.Caught, a.Defects, b.Caught, b.Defects, verdict, low, high)
+	msg := fmt.Sprintf("caught difference %d/%d vs %d/%d is %s (95%% case-clustered bootstrap interval: %+.3f to %+.3f over %d case%s",
+		clusters.before.caught, clusters.before.defects, clusters.after.caught, clusters.after.defects, verdict, low, high, len(clusters.cases), plural(len(clusters.cases)))
+	if clusters.excluded > 0 {
+		msg += fmt.Sprintf("; %d excluded", clusters.excluded)
+	}
+	return msg + ")."
+}
+
+// caughtTally is one reading's caught over defects, summed the way the reading sums them.
+type caughtTally struct{ caught, defects int }
+
+// caughtCluster is one case the two readings both scored, with all of its runs.
+type caughtCluster struct{ before, after caughtTally }
+
+// caughtClusters is a comparison reduced to its unit. excluded counts the cases the comparison could
+// not use — one reading could not score it, it is absent from one side, or it carries no defect-run
+// on either side — so a verdict names them instead of silently widening the denominator.
+type caughtClusters struct {
+	cases    []caughtCluster
+	excluded int
+	before   caughtTally
+	after    caughtTally
+}
+
+// clusterCases pairs the readings by case name. Every run of a case belongs to that case's cluster:
+// a reading with three runs stores three results for it, and dropping all but the last would make the
+// estimate depend on which run happened to be scored last. A control, a case with no defect-run on
+// either side, and a case the two readings did not score the same number of times stay out; only the
+// last two are counted as excluded, because a control was never in the denominator to begin with.
+func clusterCases(before, after Aggregate) caughtClusters {
+	b, a := runsByCase(before.Cases), runsByCase(after.Cases)
+	names := make([]string, 0, len(b)+len(a))
+	for name := range b {
+		names = append(names, name)
+	}
+	for name := range a {
+		if _, ok := b[name]; !ok {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	var clusters caughtClusters
+	for _, name := range names {
+		rb, inBefore := b[name]
+		ra, inAfter := a[name]
+		if hasControl(rb) || hasControl(ra) {
+			continue
+		}
+		if !inBefore || !inAfter || len(rb) != len(ra) {
+			clusters.excluded++
+			continue
+		}
+		bt, okB := tallyRuns(rb)
+		at, okA := tallyRuns(ra)
+		if !okB || !okA || bt.defects == 0 || at.defects == 0 {
+			clusters.excluded++
+			continue
+		}
+		clusters.cases = append(clusters.cases, caughtCluster{before: bt, after: at})
+		clusters.before.caught += bt.caught
+		clusters.before.defects += bt.defects
+		clusters.after.caught += at.caught
+		clusters.after.defects += at.defects
+	}
+	return clusters
+}
+
+func runsByCase(results []Result) map[string][]Result {
+	byCase := map[string][]Result{}
+	for _, r := range results {
+		byCase[r.Case] = append(byCase[r.Case], r)
+	}
+	return byCase
+}
+
+func hasControl(results []Result) bool {
+	for _, r := range results {
+		if r.Control {
+			return true
+		}
+	}
+	return false
+}
+
+// tallyRuns sums a case's runs the way the reading sums them: every valid run adds its defects to the
+// denominator and its catches to the numerator. A failed or invalid run makes the case unscoreable,
+// never silently lighter.
+func tallyRuns(results []Result) (caughtTally, bool) {
+	var tally caughtTally
+	if len(results) == 0 {
+		return tally, false
+	}
+	for _, r := range results {
+		if r.Failed || r.Invalid {
+			return caughtTally{}, false
+		}
+		tally.caught += r.Caught
+		tally.defects += r.Total
+	}
+	return tally, true
+}
+
+const (
+	// caughtBootstrapResamples and caughtBootstrapSeed are fixed so a published interval is
+	// reproducible: the same readings print the same bounds on every run and every machine.
+	caughtBootstrapResamples = 10000
+	caughtBootstrapSeed      = 510
+	// caughtMinCases is the floor below which the bootstrap has nothing to resample: with one
+	// cluster every replicate is that same case, so the interval collapses onto the point estimate
+	// and would report a certainty the reading never measured.
+	caughtMinCases = 2
+)
+
+// bounds is the 95% percentile interval of the caught difference over resampled cases. Both arms
+// draw the same case in a replicate, so a difference between the arms is what varies, never which
+// case was drawn.
+func (cc caughtClusters) bounds() (float64, float64) {
+	rng := rand.New(rand.NewSource(caughtBootstrapSeed))
+	draws := make([]float64, caughtBootstrapResamples)
+	for i := range draws {
+		var cb, db, ca, da int
+		for range cc.cases {
+			cl := cc.cases[rng.Intn(len(cc.cases))]
+			cb += cl.before.caught
+			db += cl.before.defects
+			ca += cl.after.caught
+			da += cl.after.defects
+		}
+		draws[i] = float64(ca)/float64(da) - float64(cb)/float64(db)
+	}
+	slices.Sort(draws)
+	return percentile(draws, 0.025), percentile(draws, 0.975)
+}
+
+func percentile(sorted []float64, p float64) float64 {
+	i := int(p * float64(len(sorted)-1))
+	if i < 0 {
+		i = 0
+	}
+	if i >= len(sorted) {
+		i = len(sorted) - 1
+	}
+	return sorted[i]
+}
+
+func plural(n int) string {
+	if n == 1 {
+		return ""
+	}
+	return "s"
 }
 
 // unclassifiedFamily buckets the case-runs whose key predates families. They are counted, never
@@ -318,13 +479,4 @@ func controlTotals(a Aggregate) (runs, inventions int) {
 
 func planlessTotals(a Aggregate) string {
 	return fmt.Sprintf("caught (defect-runs): %d/%d · caught (unique defects): %d/%d · failed: %d runs · invalid: %d runs · controls: %d runs · inventions on controls: %d finding rows · cost (USD): $%.3f", a.Caught, a.Defects, a.UniqueCaught, a.UniqueDefects, a.Failed, a.Invalid, controlRuns(a), controlInventions(a), a.CostUSD)
-}
-
-func wilson(k, n int) (float64, float64) {
-	p := float64(k) / float64(n)
-	z := 1.959963984540054
-	v := z * z / float64(n)
-	center := (p + v/2) / (1 + v)
-	half := z * math.Sqrt(p*(1-p)/float64(n)+v/(4*float64(n))) / (1 + v)
-	return center - half, center + half
 }
