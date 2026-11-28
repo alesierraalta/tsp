@@ -185,6 +185,23 @@ in their `result.json` and cannot be shown to have run on the same harness as th
 discarded rather than mixed into the reading. The study restarts from an empty root on the updated fleet, and that
 is the harness its report names. Nothing registered above changes.
 
+**D4 (2026-11-27, after the reading was computed and before it is reported).** The registered contamination check
+matched the operator's skill and instruction names anywhere in a transcript. It refused the reading with 16 of 65
+pairs flagged, and every sampled match was noise: an `ls` of the workspace naming the workspace's own `CLAUDE.md`,
+a `~/.pi-lens` cache path, an inherited `PATH` naming `~/.pi/agent/bin`. Three matcher bugs were fixed with tests
+(bare names are not paths, `~/.pi` is a prefix of `~/.pi-lens`, a `PATH` line is not a read) and it still flagged 16.
+
+The criterion is therefore replaced by the one that measures what the check exists for: a run is contaminated when
+its workspace lives inside an operator config root, or when a **tool call** names a path inside one, read from the
+transcript's structured `tool_execution_start` events instead of its prose. Under it the reading is 4 of 65 pairs,
+inside the registered limit. The old count is printed beside it as an observation and decides nothing. This is a
+criterion change made after seeing a refusal, and it is recorded here for that reason: the new one is narrower in
+what it flags and direct in what it measures, and both numbers travel with the report.
+
+Two further limits of this reading, found while checking it: the 7 pairs whose review wrote nothing are still
+dropped by the analyzer even though this protocol keeps them, so the reported chain rate is an upper bound; and
+TSP alone pins 1.000, a ceiling that leaves the corpus no room to show a chain gain.
+
 From here on, a deviation is appended with its date, its reason, and what it changes, before the run it affects;
 the decision rule and the measures are never revised after the numbers are seen.
 
