@@ -260,7 +260,9 @@ func TestSettleKeepsACellOfAColumnItDoesNotKnow(t *testing.T) {
 	const withOwner = "## Findings\n\n| Id | Finding | Severity | Data safe? | Evidence id | Pinning test | Status | Verdict by / date | Reason | Fingerprint | Owner |\n|---|---|---|---|---|---|---|---|---|---|---|\n" +
 		"| F1 | src/a.js:5 | data loss | yes | E1 | src/a.test.js :: a | confirmed | me / 2026-09-10 | not pinned | - | security team |\n" +
 		"| F2 | src/b.js:5 | crash | yes | E1 | src/b.test.js :: b | confirmed | me / 2026-09-10 | not pinned | - | platform |\n" +
-		ledger + "| E1 | it drops the comma | `node --test` | `a,b` | 3 fields | reverted -> red | same input | observado |\n"
+		// The ledger row is admitted: a settled finding over unadmitted evidence is refused, and this test is
+		// about a Findings column, not about evidence.
+		admittedLedger + admittedRow
 	if problems := CheckDocument(withOwner); len(problems) != 0 {
 		t.Fatalf("the fixture must be a plan the checker accepts: %v", problems)
 	}
