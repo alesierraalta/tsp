@@ -127,41 +127,62 @@ type caughtClusters struct {
 // either side, and a case the two readings did not score the same number of times stay out; only the
 // last two are counted as excluded, because a control was never in the denominator to begin with.
 func clusterCases(before, after Aggregate) caughtClusters {
-	b, a := runsByCase(before.Cases), runsByCase(after.Cases)
-	names := make([]string, 0, len(b)+len(a))
-	for name := range b {
+	byBefore, byAfter := runsByCase(before.Cases), runsByCase(after.Cases)
+	var clusters caughtClusters
+	for _, name := range unionCaseNames(byBefore, byAfter) {
+		pair, counted, ok := pairCluster(byBefore[name], byAfter[name])
+		if !counted {
+			continue
+		}
+		if !ok {
+			clusters.excluded++
+			continue
+		}
+		clusters.add(pair)
+	}
+	return clusters
+}
+
+// pairCluster decides what one case contributes to the comparison. counted is false when the case
+// was never in the denominator (a control); a counted case that is not ok is one the comparison
+// must name in the verdict instead of silently widening it.
+func pairCluster(rb, ra []Result) (pair caughtCluster, counted, ok bool) {
+	if hasControl(rb) || hasControl(ra) {
+		return caughtCluster{}, false, false
+	}
+	if len(rb) == 0 || len(rb) != len(ra) {
+		return caughtCluster{}, true, false
+	}
+	before, okBefore := tallyRuns(rb)
+	after, okAfter := tallyRuns(ra)
+	if !okBefore || !okAfter || before.defects == 0 || after.defects == 0 {
+		return caughtCluster{}, true, false
+	}
+	return caughtCluster{before: before, after: after}, true, true
+}
+
+// add keeps the verdict's totals equal to the clusters it was computed over, never to the
+// aggregates it came from.
+func (cc *caughtClusters) add(pair caughtCluster) {
+	cc.cases = append(cc.cases, pair)
+	cc.before.caught += pair.before.caught
+	cc.before.defects += pair.before.defects
+	cc.after.caught += pair.after.caught
+	cc.after.defects += pair.after.defects
+}
+
+func unionCaseNames(before, after map[string][]Result) []string {
+	names := make([]string, 0, len(before)+len(after))
+	for name := range before {
 		names = append(names, name)
 	}
-	for name := range a {
-		if _, ok := b[name]; !ok {
+	for name := range after {
+		if _, ok := before[name]; !ok {
 			names = append(names, name)
 		}
 	}
 	slices.Sort(names)
-	var clusters caughtClusters
-	for _, name := range names {
-		rb, inBefore := b[name]
-		ra, inAfter := a[name]
-		if hasControl(rb) || hasControl(ra) {
-			continue
-		}
-		if !inBefore || !inAfter || len(rb) != len(ra) {
-			clusters.excluded++
-			continue
-		}
-		bt, okB := tallyRuns(rb)
-		at, okA := tallyRuns(ra)
-		if !okB || !okA || bt.defects == 0 || at.defects == 0 {
-			clusters.excluded++
-			continue
-		}
-		clusters.cases = append(clusters.cases, caughtCluster{before: bt, after: at})
-		clusters.before.caught += bt.caught
-		clusters.before.defects += bt.defects
-		clusters.after.caught += at.caught
-		clusters.after.defects += at.defects
-	}
-	return clusters
+	return names
 }
 
 func runsByCase(results []Result) map[string][]Result {
