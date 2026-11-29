@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -46,14 +47,19 @@ func consumerProblems(doc, dir, base string) []string {
 	if len(declared.Contracts) == 0 {
 		return problems
 	}
+	// The line is judged only by a plan that owes one: a plan whose change reaches no declared contract is
+	// unaffected, exactly as a repository that declares nothing affects no plan.
+	triggered := missingConsumersProblems(doc, root, repository, base, declared)
 	lineProblems, present := consumersLineProblems(doc)
-	problems = append(problems, lineProblems...)
-	if present {
-		// The line is there and its verdict is reported once: a second refusal for the same fix would only
-		// say the same thing twice.
+	if len(triggered) == 0 {
 		return problems
 	}
-	return append(problems, missingConsumersProblems(doc, root, repository, base, declared)...)
+	if present && len(lineProblems) == 0 {
+		return problems
+	}
+	// A line that is there but malformed owes both answers: which contract triggered the rule, and what is
+	// wrong with the line that was meant to satisfy it.
+	return append(append(problems, triggered...), lineProblems...)
 }
 
 // worktreeRoot is the plan's git worktree root, and whether there is one: a plan outside a repository has no
@@ -78,12 +84,23 @@ func readContracts(root string) (declaredContracts, []string) {
 		return declaredContracts{}, []string{fmt.Sprintf("%s could not be read: %v", path, err)}
 	}
 	var declared declaredContracts
-	if err := json.Unmarshal(body, &declared); err != nil {
+	// A misspelled key would declare nothing and read as "no contract here", so the decoder refuses one
+	// instead of ignoring it.
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&declared); err != nil {
 		return declaredContracts{}, []string{fmt.Sprintf("%s is not a valid declaration: %v", path, err)}
 	}
 	for _, contract := range declared.Contracts {
 		if len(contract.Paths) == 0 {
 			return declaredContracts{}, []string{fmt.Sprintf("%s declares a contract with no path, so no change can be held to it", path)}
+		}
+		for _, declaredPath := range contract.Paths {
+			// A path that normalises to nothing names the whole tree or nothing at all: either way the rule
+			// would never fire, which is the silent pass this declaration exists to prevent.
+			if normalisePath(declaredPath) == "" {
+				return declaredContracts{}, []string{fmt.Sprintf("%s declares a contract path %q that names nothing, so no change can be held to it", path, declaredPath)}
+			}
 		}
 	}
 	return declared, nil
@@ -185,6 +202,10 @@ func reviewedPaths(doc, root string, repository bool, base string) (map[string]b
 		for _, path := range changed {
 			paths[normalisePath(path)] = true
 		}
+	} else if base != "" {
+		// A base names a change the checker cannot read here: reading it as "no changed file" would let a
+		// contract-changing plan pass on its citations alone.
+		problems = append(problems, fmt.Sprintf("--base %s: the change could not be read: the plan is not inside a git worktree", base))
 	}
 	header, rows := Table(doc, "Findings")
 	column := columnIndex(header, "finding")

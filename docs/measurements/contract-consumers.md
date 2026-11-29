@@ -24,9 +24,14 @@ same command with the same `--base`.
 | Same, bare `Consumers: none` | 0 | 1 |
 | Change outside every declared contract path | 0 | 0, stdout and stderr byte-identical |
 | No `.tsp-contracts.json` at all | 0 | 0, stdout and stderr byte-identical |
+| Unrelated plan carrying a stray bare `Consumers: none` | 0 | 0, stdout and stderr byte-identical |
+| Declaration whose only path names nothing | 0, silently inert | 1, names the declaration |
 
 The rule fires only on a change that reaches a declared contract path. In a repository that declares
 none, `plan check` is unchanged, which is what makes the declaration opt-in rather than a migration.
+The last two rows are the first review's own findings measured the same way: a plan that owes no line
+keeps its old verdict even when it carries a malformed one, and a declaration the checker cannot
+enforce is named instead of quietly turning the gate off.
 
 ## What this does not prove
 

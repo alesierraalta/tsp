@@ -110,7 +110,9 @@ func TestCheckRefusesAConsumersLineThatClaimsNothing(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			write(t, dir, contractsName, contractDecl)
-			p := write(t, dir, "plan.md", tc.doc+contractPlan(t, "src/a.js:5"))
+			// The plan owes a line here: its citation is under the declared contract, so the words of the
+			// line it wrote are judged.
+			p := write(t, dir, "plan.md", tc.doc+contractPlan(t, "internal/plan/plan.go:5"))
 			problems, err := CheckChange(p, "")
 			if err != nil {
 				t.Fatal(err)
@@ -119,6 +121,68 @@ func TestCheckRefusesAConsumersLineThatClaimsNothing(t *testing.T) {
 				t.Fatalf("the refusal must read %q: %v", tc.want, problems)
 			}
 		})
+	}
+}
+
+// The line is judged only when the plan owes one: a stray, malformed or duplicated `Consumers:` line in
+// a plan whose change reaches no declared contract is not a new refusal.
+func TestCheckIgnoresTheConsumersLineWhenNoContractIsTriggered(t *testing.T) {
+	for name, line := range map[string]string{
+		"a bare none":    "Consumers: none\n\n",
+		"an empty line":  "Consumers:\n\n",
+		"a second line":  "Consumers: nobody\n\nConsumers: none — searched and found none\n\n",
+		"nothing at all": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc := line + contractPlan(t, "cmd/tsp/main.go:12")
+			base, p := contractRepo(t, doc, contractDecl, "cmd/tsp/main.go")
+			problems, err := CheckChange(p, base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(problems, "\n"); got != strings.Join(CheckDocument(doc), "\n") {
+				t.Fatalf("a plan outside every declared contract stays untouched, got %q", got)
+			}
+		})
+	}
+}
+
+// A declaration the checker cannot enforce is named, never read as "no contract": a typo there would turn
+// the whole rule off while every plan kept passing.
+func TestCheckRefusesADeclarationThatEnforcesNothing(t *testing.T) {
+	for name, declaration := range map[string]string{
+		"a misspelled top level": `{"contract":[]}`,
+		"a path of nothing":      `{"contracts":[{"paths":[""],"publishes":"x"}]}`,
+		"a whitespace path":      `{"contracts":[{"paths":["  "],"publishes":"x"}]}`,
+		"the repository root":    `{"contracts":[{"paths":["./"],"publishes":"x"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc := contractPlan(t, "cmd/tsp/main.go:12")
+			base, p := contractRepo(t, doc, declaration, "cmd/tsp/main.go")
+			problems, err := CheckChange(p, base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			joined := strings.Join(problems, "\n")
+			if !strings.Contains(joined, contractsName) {
+				t.Fatalf("the declaration must be named as unusable, got %q", joined)
+			}
+		})
+	}
+}
+
+// A base that cannot be read is a named problem: a contract gate that silently degrades to the plan's own
+// citations would pass a contract-changing plan with no Consumers line.
+func TestCheckNamesABaseItCannotRead(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, contractsName, contractDecl)
+	p := write(t, dir, "plan.md", contractPlan(t, "cmd/tsp/main.go:12"))
+	problems, err := CheckChange(p, "origin/main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if joined := strings.Join(problems, "\n"); !strings.Contains(joined, "the change could not be read") {
+		t.Fatalf("a base outside a worktree must be named, got %q", joined)
 	}
 }
 
