@@ -143,7 +143,13 @@ const FindingsStatusList = "open, confirmed, fixed, gap-closed, rejected, wontfi
 // Every breach that names a row or a cell carries its file line, so the reader opens the plan at the row
 // instead of grepping for the text the message quotes.
 // An empty result means the plan is well formed, not that the testing was good.
-func Check(path string) ([]string, error) {
+func Check(path string) ([]string, error) { return CheckChange(path, "") }
+
+// CheckChange is Check against a change: base names the commit `plan check --base` compares with. The consumer
+// rule is the one rule that needs the repository around the plan — which paths the change reviewed, and what the
+// repository declares published — so it runs here and never in CheckDocument, which holds a document that has
+// never been written to disk.
+func CheckChange(path, base string) ([]string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -152,6 +158,7 @@ func Check(path string) ([]string, error) {
 	// A pin names the test that guards the defect, and that test has to exist where the plan lives: the document
 	// alone cannot say, so the check that holds a path adds it.
 	problems = append(problems, pinningProblems(string(raw), filepath.Dir(path))...)
+	problems = append(problems, consumerProblems(string(raw), filepath.Dir(path), base)...)
 	return problems, nil
 }
 

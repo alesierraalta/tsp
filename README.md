@@ -192,6 +192,31 @@ cannot exist, and reporting one would be an opinion. Exit codes are the probe's 
 **0** clean, **2** nothing measurable — a repository without a declaration exits 2, because "no rule
 was enforced" is not "the architecture is clean". JavaScript and TypeScript imports are read without a parser — `from`, `require` and dynamic `import` are matched per line — so a cycle between two of them is not reported, and a specifier inside a comment counts at worst as one extra line.
 
+### What the change publishes
+
+A repository that publishes a surface — a CLI flag or output, a config key, an HTTP response, a stored
+schema, an export — can declare the paths that cover it in `.tsp-contracts.json` at the worktree root,
+the same convention as `.tsp-arch.json`:
+
+```json
+{"contracts":[{"paths":["internal/plan/"],"publishes":"plan check refusals"}]}
+```
+
+When a *reviewed* path is under a declared one, the plan owes one document-level line:
+`Consumers: <who the change reaches>`, or `Consumers: none — <the search that found none>`. Reviewed
+means the files the change touched (`tsp plan check --base <ref>`) plus the paths the plan's Findings
+rows cite as `path:line`. Every other spelling is refused: a bare `none`, an empty `Consumers:` line,
+an unknown placeholder (`-`, `n/a`, `tbd`) and a second `Consumers:` line.
+
+```
+$ tsp plan check --base main
+docs/testing/test-plan.md: Consumers: missing for the published contract internal/plan/ (plan check refusals); the change reviews internal/plan/contracts.go: name them or state none with the search that found none
+```
+
+An absent `.tsp-contracts.json`, or one whose list is empty, affects no plan: no new refusal and no
+new column, exactly as before. A declaration the checker cannot read is a named problem rather than a
+silent pass, the way a typo in `.tsp-arch.json` is.
+
 ## How it works
 
 Four pictures of the same system: the pieces, the decision the gate takes at every Stop, the testing
@@ -1014,7 +1039,8 @@ tsp plan count --json        # {"findings":N,"evidence":M}: how much of the plan
 tsp pin --findings review.json # one Pinning row per finding another reviewer produced
 tsp pin --record P1 --test 'x_test.go :: TestX'  # runs it; a test that passes pins nothing and is refused
 tsp pin --block P2 --reason 'needs a fixture this repository does not have'
-tsp plan check --base main    # also exit 1 for a finding that says introduced on a file the change does not touch
+tsp plan check --base main    # also exit 1 for an introduced finding on an untouched file, and for a
+                              # change under a declared contract with no Consumers: line
 tsp plan add-evidence ...    # write one Evidence ledger row; Digest and Mode stay for plan admit --record
 tsp plan add-finding ... --reproduction 'go test ./...' # optional single-line command that fails on the defect
 tsp plan settle --id F1 --status fixed # a repaired finding stops reading confirmed once its witness passes

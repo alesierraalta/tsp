@@ -49,6 +49,15 @@ promise × class is, and step 6 says when it is complete.
 1. **Harvest the promises, from four sources, not one.** A promise is anything the code says it
    will do; every sentence and every name that makes a claim is a probe waiting to happen.
    - The contract: README, specs, doc comments, the documented examples and their stated limits. Treat the plan's `## Request` or the issue text pasted by the operator as promises; probe every acceptance criterion. Write one `## Request criteria` row per criterion: disposition `covered`, `blocked`, or `na`; `covered` names the Finding or Evidence row answering it in Source, while `blocked` and `na` require a reason.
+   - What the change publishes: `.tsp-contracts.json` at the repository root declares the paths other
+     people consume (a CLI flag or output, a config key, an HTTP response, a stored schema, an export),
+     the same convention as `.tsp-arch.json`. When a reviewed path — a file the change against `--base`
+     touches, or a path a Findings row cites — sits under one of those declarations, the plan carries
+     one document-level line: `Consumers: <who the change reaches>`, or
+     `Consumers: none — <the search that found none>`. A bare `none` is refused, because the search is
+     what makes the claim reviewable. `tsp plan check --base <ref>` refuses the plan without the line
+     and names the reviewed paths that triggered it; a repository that declares no contract owes
+     nothing.
    - Every line that asserts something: names that claim a behaviour (`sorted`, `unique`,
      `cached`, `safe`, `idempotent`, `atomic`, `bounded`), comments, type aliases, validation
      branches, and the branches the code does not take. A name that lies is a defect, so treat
