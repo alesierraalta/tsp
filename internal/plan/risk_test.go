@@ -157,3 +157,19 @@ func TestRiskRefusesADeclarationItCannotEnforce(t *testing.T) {
 		})
 	}
 }
+
+// A `#` line that is not a Markdown heading is content: it names a real answer, so it keeps the section
+// from reading as empty.
+func TestRiskReadsAHashLineThatIsNotAHeadingAsContent(t *testing.T) {
+	for name, body := range map[string]string{
+		"an issue reference": "#412 is reverted with the squash commit\n",
+		"a glued hash word":  "#412-revert was rehearsed in staging and passes\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc := riskDoc("Risk: data", "## Revert\n\n"+body, riskSignal)
+			if problems := riskProblems(doc, t.TempDir(), ""); len(problems) != 0 {
+				t.Fatalf("a hash line that is not a heading answers the section, got %v", problems)
+			}
+		})
+	}
+}

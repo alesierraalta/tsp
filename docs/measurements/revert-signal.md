@@ -33,6 +33,10 @@ review's own findings measured the same way: guidance text and a placeholder are
 answers, and the two corrections that keep a declaration enforceable (single JSON value, a path that
 names a real directory) have their unit regressions.
 
+A `#` line counts as an answer unless it is a Markdown heading, so an issue reference or a command
+comment answers a section while a heading never does. The first review's rejection (R2-002) was exactly
+this: the blanket rule discarded real content, and the heading-only rule replaced it.
+
 ## What this does not prove
 
 Only `contract` has a mechanical oracle. `data`, `security`, `concurrency` and `delivery` are read from

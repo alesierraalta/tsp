@@ -154,7 +154,7 @@ func riskSectionSaysSomething(body []string) bool {
 		text, stillOpen := riskWithoutComments(line, open)
 		open = stillOpen
 		t := strings.Trim(strings.TrimSpace(text), "`")
-		if t == "" || strings.HasPrefix(t, "#") {
+		if t == "" || riskHeading(t) {
 			continue
 		}
 		if !placeholder.MatchString(t) {
@@ -162,6 +162,20 @@ func riskSectionSaysSomething(body []string) bool {
 		}
 	}
 	return false
+}
+
+// riskHeading reports whether a line is an ATX heading, the only kind of `#` line a section body carries
+// instead of prose: a heading names what to write, so it is not the answer. A `#` that opens real content (
+// an issue reference, a command comment) stays content.
+func riskHeading(line string) bool {
+	hashes := 0
+	for hashes < len(line) && line[hashes] == '#' {
+		hashes++
+	}
+	if hashes == 0 || hashes > 6 {
+		return false
+	}
+	return hashes == len(line) || line[hashes] == ' ' || line[hashes] == '\t'
 }
 
 // riskWithoutComments drops the HTML comments the template ships as guidance, including the ones that span
