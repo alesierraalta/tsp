@@ -186,8 +186,22 @@ internal/mutate/mutate.go:26 forbidden-edge analyzers must not import bench (exa
 
 Only edges whose import line is inside the change are blamed: an edge that was already there is
 pre-existing debt, and failing every pull request for it is how a gate gets turned off. A declaration
-that names a layer nobody declared is refused (a typo must not silently disable a rule), and cycles are
-named under `not_checked`: the Go toolchain already refuses an import cycle, so a cycle a build accepts
+that names a layer nobody declared is refused (a typo must not silently disable a rule), and so is a
+rule nobody could satisfy: a rule whose destination layer points at `internal/gate/` in a repository
+without that package would judge no edge and pass every change, so the probe names the layer, and the
+selector when there is one, and exits 2 instead of reporting a clean run. Each side is judged by the
+matcher that resolves it — a source by `paths` in either language, a destination by `imports` for Go
+and by `paths` for JavaScript or TypeScript — against the repository's own tree, never against the
+files one change happens to touch. The source layer must include code the probe can judge. For a Go
+rule, every destination `imports` selector inside this module's namespace must match a package with
+regular non-test Go source: a document, test file, link or similarly named package does not count. A
+selector outside that namespace — a standard-library or external package, or a package of a local nested
+module that declares its own `go.mod` — is kept rather than called missing, because this checkout has no
+authority over it, and `vendor/modules.txt` is read when present because a vendored dependency is
+resolved locally. A Go rule with no destination
+`imports` selector is unmeasurable too. For JavaScript and TypeScript, only the destination's `paths`
+are used; an inactive `imports` list does not invalidate the rule. Cycles are named under `not_checked`:
+the Go toolchain already refuses an import cycle, so a cycle a build accepts
 cannot exist, and reporting one would be an opinion. Exit codes are the probe's usual **1** findings,
 **0** clean, **2** nothing measurable — a repository without a declaration exits 2, because "no rule
 was enforced" is not "the architecture is clean". JavaScript and TypeScript imports are read without a parser — `from`, `require` and dynamic `import` are matched per line — so a cycle between two of them is not reported, and a specifier inside a comment counts at worst as one extra line.
@@ -577,7 +591,7 @@ Additional commands:
 | `tsp findings record\|check\|next\|verdict` | Records defect witnesses, checks their state at the next review, answers what the TSP loop owes next, or records a verdict. |
 | `tsp probe env [dir] [--json]` | Reports undelivered environment settings (read-only). |
 | `tsp probe quality [--cwd <dir>] [--base <ref>]` | Reports complexity and copied blocks inside the lines a change touches, and names the languages it cannot measure. Exit 0 clean, 1 findings, 2 nothing measurable. |
-| `tsp probe arch [--cwd <dir>] [--base <ref>] [--rules <file>]` | Reports the import edges a change added that `.tsp-arch.json` refuses. Exit 0 clean, 1 findings, 2 nothing measurable. |
+| `tsp probe arch [--cwd <dir>] [--base <ref>] [--rules <file>]` | Reports the import edges a change added that `.tsp-arch.json` refuses, and refuses a rule naming a layer by a selector that matches no path here, so a vacuous rule is unmeasurable instead of clean. Exit 0 clean, 1 findings, 2 nothing measurable. |
 | `tsp plan upgrade [--run <slug>] [--path <path>]` | Upgrades a plan to the current contract. |
 | `tsp bench adjudicate` | Records or shows decisions for finding rows; undecided rows stay pending. |
 

@@ -14,6 +14,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -193,6 +194,9 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		return report, fmt.Errorf("%w: the change touched no Go file, so no import edge was judged", ErrUnusable)
 	}
 	module := modulePath(root, d)
+	if err := validateSelectors(rulesPath, root, module, declared); err != nil {
+		return report, err
+	}
 	findings, err := edges(root, files, ranges, declared, module, d)
 	if err != nil {
 		return report, err
@@ -200,6 +204,198 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	report.Findings = findings
 	report.Measured = []string{"go"}
 	return report, nil
+}
+
+// validateSelectors refuses a rule that cannot act on the change it claims to judge. Each side is
+// judged by the matcher that resolves it: a source by path in either language, a destination by import
+// prefix for Go and by path for JavaScript or TypeScript. Only the languages a rule's own sources are
+// written in are judged, so a Go-only field never invalidates a JavaScript declaration, and a layer no
+// rule uses decides nothing.
+func validateSelectors(rulesPath, root, module string, declared Declaration) error {
+	if len(declared.Forbid) == 0 {
+		return nil
+	}
+	files, packages := repoInventory(root, module)
+	layers := make(map[string]Layer, len(declared.Layers))
+	for _, layer := range declared.Layers {
+		layers[layer.Name] = layer
+	}
+	for _, rule := range declared.Forbid {
+		from, to := layers[rule.From], layers[rule.To]
+		if len(from.Paths) == 0 {
+			return unusableNoSelector(rulesPath, from.Name, "paths")
+		}
+		sources := pathsMatching(files, from.Paths)
+		if len(sources) == 0 {
+			return unusableSelector(rulesPath, from.Name, from.Paths[0])
+		}
+		goSources, jsSources := ruleLanguages(sources)
+		if !goSources && !jsSources {
+			return fmt.Errorf("%w: %s names the layer %q, which carries no Go or JavaScript/TypeScript source file: a rule built on it would judge nothing", ErrUnusable, rulesPath, from.Name)
+		}
+		if goSources {
+			if len(to.Imports) == 0 {
+				return unusableNoSelector(rulesPath, to.Name, "imports")
+			}
+			for _, selector := range to.Imports {
+				// Not this checkout's to prove: a standard-library or external package, or a nested module's
+				// own path, is kept rather than reported absent.
+				if module == "" || !ownedBy(selector, module) {
+					continue
+				}
+				if !importSelectorExists(selector, packages) {
+					return unusableSelector(rulesPath, to.Name, selector)
+				}
+			}
+		}
+		if jsSources {
+			if len(to.Paths) == 0 {
+				return unusableNoSelector(rulesPath, to.Name, "paths")
+			}
+			if len(pathsMatching(files, to.Paths)) == 0 {
+				return unusableSelector(rulesPath, to.Name, to.Paths[0])
+			}
+		}
+	}
+	return nil
+}
+
+// unusableSelector names the layer and the selector no rule could act on.
+func unusableSelector(rulesPath, layer, selector string) error {
+	return fmt.Errorf("%w: %s names the layer %q by %q, which names nothing in this repository: a rule built on it would judge nothing", ErrUnusable, rulesPath, layer, selector)
+}
+
+// unusableNoSelector names a rule side that declares nothing to match with, so no selector can even be
+// asked: the layer is named because that is what the declaration has to fix.
+func unusableNoSelector(rulesPath, layer, list string) error {
+	return fmt.Errorf("%w: %s relies on the layer %q, which declares no %s selector: a rule built on it would judge nothing", ErrUnusable, rulesPath, layer, list)
+}
+
+// repoInventory lists the files this repository carries, relative and slash-separated, and the import
+// paths of the Go packages it builds. A selector is judged against what exists here, never against the
+// files one change happens to touch: version-control data, modules, vendored trees and the trees the Go
+// toolchain does not read as packages are not this repository's own packages. Local evidence the
+// checkout does carry is kept: a nested module's go.mod names its own packages, and vendor/modules.txt
+// names the dependencies resolved here.
+func repoInventory(root, module string) (files, packages []string) {
+	modules, goDirs := map[string]string{}, map[string]bool{}
+	_ = filepath.WalkDir(root, func(p string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if entry.IsDir() {
+			if p != root && skippedDir(entry.Name()) {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		rel, relErr := filepath.Rel(root, p)
+		if relErr != nil {
+			return nil
+		}
+		rel = filepath.ToSlash(rel)
+		files = append(files, rel)
+		if !entry.Type().IsRegular() {
+			return nil
+		}
+		if entry.Name() == "go.mod" && path.Dir(rel) != "." {
+			if body, readErr := os.ReadFile(p); readErr == nil {
+				modules[path.Dir(rel)] = moduleDirective(body)
+			}
+			return nil
+		}
+		if goSource(entry) {
+			goDirs[path.Dir(rel)] = true
+		}
+		return nil
+	})
+	seen := map[string]bool{}
+	for dir := range goDirs {
+		if importPath := packagePath(dir, module, modules); importPath != "" && !seen[importPath] {
+			seen[importPath] = true
+			packages = append(packages, importPath)
+		}
+	}
+	if body, err := os.ReadFile(filepath.Join(root, "vendor", "modules.txt")); err == nil {
+		for _, line := range strings.Split(string(body), "\n") {
+			if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
+				packages = append(packages, line)
+			}
+		}
+	}
+	return files, packages
+}
+
+// packagePath names a directory's import path under the nearest module that owns it, so a package of a
+// nested module keeps its own path, and nothing when no go.mod names the module at all.
+func packagePath(dir, module string, modules map[string]string) string {
+	owner, declared := "", module
+	for modDir, modPath := range modules {
+		if (dir == modDir || strings.HasPrefix(dir, modDir+"/")) && len(modDir) > len(owner) {
+			owner, declared = modDir, modPath
+		}
+	}
+	if declared == "" {
+		return ""
+	}
+	if rest := strings.TrimPrefix(strings.TrimPrefix(dir, owner), "/"); rest != "" && rest != "." {
+		return declared + "/" + rest
+	}
+	return declared
+}
+
+// skippedDir names the directories that hold something other than this repository's own packages.
+func skippedDir(name string) bool {
+	return strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || name == "vendor" || name == "node_modules" || name == "testdata"
+}
+
+// goSource reports whether an entry is Go source the toolchain builds. A test file, a document and a
+// link are not: a directory of them holds no package anything can import.
+func goSource(entry fs.DirEntry) bool {
+	name := entry.Name()
+	return entry.Type().IsRegular() && strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go")
+}
+
+// pathsMatching lists the repository files a layer's path selectors name, with the raw prefix reading
+// layerOfPath uses.
+func pathsMatching(files, selectors []string) []string {
+	var matched []string
+	for _, file := range files {
+		for _, selector := range selectors {
+			if strings.HasPrefix(file, filepath.ToSlash(selector)) {
+				matched = append(matched, file)
+				break
+			}
+		}
+	}
+	return matched
+}
+
+// ruleLanguages reports which of the probe's languages the files a layer carries are written in. A
+// document is not evidence that a rule applies, and neither is a test the probe never judges.
+func ruleLanguages(files []string) (goSources, jsSources bool) {
+	for _, file := range files {
+		lower := strings.ToLower(file)
+		switch {
+		case strings.HasSuffix(lower, "_test.go") || strings.HasSuffix(lower, ".test.ts") || strings.HasSuffix(lower, ".test.tsx"):
+		case strings.HasSuffix(lower, ".go"):
+			goSources = true
+		case jsExtensions[path.Ext(lower)]:
+			jsSources = true
+		}
+	}
+	return goSources, jsSources
+}
+
+// importSelectorExists reports whether an import selector names a package this repository builds, with
+// the exact-name-or-slash-boundary reading layerOfImport uses.
+func importSelectorExists(selector string, packages []string) bool {
+	for _, importPath := range packages {
+		if importPath == selector || strings.HasPrefix(importPath, selector+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // edges reads each changed file's imports and reports the ones a declared rule refuses.
@@ -349,6 +545,12 @@ func modulePath(root string, d Deps) string {
 	if err != nil {
 		return ""
 	}
+	return moduleDirective(body)
+}
+
+// moduleDirective reads the module path a go.mod declares, a nested one included, so the packages of a
+// local module are named by the directive and never by a guess from the directory.
+func moduleDirective(body []byte) string {
 	for _, line := range strings.Split(string(body), "\n") {
 		if fields := strings.Fields(line); len(fields) == 2 && fields[0] == "module" {
 			return fields[1]
