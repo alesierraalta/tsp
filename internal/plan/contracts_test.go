@@ -228,3 +228,25 @@ func TestCheckNamesAMalformedContractDeclaration(t *testing.T) {
 		})
 	}
 }
+
+// A declared prefix that can never match a reviewed path turns the rule off, so it is refused: the root, a
+// parent segment and an absolute path all normalise to nothing.
+func TestCheckRefusesAContractPathThatCannotMatch(t *testing.T) {
+	for name, declared := range map[string]string{
+		"the repository root": `{"contracts":[{"paths":["."],"publishes":"x"}]}`,
+		"a parent segment":    `{"contracts":[{"paths":["../outside"],"publishes":"x"}]}`,
+		"an absolute path":    `{"contracts":[{"paths":["/etc/passwd"],"publishes":"x"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc := contractPlan(t, "cmd/tsp/main.go:12")
+			base, p := contractRepo(t, doc, declared, "cmd/tsp/main.go")
+			problems, err := CheckChange(p, base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if joined := strings.Join(problems, "\n"); !strings.Contains(joined, contractsName) {
+				t.Fatalf("a prefix that cannot match must be named, got %q", joined)
+			}
+		})
+	}
+}

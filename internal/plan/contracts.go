@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -221,10 +222,16 @@ func reviewedPaths(doc, root string, repository bool, base string) (map[string]b
 // leading ./ goes, and a backslash reads as a separator.
 func normalisePath(path string) string {
 	path = citeLineRe.ReplaceAllString(filepath.ToSlash(strings.TrimSpace(path)), "")
-	for strings.HasPrefix(path, "./") {
-		path = path[2:]
+	// An absolute path, a parent segment or the repository root itself names something the reviewed set never
+	// holds, so it normalises to nothing and the declaration that names it is refused rather than left inert.
+	if path == "" || strings.HasPrefix(path, "/") {
+		return ""
 	}
-	return strings.TrimSuffix(path, "/")
+	path = pathpkg.Clean(path)
+	if path == "." || path == ".." || strings.HasPrefix(path, "../") {
+		return ""
+	}
+	return path
 }
 
 // underContract reports whether path is the declared path or inside it. The match is on whole segments, so
