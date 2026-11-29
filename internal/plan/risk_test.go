@@ -1,0 +1,122 @@
+package plan
+
+import (
+	"strings"
+	"testing"
+)
+
+// The two sections a plan that declares a trigger owes, written the way a plan answers them.
+const (
+	riskRevert = "## Revert\n\nRevert the squash commit on `main`; the change writes no stored state.\n"
+	riskSignal = "## Signal\n\n`tsp check` starts failing on the released binary within one run.\n"
+)
+
+// riskDoc is a valid plan with one `Risk:` declaration and the sections the case keeps.
+func riskDoc(line string, sections ...string) string {
+	return line + "\n\n" + addPlan() + "\n" + strings.Join(sections, "\n")
+}
+
+// A declared trigger is a promise the plan makes to its reviewer: how the change is undone and what tells us it
+// went wrong. Each of the five triggers owes both sections, and a plan missing either is refused naming the
+// trigger it declared.
+func TestRiskTriggersOweRevertAndSignal(t *testing.T) {
+	for _, trigger := range []string{"data", "security", "contract", "concurrency", "delivery"} {
+		for _, tc := range []struct {
+			name     string
+			sections []string
+			want     string
+		}{
+			{"Revert missing", []string{riskSignal}, "the plan owes a Revert section that says how this change is undone"},
+			{"Signal missing", []string{riskRevert}, "the plan owes a Signal section that says what tells us this change went wrong"},
+			{"both present", []string{riskRevert, riskSignal}, ""},
+		} {
+			t.Run(trigger+"/"+tc.name, func(t *testing.T) {
+				problems := riskProblems(riskDoc("Risk: "+trigger, tc.sections...), t.TempDir(), "")
+				if tc.want == "" {
+					if len(problems) != 0 {
+						t.Fatalf("a plan that owes both sections was refused: %v", problems)
+					}
+					return
+				}
+				if len(problems) != 1 || !strings.Contains(problems[0], "Risk: "+trigger+": "+tc.want) {
+					t.Fatalf("want one problem naming %q, got %v", tc.want, problems)
+				}
+			})
+		}
+	}
+}
+
+// The vocabulary is closed and each trigger is declared once: a plan that invents a word or repeats one is
+// refused against the line it wrote, so the reader opens the declaration the message quotes.
+func TestRiskLineRefusesAWordOutsideTheVocabularyAndARepeatedTrigger(t *testing.T) {
+	for _, tc := range []struct {
+		name, line, want string
+	}{
+		{"invented trigger", "Risk: migration", `line 1: Risk: "migration" is not a trigger`},
+		{"repeated trigger", "Risk: data, data", "line 1: Risk: declares the trigger data twice"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			problems := riskProblems(riskDoc(tc.line, riskRevert, riskSignal), t.TempDir(), "")
+			if len(problems) != 1 || !strings.Contains(problems[0], tc.want) {
+				t.Fatalf("want one problem containing %q, got %v", tc.want, problems)
+			}
+		})
+	}
+}
+
+// A section that exists but says nothing is the obligation dodged, so a blank one, one holding only the plan's
+// placeholder, and one holding only template guidance are refused like a missing section.
+func TestRiskRefusesASectionThatSaysNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name, revert, signal, want string
+	}{
+		{"blank Revert", "## Revert\n\n   \n", riskSignal, "the Revert section is empty or carries only placeholders"},
+		{"placeholder Revert", "## Revert\n\n-\n", riskSignal, "the Revert section is empty or carries only placeholders"},
+		{"guidance-only Signal", riskRevert, "## Signal\n\n<!-- what tells us it went wrong -->\n\nTBD\n", "the Signal section is empty or carries only placeholders"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			problems := riskProblems(riskDoc("Risk: data", tc.revert, tc.signal), t.TempDir(), "")
+			if len(problems) != 1 || !strings.Contains(problems[0], "Risk: data: "+tc.want) {
+				t.Fatalf("want one problem containing %q, got %v", tc.want, problems)
+			}
+		})
+	}
+}
+
+// The rule adds nothing to a plan that declares no trigger and reaches no declared contract: inside a repository
+// that declares one, the plan is byte-identically what the document-only check says.
+func TestRiskLeavesAPlanWithoutATriggerUntouched(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, ".tsp-contracts.json", `{"contracts":[{"paths":["internal/plan/"],"publishes":"plan check refusals"}]}`)
+	doc := addPlan()
+	want := CheckDocument(doc)
+	if len(want) != 0 {
+		t.Fatalf("the fixture is not a valid plan: %v", want)
+	}
+	got, err := CheckAgainst(write(t, dir, "plan.md", doc), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("a low-risk plan changed: want %v, got %v", want, got)
+	}
+}
+
+// A declaration the checker cannot enforce is named instead of read as empty: a typo there must not silently
+// switch the mechanical half of the rule off.
+func TestRiskNamesADeclarationItCannotEnforce(t *testing.T) {
+	for _, tc := range []struct{ name, body, want string }{
+		{"malformed", `{"contracts":[`, ".tsp-contracts.json is not a valid declaration"},
+		{"contract with no path", `{"contracts":[{"publishes":"the calc API"}]}`, "declares a contract with no path"},
+		{"path that names nothing", `{"contracts":[{"paths":["./"],"publishes":"the calc API"}]}`, `declares a contract path "./" that names nothing`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			write(t, dir, ".tsp-contracts.json", tc.body)
+			problems := riskProblems(addPlan(), dir, "")
+			if len(problems) != 1 || !strings.Contains(problems[0], tc.want) {
+				t.Fatalf("want one problem containing %q, got %v", tc.want, problems)
+			}
+		})
+	}
+}

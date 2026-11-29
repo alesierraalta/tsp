@@ -143,7 +143,11 @@ const FindingsStatusList = "open, confirmed, fixed, gap-closed, rejected, wontfi
 // Every breach that names a row or a cell carries its file line, so the reader opens the plan at the row
 // instead of grepping for the text the message quotes.
 // An empty result means the plan is well formed, not that the testing was good.
-func Check(path string) ([]string, error) {
+func Check(path string) ([]string, error) { return CheckAgainst(path, "") }
+
+// CheckAgainst is Check with the change's base: the risk rule reads the repository the plan sits in, so it needs
+// the paths the change reviewed, which are the files touched against base. An empty base reads the working tree.
+func CheckAgainst(path, base string) ([]string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -152,6 +156,7 @@ func Check(path string) ([]string, error) {
 	// A pin names the test that guards the defect, and that test has to exist where the plan lives: the document
 	// alone cannot say, so the check that holds a path adds it.
 	problems = append(problems, pinningProblems(string(raw), filepath.Dir(path))...)
+	problems = append(problems, riskProblems(string(raw), filepath.Dir(path), base)...)
 	return problems, nil
 }
 

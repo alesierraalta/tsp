@@ -1066,6 +1066,38 @@ target climbs to its target rung through its sibling, every confirmed finding le
 and an evidence row, and the run closes on `plan check`. The declaration is the half a binary can
 check; whether the change was really bounded stays with the run and the plan's reader.
 
+A plan may also declare the risk the change carries, in one header line: `Risk: data, contract` over
+the closed vocabulary `data`, `security`, `contract`, `concurrency`, `delivery`, where `Risk: none`
+declares no trigger. A plan that declares one owes a `## Revert` section saying how the change is
+undone and a `## Signal` section saying what tells us it went wrong, each with at least one line that
+is not a placeholder (`-`, `n/a`, `tbd`, a blank line or a template comment is not an answer):
+
+```
+$ tsp plan check
+docs/testing/test-plan.md: Risk: data, contract: the plan owes a Revert section that says how this change is undone
+docs/testing/test-plan.md: Risk: data, contract: the Signal section is empty or carries only placeholders: say what tells us this change went wrong
+```
+
+A word outside the vocabulary and a trigger declared twice are refused naming the line they sit on. A
+plan with no `Risk:` line that reaches no declared contract is unaffected: no new refusal, no new
+column.
+
+Only `contract` has a mechanical oracle today: a change that reaches a path `.tsp-contracts.json` at the
+worktree root publishes owns the same two sections even when the line does not say so, so a consumed
+contract cannot be dropped by leaving the declaration out.
+
+```json
+{"contracts":[{"paths":["internal/plan/"],"publishes":"plan check refusals"}]}
+```
+
+Reviewed means the files the change touched against `tsp plan check --base <ref>` (the working tree
+without it) plus the paths the plan's Findings rows cite as `path:line`. An absent `.tsp-contracts.json`,
+or one whose list is empty, affects no plan; a declaration the checker cannot read — malformed JSON, an
+unknown key, a contract with no path, a path that names nothing — is a named problem rather than a
+silent pass, and a `--base` git cannot resolve is named instead of read as "no reviewed path". The
+other four triggers are the author's claim: nothing in the tree can prove that a change touches data,
+security, concurrency or delivery, so the plan and its reader carry that half.
+
 ## Hosts
 
 The decisions live in Go; only the transport is per host. That split is what lets the same rules

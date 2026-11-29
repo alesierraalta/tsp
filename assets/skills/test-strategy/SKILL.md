@@ -173,6 +173,16 @@ promise × class is, and step 6 says when it is complete.
    On a change, say whether each defect came with it: `--causality introduced` for a line this work
    changed, `pre-existing` for one already there, and `tsp plan check --base <ref>` refuses an
    `introduced` finding whose file the change does not touch.
+   A change that touches stored data or a migration, a security boundary, a consumed contract,
+   concurrency, or the delivery path declares it in one more header line: `Risk: data, contract` over the
+   closed vocabulary `data`, `security`, `contract`, `concurrency`, `delivery`, where `Risk: none` declares
+   no trigger. A plan that declares one owes a `## Revert` section saying how the change is undone and a
+   `## Signal` section naming what tells us it went wrong (the alert, the metric, the check, and the window it
+   covers), each with at least one line that is not a placeholder, so an empty heading is refused rather than
+   read as an answer. `tsp plan check` refuses the plan without them and names the triggers that applied.
+   Only `contract` has a mechanical oracle: a change that reaches a path `.tsp-contracts.json` (at the
+   worktree root) publishes triggers it without the line, so a consumed contract cannot be dropped by
+   leaving the declaration out; the other four are the author's claim and the reader's.
 
 8. **A repair round is a different ask, and it settles the rows it fixes.** When the operator asks to
    fix the defects this run recorded, the work is the repair, not another pass: change the source so

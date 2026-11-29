@@ -2,12 +2,34 @@
 
 Created: <date> · Last updated: <date> · Plan path: `docs/testing/test-plan.md` · Sandbox: <worktree / container / scratchpad> · Findings precision: <confirmed+fixed> / <rows with a verdict>
 Baseline: `<git rev>` · untracked files: <count> · fingerprint: `<assets/fingerprint.sh output>` (a change is anything that differs from this fingerprint, not raw `git status`; the plan itself is excluded)
+Risk: none
+
+**Risk.** A change that touches stored data or a migration, a security boundary, a consumed contract,
+concurrency, or the delivery path declares it on the line above, as `Risk: data, contract` over the closed
+vocabulary `data`, `security`, `contract`, `concurrency`, `delivery`; `Risk: none` declares none of them. A
+plan that declares a trigger owes a `## Revert` section saying how the change is undone and a `## Signal`
+section saying what tells us it went wrong, each with at least one line that is not a placeholder: `plan
+check` refuses the plan without them and names the triggers that applied. Only `contract` has a mechanical
+oracle — a change that reaches a path `.tsp-contracts.json` publishes owes the two sections even when the
+line does not say so; the other four are the author's claim.
 
 Tables are the format: prose never replaces a row.
 A finding is a row whose cell opens with `path:line` and one line of finding. The path is a file with an
 extension (`src/a.js:5`), a dotfile (`.gitignore:1`) or a conventional build file (`Makefile:3`); a
 directory or a `host:port` is not a location.
 A finding that lives only in prose does not exist for the scorer.
+
+## Revert
+
+<!-- Replace the `-` below when the plan declares a `Risk:` trigger: the command or patch that undoes the change, the order it runs in, the stored state it does not restore, and what stays changed afterwards. -->
+
+-
+
+## Signal
+
+<!-- Same, when the plan declares a `Risk:` trigger: the alert, metric or check that tells us the change went wrong, the window it covers, and who is woken by it. -->
+
+-
 
 ## Inventory
 

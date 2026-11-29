@@ -223,6 +223,11 @@ plan check [--path <path>] [--report <file|->] [--pins] [--base <ref>] [--replay
             claim whose command cannot run to a Hypothesis or to Status open)
            (--replay: run finding reproductions in the plan directory; a passing command is refused)
            (--base: a row that says introduced must cite a file the change against <ref> touches)
+           (a plan that declares Risk: data, security, contract, concurrency or delivery owes a
+            ## Revert section saying how the change is undone and a ## Signal section saying what
+            tells us it went wrong, each with a line that is not a placeholder; a change that reaches
+            a path .tsp-contracts.json publishes owes the same two sections without the line, since
+            only the contract trigger has a mechanical oracle)
            (--pins: run the test each settled Findings row names as its witness; a witness that
             passes on this code pins nothing, so the row is refused)
            (--report: every production path:line the final report cites must be a Findings row; a defect
@@ -1892,7 +1897,7 @@ func runPlan(args []string) int {
 		fmt.Print(out)
 		return 0
 	case "check":
-		problems, err := plan.Check(effectivePath)
+		problems, err := plan.CheckAgainst(effectivePath, *baseRef)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "plan check:", err)
 			return 1
