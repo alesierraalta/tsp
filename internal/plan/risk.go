@@ -3,8 +3,11 @@ package plan
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -146,9 +149,12 @@ func riskSectionProblems(doc string, triggers []string) []string {
 // riskSectionSaysSomething reports whether a section body carries one line of content: not blank, not one of the
 // plan's placeholders, and not a heading or an HTML comment, which say what to write rather than writing it.
 func riskSectionSaysSomething(body []string) bool {
+	open := false
 	for _, line := range body {
-		t := strings.Trim(strings.TrimSpace(line), "`")
-		if strings.HasPrefix(t, "#") || strings.HasPrefix(t, "<!--") {
+		text, stillOpen := riskWithoutComments(line, open)
+		open = stillOpen
+		t := strings.Trim(strings.TrimSpace(text), "`")
+		if t == "" || strings.HasPrefix(t, "#") {
 			continue
 		}
 		if !placeholder.MatchString(t) {
@@ -156,6 +162,32 @@ func riskSectionSaysSomething(body []string) bool {
 		}
 	}
 	return false
+}
+
+// riskWithoutComments drops the HTML comments the template ships as guidance, including the ones that span
+// several lines. A comment says what to write, so it never counts as the section's answer.
+func riskWithoutComments(line string, open bool) (string, bool) {
+	for {
+		if open {
+			end := strings.Index(line, "-->")
+			if end < 0 {
+				return "", true
+			}
+			line = line[end+len("-->"):]
+			open = false
+			continue
+		}
+		start := strings.Index(line, "<!--")
+		if start < 0 {
+			return line, false
+		}
+		rest := line[start+len("<!--"):]
+		if end := strings.Index(rest, "-->"); end >= 0 {
+			line = line[:start] + rest[end+len("-->"):]
+			continue
+		}
+		return line[:start], true
+	}
 }
 
 // riskRoot is the plan's git worktree root, and whether there is one: a plan outside a repository has no
@@ -184,7 +216,19 @@ func readRiskContracts(root string) ([]riskContract, []string) {
 	// of ignoring it.
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&declared); err != nil {
+	// A null document decodes into the zero value, which would read as "no contract here": the pointer keeps
+	// that apart from a declaration that simply lists none.
+	if err := decoder.Decode(&declared); err != nil || (declared.Contracts == nil && !bytes.Contains(bytes.TrimSpace(body), []byte(`"contracts"`))) {
+		if err == nil {
+			return nil, []string{fmt.Sprintf("%s is not a valid declaration: it declares no contracts key", path)}
+		}
+		return nil, []string{fmt.Sprintf("%s is not a valid declaration: %v", path, err)}
+	}
+	// A second value or trailing text means the reader cannot tell which declaration the repository publishes, so
+	// it is refused rather than half-read.
+	if err := decoder.Decode(&struct{}{}); err == nil {
+		return nil, []string{fmt.Sprintf("%s is not a valid declaration: it holds more than one JSON value", path)}
+	} else if !errors.Is(err, io.EOF) {
 		return nil, []string{fmt.Sprintf("%s is not a valid declaration: %v", path, err)}
 	}
 	for _, contract := range declared.Contracts {
@@ -255,10 +299,16 @@ func riskReviewedPaths(doc, root string, repository bool, base string) (map[stri
 // separator, a leading ./ goes, and the trailing slash a directory prefix carries is not part of it.
 func riskPath(path string) string {
 	path = filepath.ToSlash(strings.TrimSpace(path))
-	for strings.HasPrefix(path, "./") {
-		path = path[2:]
+	// An absolute path, a parent segment or the repository root itself names something outside the tree the
+	// checker reads, so it normalises to nothing and the declaration is refused instead of matching no path.
+	if path == "" || strings.HasPrefix(path, "/") {
+		return ""
 	}
-	return strings.TrimSuffix(path, "/")
+	path = pathpkg.Clean(path)
+	if path == "." || path == ".." || strings.HasPrefix(path, "../") {
+		return ""
+	}
+	return path
 }
 
 // riskUnderContract reports whether path is the declared path or inside it. The match is on whole segments, so

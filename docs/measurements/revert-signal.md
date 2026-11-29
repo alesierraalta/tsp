@@ -23,11 +23,15 @@ Both binaries were built with `make build` on the same Linux machine; no model i
 | `Risk: none` | 0 | 0, stdout and stderr byte-identical |
 | `Risk: banana` | 0 | 1, names `banana` |
 | `Risk: data` with a placeholder-only `## Revert` | 0 | 1, names `Revert` |
+| `Risk: data` with a comment-only `## Revert` | 0 | 1, names `Revert` |
 | Contract path changed, no `Risk:` line, no sections | 0 | 1, names `contract` |
 
 The four declared triggers behave identically, the two low-risk shapes keep their old verdict byte for
 byte, and the contract trigger fires from the repository declaration rather than from the plan's own
-word — the one trigger that cannot be dropped by leaving the line out.
+word — the one trigger that cannot be dropped by leaving the line out. The last two rows are the first
+review's own findings measured the same way: guidance text and a placeholder are both refused as
+answers, and the two corrections that keep a declaration enforceable (single JSON value, a path that
+names a real directory) have their unit regressions.
 
 ## What this does not prove
 

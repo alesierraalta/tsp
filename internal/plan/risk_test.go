@@ -120,3 +120,40 @@ func TestRiskNamesADeclarationItCannotEnforce(t *testing.T) {
 		})
 	}
 }
+
+// The template ships its guidance as an HTML comment: a section that carries nothing else answered nothing.
+func TestRiskRefusesASectionThatIsOnlyATemplateComment(t *testing.T) {
+	for name, body := range map[string]string{
+		"a one-line comment":    "<!-- say how it is undone -->\n",
+		"a multi-line comment":  "<!--\nsay how it is undone\nand what tells us\n-->\n",
+		"a comment then a dash": "<!--\nguidance\n-->\n-\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc := riskDoc("Risk: data", "## Revert\n\n"+body, riskSignal)
+			problems := riskProblems(doc, t.TempDir(), "")
+			if len(problems) != 1 || !strings.Contains(problems[0], "Revert section") {
+				t.Fatalf("a comment is not an answer, got %v", problems)
+			}
+		})
+	}
+}
+
+// A declaration the reader cannot enforce is named: trailing content, a null document and a path that names no
+// directory all turn the mechanical trigger off, so each one is refused rather than read as "no contract".
+func TestRiskRefusesADeclarationItCannotEnforce(t *testing.T) {
+	for name, body := range map[string]string{
+		"trailing content":    `{"contracts":[{"paths":["internal/plan/"]}]} {"contracts":[]}`,
+		"a null document":     `null`,
+		"the repository root": `{"contracts":[{"paths":["."]}]}`,
+		"a parent segment":    `{"contracts":[{"paths":["../outside/"]}]}`,
+		"an absolute path":    `{"contracts":[{"paths":["/etc/"]}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			write(t, dir, riskContractsName, body)
+			if problems := riskProblems(riskDoc(""), dir, ""); !strings.Contains(strings.Join(problems, "\n"), riskContractsName) {
+				t.Fatalf("%q must be named as unusable, got %v", body, problems)
+			}
+		})
+	}
+}
