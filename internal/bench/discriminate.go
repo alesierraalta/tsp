@@ -46,7 +46,13 @@ func (c CatchResult) Count() int {
 
 var (
 	testPathRe    = regexp.MustCompile(`(^|/)(tests?|__tests__|spec)/|(_test\.go|\.(test|spec)\.[cm]?[jt]sx?|_spec\.rb|(^|/)test_[^/]*\.py|(^|/)test\.[cm]?js|[-_]test\.[cm]?js|(^|/)test-[^/]*\.[cm]?js)$`)
-	ignoredPathRe = regexp.MustCompile(`(^|/)(\.git|node_modules|vendor|\.atl|\.claude|docs|testdata|\.venv|venv|__pycache__|\.pytest_cache|site-packages|dist-packages|__pypackages__|results|bench-runs|\.agent-config)(/|$)`)
+	ignoredPathRe = regexp.MustCompile(`(^|/)(\.git|node_modules|vendor|\.atl|\.claude|docs|testdata|\.venv|venv|__pycache__|\.pytest_cache|site-packages|dist-packages|__pypackages__)(/|$)`)
+	// scratchPathRe matches the trees a benchmark writes inside the repository: its result directories
+	// and the agent config it stages beside them. They hold test files an agent wrote for a measurement,
+	// never the change's own, and a round that staged them built a suite of workspace directories that
+	// all failed to set up (#543). It is deliberately narrower than ignoredPathRe: an ignored witness
+	// anywhere else (testLocales/, a top-level results/) is still discovered and reported as skipped.
+	scratchPathRe = regexp.MustCompile(`(^|/)(bench/results|bench-runs|\.agent-config)(/|$)`)
 )
 
 // isTestFile recognises the test files of the suites the benchmark runs.
@@ -69,7 +75,7 @@ func gitKnownFiles(ws string) map[string]bool {
 
 func isTestFile(rel string) bool {
 	rel = filepath.ToSlash(rel)
-	return !ignoredPathRe.MatchString(rel) && testPathRe.MatchString(rel)
+	return !ignoredPathRe.MatchString(rel) && !scratchPathRe.MatchString(rel) && testPathRe.MatchString(rel)
 }
 
 // IsTestFile reports whether a repository-relative path holds a test, for callers outside this package
@@ -289,7 +295,7 @@ func agentTestFiles(fixture, ws string) ([]string, error) {
 func changedTest(path string, info os.FileInfo, fixture, ws string) (bool, bool, error) {
 	rel, _ := filepath.Rel(ws, path)
 	if info.IsDir() {
-		if rel != "." && ignoredPathRe.MatchString(filepath.ToSlash(rel)+"/") {
+		if rel != "." && (ignoredPathRe.MatchString(filepath.ToSlash(rel)+"/") || scratchPathRe.MatchString(filepath.ToSlash(rel)+"/")) {
 			return false, true, nil
 		}
 		// A virtual environment carries pyvenv.cfg whatever it is called (`python -m venv env`).
