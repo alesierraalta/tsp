@@ -7,6 +7,29 @@ import (
 	"testing"
 )
 
+// The skip is a shape, not a word: the trees a bench writes stay out, and the same words anywhere
+// else stay in, which is what keeps an ignored witness a repository can still record.
+func TestScratchPathIsAShapeNotAName(t *testing.T) {
+	for _, skipped := range []string{
+		"bench/results/x/ws/tests/a_test.go",
+		"bench-runs/x/tests/a_test.go",
+		".agent-config/s/tests/a_test.go",
+	} {
+		if !scratchPathRe.MatchString(skipped) {
+			t.Fatalf("%s is a scratch tree and must be skipped", skipped)
+		}
+	}
+	for _, kept := range []string{
+		"results/run/ws/tests/a_test.go",
+		"testLocales/tests/local.test.js",
+		"bench/other/tests/a_test.go",
+	} {
+		if scratchPathRe.MatchString(kept) {
+			t.Fatalf("%s is not a bench output tree; the walk must still see it", kept)
+		}
+	}
+}
+
 // A bench run writes its workspaces under bench/results, and every workspace carries the tests the
 // agent wrote there. The TSP record walks the tree for the change's own test files, so those scratch
 // trees must stay out of it: a round that staged them built a suite of thirty workspace directories
