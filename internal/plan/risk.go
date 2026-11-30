@@ -85,8 +85,24 @@ func riskDeclaration(lines []string) (map[string]bool, []string) {
 	declared := map[string]bool{}
 	first := map[string]int{}
 	var problems []string
+	open, fenced := false, false
 	for i, line := range lines {
-		m := riskLineRe.FindStringSubmatch(line)
+		if strings.HasPrefix(strings.TrimSpace(line), "## ") {
+			// The declaration lives in the plan header: a body sentence that happens to start with `Risk:` is
+			// prose, and a fenced example is not a declaration.
+			break
+		}
+		text, stillOpen := riskWithoutComments(line, open)
+		open = stillOpen
+		t := strings.TrimSpace(text)
+		if fence := riskFence(t); fence != "" {
+			fenced = !fenced
+			continue
+		}
+		if fenced {
+			continue
+		}
+		m := riskLineRe.FindStringSubmatch(t)
 		if m == nil {
 			continue
 		}
@@ -149,12 +165,17 @@ func riskSectionProblems(doc string, triggers []string) []string {
 // riskSectionSaysSomething reports whether a section body carries one line of content: not blank, not one of the
 // plan's placeholders, and not a heading or an HTML comment, which say what to write rather than writing it.
 func riskSectionSaysSomething(body []string) bool {
-	open := false
+	open, fenced := false, false
 	for _, line := range body {
 		text, stillOpen := riskWithoutComments(line, open)
 		open = stillOpen
-		t := strings.Trim(strings.TrimSpace(text), "`")
-		if t == "" || riskHeading(t) {
+		t := strings.TrimSpace(text)
+		if fence := riskFence(t); fence != "" {
+			// The opening fence's language token is structure, never the section's answer.
+			fenced = !fenced
+			continue
+		}
+		if t == "" || (!fenced && riskHeading(t)) {
 			continue
 		}
 		if !placeholder.MatchString(t) {
@@ -162,6 +183,17 @@ func riskSectionSaysSomething(body []string) bool {
 		}
 	}
 	return false
+}
+
+// riskFence names the fence a line opens or closes, or the empty string. A fenced block is quoted material:
+// it carries content, and a heading or comment inside it is not structure.
+func riskFence(line string) string {
+	for _, marker := range []string{"```", "~~~"} {
+		if strings.HasPrefix(line, marker) {
+			return marker
+		}
+	}
+	return ""
 }
 
 // riskHeading reports whether a line is an ATX heading, the only kind of `#` line a section body carries
@@ -232,10 +264,16 @@ func readRiskContracts(root string) ([]riskContract, []string) {
 	decoder.DisallowUnknownFields()
 	// A null document decodes into the zero value, which would read as "no contract here": the pointer keeps
 	// that apart from a declaration that simply lists none.
-	if err := decoder.Decode(&declared); err != nil || (declared.Contracts == nil && !bytes.Contains(bytes.TrimSpace(body), []byte(`"contracts"`))) {
-		if err == nil {
-			return nil, []string{fmt.Sprintf("%s is not a valid declaration: it declares no contracts key", path)}
+	var shape struct {
+		Contracts json.RawMessage `json:"contracts"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(body), &shape); err == nil {
+		// The key has to carry an array: `null`, a string or a number would read as no contract at all.
+		if len(shape.Contracts) == 0 || bytes.TrimSpace(shape.Contracts)[0] != '[' {
+			return nil, []string{fmt.Sprintf("%s is not a valid declaration: its contracts key does not hold a list", path)}
 		}
+	}
+	if err := decoder.Decode(&declared); err != nil {
 		return nil, []string{fmt.Sprintf("%s is not a valid declaration: %v", path, err)}
 	}
 	// A second value or trailing text means the reader cannot tell which declaration the repository publishes, so
@@ -312,10 +350,10 @@ func riskReviewedPaths(doc, root string, repository bool, base string) (map[stri
 // riskPath turns a citation or a declared prefix into the repository path it names: a backslash reads as a
 // separator, a leading ./ goes, and the trailing slash a directory prefix carries is not part of it.
 func riskPath(path string) string {
-	path = filepath.ToSlash(strings.TrimSpace(path))
+	path = strings.ReplaceAll(strings.TrimSpace(path), `\`, "/")
 	// An absolute path, a parent segment or the repository root itself names something outside the tree the
 	// checker reads, so it normalises to nothing and the declaration is refused instead of matching no path.
-	if path == "" || strings.HasPrefix(path, "/") {
+	if path == "" || strings.HasPrefix(path, "/") || (len(path) > 1 && path[1] == ':') {
 		return ""
 	}
 	path = pathpkg.Clean(path)

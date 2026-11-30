@@ -173,3 +173,52 @@ func TestRiskReadsAHashLineThatIsNotAHeadingAsContent(t *testing.T) {
 		})
 	}
 }
+
+// The declaration belongs to the plan header: a body sentence, a commented example and a fenced example are
+// prose, so a plan that never declared a trigger is not refused for one.
+func TestRiskIgnoresADeclarationThatIsNotInTheHeader(t *testing.T) {
+	body := riskDoc("") + "## Notes\n\nRisk: banana in a body sentence is prose, not a declaration.\n"
+	if problems := riskProblems(body, t.TempDir(), ""); len(problems) != 0 {
+		t.Fatalf("a body sentence declares nothing, got %v", problems)
+	}
+	commented := "<!--\nRisk: data\n-->\n\n" + riskDoc("")
+	if problems := riskProblems(commented, t.TempDir(), ""); len(problems) != 0 {
+		t.Fatalf("a commented declaration declares nothing, got %v", problems)
+	}
+	fenced := "```\nRisk: data\n```\n\n" + riskDoc("")
+	if problems := riskProblems(fenced, t.TempDir(), ""); len(problems) != 0 {
+		t.Fatalf("a fenced example declares nothing, got %v", problems)
+	}
+}
+
+// An empty fenced block answers nothing: the fence and its language token are structure.
+func TestRiskRefusesASectionWhoseOnlyBodyIsAnEmptyFence(t *testing.T) {
+	for name, body := range map[string]string{
+		"a bare fence":            "```\n```\n",
+		"a fence with a language": "```sh\n```\n",
+		"a tilde fence":           "~~~\n~~~\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc := riskDoc("Risk: data", "## Revert\n\n"+body, riskSignal)
+			if problems := riskProblems(doc, t.TempDir(), ""); len(problems) != 1 || !strings.Contains(problems[0], "Revert section") {
+				t.Fatalf("an empty fence answers nothing, got %v", problems)
+			}
+		})
+	}
+}
+
+// A contracts key that does not hold a list is a declaration the reader cannot enforce, so it is named.
+func TestRiskRefusesAContractsKeyThatIsNotAList(t *testing.T) {
+	for name, body := range map[string]string{
+		"a null contracts key": `{"contracts":null}`,
+		"a string contracts":   `{"contracts":"internal/plan"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			write(t, dir, riskContractsName, body)
+			if problems := riskProblems(riskDoc(""), dir, ""); !strings.Contains(strings.Join(problems, "\n"), riskContractsName) {
+				t.Fatalf("%q must be named as unusable, got %v", body, problems)
+			}
+		})
+	}
+}
