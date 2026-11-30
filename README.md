@@ -186,11 +186,50 @@ internal/mutate/mutate.go:26 forbidden-edge analyzers must not import bench (exa
 
 Only edges whose import line is inside the change are blamed: an edge that was already there is
 pre-existing debt, and failing every pull request for it is how a gate gets turned off. A declaration
-that names a layer nobody declared is refused (a typo must not silently disable a rule), and cycles are
-named under `not_checked`: the Go toolchain already refuses an import cycle, so a cycle a build accepts
+that names a layer nobody declared is refused (a typo must not silently disable a rule), and so is a
+rule nobody could satisfy: a rule whose destination layer points at `internal/gate/` in a repository
+without that package would judge no edge and pass every change, so the probe names the layer, and the
+selector when there is one, and exits 2 instead of reporting a clean run. Each side is judged by the
+matcher that resolves it — a source by `paths` in either language, a destination by `imports` for Go
+and by `paths` for JavaScript or TypeScript — against the repository's own tree, never against the
+files one change happens to touch. The source layer must include code the probe can judge. For a Go
+rule, every destination `imports` selector inside this module's namespace must match a package with
+regular non-test Go source: a document, test file, link or similarly named package does not count. A
+selector outside that namespace — a standard-library or external package, or a package of a local nested
+module that declares its own `go.mod` — is kept rather than called missing, because this checkout has no
+authority over it, and `vendor/modules.txt` is read when present because a vendored dependency is
+resolved locally. A Go rule with no destination
+`imports` selector is unmeasurable too. For JavaScript and TypeScript, only the destination's `paths`
+are used; an inactive `imports` list does not invalidate the rule. Cycles are named under `not_checked`:
+the Go toolchain already refuses an import cycle, so a cycle a build accepts
 cannot exist, and reporting one would be an opinion. Exit codes are the probe's usual **1** findings,
 **0** clean, **2** nothing measurable — a repository without a declaration exits 2, because "no rule
 was enforced" is not "the architecture is clean". JavaScript and TypeScript imports are read without a parser — `from`, `require` and dynamic `import` are matched per line — so a cycle between two of them is not reported, and a specifier inside a comment counts at worst as one extra line.
+
+### What the change publishes
+
+A repository that publishes a surface — a CLI flag or output, a config key, an HTTP response, a stored
+schema, an export — can declare the paths that cover it in `.tsp-contracts.json` at the worktree root,
+the same convention as `.tsp-arch.json`:
+
+```json
+{"contracts":[{"paths":["internal/plan/"],"publishes":"plan check refusals"}]}
+```
+
+When a *reviewed* path is under a declared one, the plan owes one document-level line:
+`Consumers: <who the change reaches>`, or `Consumers: none — <the search that found none>`. Reviewed
+means the files the change touched (`tsp plan check --base <ref>`) plus the paths the plan's Findings
+rows cite as `path:line`. Every other spelling is refused: a bare `none`, an empty `Consumers:` line,
+an unknown placeholder (`-`, `n/a`, `tbd`) and a second `Consumers:` line.
+
+```
+$ tsp plan check --base main
+docs/testing/test-plan.md: Consumers: missing for the published contract internal/plan/ (plan check refusals); the change reviews internal/plan/contracts.go: name them or state none with the search that found none
+```
+
+An absent `.tsp-contracts.json`, or one whose list is empty, affects no plan: no new refusal and no
+new column, exactly as before. A declaration the checker cannot read is a named problem rather than a
+silent pass, the way a typo in `.tsp-arch.json` is.
 
 ## How it works
 
@@ -577,7 +616,7 @@ Additional commands:
 | `tsp findings record\|check\|next\|verdict` | Records defect witnesses, checks their state at the next review, answers what the TSP loop owes next, or records a verdict. |
 | `tsp probe env [dir] [--json]` | Reports undelivered environment settings (read-only). |
 | `tsp probe quality [--cwd <dir>] [--base <ref>]` | Reports complexity and copied blocks inside the lines a change touches, and names the languages it cannot measure. Exit 0 clean, 1 findings, 2 nothing measurable. |
-| `tsp probe arch [--cwd <dir>] [--base <ref>] [--rules <file>]` | Reports the import edges a change added that `.tsp-arch.json` refuses. Exit 0 clean, 1 findings, 2 nothing measurable. |
+| `tsp probe arch [--cwd <dir>] [--base <ref>] [--rules <file>]` | Reports the import edges a change added that `.tsp-arch.json` refuses, and refuses a rule naming a layer by a selector that matches no path here, so a vacuous rule is unmeasurable instead of clean. Exit 0 clean, 1 findings, 2 nothing measurable. |
 | `tsp plan upgrade [--run <slug>] [--path <path>]` | Upgrades a plan to the current contract. |
 | `tsp bench adjudicate` | Records or shows decisions for finding rows; undecided rows stay pending. |
 
@@ -1014,7 +1053,8 @@ tsp plan count --json        # {"findings":N,"evidence":M}: how much of the plan
 tsp pin --findings review.json # one Pinning row per finding another reviewer produced
 tsp pin --record P1 --test 'x_test.go :: TestX'  # runs it; a test that passes pins nothing and is refused
 tsp pin --block P2 --reason 'needs a fixture this repository does not have'
-tsp plan check --base main    # also exit 1 for a finding that says introduced on a file the change does not touch
+tsp plan check --base main    # also exit 1 for an introduced finding on an untouched file, and for a
+                              # change under a declared contract with no Consumers: line
 tsp plan add-evidence ...    # write one Evidence ledger row; Digest and Mode stay for plan admit --record
 tsp plan add-finding ... --reproduction 'go test ./...' # optional single-line command that fails on the defect
 tsp plan settle --id F1 --status fixed # a repaired finding stops reading confirmed once its witness passes
@@ -1237,9 +1277,10 @@ make build
   bench-results/results/<run>
 ```
 
-`bench compare` ends with a verdict on the caught difference: a 95% Wilson/Newcombe interval, and
-whether it includes zero ("within noise"). For example, 16/18 vs 15/18 at three runs per case is within
-noise (-0.295 to +0.187). Since test-strategy 0.7 writes no plan, readings without one show the plan-only
+`bench compare` ends with a verdict on the caught difference: a 95% case-clustered bootstrap interval,
+and whether it includes zero ("within noise"). The case is the unit, not the defect-run: repetitions of a
+case re-measure the same ground, so the interval does not narrow when `--runs` rises. For example,
+16/18 vs 15/18 over 18 cases is within noise (-0.167 to +0.000). Since test-strategy 0.7 writes no plan, readings without one show the plan-only
 metrics (reported, recall, no plan, light, micro, false positives, precision) as `-`, and caught is the
 measure to read; the stored history rows keep their numbers.
 
@@ -1310,7 +1351,9 @@ Per run: `result.json` and the `test-plan.md` it produced, kept even when the wo
 removed, plus `agent.log` (the tail of each attempt's stream) and `transcript-<attempt>.jsonl.gz`
 (the whole stream, so a reading can see where a run's turns went). Per bench: `aggregate.json`, `summary.md`, one line in `bench/history.jsonl` and one row
 in `bench/history.md` with the installed `test-strategy` version, so skill versions compare on
-identical fixtures. `--dry-run` scaffolds and checks fixtures without spawning or recording;
+identical fixtures. A study that compares two instruments is written down in
+`docs/testing/reading-cadence.md` instead: when a reading is due and what its row records, because a
+verdict from another binary, model or corpus says nothing about today. `--dry-run` scaffolds and checks fixtures without spawning or recording;
 `--max-cost-usd` stops early with exit code 2; a run with any failed or invalid case exits 3, so a
 partial number is never read as a corpus result.
 
