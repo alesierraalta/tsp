@@ -3,7 +3,9 @@ package plan
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	pathpkg "path"
 	"path/filepath"
@@ -50,7 +52,10 @@ func consumerProblems(doc, dir, base string) []string {
 	}
 	// The line is judged only by a plan that owes one: a plan whose change reaches no declared contract is
 	// unaffected, exactly as a repository that declares nothing affects no plan.
-	triggered := missingConsumersProblems(doc, root, repository, base, declared)
+	triggered, readProblems := missingConsumersProblems(doc, root, repository, base, declared)
+	// A change the checker could not read is always reported: a satisfied Consumers: line answers the
+	// contract, never the failure to inspect what the change touched.
+	problems = append(problems, readProblems...)
 	lineProblems, present := consumersLineProblems(doc)
 	if len(triggered) == 0 {
 		return problems
@@ -84,12 +89,21 @@ func readContracts(root string) (declaredContracts, []string) {
 		}
 		return declaredContracts{}, []string{fmt.Sprintf("%s could not be read: %v", path, err)}
 	}
-	var declared declaredContracts
+	var declared *declaredContracts
 	// A misspelled key would declare nothing and read as "no contract here", so the decoder refuses one
-	// instead of ignoring it.
+	// instead of ignoring it. The pointer keeps a bare `null` apart from a declaration that lists none.
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&declared); err != nil {
+		return declaredContracts{}, []string{fmt.Sprintf("%s is not a valid declaration: %v", path, err)}
+	}
+	if declared == nil || declared.Contracts == nil {
+		return declaredContracts{}, []string{fmt.Sprintf("%s is not a valid declaration: it carries no contracts list, so no rule can read it", path)}
+	}
+	// A second value or trailing text means the reader cannot tell which declaration the repository publishes.
+	if err := decoder.Decode(&struct{}{}); err == nil {
+		return declaredContracts{}, []string{fmt.Sprintf("%s is not a valid declaration: it holds more than one JSON value", path)}
+	} else if !errors.Is(err, io.EOF) {
 		return declaredContracts{}, []string{fmt.Sprintf("%s is not a valid declaration: %v", path, err)}
 	}
 	for _, contract := range declared.Contracts {
@@ -104,7 +118,7 @@ func readContracts(root string) (declaredContracts, []string) {
 			}
 		}
 	}
-	return declared, nil
+	return *declared, nil
 }
 
 // consumersLineProblems reads the plan's one `Consumers:` line: only the first counts, so a later one is
@@ -162,8 +176,8 @@ func noneSearch(rest string) (string, bool) {
 }
 
 // missingConsumersProblems names the contracts this change reviews and the paths that triggered each one.
-func missingConsumersProblems(doc, root string, repository bool, base string, declared declaredContracts) []string {
-	reviewed, problems := reviewedPaths(doc, root, repository, base)
+func missingConsumersProblems(doc, root string, repository bool, base string, declared declaredContracts) (missing, readProblems []string) {
+	reviewed, readProblems := reviewedPaths(doc, root, repository, base)
 	for _, contract := range declared.Contracts {
 		for _, declaredPath := range contract.Paths {
 			prefix := normalisePath(declaredPath)
@@ -180,10 +194,10 @@ func missingConsumersProblems(doc, root string, repository bool, base string, de
 				continue
 			}
 			sort.Strings(hits)
-			problems = append(problems, fmt.Sprintf("Consumers: missing for the published contract %s (%s); the change reviews %s: name them or state none with the search that found none", declaredPath, contract.Publishes, strings.Join(hits, ", ")))
+			missing = append(missing, fmt.Sprintf("Consumers: missing for the published contract %s (%s); the change reviews %s: name them or state none with the search that found none", declaredPath, contract.Publishes, strings.Join(hits, ", ")))
 		}
 	}
-	return problems
+	return missing, readProblems
 }
 
 // reviewedPaths is what the change reviewed: the paths it touched against base, union the paths its Findings
@@ -221,7 +235,11 @@ func reviewedPaths(doc, root string, repository bool, base string) (map[string]b
 // normalisePath turns a citation or a declared prefix into the repository path it names: the :line goes, a
 // leading ./ goes, and a backslash reads as a separator.
 func normalisePath(path string) string {
-	path = citeLineRe.ReplaceAllString(filepath.ToSlash(strings.TrimSpace(path)), "")
+	path = citeLineRe.ReplaceAllString(strings.ReplaceAll(strings.TrimSpace(path), `\`, "/"), "")
+	if len(path) > 1 && path[1] == ':' {
+		// A volume-qualified path names a file on a host, never a path inside this repository.
+		return ""
+	}
 	// An absolute path, a parent segment or the repository root itself names something the reviewed set never
 	// holds, so it normalises to nothing and the declaration that names it is refused rather than left inert.
 	if path == "" || strings.HasPrefix(path, "/") {

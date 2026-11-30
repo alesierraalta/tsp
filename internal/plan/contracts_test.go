@@ -250,3 +250,63 @@ func TestCheckRefusesAContractPathThatCannotMatch(t *testing.T) {
 		})
 	}
 }
+
+// A satisfied Consumers: line answers the contract, never a change the checker could not read.
+func TestCheckNamesAnUnreadableChangeEvenWithAConsumersLine(t *testing.T) {
+	doc := "Consumers: none — searched the repository and the operator docs; nothing outside reads this\n\n" + contractPlan(t, "internal/plan/plan.go:5")
+	dir := t.TempDir()
+	write(t, dir, contractsName, contractDecl)
+	p := write(t, dir, "plan.md", doc)
+	problems, err := CheckChange(p, "origin/main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if joined := strings.Join(problems, "\n"); !strings.Contains(joined, "the change could not be read") {
+		t.Fatalf("an unreadable base must be named even when the line is present, got %q", joined)
+	}
+}
+
+// A declaration the reader cannot enforce is named: a second JSON value, `null`, an absent contracts list and
+// a volume-qualified path all read as "no contract" if they are accepted.
+func TestCheckRefusesADeclarationItCannotEnforce(t *testing.T) {
+	for name, declared := range map[string]string{
+		"trailing content":  `{"contracts":[]} {"contracts":[{"paths":["internal/plan/"]}]}`,
+		"a null document":   `null`,
+		"no contracts list": `{}`,
+		"a volume path":     `{"contracts":[{"paths":["C:/repo/internal/plan"],"publishes":"x"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc := contractPlan(t, "cmd/tsp/main.go:12")
+			base, p := contractRepo(t, doc, declared, "cmd/tsp/main.go")
+			problems, err := CheckChange(p, base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if joined := strings.Join(problems, "\n"); !strings.Contains(joined, contractsName) {
+				t.Fatalf("%q must be named as unusable, got %q", declared, joined)
+			}
+		})
+	}
+}
+
+// The normaliser is the one place a declared prefix and a cited path become comparable: a backslash is a
+// separator on every host, and a path that can never name something inside the repository is refused.
+func TestNormalisePathReadsEveryHostTheSameWay(t *testing.T) {
+	for name, tc := range map[string]struct{ in, want string }{
+		"a plain path":             {"internal/plan/", "internal/plan"},
+		"a backslash path":         {`internal\plan\`, "internal/plan"},
+		"a citation":               {"internal/plan/plan.go:12", "internal/plan/plan.go"},
+		"repeated separators":      {"internal//plan//", "internal/plan"},
+		"a current-directory path": {"./internal/plan", "internal/plan"},
+		"the repository root":      {".", ""},
+		"a parent segment":         {"../outside", ""},
+		"an absolute path":         {"/etc/passwd", ""},
+		"a volume path":            {"C:/repo/internal", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := normalisePath(tc.in); got != tc.want {
+				t.Fatalf("normalisePath(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
