@@ -46,9 +46,10 @@ between instruments is not a trend.
 | 2026-11-30 | review vs TSP vs chain (#510) | `2c14e1b6` | `opencode-go/hy4-flash-free` | `510-hy4-r1`: 24 cases, 72 paired slots | TSP alone pins 1.000 [1.000, 1.000] | chain pins 0.967 [0.893, 1.000] | −0.033 [−0.107, 0.000] | equivalent by the registered rule | a chain advantage: TSP alone is at the ceiling, so this corpus cannot show one |
 
 The first row is the study's reading, reanalysed with the corrected pair accounting: 72 paired slots, 5
-excluded by the contamination gate, 67 retained, 6 with nothing to pin. The study's protocol lives on its
-own branch until it merges; the number above comes from `bench/review-tsp-chain/analyze_chain.py` over the
-archived results, and the analyzer's tests are the record of how pairs are counted.
+excluded by the contamination gate, 67 retained, 6 with nothing to pin. The study, its protocol and the
+analyzer that produced this number are still on their own branches: `bench/review-tsp-chain/` arrives with
+the pre-registered study, so a reader on `main` finds the numbers here and the machinery there. The row is
+corrected, not replaced, when the study merges.
 
 ## What this does not do
 
