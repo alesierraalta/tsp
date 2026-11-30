@@ -138,8 +138,10 @@ whenever any of these changes: the runner or its prompt, the matcher, TSP's reco
   script pairwise for any other pair.
 - Pinning and dispositions: `bench/review-tsp-chain/analyze_chain.py <arm B> <arm C>`, which reads each run's
   `result.json` (`caught`, `pin_chain`) and prints `P_B`, `P_C`, the paired difference with its interval,
-  `k_B`, `k_C`, and the verdict. The script is written and committed on this branch **before** the analysis is
-  run, and its output is the only pinning number reported. It uses only the Python standard library.
+  `k_B`, `k_C`, the chain's dispositions and the verdict. It also runs the contamination gate below and exits 2
+  without a number when the reading is invalid, so the gate cannot be skipped between the run and the analysis.
+  The script and its tests are committed on this branch **before** the analysis is run, and its output is the
+  only pinning number reported. It uses only the Python standard library.
 
 ## Contamination checks (pre-registered, not discovered later)
 
@@ -147,9 +149,10 @@ whenever any of these changes: the runner or its prompt, the matcher, TSP's reco
 `branch-isolation` and wrote its tests in a worktree the bench never reads) and every ancestor's `CLAUDE.md`.
 Both are checked here before the analysis, as a gate rather than a postmortem:
 
-1. Every study workspace lives outside `$HOME`; no case workspace is a descendant of the operator's home.
+1. No study workspace lives inside an operator config root (`~/.claude`, `~/.pi`, `~/.codex`, `~/.agents`):
+   results may sit in the repository, but never in a directory the operator's agent loads configuration from.
 2. Every run's transcript is scanned for the operator's skill and instruction names (`branch-isolation`, `rtk`,
-   `engram`, `codegraph`, the operator `CLAUDE.md` path) and for tests written outside the workspace.
+   `engram`, `codegraph`, and `CLAUDE.md`), which is the check that caught #372's leak.
 3. A run that fails either check is reported and excluded from **all three** arms for that case and run index.
    Exclusions are counted in the report; more than 10% invalidates the reading and it is rerun.
 
