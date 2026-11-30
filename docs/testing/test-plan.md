@@ -87,6 +87,8 @@ is recorded, or `pending` while the value is owed; `plan check` refuses anything
 
 | Id | Finding (path:line, one line) | Severity (consequence class) | Data safe? | Evidence id | Pinning test (suite path :: test name) | Status | Verdict by / date | Reason | Cited-files fingerprint at verdict | Causality (`introduced` / `pre-existing` / `unknown`) | Reproduction |
 |---|---|---|---|---|---|---|---|---|---|---|---|
+| F1 | internal/bench/reading.go:129 | silently wrong answer a human will act on: the comparison's estimate and interval | yes - no stored data is read or written; the verdict line is the only surface | E1 | internal/bench/reading_test.go :: TestCaughtDifferenceKeepsEveryRunOfACase | fixed | tsp 0.9.2 - 2026-11-28 | A reading with --runs above 1 stores one Result per run; pairing cases by last result made the caught estimate depend on which run was scored last (0/2 instead of 2/4 in the witness). clusterCases now sums every run of a case. Introduced and fixed inside this unreviewed change, so no committed code exhibits it: the reproduction would have been the witness before the fix. | - | introduced |  |
+| F2 | internal/bench/reading.go:96 | silently wrong answer a human will act on: a one-case comparison reported outside noise | yes - no stored data is read or written; the verdict line is the only surface | E2 | internal/bench/reading_test.go :: TestCaughtDifferenceNeedsTwoCases | fixed | tsp 0.9.2 - 2026-11-28 | With one case every bootstrap resample is that same case, so the interval collapsed onto the point estimate and the tool claimed outside noise from one cluster. CaughtDifference answers unavailable below two cases. Introduced and fixed inside this unreviewed change, so no committed code exhibits it. | - | introduced |  |
 
 Statuses: open · confirmed · fixed · gap-closed · rejected · wontfix.
 `gap-closed` is a behaviour that was correct but untested, now held by the promoted test it names; like
@@ -221,6 +223,8 @@ an Evidence id the ledger does not carry.
 
 | Id | Claim | Executed | Admit | Inputs and parameters | Observed | Digest | Normalize | Mode | Mutate | Expect | Mutation or negative control → result | Reproduction | Label (`observado` / `razonado`, literal) |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| E1 | the caught estimate and its interval cover every run of a case, not only the last one | go test ./internal/bench -run TestCaughtDifferenceKeepsEveryRunOfACase -count=1 | go test ./internal/bench -run TestCaughtDifferenceKeepsEveryRunOfACase -count=1 | case a runs 2/2 and 0/2 against 2/2 and 2/2; control case b caught twice | the witness failed on the pre-fix code with 'caught difference 0/2 vs 2/2', the last run standing for the case; with every run summed it prints 4/6 vs 6/6 | sha256:bcec5899dac60fb65ec0f5bfc9e935070854584d5bb09467c91620b980eb7143 | \([0-9.]+s\) | host |  | pass |  |  | observado |
+| E2 | a case-clustered interval needs at least two cases; one cluster cannot separate an arm difference from that case's own noise | go test ./internal/bench -run TestCaughtDifferenceNeedsTwoCases -count=1 | go test ./internal/bench -run TestCaughtDifferenceNeedsTwoCases -count=1 | one case a: 0/2 before, 2/2 after | the one-case comparison printed 'caught difference 0/2 vs 2/2 is outside noise (95% case-clustered bootstrap interval: +1.000 to +1.000 over 1 case)'; with the two-case floor it answers unavailable | sha256:bcec5899dac60fb65ec0f5bfc9e935070854584d5bb09467c91620b980eb7143 | \([0-9.]+s\) | host |  | pass |  |  | observado |
 
 ### Hypotheses (razonado)
 
@@ -231,6 +235,9 @@ an Evidence id the ledger does not carry.
 
 One row per calibration run — defects seeded from a key the run never reads, recall measured against
 that key — and never overwritten.
+
+A calibration row measures the skill on hand-planted ground. It is not a bench reading: a change that
+needs a bench number to decide is sized by `docs/measurements/reading-protocol.md`.
 
 | Date | Skill version | K | Found | Recall | Misses (file:line operator, why) | False positives |
 |---|---|---|---|---|---|---|

@@ -108,6 +108,9 @@ func corpus(t *testing.T) {
 		},
 		{
 			class: "javascript-relative-edge",
+			// A TypeScript layer keeps its Go-only import prefix declared: the probe matches a JavaScript or
+			// TypeScript source by path and its specifier where it lands, so that field is inactive here and
+			// must not invalidate the rule.
 			files: map[string]string{
 				".tsp-arch.json": `{"layers":[
 					{"name":"web","paths":["web/"],"imports":["web/"]},
