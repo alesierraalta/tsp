@@ -179,6 +179,12 @@ registered above stays as written, and `Concurrency 1` in §Runs is replaced by 
 more failed runs than the corpus has ever produced, rate limiting on the free endpoint is the first suspected
 cause and the width is halved before the affected arm is re-run, with the reason recorded here first.
 
+**D3 (2026-11-27, before any number existed).** Attempt 2 held 7 of arm A's 72 case-runs when the machine rebooted
+again, this time during a fleet update (gentle-ai 5.1.0, engram 3.7.3, pi 1.6.1). Those 7 runs carry no provenance
+in their `result.json` and cannot be shown to have run on the same harness as the runs that follow, so they are
+discarded rather than mixed into the reading. The study restarts from an empty root on the updated fleet, and that
+is the harness its report names. Nothing registered above changes.
+
 From here on, a deviation is appended with its date, its reason, and what it changes, before the run it affects;
 the decision rule and the measures are never revised after the numbers are seen.
 

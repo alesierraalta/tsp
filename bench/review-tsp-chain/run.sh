@@ -318,6 +318,13 @@ c_done=0
 c_units=()
 c_keys=()
 
+# `--runner review` does not write reviewers.jsonl: its answer lives in each run's result.json as
+# final_message. The chain is handed one findings file per pair, so it is materialized here from what arm A
+# actually answered. Skipping this is what left arm C with 72 pairs and nothing to pin in the first run.
+if [ -d "$root/A" ]; then
+	python3 "$(dirname "$0")/materialize_findings.py" "$root/A" || die "the chain arm has no findings to consume: arm A produced no readable answer in $root/A"
+fi
+
 # C's list is built here, after both pools, and not beside A's: a C unit pins that pair's reviewers.jsonl, which
 # an A unit still in flight would not have written yet. The list is built before its pool runs, so the skip test
 # and the "nothing to pin" test decide what enters it exactly as they decided what the loop ran.
