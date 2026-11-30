@@ -222,7 +222,9 @@ plan check [--path <path>] [--report <file|->] [--pins] [--base <ref>] [--replay
             every flag below; admit a cited row with tsp plan admit --execute --record <id>, and demote a
             claim whose command cannot run to a Hypothesis or to Status open)
            (--replay: run finding reproductions in the plan directory; a passing command is refused)
-           (--base: a row that says introduced must cite a file the change against <ref> touches)
+           (--base: a row that says introduced must cite a file the change against <ref> touches; and a
+            change that touches a path .tsp-contracts.json declares published owes one Consumers: line
+            naming them, or none with the search that found none)
            (--pins: run the test each settled Findings row names as its witness; a witness that
             passes on this code pins nothing, so the row is refused)
            (--report: every production path:line the final report cites must be a Findings row; a defect
@@ -1892,7 +1894,7 @@ func runPlan(args []string) int {
 		fmt.Print(out)
 		return 0
 	case "check":
-		problems, err := plan.Check(effectivePath)
+		problems, err := plan.CheckChange(effectivePath, *baseRef)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "plan check:", err)
 			return 1
