@@ -185,7 +185,8 @@ bench history [--bench-dir <dir>]
 bench compare [--skill-versions] <before-results> <after-results>
           (--skill-versions compares two skill versions on an otherwise identical instrument)
           (plan-less readings show - for plan-only metrics; caught remains meaningful.
-           compare reports a 95% Wilson/Newcombe caught-difference noise interval)
+           compare reports a 95% case-clustered bootstrap interval, because a case is the unit:
+           repetitions of one case do not narrow it)
 bench verify-oracle --run <reading> [--runner pi|claude|codex|agy] [--model <m>]
                    [--concurrency N] [--timeout d] [--dry-run]
   Blind post-hoc contract judge; requires kept workspaces. Writes only <reading>/oracle/.
@@ -222,7 +223,9 @@ plan check [--path <path>] [--report <file|->] [--pins] [--base <ref>] [--replay
             every flag below; admit a cited row with tsp plan admit --execute --record <id>, and demote a
             claim whose command cannot run to a Hypothesis or to Status open)
            (--replay: run finding reproductions in the plan directory; a passing command is refused)
-           (--base: a row that says introduced must cite a file the change against <ref> touches)
+           (--base: a row that says introduced must cite a file the change against <ref> touches; and a
+            change that touches a path .tsp-contracts.json declares published owes one Consumers: line
+            naming them, or none with the search that found none)
            (--pins: run the test each settled Findings row names as its witness; a witness that
             passes on this code pins nothing, so the row is refused)
            (--report: every production path:line the final report cites must be a Findings row; a defect
@@ -404,7 +407,7 @@ func runProbe(args []string) int {
 }
 
 // probeHelp names every probe and what its exit codes mean.
-const probeHelp = "Usage of probe:\n  tsp probe env [dir] [--json]\n  tsp probe quality [--cwd <dir>] [--base <ref>] [--max-complexity <n>] [--dup-window <n>] [--json]\n  tsp probe arch [--cwd <dir>] [--base <ref>] [--rules <file>] [--json]\nReports literal environment reads absent from deploy artifacts with deployed siblings, the hygiene of the\nlines a change touches (complex functions, blocks copied inside the change) for the languages that have an adapter,\nor the import edges a change added that <repo>/.tsp-arch.json refuses.\nExit 1: findings; 0: clean (no text output); 2: usage error or nothing measurable. Never writes to the scanned tree.\n"
+const probeHelp = "Usage of probe:\n  tsp probe env [dir] [--json]\n  tsp probe quality [--cwd <dir>] [--base <ref>] [--max-complexity <n>] [--dup-window <n>] [--json]\n  tsp probe arch [--cwd <dir>] [--base <ref>] [--rules <file>] [--json]\nReports literal environment reads absent from deploy artifacts with deployed siblings, the hygiene of the\nlines a change touches (complex functions, blocks copied inside the change) for the languages that have an adapter,\nor the import edges a change added that <repo>/.tsp-arch.json refuses, naming the layer, and the selector when one is declared, of a rule that would judge nothing.\nExit 1: findings; 0: clean (no text output); 2: usage error or nothing measurable. Never writes to the scanned tree.\n"
 
 // envFlags are the environment probe's inputs after parsing.
 type envFlags struct {
@@ -1892,7 +1895,7 @@ func runPlan(args []string) int {
 		fmt.Print(out)
 		return 0
 	case "check":
-		problems, err := plan.Check(effectivePath)
+		problems, err := plan.CheckChange(effectivePath, *baseRef)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "plan check:", err)
 			return 1
