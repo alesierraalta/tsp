@@ -68,6 +68,7 @@ func oneModule(extra map[string]string) map[string]string {
 			"forbid":[{"from":"app","to":"cmd","why":"a service must not reach into the command line"}]}`,
 		"internal/app/app.go": "package app\n\nimport \"example.com/m/internal/db\"\n\nvar _ = db.Open\n",
 		"internal/db/db.go":   "package db\n\n// Open is a handle.\nfunc Open() string { return \"\" }\n",
+		"cmd/root.go":         "package cmd\n\ntype Root struct{}\n",
 	}
 	for name, body := range extra {
 		files[name] = body
@@ -186,6 +187,128 @@ func TestReportNamesWhatItDoesNotCheck(t *testing.T) {
 			t.Fatalf("not_checked = %v, want it to mention %q", report.NotChecked, want)
 		}
 	}
+}
+
+// A rule is only enforced over the layers it names, and a layer is only real if its selectors name
+// something this repository carries: a selector that matches no path lets every change pass, so the
+// probe says it could not measure and names the layer and the selector.
+func TestRunRefusesALayerSelectorThatNamesNothing(t *testing.T) {
+	t.Run("a layer the rule names", func(t *testing.T) {
+		files := oneModule(map[string]string{
+			".tsp-arch.json": `{"layers":[
+				{"name":"cmd","paths":["cmd/"],"imports":["example.com/m/command"]},
+				{"name":"app","paths":["internal/app/"],"imports":["example.com/m/internal/app"]},
+				{"name":"db","paths":["internal/db/"],"imports":["example.com/m/internal/db"]}],
+				"forbid":[{"from":"app","to":"cmd","why":"a service must not reach into the command line"}]}`,
+			"internal/app/app.go": "package app\n\nimport \"example.com/m/cmd\"\n\nvar _ = cmd.Root\n",
+			"cmd/root.go":         "package cmd\n\ntype Root struct{}\n",
+		})
+		r := newRepo(t, files)
+		r.diff = "+++ b/internal/app/app.go\n@@ -3,0 +3,1 @@\n+import \"example.com/m/cmd\"\n"
+		_, err := Run(context.Background(), Options{Cwd: r.root, Deps: r.deps()})
+		if !errors.Is(err, ErrUnusable) || !strings.Contains(err.Error(), "cmd") || !strings.Contains(err.Error(), "example.com/m/command") {
+			t.Fatalf("err = %v, want ErrUnusable naming the layer and the selector that names nothing", err)
+		}
+	})
+
+	t.Run("a layer no rule names", func(t *testing.T) {
+		files := oneModule(map[string]string{
+			".tsp-arch.json": `{"layers":[
+				{"name":"cmd","paths":["cmd/"],"imports":["example.com/m/cmd"]},
+				{"name":"app","paths":["internal/app/"],"imports":["example.com/m/internal/app"]},
+				{"name":"db","paths":["internal/db/"],"imports":["example.com/m/internal/db"]},
+				{"name":"legacy","paths":["internal/legacy/"]}],
+				"forbid":[{"from":"app","to":"cmd"}]}`,
+			"internal/app/app.go": "package app\n\nimport \"example.com/m/internal/db\"\n\nvar _ = db.Open\n",
+			"cmd/root.go":         "package cmd\n\ntype Root struct{}\n",
+		})
+		r := newRepo(t, files)
+		r.diff = "+++ b/internal/app/app.go\n@@ -3,0 +3,1 @@\n+import \"example.com/m/internal/db\"\n"
+		// legacy names no path and no rule depends on it, so it is not a rule that cannot be enforced.
+		if report := r.run(t); len(report.Findings) != 0 {
+			t.Fatalf("findings = %+v, want none", report.Findings)
+		}
+	})
+
+	// A package is Go source this repository builds, so a directory carrying only a test file, and one
+	// carrying only a link to a file elsewhere, name no package for the rule that points at them.
+	for _, c := range []struct {
+		name   string
+		mutate func(t *testing.T, root string)
+	}{
+		{name: "only a test file", mutate: func(t *testing.T, root string) {
+			if err := os.Remove(filepath.Join(root, "cmd", "root.go")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "cmd", "root_test.go"), []byte("package cmd\n\nimport \"testing\"\n\nfunc TestRoot(t *testing.T) {}\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "only a link", mutate: func(t *testing.T, root string) {
+			if err := os.Remove(filepath.Join(root, "cmd", "root.go")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join("..", "internal", "db", "db.go"), filepath.Join(root, "cmd", "link.go")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRepo(t, oneModule(map[string]string{
+				".tsp-arch.json": `{"layers":[
+				{"name":"cmd","paths":["cmd/"],"imports":["example.com/m/cmd"]},
+				{"name":"app","paths":["internal/app/"],"imports":["example.com/m/internal/app"]},
+				{"name":"db","paths":["internal/db/"],"imports":["example.com/m/internal/db"]}],
+				"forbid":[{"from":"app","to":"cmd"}]}`,
+				"internal/app/app.go": "package app\n\nimport \"example.com/m/cmd\"\n\nvar _ = cmd.Root\n",
+			}))
+			r.diff = "+++ b/internal/app/app.go\n@@ -3,0 +3,1 @@\n+import \"example.com/m/cmd\"\n"
+			c.mutate(t, r.root)
+			_, err := Run(context.Background(), Options{Cwd: r.root, Deps: r.deps()})
+			if !errors.Is(err, ErrUnusable) || !strings.Contains(err.Error(), "example.com/m/cmd") {
+				t.Fatalf("err = %v, want ErrUnusable naming the selector that names no package", err)
+			}
+		})
+	}
+
+	// Go matches a destination by import prefix, so a rule whose destination declares none can never
+	// recognise a Go import: the layer is named, and the run measures nothing.
+	t.Run("a Go destination with no import selector", func(t *testing.T) {
+		r := newRepo(t, oneModule(map[string]string{
+			".tsp-arch.json": `{"layers":[
+				{"name":"cmd","paths":["cmd/"]},
+				{"name":"app","paths":["internal/app/"],"imports":["example.com/m/internal/app"]},
+				{"name":"db","paths":["internal/db/"],"imports":["example.com/m/internal/db"]}],
+				"forbid":[{"from":"app","to":"cmd"}]}`,
+			"internal/app/app.go": "package app\n\nimport \"example.com/m/cmd\"\n\nvar _ = cmd.Root\n",
+		}))
+		r.diff = "+++ b/internal/app/app.go\n@@ -3,0 +3,1 @@\n+import \"example.com/m/cmd\"\n"
+		_, err := Run(context.Background(), Options{Cwd: r.root, Deps: r.deps()})
+		if !errors.Is(err, ErrUnusable) || !strings.Contains(err.Error(), `layer "cmd"`) || !strings.Contains(err.Error(), "imports selector") {
+			t.Fatalf("err = %v, want ErrUnusable naming the layer that declares no import selector", err)
+		}
+	})
+
+	// A rule is judged from the source files its layer carries, so a layer of documents is not evidence
+	// that the rule applies: the probe would judge nothing and says so.
+	t.Run("a source layer of documents", func(t *testing.T) {
+		files := oneModule(map[string]string{
+			".tsp-arch.json": `{"layers":[
+				{"name":"cmd","paths":["cmd/"],"imports":["example.com/m/cmd"]},
+				{"name":"app","paths":["internal/app/"],"imports":["example.com/m/internal/app"]},
+				{"name":"db","paths":["internal/db/"],"imports":["example.com/m/internal/db"]}],
+				"forbid":[{"from":"app","to":"cmd"}]}`,
+			"internal/app/README.md": "# app\n",
+		})
+		delete(files, "internal/app/app.go")
+		r := newRepo(t, files)
+		// The change is measurable — a Go file is judged — while the rule's own source layer carries none.
+		r.diff = "+++ b/internal/db/db.go\n@@ -3,0 +3,1 @@\n+// Open is a handle.\n"
+		_, err := Run(context.Background(), Options{Cwd: r.root, Deps: r.deps()})
+		if !errors.Is(err, ErrUnusable) || !strings.Contains(err.Error(), `layer "app"`) || !strings.Contains(err.Error(), "source file") {
+			t.Fatalf("err = %v, want ErrUnusable naming the layer that carries no source file", err)
+		}
+	})
 }
 
 var _ = gitdiff.Range{}
