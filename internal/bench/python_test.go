@@ -196,7 +196,7 @@ func TestAgentTestFilesSkipsAVirtualEnvironmentUnderAnyName(t *testing.T) {
 
 func TestAgentTestFilesIgnoresPythonEnvironments(t *testing.T) {
 	fixture, ws := t.TempDir(), t.TempDir()
-	for _, dir := range []string{".venv", "venv", "__pycache__", ".pytest_cache", ".git", "node_modules", "vendor", ".atl", ".claude", "docs", "testdata", "app"} {
+	for _, dir := range []string{".venv", "venv", "__pycache__", ".pytest_cache", ".git", "node_modules", "vendor", ".atl", ".claude", "docs", "testdata", "results", "bench-runs", ".agent-config", "app"} {
 		f := filepath.Join(ws, dir, "tests", "test_sample.py")
 		if err := os.MkdirAll(filepath.Dir(f), 0700); err != nil {
 			t.Fatal(err)
