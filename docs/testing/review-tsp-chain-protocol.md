@@ -143,6 +143,12 @@ whenever any of these changes: the runner or its prompt, the matcher, TSP's reco
   The script and its tests are committed on this branch **before** the analysis is run, and its output is the
   only pinning number reported. It uses only the Python standard library.
 
+The three arms are launched by `bench/review-tsp-chain/run.sh <results-root> <model>`, which writes A, B and C
+under that fresh root. C is launched pair by pair, one invocation per case and run index, because `--pin-from`
+takes one fixed path rather than a per-case or per-run template (`internal/bench/run.go` passes it to
+`PinPrompt`), so each pair's output is moved to C's own `<case>/<run>` instead. A pair whose review wrote no
+finding is skipped and recorded as `nothing to pin`; the script never fakes a pin to keep the grid rectangular.
+
 ## Contamination checks (pre-registered, not discovered later)
 
 #372 lost an arm to two leaks that were found after the fact: the operator's `HOME` (a run loaded
@@ -158,8 +164,23 @@ Both are checked here before the analysis, as a gate rather than a postmortem:
 
 ## Deviations
 
-None yet. From here on, a deviation is appended with its date, its reason, and what it changes, before the run it
-affects; the decision rule and the measures are never revised after the numbers are seen.
+**D1 (2026-11-27, before any number existed).** The first launch died after 3 h 55 m when the machine rebooted;
+`/tmp` is tmpfs, so the results root, the sealed binary and the job log were lost together. No case-run's numbers
+survived and nothing registered here changes: the study restarts from zero, its results root now lives on the
+real disk, and the launcher runs arms A and B one case per invocation so a reboot costs at most one case. Arm C
+skips a pair whose record is already done, and moves a stale record aside instead of nesting the new run inside it.
+
+**D2 (2026-11-27, before any number existed).** Sequentially the study is 216 agent runs at 150-350 s each, about
+15 h, and a reading that long is one reboot away from costing an arm (D1). The units are independent — each run
+scaffolds its own workspace and clones its own agent config — so they now run through a bounded pool of **4**
+concurrent units, the width the launcher's own validation exercised (10 simulated units: 20.2 s at width 1,
+6.1 s at width 4, identical artifacts). Only wall clock changes: every measure, case, run count, arm and flag
+registered above stays as written, and `Concurrency 1` in §Runs is replaced by that width. If the reading shows
+more failed runs than the corpus has ever produced, rate limiting on the free endpoint is the first suspected
+cause and the width is halved before the affected arm is re-run, with the reason recorded here first.
+
+From here on, a deviation is appended with its date, its reason, and what it changes, before the run it affects;
+the decision rule and the measures are never revised after the numbers are seen.
 
 ## Spend
 
