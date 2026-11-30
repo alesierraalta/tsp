@@ -60,4 +60,6 @@ page that it is descriptive and cannot carry a decision.
   contract they have.
 - Calibration rows in `docs/testing/test-plan.md` measure the skill against hand-planted defects. They
   are not bench readings and this protocol does not govern them.
-- The first reading taken at this size is `docs/measurements/reading-2026-11-28.md` (#526).
+- The first reading taken at this size is `docs/measurements/reading-2026-11-29.md` (#526). The page before
+  it, `reading-2026-11-28.md`, records a run that lost 44% of its case-runs to connection timeouts and is
+  descriptive only.
