@@ -82,12 +82,18 @@ records remain untouched. Run summaries and comparisons omit unavailable totals.
 Mixed readings retain their legacy plan totals; they do not imply complete plan coverage.
 
 `bench compare` prints whether the caught recall difference includes zero in a two-sided
-95% Wilson/Newcombe interval (after minus before). Wilson score bounds use z=1.959963984540054;
-the difference bounds combine the relevant arm errors in quadrature (Newcombe's unpaired
-method, without continuity correction). For example, 16/18 versus 15/18 is within noise.
-This descriptive test treats defect-runs as independent; repetitions and defects in the
-same case may be correlated, so this is not proof of equivalence or a skill-version win.
-No defect-run denominator produces an explicit unavailable verdict.
+95% case-clustered bootstrap interval (after minus before): 10,000 resamples of the cases both
+readings scored, with a fixed seed so one pair of readings always prints the same bounds. The
+case is the cluster, not the defect-run: every run of a case and every defect inside it measures
+the same ground, so a reading with three runs does not report a narrower interval than the same
+reading with one. Cases one reading could not score are excluded and named in the verdict; a
+comparison with no shared case, or with no defect-run denominator, answers unavailable instead of
+a number; so does a comparison over fewer than two cases, because one cluster cannot separate an arm
+difference from that case's own noise. For example, 16/18 versus 15/18 over 18 cases is within noise.
+
+The size a reading needs before its number may drive a decision — full corpus, three runs per case,
+same window and pinned commit — is [`docs/measurements/reading-protocol.md`](../docs/measurements/reading-protocol.md).
+A smaller reading describes; it does not decide.
 
 ## Layout
 

@@ -185,7 +185,8 @@ bench history [--bench-dir <dir>]
 bench compare [--skill-versions] <before-results> <after-results>
           (--skill-versions compares two skill versions on an otherwise identical instrument)
           (plan-less readings show - for plan-only metrics; caught remains meaningful.
-           compare reports a 95% Wilson/Newcombe caught-difference noise interval)
+           compare reports a 95% case-clustered bootstrap interval, because a case is the unit:
+           repetitions of one case do not narrow it)
 bench verify-oracle --run <reading> [--runner pi|claude|codex|agy] [--model <m>]
                    [--concurrency N] [--timeout d] [--dry-run]
   Blind post-hoc contract judge; requires kept workspaces. Writes only <reading>/oracle/.
