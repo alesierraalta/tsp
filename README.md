@@ -1351,7 +1351,9 @@ Per run: `result.json` and the `test-plan.md` it produced, kept even when the wo
 removed, plus `agent.log` (the tail of each attempt's stream) and `transcript-<attempt>.jsonl.gz`
 (the whole stream, so a reading can see where a run's turns went). Per bench: `aggregate.json`, `summary.md`, one line in `bench/history.jsonl` and one row
 in `bench/history.md` with the installed `test-strategy` version, so skill versions compare on
-identical fixtures. `--dry-run` scaffolds and checks fixtures without spawning or recording;
+identical fixtures. A study that compares two instruments is written down in
+`docs/testing/reading-cadence.md` instead: when a reading is due and what its row records, because a
+verdict from another binary, model or corpus says nothing about today. `--dry-run` scaffolds and checks fixtures without spawning or recording;
 `--max-cost-usd` stops early with exit code 2; a run with any failed or invalid case exits 3, so a
 partial number is never read as a corpus result.
 
