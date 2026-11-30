@@ -31,6 +31,15 @@
 # reported as `nothing to pin`, which is what the protocol records for it: the script never invents an empty
 # pin file to keep the grid rectangular.
 #
+# An arm's directory for a case is not named exactly like the case directory. A vendored case is written under
+# its own name, but a case shipped by reference runs from the cache copy MaterializeCase builds, named
+# <case>-<12 hex of the source digest> (internal/bench/source.go), and the run writes *that* name into the arm
+# root (`ws := filepath.Join(opts.Out, name, run, "ws")`, name = filepath.Base(caseDir) in internal/bench/run.go).
+# The arm root therefore holds both spellings for one corpus — 22 hashed and 3 not, for the registered 24 — and a
+# launcher that assumes the plain name reads nothing for the hashed ones. arm_case_dir is the one place that
+# resolves the layout, so the skip tests, the chain's findings path, the move of a finished pair and the summary
+# counts all agree on where a case sits.
+#
 # A case is done when every run index 1..N of it holds a result.json that is neither `"failed": true` nor
 # `"invalid": true`. Anything less leaves the case to run, so a relaunch never shrinks the reading to the runs
 # that happened to survive: a failed or invalid result is re-run with its case, exactly as the bench rewrites
@@ -142,12 +151,57 @@ result_ok() {
 	return 0
 }
 
+# arm_case_dir <arm-root> <case-name>: the directory an arm wrote for that case, in $arm_case_path.
+#
+# The exact name and every <case-name>-* sibling are candidates, and the case resolves only when exactly one of
+# them is a directory: the arm root holds one directory per case it ran, whichever spelling the case is written
+# under. Zero candidates means the arm has not run that case. Two or more means the reading cannot say which
+# directory holds it — a stale cache copy beside a fresh one, or a hand-made one — and this returns 2 having
+# named the case and every candidate, because pinning the chain from the wrong directory must never be silent.
+arm_case_dir() {
+	local root=$1 name=$2 found=() dir
+	arm_case_path=
+	if [ -d "$root/$name" ]; then
+		found+=("$root/$name")
+	fi
+	# A glob that matches nothing arrives literally when nullglob is off, which it is in a pool unit's fresh
+	# bash; `[ -d ]` drops that word, so the count below is the same either way.
+	for dir in "$root/$name"-*; do
+		[ -d "$dir" ] && found+=("$dir")
+	done
+	case ${#found[@]} in
+	0) return 1 ;;
+	1)
+		arm_case_path="${found[0]}"
+		return 0
+		;;
+	esac
+	printf 'run.sh: %s: %d directories in %s hold this case:\n' "$name" "${#found[@]}" "$root" >&2
+	for dir in "${found[@]}"; do
+		printf 'run.sh:   %s\n' "$dir" >&2
+	done
+	printf 'run.sh: refusing to guess which one holds it: one case must resolve to one directory\n' >&2
+	return 2
+}
+
+# arm_case_or_die <arm-root> <case-name>: as arm_case_dir, except that an ambiguous name stops the study. Every
+# caller in this script's own flow wants that: a reading built on a guessed directory is not a reading.
+arm_case_or_die() {
+	local status=0
+	arm_case_dir "$1" "$2" || status=$?
+	[ "$status" -ne 2 ] || exit 2
+	return "$status"
+}
+
 # arm_done <arm-root> <case-name> <runs-per-arm>: every run index 1..N of that case already holds a result the
-# study may count. A failed or invalid run is not done: skipping it would silently shrink the reading.
+# study may count. A case with no directory is not done, and a failed or invalid run is not done: skipping it
+# would silently shrink the reading.
 arm_done() {
-	local run=1
+	local run=1 case_dir
+	arm_case_or_die "$1" "$2" || return 1
+	case_dir=$arm_case_path
 	while [ "$run" -le "$3" ]; do
-		result_ok "$1/$2/$run/result.json" || return 1
+		result_ok "$case_dir/$run/result.json" || return 1
 		run=$((run + 1))
 	done
 	return 0
@@ -156,7 +210,10 @@ arm_done() {
 # pair_done <chain-root> <case-name> <run>: arm C's unit is one (case, run index) pair, whose output sits one
 # level shallower than a whole-corpus arm's, so the same test is asked of that one result.
 pair_done() {
-	result_ok "$1/$2/$3/result.json"
+	local case_dir
+	arm_case_or_die "$1" "$2" || return 1
+	case_dir=$arm_case_path
+	result_ok "$case_dir/$3/result.json"
 }
 
 # case_produced <arm-root> <case>: the arm left at least one readable result for that case. Read from the
@@ -164,23 +221,27 @@ pair_done() {
 # of its cases, and the counts are meant to say what exists.
 case_produced() {
 	local path
-	for path in "$1/$2"/*/result.json; do
+	arm_case_or_die "$1" "$2" || return 1
+	for path in "$arm_case_path"/*/result.json; do
 		[ -f "$path" ] && return 0
 	done
 	return 1
 }
 
-# arm_cases <arm-root>: "<run> <failed>" over the globbed cases of one whole-corpus arm.
+# arm_cases <arm-root>: the <run> <failed> counts over the globbed cases of one whole-corpus arm, left in
+# $arm_ran and $arm_failed. A variable rather than printed text, so the counts are read in this shell: an
+# ambiguous case stops the study here too, and a count taken in a subshell would drop that stop on the floor.
 arm_cases() {
-	local ran=0 failed=0 dir
+	local dir
+	arm_ran=0
+	arm_failed=0
 	for dir in "${cases[@]}"; do
 		if case_produced "$1" "$(basename "$dir")"; then
-			ran=$((ran + 1))
+			arm_ran=$((arm_ran + 1))
 		else
-			failed=$((failed + 1))
+			arm_failed=$((arm_failed + 1))
 		fi
 	done
-	printf '%d %d' "$ran" "$failed"
 }
 
 # --- the pool ----------------------------------------------------------------------------------------------
@@ -220,7 +281,7 @@ run_ab() {
 # run_chain <case-name> <run> <case-dir> <findings>: one (case, run index) pair of arm C, exactly the invocation
 # the sequential loop made, with its output moved from <tmp>/<case>/1 to <root>/C/<case>/<run>.
 run_chain() {
-	local case_name=$1 run=$2 dir=$3 findings=$4 tmp bench_exit=0
+	local case_name=$1 run=$2 dir=$3 findings=$4 tmp bench_exit=0 tmp_case=0
 	tmp=$(mktemp -d) || {
 		printf 'arm C: %s run %d: no temporary output dir could be created\n' "$case_name" "$run"
 		return 0
@@ -255,20 +316,26 @@ run_chain() {
 		printf 'arm C: %s run %d: stale record from an earlier launch moved to %s\n' \
 			"$case_name" "$run" "$tmp/stale-$case_name-$run"
 	fi
-	if mv "$tmp/$case_name/1" "$root/C/$case_name/$run"; then
-		return 0
+	# The temp root has the same naming behaviour as every other arm root — this bench writes the case's own
+	# directory name — so the pair's directory is resolved there too instead of assumed to be <tmp>/<case>.
+	arm_case_dir "$tmp" "$case_name" || tmp_case=$?
+	if [ "$tmp_case" -eq 0 ]; then
+		if mv "$arm_case_path/1" "$root/C/$case_name/$run"; then
+			return 0
+		fi
 	fi
 	# The per-pair output dir is left in place: its aggregate.json, summary.md and workspace are the evidence
-	# that the pair ran, and deleting a study's own artifacts is not this script's decision.
-	printf 'arm C: %s run %d: %s/1 could not be moved to %s/%s; its output is kept in %s\n' \
-		"$case_name" "$run" "$tmp/$case_name" "$root/C/$case_name" "$run" "$tmp"
+	# that the pair ran, and deleting a study's own artifacts is not this script's decision. No directory at
+	# all is the bench having written nothing, which the same message reports.
+	printf 'arm C: %s run %d: %s could not be moved to %s/%s; its output is kept in %s\n' \
+		"$case_name" "$run" "${arm_case_path:-$tmp/$case_name}" "$root/C/$case_name" "$run" "$tmp"
 	return 0
 }
 
 # A unit is one shell command line and runs in a fresh bash: its functions and the three values every unit reads
 # are exported, so a unit stays a call instead of a re-quoting of the bench command line.
 export root model runs_per_arm
-export -f run_ab run_chain
+export -f run_ab run_chain arm_case_dir
 
 # pool <unit>... — run every unit through `jobs` concurrent shells. -0 keeps a unit line one argument whatever
 # spacing its paths carry, -n 1 gives each unit one process, and -P is the width. An empty list starts nothing
@@ -308,8 +375,12 @@ for arm in A B; do
 	done
 done
 pool ${ab_units[@]+"${ab_units[@]}"}
-read -r a_run a_failed <<<"$(arm_cases "$root/A")"
-read -r b_run b_failed <<<"$(arm_cases "$root/B")"
+arm_cases "$root/A"
+a_run=$arm_ran
+a_failed=$arm_failed
+arm_cases "$root/B"
+b_run=$arm_ran
+b_failed=$arm_failed
 
 # --- arm C: chain, one unit per (case, run index), listed only after A and B finished ----------------------
 
@@ -338,12 +409,19 @@ for dir in "${cases[@]}"; do
 			run=$((run + 1))
 			continue
 		fi
-		findings="$root/A/$case_name/$run/reviewers.jsonl"
+		# Arm A's directory for the case is resolved the same way, not assumed: this is the lookup that made
+		# the first run of the study report all 72 pairs nothing to pin while every reviewers.jsonl sat one
+		# hashed directory away from where the launcher looked.
+		findings=
+		if arm_case_or_die "$root/A" "$case_name"; then
+			findings="$arm_case_path/$run/reviewers.jsonl"
+		fi
 		# `-s` covers both "the review wrote no file" and "the review wrote an empty one": neither holds a
 		# finding, and the protocol records that pair as nothing to pin rather than pinning air.
 		if [ ! -s "$findings" ]; then
 			c_skip=$((c_skip + 1))
-			printf 'arm C: %s run %d: nothing to pin (%s missing or empty)\n' "$case_name" "$run" "$findings"
+			printf 'arm C: %s run %d: nothing to pin (%s missing or empty)\n' "$case_name" "$run" \
+				"${findings:-no directory under $root/A}"
 			run=$((run + 1))
 			continue
 		fi
