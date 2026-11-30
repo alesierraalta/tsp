@@ -3,6 +3,13 @@
 Created: <date> · Last updated: <date> · Plan path: `docs/testing/test-plan.md` · Sandbox: <worktree / container / scratchpad> · Findings precision: <confirmed+fixed> / <rows with a verdict>
 Baseline: `<git rev>` · untracked files: <count> · fingerprint: `<assets/fingerprint.sh output>` (a change is anything that differs from this fingerprint, not raw `git status`; the plan itself is excluded)
 
+**Consumers.** When a reviewed path — a file the change against `--base` touches, or a path a Findings row
+cites — is under a path `.tsp-contracts.json` declares published, the plan carries one header line:
+`Consumers: <who the change reaches>`, or `Consumers: none — <the search that found none>`. A bare
+`none`, an empty line and a placeholder are refused, and only the first `Consumers:` line counts.
+`plan check --base <ref>` refuses the plan without it; a repository that declares no contract owes
+nothing.
+
 Tables are the format: prose never replaces a row.
 A finding is a row whose cell opens with `path:line` and one line of finding. The path is a file with an
 extension (`src/a.js:5`), a dotfile (`.gitignore:1`) or a conventional build file (`Makefile:3`); a
