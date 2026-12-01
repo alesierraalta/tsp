@@ -28,6 +28,10 @@ The moment an implementation lands (code or behavior changed by this work, work 
 ready for review), run the Verification Gate below BEFORE declaring the work done, before the RDD
 review, and before opening a PR or delivering.
 
+TSP is a line, never the answer. The verdict is one line; findings come after it; then the answer
+continues with the work that triggered the run. Running TSP never replaces that task: the pending
+question, the next step, the delivery still have to be answered, done or reported.
+
 ## Verification Gate — the repository answers, not the human
 
 Never ask the human whether to validate, nor what or where to validate. Both answers already live
@@ -57,9 +61,12 @@ it in one line and proceed. That is a decision the human already made, not a que
 
 ## Scope — derived, never asked
 
-Validate what the gate named, not the repository: the changed paths in the report, the breadth
-`tsp plan gaps` names when a plan exists, and the blast radius of the changed symbols. When the
-report names several owed items, cover all of them in one flow rather than one flow per item.
+Validate what the gate named, not the repository: the `--paths` the gate checked and their blast
+radius — the changed paths in the report, the breadth `tsp plan gaps` names when a plan exists,
+and the symbols those paths affect. The flow's inventory stops there: do not sweep the tree for
+old failures or add work the gate did not name. Debt predating this turn is a named follow-up
+line, never a finding of this run. When the report names several owed items, cover all of them in
+one flow rather than one flow per item.
 
 ## Where to run it — derived, never asked
 
@@ -118,9 +125,11 @@ answers `done` or `stop`:
   not start another round on your own.
 
 The loop's state and its decision live in `tsp`, never in this conversation: ask `next` instead of
-judging from memory whether a finding was already fixed. When the host drives the loop (the Pi
-extension sends "The TSP loop found defects to settle." and "haz el TSP — round …"), end the turn
-after the flow and let the host send the next step.
+judging from memory whether a finding was already fixed. When the host is driving a round this
+turn asked for (the Pi extension sends "The TSP loop found defects to settle." and "haz el TSP —
+round …"), the round belongs to the open turn: when the flow ends, resume the work the run
+already had — answer the pending question, do the next step, or say what is genuinely blocked. A
+turn whose only content is the TSP report is a defect.
 
 ## Read Boundaries
 

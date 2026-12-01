@@ -270,6 +270,39 @@ export const TSP_PROMPT = "haz el TSP";
 export const FEEDBACK_LEAD = "The TSP run has ended. Record honest feedback on it.";
 export const FIX_LEAD = "The TSP loop found defects to settle.";
 export const ROUND_LEAD = `${TSP_PROMPT} — `;
+
+/**
+ * The question at the end of the assistant's last message, or "" when it did not ask the human anything.
+ * `agent_end` carries the run's messages and is notification-only, so this is a bounded string scan: no child,
+ * no UI and no state write. The trailing question is returned as printed, from its own paragraph when the
+ * message has one, so a human can answer exactly the words they were asked.
+ */
+export function trailingQuestion(messages: unknown): string {
+  const list = Array.isArray(messages) ? messages : [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const message = list[i] as { role?: unknown; content?: unknown } | null | undefined;
+    if (message?.role !== "assistant") continue;
+    const content = message.content;
+    const text = (Array.isArray(content)
+      ? content.map((part) => {
+        const t = (part as { text?: unknown } | null)?.text;
+        return typeof t === "string" ? t : "";
+      }).join("\n")
+      : typeof content === "string" ? content : "").replace(/\s+$/, "");
+    if (text === "" || !/\?$/.test(text)) return "";
+    const paragraphs = text.split(/\n\s*\n/);
+    const tail = (paragraphs[paragraphs.length - 1] ?? "").trim();
+    return /\?$/.test(tail) ? tail : text;
+  }
+  return "";
+}
+
+/** The one line a settled loop leaves in the chat, so its last turn always has a next step. */
+function loopVerdict(answer: LoopAnswer): string {
+  return answer === "done" ? "TSP loop done: no findings are left"
+    : answer === "stop" ? "TSP loop stop: the loop needs your decision"
+      : "TSP loop error: the loop could not be judged";
+}
 // The loop judges commits, so `findings record` and `findings next` refuse an uncommitted tree (#471):
 // internal/findings/loop.go errDirtyRecord ("commit them, then record, so the loop judges a commit") and
 // errDirtyNext ("commit the fix, then run `tsp findings next`"), printed as "tsp findings: <that>" by failure().
@@ -683,6 +716,8 @@ export function statusFor(decision: string | undefined, loop: LoopStatus | undef
 interface OfferState {
   declined: string[]; lastFix: string; pending: string; ran: boolean; recordNudged: boolean;
   own?: OwnMessage; loop?: LoopStatus;
+  agenda?: string; deferred?: boolean; // the interrupted question and an offer held until it is answered
+  deferredPaths?: { root: string; since: string; files: string[] }[]; // the paths that offer was judging
   continues?: number; cap?: number; commitPending?: boolean; // the headless loop's own brake, kept with the loop
 }
 const STATE_TYPE = "tsp-state";
@@ -897,6 +932,12 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     if (usage.firstTspMs === undefined) usage.firstTspMs = Math.max(0, Date.now() - usage.startedAt);
     return rawExec(argv, { ...o, env: { ...o.env, [RUN_ID_ENV]: runId } });
   };
+  // A low-level run starts with no open question; agent_end is notification-only, so its read stays a bounded
+  // string scan. The question it carried is what a TSP run has to give back to the human (#542).
+  pi.on("agent_start", () => { openQuestion = ""; });
+  pi.on("agent_end", (event) => {
+    openQuestion = trailingQuestion((event as { messages?: unknown }).messages);
+  });
   // Assistant messages are the model calls, so each one is a turn and one per_turn entry.
   pi.on("message_end", (event) => {
     const message = (event as { message?: { role?: unknown; model?: unknown; usage?: unknown } }).message;
@@ -973,6 +1014,13 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   let lastFix = ""; // the fix answer the agent was last sent: the same one again after its fix run means it changed nothing
   let ran = false; // a TSP run already happened on this branch: one run per branch, never one per turn
   let continued = false;
+  let openQuestion = ""; // the trailing question of this low-level run, read at agent_end
+  let returnTicket = ""; // that question when a TSP run interrupted it: re-delivered once after the run
+  let deferredOffer = false; // an ask verdict held back while the assistant's question is still unanswered
+  let answeringDeferred = false; // the new user message answered that hold; settle still owes its original paths
+  let deferredGroups: RootChanges[] = []; // those paths, with the root and base commit that judged them
+  let boundaryVerdict: Verdict | "stale" | undefined; // one check per turn: the boundary's answer is settle's too
+  let boundaryGroups: Map<string, { since: string; files: Set<string> }> | undefined; // and one tree reading
   let recordNudged = false; // the run that pinned a test was already asked to record it: once per branch, kept in the state like ran
   let pendingRecord = ""; // the recording notice waiting for a turn of its own (#398)
   let decision: string | undefined; // the debt the last check named, for the status line
@@ -980,9 +1028,10 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   // A user's message that merely starts like one of the extension's own is the user's: it never runs the loop.
   let own: OwnMessage | undefined;
   // The decisions live on the session branch, so a reload, a resume and a fork rebuild them instead of forgetting them.
-  const persist = () => pi.appendEntry(STATE_TYPE, { declined: [...declined], lastFix, pending, ran, recordNudged, own, loop, continues, cap: loopCap, commitPending } satisfies OfferState);
+  const persist = () => pi.appendEntry(STATE_TYPE, { declined: [...declined], lastFix, pending, ran, recordNudged, own, loop, agenda: returnTicket, deferred: deferredOffer, deferredPaths: deferredGroups.map((g) => ({ root: g.root, since: g.since, files: [...g.files] })), continues, cap: loopCap, commitPending } satisfies OfferState);
   const restore = (ctx: { sessionManager?: { getBranch?: () => readonly unknown[] } }) => {
     declined.clear(); lastFix = ""; pending = ""; ran = false; recordNudged = false; own = undefined; loop = undefined; decision = undefined;
+    returnTicket = ""; deferredOffer = false; answeringDeferred = false; deferredGroups = []; boundaryVerdict = undefined; boundaryGroups = undefined;
     continues = 0; loopCap = 0; commitPending = false; pendingOffer = undefined;
     try {
       let data: unknown;
@@ -993,6 +1042,15 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       if (Array.isArray(s.declined)) for (const path of s.declined) if (typeof path === "string") declined.add(path);
       if (typeof s.lastFix === "string") lastFix = s.lastFix;
       if (typeof s.pending === "string") pending = s.pending;
+      if (typeof s.agenda === "string") returnTicket = s.agenda;
+      deferredOffer = s.deferred === true;
+      if (Array.isArray(s.deferredPaths)) {
+        deferredGroups = s.deferredPaths.flatMap((g) => {
+          const entry = g as { root?: unknown; since?: unknown; files?: unknown } | null;
+          return entry !== null && typeof entry === "object" && typeof entry.root === "string" && typeof entry.since === "string" && Array.isArray(entry.files)
+            ? [{ root: entry.root, since: entry.since, files: entry.files.filter((p): p is string => typeof p === "string") }] : [];
+        });
+      }
       if (s.ran === true) ran = true;
       if (s.recordNudged === true) recordNudged = true;
       if (typeof s.continues === "number" && Number.isFinite(s.continues) && s.continues >= 0) continues = s.continues;
@@ -1015,6 +1073,15 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     own = { prompt, kind };
     pi.sendUserMessage(prompt);
     persist();
+  };
+  /** The question a TSP run interrupted, re-delivered once in the same chat with no invented answer. */
+  const redeliverAgenda = (): boolean => {
+    if (returnTicket === "") return false;
+    const question = returnTicket;
+    returnTicket = "";
+    pi.sendUserMessage(question);
+    persist();
+    return true;
   };
   pi.on("session_start", (event, ctx) => {
     restore(ctx);
@@ -1146,10 +1213,17 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   pi.on("before_agent_start", (event, ctx) => {
     edited.clear();
     resetUsage();
+    boundaryVerdict = undefined;
+    boundaryGroups = undefined;
     turnHead = head(ctx.cwd);
     const user = event.messageType === "user";
     const mine = user && own !== undefined && (event.prompt ?? "").trim() === own.prompt.trim() ? own.kind : undefined;
-    if (user) { if (own !== undefined) { own = undefined; persist(); } feedbackGiven = false; }
+    // A new human message is the answer a deferred offer was waiting for; the settle then reads the state again.
+    if (user) {
+      if (own !== undefined) { own = undefined; persist(); }
+      feedbackGiven = false;
+      if (deferredOffer) { answeringDeferred = true; deferredOffer = false; persist(); }
+    }
     feedbackRun = mine === "feedback";
     commitRun = mine === "commit";
     if (user && !feedbackRun) pending = "";
@@ -1182,19 +1256,36 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     if ((event.toolName === "edit" || event.toolName === "write") && !event.isError && typeof path === "string") edited.add(path);
   });
   pi.on("agent_before_settle", async (event, ctx) => {
-    // Without a UI nobody can answer the offer's question, so only the repository's own requirement runs, and it
-    // reaches the agent as one continuation: an aborted run never fires this boundary, a child has nobody to run
-    // for, and the branch's run or this turn's continuation already answers it.
-    if (ctx.hasUI || child || continued || ran || feedbackRun || fixRun || tspRun || optedOut(ctx.cwd)) return;
+    // Only the repository's own requirement is driven here. An aborted run never fires this boundary, a child has
+    // nobody to run for, and the branch's run or this turn's continuation already answers it. A UI session is no
+    // exception: required asks nothing, so it needs no dialog to stay inside the turn; ask still waits in settle.
+    if (child || continued || ran || feedbackRun || fixRun || tspRun || optedOut(ctx.cwd)) return;
     if (turn === undefined) return;
-    const groups = rootChanges(collectByRoot(turn), isSourcePath);
+    boundaryGroups = collectByRoot(turn);
+    // An answered deferral is judged here, with the paths it was holding, in this turn's one check: settle has no
+    // continuation left to request, so a `required` verdict that reached it would be dropped, and the answering
+    // turn's own source would never be read beside the work it answered (#542).
+    if (answeringDeferred) for (const held of deferredGroups) {
+      const group = boundaryGroups.get(held.root);
+      // The held paths keep the base they were first read against: the same work unit, whatever the fresher turn adds.
+      if (group === undefined) boundaryGroups.set(held.root, { since: held.since, files: new Set(held.files) });
+      else { group.since = held.since; for (const path of held.files) group.files.add(path); }
+    }
+    const groups = rootChanges(boundaryGroups, isSourcePath);
     if (groups.length === 0) return;
     const verdict = await verdictForRoots(groups, checkEnv(), exec);
+    boundaryVerdict = verdict; // settle reuses the answer: one check per turn, whatever the decision
     if (verdict === undefined || verdict === "stale" || verdict.decision !== DECISION_REQUIRED) return;
-    // The toggle decides who acts on the debt. Off there is nobody to ask in a session without a UI, so the required
-    // run is not requested either: the debt stands and the human keeps deciding (#471).
+    // The toggle decides who acts on the debt, with or without a UI (#471).
     if (!(await readFeatures(ctx.cwd, env, exec)).autoRun) return;
     continued = true;
+    // The question this turn was still holding is the return ticket: the run must give it back (#542).
+    returnTicket = openQuestion;
+    declined.clear();
+    ran = true;
+    decision = DECISION_REQUIRED;
+    persist();
+    if (ctx.hasUI) ctx.ui.notify(notice(`TSP required: ${verdict.reason === "" ? "the repository requires it" : verdict.reason}`), "info");
     return {
       entries: [...((event as { entries?: readonly unknown[] }).entries ?? []), { type: "custom_message", customType: "tsp-required", content: TSP_PROMPT, display: false }],
       continue: true,
@@ -1202,11 +1293,14 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   });
   const settleRun = async (event: { aborted: boolean }, ctx: ExtensionContext) => {
     continued = false;
+    // The answer consumes the deferral: the paths it was holding went into this turn's check at the boundary, so
+    // the branch drops them here whether the offer fires or not.
+    if (answeringDeferred) { answeringDeferred = false; deferredOffer = false; deferredGroups = []; persist(); }
     // The paths this turn changed, unfiltered and grouped by the root that holds each: what the repository requires
     // is read before a remembered decline is applied, because a decline answers one question and cannot silence a
     // later policy.
     const tree = turn ?? bareTurn(ctx.cwd);
-    const groups = collectByRoot(tree);
+    const groups = boundaryGroups ?? collectByRoot(tree);
     const fresh = rootChanges(groups, () => true).flatMap((group) => group.files);
     // A test the turn wrote is what a finding has to be recorded for, and the offer keeps only source paths.
     const freshTests = fresh.filter((path) => TEST_PATH.test(path));
@@ -1221,6 +1315,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       // The boundary requested the run; a TSP run that did happen still marks the branch, so it is not requested twice.
       if (tspRun) { ran = true; persist(); }
       pending = "";
+      redeliverAgenda();
       return;
     }
     // A notification is a UI write, so a headless loop sends the same continuation and renders nothing: there is no
@@ -1283,6 +1378,11 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       const step = await reviewFindings(loopCwd, env, exec, notify, tspRun, showReview, logFailure);
       if (step.refused === undefined) logLoop?.(step); // a refusal is the commit request, not the loop's answer
       loop = step.loop;
+      // S2's return ticket: the question that was open when this run started goes back first, exactly once. It goes
+      // back before the rest, never instead of it: a refusal, a record notice or the loop's own next step still
+      // follows, or the work the run found would be lost behind the question. Only an end's verdict is dropped,
+      // because the agenda is the one message an end still owes the chat (S4).
+      const agendaSent = redeliverAgenda();
       // The loop's own round bound decides how many continuations this session may send: two per round.
       if (!ctx.hasUI && loopCap === 0 && loop !== undefined && loop.maxRounds > 0) loopCap = loop.maxRounds * HEADLESS_CAP_FACTOR;
       if (tspRun) { ran = true; decision = undefined; persist(); }
@@ -1309,7 +1409,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         lastFix = "";
         loop = undefined; // the loop stopped: nothing is running any more
         persist();
-        notify(notice("the fix run changed nothing tsp findings next can see: the TSP loop stops here and needs your decision"), "warning");
+        pi.sendUserMessage("TSP loop stopped: the fix changed nothing tsp findings next can see");
         return;
       }
       lastFix = step.fix;
@@ -1322,7 +1422,14 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         const noticeText = count === undefined ? "" : unrecordedRunNotice(count, freshTests);
         if (noticeText !== "") { recordNudged = true; pendingRecord = noticeText; persist(); }
       }
-      if (await queueFeedback(step.message)) return;
+      // An end has no loop message of its own, but the chat still has to show where the run left the human.
+      // When feedback was requested, the verdict waits for that run instead of landing on top of the request.
+      const verdict = !agendaSent && step.message === "" && (step.answer === "done" || step.answer === "stop" || step.answer === "error")
+        ? loopVerdict(step.answer) : "";
+      if (await queueFeedback(step.message)) {
+        if (verdict !== "") { pending = verdict; persist(); }
+        return;
+      }
       if (step.message !== "") { continueLoop(step.message, loopKind(step.message)); return; }
       // Nothing else is owed this turn, so the recording notice goes now rather than waiting for a turn that may
       // never come; when the loop did send its message, it went out on the next settle instead.
@@ -1331,7 +1438,9 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         pendingRecord = "";
         notify(notice("this TSP run pinned a test and recorded no finding, so the plan does not hold it"), "warning");
         continueLoop(text, "record");
+        return;
       }
+      if (verdict !== "") pi.sendUserMessage(verdict);
       return;
     }
     // The offer is a question: only a human can answer it, so a session without a UI stops here.
@@ -1342,7 +1451,8 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     // The branch's run already happened; the check still answers ask (or required) until a round is booked, and
     // repeating the run every turn is exactly the loop #342 reports. A fresh session offers again.
     if (ran) return;
-    const verdict = await verdictForRoots(sourceGroups, checkEnv(), exec);
+    // The boundary already read this turn, answered deferral included; a turn it could not read is read here.
+    const verdict = boundaryVerdict ?? await verdictForRoots(sourceGroups, checkEnv(), exec);
     if (verdict === "stale") {
       decision = undefined; // a check that cannot answer names no debt
       // Once per session: an install that cannot answer is worth one sentence, not one per turn.
@@ -1366,18 +1476,12 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     }
     if (verdict.decision === DECISION_NONE) { decision = DECISION_NONE; return; }
     if (verdict.decision === DECISION_REQUIRED) {
+      // The boundary already requested this run inside the turn when it could. Reaching here with the toggle on
+      // means another boundary held the turn: a new user message would displace the human's agenda, so it is gone.
       decision = DECISION_REQUIRED;
+      if ((await readFeatures(ctx.cwd, env, exec)).autoRun) return;
+      // Off, the toggle moved the decision to the human but not the debt: the question below stays as it was.
       const why = verdict.reason === "" ? "the repository requires it" : verdict.reason;
-      // The verdict names the debt; the toggle decides who acts on it. Off, the human still answers: the
-      // repository is not overruled, only the automatic send is.
-      if ((await readFeatures(ctx.cwd, env, exec)).autoRun) {
-        // The repository decided this run happens; asking would be a question whose answer is already known.
-        declined.clear();
-        persist();
-        ctx.ui.notify(notice(`TSP required: ${why}`), "info");
-        pi.sendUserMessage(TSP_PROMPT);
-        return;
-      }
       ctx.ui.notify(notice(`TSP required: ${why} · automatic run disabled (tsp feature enable auto-run)`), "warning");
     }
     const undecided = paths.filter((p) => !declined.has(p));
@@ -1385,6 +1489,15 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     decision = DECISION_ASK;
     const owed = verdict.named ? verdict.debt : verdict.reason;
     if (owed === "") return;
+    // The assistant's question goes first: a host dialog here would cover a question the human still owes an
+    // answer to (#542). The hold is kept on the branch, and the state is read again once that answer arrives.
+    if (openQuestion !== "") {
+      deferredOffer = true;
+      deferredGroups = sourceGroups.map((group) => ({ root: group.root, since: group.since, files: [...group.files] }));
+      persist();
+      return;
+    }
+    deferredOffer = false;
     // The line names the debt while the question is open: the paint after settle runs once the human has answered,
     // and a No has cleared the debt by then, so without this the line never showed it at all (#404).
     paint(ctx);
