@@ -54,6 +54,28 @@ func TestTestStrategyDescriptionPreservesDiscoveryTriggers(t *testing.T) {
 	}
 }
 
+// A normal TSP request loads this embedded skill, not the runtime pilot README.
+func TestTestStrategyRoutesRealRunsBeforeReporting(t *testing.T) {
+	data, err := fs.ReadFile(Skills(), "test-strategy/SKILL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const heading = "**Run applicable journeys through the real interface.**"
+	_, after, found := strings.Cut(string(data), heading)
+	step, _, beforeReport := strings.Cut(after, "7. **Finish by writing the plan, then the short list.**")
+	if !found || !beforeReport {
+		t.Fatal("the installed test-strategy skill must route applicable real runs before reporting")
+	}
+	for _, required := range []string{
+		"`real-run-validation`", "`Real-run recipes`", "`tsp plan admit`",
+		"`passed`", "`failed`", "`unavailable`", "`not applicable`",
+	} {
+		if !strings.Contains(step, required) {
+			t.Errorf("the installed real-run step is missing %q", required)
+		}
+	}
+}
+
 // The legacy bridge requirement remains pinned independently of the TSP build version.
 func TestSkillNamesTheTppVersionItRequires(t *testing.T) {
 	data, err := fs.ReadFile(Skills(), "test-strategy/SKILL.md")

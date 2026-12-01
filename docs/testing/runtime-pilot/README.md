@@ -1,8 +1,19 @@
 # Replay runtime evidence across projects
 
-This opt-in pilot takes two written product contracts, exercises the actual CLI and an HTTP entry point, and replays the observations through TSP's existing evidence ledger. It needs no shared deployment, credentials, or change to TSP core.
+These reference projects exercise an actual CLI and an HTTP entry point against two written contracts. The normal `haz el TSP` flow now asks for an applicable real-interface check before reporting; it uses project-local recipes and the existing evidence ledger, not the pilot paths hard-coded in TSP. It needs no shared deployment or credentials.
 
-## Run it
+## Check the normal entry offline
+
+From the repository root, build TSP and run the installed-entry check with `pi` on `PATH`:
+
+```sh
+make build
+TSP_BIN=./bin/tsp node docs/testing/runtime-pilot/tests/entry_test.mjs
+```
+
+This uses isolated installations and a scripted model. The real Pi session reads the installed skill, and the real TSP binary runs the local CLI and loopback HTTP recipes. An intentionally absent fixture must yield a refused observation. This checks delivery and execution of the routing instructions, not whether an unscripted model follows them.
+
+## Replay the pilot directly
 
 From the repository root, with the repository's Go toolchain and Node.js 18 or newer:
 
