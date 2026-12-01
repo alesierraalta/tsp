@@ -63,6 +63,28 @@ Also fill the plan's "Real-run recipes" table for every journey you contribute (
 | CLI | Invoke the built binary with real args; check stdout/stderr/exit + effect |
 | DB / migration | Apply, then query to confirm the observable state changed |
 | UI / flow | Drive the actual flow (the `run` skill); screenshot or read resulting state |
+| CI workflow / trigger | Reproduce the trigger→workflow relationship in an isolated repository or fork with the same default-branch wiring; read the run log, inputs and artifacts |
+| Deployed configuration | Start the real artifact through its real factory with the deployment's rendered configuration; observe the effect of the setting |
+
+## Conditional Surfaces — reproduce the condition, not just the code
+
+When a delivery or environment change (Risk item 5) depends on a CI trigger, deployment,
+rendered configuration, identity or permission, name the claim (which run fires, which setting
+takes effect, which principal is allowed). Demonstrate it BEFORE merge in an isolated
+environment that reproduces that condition. This applies even to workflow-only diffs and
+when the risk was identified from the diff rather than declared by the author.
+
+- For `workflow_run`, GitHub requires the triggered workflow file on the default branch.
+  Merely placing that file on a temporary branch does not test the trigger. Reproduce the
+  default-branch and triggering-workflow relationship, then inspect the event, run log and
+  observable effect rather than just the exit status.
+- Startup is part of the condition. Start the real artifact through its real factory or entry
+  point, with the deployment's rendered configuration, so the values the environment would
+  inject are actually present. Never production data, never production credentials, and never
+  a hand-written config that only resembles the rendered one.
+- When no safe equivalent exists, or the claim can only be observed through an admin-only
+  setting, report it as unverified and say which prerequisite blocked it. A sandbox run never
+  proves live settings.
 
 ## Execution Steps
 
@@ -81,7 +103,10 @@ Also fill the plan's "Real-run recipes" table for every journey you contribute (
 
 Return a compact table: behavior tested → observed result → matches contract?
 Include the artifact identity line and the target. State the two validation layers explicitly (deterministic tests vs observed
-real run), and name anything the real run could not exercise.
+real run), and name anything the real run could not exercise. For a conditional surface, record
+which repository and exact candidate commit the run validates, the condition and how the
+environment matched it, the observed result with a run/log or artifact reference, and any
+unverified prerequisites. A run that did not exercise the condition is not a pass.
 
 ## References
 

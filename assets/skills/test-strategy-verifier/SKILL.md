@@ -39,7 +39,9 @@ The paths come from the work itself — the files this work unit edited — neve
 repository, which carries debt older than this work.
 
 - **exit 0**, or a report that no production source is changed in those paths → TSP is not owed.
-  Say it in one line (`tsp check: nothing to validate`) and continue: no flow, no question.
+  Say it in one line (`tsp check: nothing to validate`) and continue: no TSP flow, no question.
+  This does not waive real-run validation for a changed delivery condition, even for a
+  workflow-only diff; see The limit of the verdict below.
 - **exit 1** → the report names what this change is missing, in the check's own wording: it needs a
   test beside it, or it could not be judged. That report is the scope; run the flow over it.
 - **a plan target still open** is progress through a run's agenda, never this change's debt: the
@@ -122,11 +124,23 @@ judging from memory whether a finding was already fixed. When the host drives th
 extension sends "The TSP loop found defects to settle." and "haz el TSP — round …"), end the turn
 after the flow and let the host send the next step.
 
+## The limit of the verdict
+
+Keep the actual TSP verdict. If it is green, it only covers the behavior exercised. When the
+change depends on a CI trigger, deployment, configuration, identity or permission the flow did
+not exercise, state which claim is unverified and hand it to `real-run-validation`, even when
+`TSP is not owed`. Hand off the repository and exact candidate commit, the platform condition,
+any observed result and its evidence reference, and the remaining prerequisites. If no run
+occurred, say so. No safe equivalent or unavailable admin-only evidence leaves the relevant
+claim unverified; a sandbox run does not establish live settings. Do not add a TSP executor or
+a second gate.
+
 ## Read Boundaries
 
 - This gate decides whether to validate and over what, from repository state; it does not review
   the code and does not replace the RDD review, native review authority, receipts, consent
-  envelopes, or delivery policy.
+  envelopes, or delivery policy, and it does not extend a green suite past the conditions that
+  suite exercised.
 - The gate reads the repository and runs the flow, and `tsp findings next` decides how many rounds
   follow. It never asks the human, never invents a second gate, never widens the scope past what the
   report and the loop name, and never records a skipped validation as a success.
