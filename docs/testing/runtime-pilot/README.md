@@ -11,7 +11,7 @@ make build
 TSP_BIN=./bin/tsp node docs/testing/runtime-pilot/tests/entry_test.mjs
 ```
 
-This uses isolated installations and a scripted model. The real Pi session reads the installed skill, and the real TSP binary runs the local CLI and loopback HTTP recipes. An intentionally absent fixture must yield a refused observation. This checks delivery and execution of the routing instructions, not whether an unscripted model follows them.
+This prepares a clean Pi profile with only `tsp sync --hosts pi` and uses a scripted model. Pi must list `test-strategy` from `~/.pi/agent/skills` by itself, with no `--skill`, and the real TSP binary runs the local CLI and loopback HTTP recipes. An intentionally absent fixture must yield a refused observation. This checks delivery and execution of the routing instructions, not whether an unscripted model follows them.
 
 ## Replay the pilot directly
 

@@ -1,6 +1,8 @@
 package doctor
 
 import (
+	"fmt"
+
 	"github.com/alesierraalta/tsp/internal/assets"
 	"github.com/alesierraalta/tsp/internal/sync"
 	"io/fs"
@@ -244,20 +246,31 @@ func TestHostInventoryReportsAPiExtensionThatIsBroken(t *testing.T) {
 	}
 }
 
-// S1: the rendered report says the same thing as the JSON, and it stops counting Pi's skills as
-// if the extension were a skills directory.
+// S1: the rendered report says the same thing as the JSON, and it counts Pi's skills in Pi's skill
+// root, never in the extension directory.
 func TestReportRendersThePiExtensionState(t *testing.T) {
 	home := t.TempDir()
 	installExtension(t, home, append(shippedExtension(t), []byte("\n// an older build\n")...))
-
-	text := Report{Hosts: HostInventory(home, filepath.Join(home, ".claude"))}.String()
-	if !strings.Contains(text, "extension stale") {
-		t.Fatalf("hosts block does not report the stale extension:\n%s", text)
-	}
-	for _, line := range strings.Split(text, "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), "pi ") && strings.Contains(line, "/25 skills") {
-			t.Fatalf("hosts block counts skills for an extension host:\n%s", text)
+	total := len(assets.SkillNames())
+	piLine := func() string {
+		text := Report{Hosts: HostInventory(home, filepath.Join(home, ".claude"))}.String()
+		if !strings.Contains(text, "extension stale") {
+			t.Fatalf("hosts block does not report the stale extension:\n%s", text)
 		}
+		for _, line := range strings.Split(text, "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "pi ") {
+				return line
+			}
+		}
+		t.Fatalf("hosts block has no pi line:\n%s", text)
+		return ""
+	}
+	if line := piLine(); !strings.HasSuffix(line, fmt.Sprintf(" · 0/%d skills", total)) {
+		t.Fatalf("pi line without skills = %q, want 0/%d skills", line, total)
+	}
+	installSkill(t, filepath.Join(home, ".pi", "agent", "skills"), "test-strategy")
+	if line := piLine(); !strings.HasSuffix(line, fmt.Sprintf(" · 1/%d skills", total)) {
+		t.Fatalf("pi line with one skill in Pi's skill root = %q, want 1/%d skills", line, total)
 	}
 }
 

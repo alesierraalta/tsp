@@ -131,9 +131,13 @@ func buildHostPlan(in PlanInput, deps PlanDeps, host Host) ([]Action, error) {
 		})
 	}
 
-	diskFiles, err := listFiles(host.SkillsDir, deps)
-	if err != nil {
-		return nil, err
+	var diskFiles []string
+	for _, dir := range host.managedRoots() {
+		files, err := listFiles(dir, deps)
+		if err != nil {
+			return nil, err
+		}
+		diskFiles = append(diskFiles, files...)
 	}
 	for _, path := range diskFiles {
 		if _, shipped := claims[path]; shipped {
@@ -185,7 +189,7 @@ func manifestClaims(host Host, components []manifest.Component, files map[string
 			continue
 		}
 		for _, file := range files[component.ID] {
-			path := filepath.Join(host.SkillsDir, component.ID, filepath.FromSlash(file.Rel))
+			path := filepath.Join(host.componentDir(component.Kind), component.ID, filepath.FromSlash(file.Rel))
 			claim := assetClaim{component: component.ID, file: file, path: path}
 			if previous, exists := claims[path]; !exists || claimKey(claim) < claimKey(previous) {
 				claims[path] = claim
@@ -352,14 +356,16 @@ func hookReason(hook *state.HookState) string {
 }
 
 func orphanComponent(host Host, hostState state.HostState, path string) string {
-	rel, err := filepath.Rel(host.SkillsDir, path)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return ""
-	}
-	component := strings.Split(rel, string(filepath.Separator))[0]
-	for _, installed := range hostState.Components {
-		if installed == component {
-			return component
+	for _, dir := range host.managedRoots() {
+		rel, err := filepath.Rel(dir, path)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		component := strings.Split(rel, string(filepath.Separator))[0]
+		for _, installed := range hostState.Components {
+			if installed == component {
+				return component
+			}
 		}
 	}
 	return ""

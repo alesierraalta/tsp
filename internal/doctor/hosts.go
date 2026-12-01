@@ -59,6 +59,7 @@ type HostStatus struct {
 	Name          string `json:"name"`
 	ConfigDir     string `json:"config_dir"`
 	SkillsDir     string `json:"skills_dir"`
+	SkillRoot     string `json:"skill_root,omitempty"`
 	SkillsPresent int    `json:"skills_present"`
 	// SkillsDrifted counts skills whose installed files no longer match what this build ships:
 	// the copy a sync would refuse to overwrite, and the one a --force would silently replace.
@@ -156,18 +157,19 @@ func transportFor(host sync.Host) (string, string) {
 // piHostStatus reports Pi whenever the host is on this machine, with the state of the file its
 // extension would load. The extension is opt-in, so absence is reported, never assumed away.
 func piHostStatus(home string) (HostStatus, bool) {
-	configDir := filepath.Join(home, ".pi")
-	if info, err := os.Stat(configDir); err != nil || !info.IsDir() {
+	host := sync.PiHost(home)
+	if info, err := os.Stat(host.ConfigDir); err != nil || !info.IsDir() {
 		return HostStatus{}, false
 	}
-	skillsDir := filepath.Join(configDir, "agent", "extensions")
-	extension := filepath.Join(skillsDir, "tpp", "index.ts")
+	extension := filepath.Join(host.SkillsDir, "tpp", "index.ts")
 	state, note := extensionStatus(extension)
 	version, found := piVersion()
 	status := HostStatus{
 		Name:           "pi",
-		ConfigDir:      configDir,
-		SkillsDir:      skillsDir,
+		ConfigDir:      host.ConfigDir,
+		SkillsDir:      host.SkillsDir,
+		SkillRoot:      host.SkillRoot,
+		SkillsPresent:  skillsPresent(host.SkillRoot),
 		ExtensionPath:  extension,
 		ExtensionState: state,
 		ExtensionNote:  note,
@@ -179,6 +181,7 @@ func piHostStatus(home string) (HostStatus, bool) {
 	if state == ExtensionAbsent {
 		status.Transport = TransportAbsent
 	}
+	status.SkillsDrifted, status.DriftedPaths = skillsDrifted(host.SkillRoot)
 	return status, true
 }
 
@@ -213,9 +216,28 @@ func HostProblems(hosts []HostStatus) []string {
 	for _, host := range hosts {
 		switch host.ExtensionState {
 		case "", ExtensionCurrent, ExtensionAbsent:
-			continue
+		default:
+			problems = append(problems, "pi extension "+host.ExtensionState+": "+host.ExtensionNote)
 		}
-		problems = append(problems, "pi extension "+host.ExtensionState+": "+host.ExtensionNote)
+		problems = append(problems, PiSkillProblems(host)...)
+	}
+	return problems
+}
+
+// PiSkillProblems names what an installed Pi extension still needs from Pi's skill root: a
+// missing skill leaves `haz el TSP` without it, and a stale one shadows this build's copy
+// anywhere else Pi looks. A Pi without the extension has not opted in and owes nothing.
+func PiSkillProblems(host HostStatus) []string {
+	if host.SkillRoot == "" || host.ExtensionState == "" || host.ExtensionState == ExtensionAbsent {
+		return nil
+	}
+	var problems []string
+	if total := len(assets.SkillNames()); host.SkillsPresent < total {
+		problems = append(problems, fmt.Sprintf("pi skills missing: %d of %d installed at %s (run: tsp sync --hosts pi)",
+			host.SkillsPresent, total, host.SkillRoot))
+	}
+	if host.SkillsDrifted > 0 {
+		problems = append(problems, "pi skills differ from this build: "+strings.Join(host.DriftedPaths, ", ")+" (run: tsp sync --hosts pi)")
 	}
 	return problems
 }
@@ -295,7 +317,11 @@ func (r Report) writeHosts(b *strings.Builder) {
 	total := len(assets.SkillNames())
 	for _, h := range r.Hosts {
 		if h.ExtensionState != "" {
-			fmt.Fprintf(b, "  %-12s extension %s: %s%s\n", h.Name, h.ExtensionState, h.ExtensionNote, piVersionSuffix(h.PiVersion, h.PiFound))
+			fmt.Fprintf(b, "  %-12s extension %s: %s%s", h.Name, h.ExtensionState, h.ExtensionNote, piVersionSuffix(h.PiVersion, h.PiFound))
+			if h.SkillRoot != "" {
+				fmt.Fprintf(b, " · %d/%d skills", h.SkillsPresent, total)
+			}
+			b.WriteString("\n")
 			continue
 		}
 		fmt.Fprintf(b, "  %-12s %d/%d skills · %s", h.Name, h.SkillsPresent, total, h.Transport)

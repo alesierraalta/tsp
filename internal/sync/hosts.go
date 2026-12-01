@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/alesierraalta/tsp/internal/manifest"
 )
 
 // Host is an installed agent host and the directory from which it loads skills. For hosts
@@ -15,27 +17,48 @@ type Host struct {
 	Name      string
 	ConfigDir string
 	SkillsDir string
+	// SkillRoot is where skill components land when the host loads skills from another
+	// directory than SkillsDir (Pi); empty means SkillsDir.
+	SkillRoot string
+}
+
+// componentDir is the directory a component of this kind lands under on the host.
+func (h Host) componentDir(kind manifest.Kind) string {
+	if kind == manifest.KindSkill && h.SkillRoot != "" {
+		return h.SkillRoot
+	}
+	return h.SkillsDir
+}
+
+// managedRoots lists every directory the host's components land under.
+func (h Host) managedRoots() []string {
+	if h.SkillRoot == "" || h.SkillRoot == h.SkillsDir {
+		return []string{h.SkillsDir}
+	}
+	return []string{h.SkillsDir, h.SkillRoot}
 }
 
 // PiHost is the opt-in Pi host: SkillsDir is Pi's extension directory, so the shared claim
-// layout lands each component at <SkillsDir>/<component>/index.ts, which is the extension
-// path Pi loads. Discovery never offers it; a caller that wants Pi passes this host directly
-// — `sync --hosts pi` is the CLI spelling of that opt-in.
+// layout lands the extension at <SkillsDir>/<component>/index.ts, which is the path Pi loads.
+// Skills land in SkillRoot, Pi's own skill root, which it discovers on a normal request and
+// prefers over a same-named skill in ~/.agents/skills. Discovery never offers Pi; a caller that
+// wants it passes this host directly — `sync --hosts pi` is the CLI spelling of that opt-in.
 func PiHost(home string) Host {
 	return hostForConfig("pi", filepath.Join(home, ".pi"))
 }
 
 // hostForConfig rebuilds a host from its name and recorded config directory, deriving the
-// managed root that host actually loads content from: the skill hosts read <config>/skills,
-// while Pi's root is its extension directory outside any skills path. Uninstall reconstructs
-// hosts from state records with it, so a Pi extension recorded under agent/extensions is
+// managed roots that host actually loads content from: the skill hosts read <config>/skills,
+// while Pi loads extensions from agent/extensions and skills from agent/skills. Uninstall
+// reconstructs hosts from state records with it, so a Pi file recorded under either root is
 // classified against its real claims instead of being mistaken for an orphan.
 func hostForConfig(name, configDir string) Host {
-	skillsDir := filepath.Join(configDir, "skills")
 	if name == "pi" {
-		skillsDir = filepath.Join(configDir, "agent", "extensions")
+		return Host{Name: name, ConfigDir: configDir,
+			SkillsDir: filepath.Join(configDir, "agent", "extensions"),
+			SkillRoot: filepath.Join(configDir, "agent", "skills")}
 	}
-	return Host{Name: name, ConfigDir: configDir, SkillsDir: skillsDir}
+	return Host{Name: name, ConfigDir: configDir, SkillsDir: filepath.Join(configDir, "skills")}
 }
 
 // Discovery is the non-fatal result of looking for host configuration directories.

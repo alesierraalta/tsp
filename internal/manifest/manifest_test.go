@@ -205,16 +205,14 @@ func TestPiExtensionIsOptInAndHashedFromTheEmbeddedFile(t *testing.T) {
 	}
 }
 
-// Skills must not claim Pi's extension directory, and must keep claiming the four known hosts.
-func TestSkillComponentsNameTheirHostsAndSkipPi(t *testing.T) {
+// Skills claim every host that loads skills, Pi included: the sync host routes Pi's skills to its
+// skill root, so they never land in the extension directory (pinned in internal/sync).
+func TestSkillComponentsNameTheirHostsIncludingPi(t *testing.T) {
 	for _, component := range Components() {
 		if component.Kind != KindSkill {
 			continue
 		}
-		if AppliesTo("pi", component) {
-			t.Errorf("skill %q would install into Pi's extension directory", component.ID)
-		}
-		for _, host := range []string{"claude", "opencode", "gemini", "codex"} {
+		for _, host := range []string{"claude", "opencode", "gemini", "antigravity", "codex", "pi"} {
 			if !AppliesTo(host, component) {
 				t.Errorf("skill %q does not apply to %s", component.ID, host)
 			}

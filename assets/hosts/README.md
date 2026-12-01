@@ -3,6 +3,8 @@
 TSP is the current product name. The legacy `/tpp` command and `tpp` extension component
 remain intentional compatibility surfaces: the component ID is `tpp`, and the installed
 path stays `~/.pi/agent/extensions/tpp/index.ts` to preserve existing installation state.
+The same `tsp sync --hosts pi` installs the skills at `~/.pi/agent/skills/`, the root Pi
+discovers, so a normal `haz el TSP` loads `test-strategy` without `--skill`.
 
 The decisions live in the binary. A host adapter is transport: it answers when the agent
 finishes, hands the binary the working directory, and puts the answer somewhere a person or a

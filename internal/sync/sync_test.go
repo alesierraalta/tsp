@@ -723,12 +723,12 @@ func TestReportListsChangesAndCountsTheRest(t *testing.T) {
 	}
 }
 
-// An explicitly supplied pi host receives the extension and nothing else: no skill copies, no
-// hook settings, and a state record that names the installed bytes.
-func TestSyncPiHostReceivesOnlyTheExtension(t *testing.T) {
+// An explicitly supplied pi host receives the extension plus the skills in Pi's own skill root, where
+// a normal `haz el TSP` discovers them. It gets no hook settings and no skill in the extension root.
+func TestSyncPiHostInstallsTheExtensionAndDiscoverableSkills(t *testing.T) {
 	t.Setenv("TPP_HOME", t.TempDir())
 	home := t.TempDir()
-	host := Host{Name: "pi", ConfigDir: filepath.Join(home, ".pi"), SkillsDir: filepath.Join(home, ".pi", "agent", "extensions")}
+	host := PiHost(home)
 	report, err := SyncHosts([]Host{host}, bin, Options{})
 	if err != nil {
 		t.Fatal(err)
@@ -747,12 +747,19 @@ func TestSyncPiHostReceivesOnlyTheExtension(t *testing.T) {
 		t.Fatalf("installed extension is %d bytes, want the embedded tsp.ts (%d bytes)", len(got), len(want))
 	}
 
+	skillRoot := filepath.Join(home, ".pi", "agent", "skills")
+	for _, name := range assets.SkillNames() {
+		if _, err := os.Stat(filepath.Join(skillRoot, name, "SKILL.md")); err != nil {
+			t.Errorf("pi skill %s not installed where Pi discovers it: %v", name, err)
+		}
+	}
 	var unwanted []string
 	if err := filepath.WalkDir(home, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if !d.IsDir() && (d.Name() == "SKILL.md" || d.Name() == "settings.json" || d.Name() == "settings.stop-hook.json") {
+		misplacedSkill := d.Name() == "SKILL.md" && !strings.HasPrefix(path, skillRoot+string(filepath.Separator))
+		if !d.IsDir() && (misplacedSkill || d.Name() == "settings.json" || d.Name() == "settings.stop-hook.json") {
 			unwanted = append(unwanted, path)
 		}
 		return nil
@@ -760,7 +767,7 @@ func TestSyncPiHostReceivesOnlyTheExtension(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(unwanted) != 0 {
-		t.Fatalf("pi host received files the manifest never ships for it: %v", unwanted)
+		t.Fatalf("pi host received files outside the paths it loads: %v", unwanted)
 	}
 
 	gotReport := hostReport(t, report, "pi")
@@ -781,8 +788,8 @@ func TestSyncPiHostReceivesOnlyTheExtension(t *testing.T) {
 	if !recorded || record.SHA256 != hex.EncodeToString(digest[:]) {
 		t.Fatalf("state record for the extension = %+v, want sha256:%s", record, hex.EncodeToString(digest[:]))
 	}
-	if len(hostState.Components) != 1 || hostState.Components[0] != "tpp" {
-		t.Fatalf("state components for pi = %v, want exactly [tpp]", hostState.Components)
+	if !contains(hostState.Components, "tpp") || !contains(hostState.Components, "test-strategy") {
+		t.Fatalf("state components for pi = %v, want the extension and the skills", hostState.Components)
 	}
 }
 
@@ -792,8 +799,17 @@ func TestSyncPiHostDryRunIdempotenceAndBackup(t *testing.T) {
 	stateRoot := t.TempDir()
 	t.Setenv("TPP_HOME", stateRoot)
 	home := t.TempDir()
-	host := Host{Name: "pi", ConfigDir: filepath.Join(home, ".pi"), SkillsDir: filepath.Join(home, ".pi", "agent", "extensions")}
+	host := PiHost(home)
 	entry := filepath.Join(host.SkillsDir, "tpp", "index.ts")
+	skillFiles := 0
+	if err := fs.WalkDir(assets.Skills(), ".", func(_ string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			skillFiles++
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	dry, err := SyncHosts([]Host{host}, bin, Options{DryRun: true})
 	if err != nil {
@@ -802,8 +818,8 @@ func TestSyncPiHostDryRunIdempotenceAndBackup(t *testing.T) {
 	if !errors.Is(mustStat(t, entry), os.ErrNotExist) {
 		t.Fatal("dry-run wrote the pi extension")
 	}
-	if got := hostReport(t, dry, "pi").Counts[ActionCreate]; got != 1 {
-		t.Fatalf("dry-run planned %d creates, want exactly the extension", got)
+	if got := hostReport(t, dry, "pi").Counts[ActionCreate]; got != 1+skillFiles {
+		t.Fatalf("dry-run planned %d creates, want the extension and %d skill files", got, skillFiles)
 	}
 
 	if _, err := SyncHosts([]Host{host}, bin, Options{}); err != nil {

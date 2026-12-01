@@ -4,7 +4,7 @@ Issue #548. Baseline `730f71db3fa9c736405fe8201cb49861c3767271`. The pilot was c
 
 ## Paired offline instrument
 
-The threshold declared before the change was two repetitions per arm, with real CLI and loopback HTTP observations attributable to one ordinary `haz el TSP` invocation in each candidate trial, and an unavailable observation refused rather than admitted. The test runner installs the skill and Pi extension from the supplied TSP binary into a temporary profile. It uses Pi 1.7.0, Node 26.13.0 and Go 1.26.8 on Linux/amd64. Its scripted model reads the installed skill, and only requests replay if that skill contains the runtime step. Pi runs the resulting tool call using the real TSP binary; the harness does not substitute a response for the admission command or for the application. No network, credentials or shared DEV.
+The threshold declared before the change was two repetitions per arm, with real CLI and loopback HTTP observations attributable to one ordinary `haz el TSP` invocation in each candidate trial, and an unavailable observation refused rather than admitted. The test runner prepares a clean temporary Pi profile with only `tsp sync --hosts pi` from the supplied binary, then starts Pi without `--skill` or `--no-extensions`, so Pi discovers the skill and extension by itself. It uses Pi 1.7.0, Node 26.13.0 and Go 1.26.8 on Linux/amd64. Its scripted model reads the installed skill, and only requests replay if that skill contains the runtime step. Pi runs the resulting tool call using the real TSP binary; the harness does not substitute a response for the admission command or for the application. No network, credentials or shared DEV.
 
 The fixture trees are `548122b8ecbc92334291f17e78e09c657b779e87` (Stock Desk) and `3de4fb3c01c63a7844fe9cb0219eebbb53ff8fb7` (Order Report). The pilot ledger SHA-256 is `b7a1231d43bb432ca8618e096c71ec8521e7d5b113710c75ccf16329a0506597`. Reproduce from the integration checkout:
 
@@ -17,11 +17,12 @@ done
 
 | Observation per trial | Baseline (both repeats) | Candidate (both repeats) |
 |---|---|---|
+| `test-strategy` in Pi's discovered skills | Absent: `sync --hosts pi` installed only the extension | Present at `~/.pi/agent/skills/test-strategy/SKILL.md` |
 | Stock Desk, actual CLI | No replay requested | `E1 ADMITTED`, original digest `b8a1366e…`, 0 recorded |
 | Order Report, actual HTTP | No replay requested | `E2 ADMITTED`, original digest `132b7d6c…`, 0 recorded |
 | Order Report with the fixture deliberately absent | No replay requested | `E2 REFUSED`, `unavailable:`, no admission |
 
-Both repetitions within each arm produced byte-identical result summaries and left each input plan unchanged. Both ledger rows stayed present: each case selected one with `--only`, processed exactly one row, and emitted nothing for the unrelated row. The output SHA-256 was `e08b04b61f6b2d76881e0af1669d14a7a4033b77336ee6c89a662cadbb3a36cc` (base) and `6f7e05745869d07e5fc83432871ca1da135bc6261b041e88fad2a5547ecb4b81` (candidate). The original pins cover the normal controls as well as the expected differences: exit-zero CLI state diverges after reopen, and the faulty HTTP result is correct but takes 4 or 26 reads instead of 2. See [the pilot plan](../testing/runtime-pilot/plan.md) for the full digests and observed values.
+Both repetitions within each arm produced byte-identical result summaries and left each input plan unchanged. Both ledger rows stayed present: each case selected one with `--only`, processed exactly one row, and emitted nothing for the unrelated row. The output SHA-256 was `f07e0348b99dac835e4678a082c61a306d2e49f6b02edac98d18495758f70cf2` (base) and `6f7e05745869d07e5fc83432871ca1da135bc6261b041e88fad2a5547ecb4b81` (candidate). The original pins cover the normal controls as well as the expected differences: exit-zero CLI state diverges after reopen, and the faulty HTTP result is correct but takes 4 or 26 reads instead of 2. See [the pilot plan](../testing/runtime-pilot/plan.md) for the full digests and observed values.
 
 The broader Pi live suite had one failing case, unrelated to runtime replay: an existing test that expects a recording reminder received a request to commit the worktree first. Running that exact case on both base and candidate reproduced the same user-message sequence and exit `1` under Pi 1.7.0. This record does not count the broader suite as green.
 
@@ -31,4 +32,6 @@ The product-mode command was `tsp bench run --runner pi --agent-config product -
 
 ## Limits
 
-The offline comparison verifies shipping, selection by the scripted model, and real process/HTTP execution. It explicitly loads the installed skill and the installed Pi adapter in the isolated profile. Two attempts using automatic discovery instead did not expose the skill in the scripted model's context, so automatic discovery in an unconfigured Pi installation is not proven. The comparison does not measure general agent compliance, new-defect discovery, latency, or live deployment. The model-powered benchmark is separate and did not produce comparable evidence.
+Pi discovery was checked separately on Pi 1.7.0: it loads skills from `~/.pi/agent/skills` and `~/.agents/skills`, not from `~/.claude/skills`, and when both roots hold `test-strategy` it lists one entry, from `~/.pi/agent/skills`. An earlier probe that looked for the skill in the model context's `systemPrompt` was blind: Pi 1.7.0 sends that prompt as named sections, so the field is empty. The current harness reads the sections Pi emits.
+
+The offline comparison verifies installation, Pi's discovery, selection by the scripted model, and real process/HTTP execution. The comparison does not measure general agent compliance, new-defect discovery, latency, or live deployment. The model-powered benchmark is separate and did not produce comparable evidence.

@@ -26,11 +26,11 @@ const (
 	KindExtension Kind = "extension"
 )
 
-// skillHosts is the host set the skill tree installs into. A wildcard would also claim the
-// opt-in Pi host, whose managed root is Pi's extension directory; naming the hosts keeps a
-// pi-only sync to the extension and keeps skills out of extension directories. Every host
-// discovery recognizes belongs here, or it is reported by doctor and never written to.
-var skillHosts = []string{"claude", "opencode", "gemini", "antigravity", "codex"}
+// skillHosts is the host set the skill tree installs into. Every host discovery recognizes
+// belongs here, or it is reported by doctor and never written to. The opt-in Pi host is named
+// too: its skills land in Pi's own skill root, never in the extension directory, because the
+// host routes each component kind to its own root.
+var skillHosts = []string{"claude", "opencode", "gemini", "antigravity", "codex", "pi"}
 
 // extensionEntry is the destination name inside an extension directory: the payload's embed
 // name (tpp.ts) never decides where the host loads it from.
