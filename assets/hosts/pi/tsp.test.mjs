@@ -1198,11 +1198,62 @@ test("a re-delivered agenda persists the loop the TSP run left", async () => {
   const proposal = await h.run(question, [["edit", "internal/a.go"]], { messages: [assistantText(question)] });
   assert.equal(proposal?.continue, true);
   await h.run("haz el TSP", []);
-  assert.deepEqual(h.sent, [question], "the agenda is re-delivered once");
-  assert.deepEqual(tspState(entries)?.loop, { next: "fix", round: 2, maxRounds: 3, open: 1 }, "the early return keeps the loop that the run left");
+  assert.deepEqual(h.sent, [question, `${FIX_LEAD}\n\nsettle F1`], "the agenda comes back once, then the loop's own next step");
+  assert.deepEqual(tspState(entries)?.loop, { next: "fix", round: 2, maxRounds: 3, open: 1 }, "the loop the run left survives the re-delivered question");
   const resumed = offerHarness({ entries });
   await resumed.start("resume");
   assert.equal(resumed.statuses.at(-1), "tsp: fix · round 2/3 · 1 open", "a reload rebuilds that loop instead of a stale one");
+});
+
+// The agenda is the first thing the chat gets back, not the only thing: a run that found work to settle, or that
+// refused the dirty tree, still owes its own next step, and the required debt it just settled is no longer owed.
+test("a re-delivered question leaves the loop its next step and stops claiming the run is required", async () => {
+  const question = "¿qué quieres elegir? ¿A o B?";
+  const fix = { stdout: JSON.stringify({ next: "fix", round: 1, max_rounds: 3, tree: "t1", review: "review", reason: "round 1 of 3 left 1 item unsettled", items: [{ id: "F1" }], message: "settle F1" }), stderr: "", code: 1 };
+  const h = offerHarness({ check: requiredVerdict("no test was added or changed with it"), findings: { next: fix } });
+  await h.run(question, [["edit", "internal/a.go"]], { messages: [assistantText(question)] });
+  await h.run("haz el TSP", []);
+  assert.deepEqual(h.sent, [question, `${FIX_LEAD}\n\nsettle F1`], "the question goes back first, and the work the run found follows it instead of being lost");
+  assert.equal(h.statuses.at(-1), "tsp: fix · round 1/3 · 1 open", "the run happened, so the line follows the loop instead of still claiming the debt");
+});
+
+test("a run that refuses the dirty tree still asks for the commit when a question is waiting", async () => {
+  const question = "¿qué quieres elegir? ¿A o B?";
+  const dirty = { stdout: "", stderr: "tsp findings: the working tree has uncommitted changes: commit them, then record, so the loop judges a commit\n", code: 2 };
+  const h = offerHarness({ check: requiredVerdict("no test was added or changed with it"), findings: { record: dirty } });
+  await h.run(question, [["edit", "internal/a.go"]], { messages: [assistantText(question)] });
+  await h.run("haz el TSP", []);
+  assert.equal(h.sent[0], question, "the question still goes back first");
+  assert.ok(h.sent[1]?.startsWith(COMMIT_LEAD), `the commit request the loop needs follows it, got ${JSON.stringify(h.sent)}`);
+  assert.deepEqual(h.notes.at(-1), { message: "tsp findings: the working tree has uncommitted changes: commit them, then record, so the loop judges a commit", type: "warning" }, "and the human is told why the loop stopped");
+});
+
+// The turn that answers a deferred question is a work unit of its own: the source it edits is judged with the
+// paths the deferral was holding, in the one check that turn pays for.
+test("the turn that answers a deferred offer judges its own source with the paths it deferred", async () => {
+  const question = "¿qué prefieres, A o B?";
+  let checks = 0;
+  const h = offerHarness({ check: () => (++checks === 1 ? askVerdict("run m1: layers swept: 1 of 3") : noneVerdict()) });
+  await h.run("change a", [["edit", "internal/a.go"]], { messages: [assistantText(question)] });
+  await h.run("A", [["edit", "internal/c.go"]]);
+  const ran = h.calls.filter((c) => c.argv[0] === "check");
+  assert.equal(ran.length, 2, "one check per turn, never a replay");
+  assert.deepEqual(ran.at(-1).argv.filter((a) => a.startsWith("internal/")).sort(), ["internal/a.go", "internal/c.go"], "the answer's own source travels with the paths it was holding");
+  assert.deepEqual(h.asked, [], "the debt was settled by the check, so nothing is asked");
+});
+
+// A repository that starts requiring the run while a deferred question is being answered still gets it, inside
+// that turn: the answer is a turn like any other, and `required` never waits for a new user message.
+test("a required verdict on the turn that answers a deferred offer still requests the run", async () => {
+  const question = "¿qué prefieres, A o B?";
+  let checks = 0;
+  const h = offerHarness({ check: () => (++checks === 1 ? askVerdict("run m1: layers swept: 1 of 3") : requiredVerdict("no test was added or changed with it")) });
+  await h.run("change a", [["edit", "internal/a.go"]], { messages: [assistantText(question)] });
+  const proposal = await h.run("A", []);
+  assert.equal(proposal?.continue, true, "the answering turn is where the run is requested, so the debt never waits for another message");
+  assert.deepEqual(proposal?.entries, [{ type: "custom_message", customType: "tsp-required", content: "haz el TSP", display: false }]);
+  assert.deepEqual(h.sent, [], "and never as a new user message that would displace the answer");
+  assert.deepEqual(h.asked, [], "required asks nothing");
 });
 
 test("done, stop and an unchanged fix each leave exactly one verdict message", async () => {

@@ -1259,10 +1259,18 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     // Only the repository's own requirement is driven here. An aborted run never fires this boundary, a child has
     // nobody to run for, and the branch's run or this turn's continuation already answers it. A UI session is no
     // exception: required asks nothing, so it needs no dialog to stay inside the turn; ask still waits in settle.
-    // An answered deferral is judged in settle over the paths it was holding, not over this turn's new edits.
-    if (answeringDeferred || child || continued || ran || feedbackRun || fixRun || tspRun || optedOut(ctx.cwd)) return;
+    if (child || continued || ran || feedbackRun || fixRun || tspRun || optedOut(ctx.cwd)) return;
     if (turn === undefined) return;
     boundaryGroups = collectByRoot(turn);
+    // An answered deferral is judged here, with the paths it was holding, in this turn's one check: settle has no
+    // continuation left to request, so a `required` verdict that reached it would be dropped, and the answering
+    // turn's own source would never be read beside the work it answered (#542).
+    if (answeringDeferred) for (const held of deferredGroups) {
+      const group = boundaryGroups.get(held.root);
+      // The held paths keep the base they were first read against: the same work unit, whatever the fresher turn adds.
+      if (group === undefined) boundaryGroups.set(held.root, { since: held.since, files: new Set(held.files) });
+      else { group.since = held.since; for (const path of held.files) group.files.add(path); }
+    }
     const groups = rootChanges(boundaryGroups, isSourcePath);
     if (groups.length === 0) return;
     const verdict = await verdictForRoots(groups, checkEnv(), exec);
@@ -1285,11 +1293,9 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   });
   const settleRun = async (event: { aborted: boolean }, ctx: ExtensionContext) => {
     continued = false;
-    // The answer consumes the deferral, but not the paths it was holding: an answering turn with no edits owes
-    // the same check. Keep them for this settle, then drop them from the branch whether the offer fires or not.
-    const answeredDeferral = answeringDeferred;
-    const deferredPaths = answeredDeferral ? deferredGroups : [];
-    if (answeredDeferral) { answeringDeferred = false; deferredOffer = false; deferredGroups = []; persist(); }
+    // The answer consumes the deferral: the paths it was holding went into this turn's check at the boundary, so
+    // the branch drops them here whether the offer fires or not.
+    if (answeringDeferred) { answeringDeferred = false; deferredOffer = false; deferredGroups = []; persist(); }
     // The paths this turn changed, unfiltered and grouped by the root that holds each: what the repository requires
     // is read before a remembered decline is applied, because a decline answers one question and cannot silence a
     // later policy.
@@ -1372,8 +1378,11 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       const step = await reviewFindings(loopCwd, env, exec, notify, tspRun, showReview, logFailure);
       if (step.refused === undefined) logLoop?.(step); // a refusal is the commit request, not the loop's answer
       loop = step.loop;
-      // S2's return ticket: the question that was open when this run started goes back first, exactly once.
-      if (redeliverAgenda()) return;
+      // S2's return ticket: the question that was open when this run started goes back first, exactly once. It goes
+      // back before the rest, never instead of it: a refusal, a record notice or the loop's own next step still
+      // follows, or the work the run found would be lost behind the question. Only an end's verdict is dropped,
+      // because the agenda is the one message an end still owes the chat (S4).
+      const agendaSent = redeliverAgenda();
       // The loop's own round bound decides how many continuations this session may send: two per round.
       if (!ctx.hasUI && loopCap === 0 && loop !== undefined && loop.maxRounds > 0) loopCap = loop.maxRounds * HEADLESS_CAP_FACTOR;
       if (tspRun) { ran = true; decision = undefined; persist(); }
@@ -1415,7 +1424,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       }
       // An end has no loop message of its own, but the chat still has to show where the run left the human.
       // When feedback was requested, the verdict waits for that run instead of landing on top of the request.
-      const verdict = step.message === "" && (step.answer === "done" || step.answer === "stop" || step.answer === "error")
+      const verdict = !agendaSent && step.message === "" && (step.answer === "done" || step.answer === "stop" || step.answer === "error")
         ? loopVerdict(step.answer) : "";
       if (await queueFeedback(step.message)) {
         if (verdict !== "") { pending = verdict; persist(); }
@@ -1436,15 +1445,14 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     }
     // The offer is a question: only a human can answer it, so a session without a UI stops here.
     if (!ctx.hasUI) { pending = ""; return; }
-    const sourceGroups = deferredPaths.length > 0 ? deferredPaths : rootChanges(groups, isSourcePath);
+    const sourceGroups = rootChanges(groups, isSourcePath);
     const paths = sourceGroups.flatMap((group) => group.files);
     if (paths.length === 0) return;
     // The branch's run already happened; the check still answers ask (or required) until a round is booked, and
     // repeating the run every turn is exactly the loop #342 reports. A fresh session offers again.
     if (ran) return;
-    const verdict = answeredDeferral
-      ? await verdictForRoots(sourceGroups, checkEnv(), exec)
-      : boundaryVerdict ?? await verdictForRoots(sourceGroups, checkEnv(), exec);
+    // The boundary already read this turn, answered deferral included; a turn it could not read is read here.
+    const verdict = boundaryVerdict ?? await verdictForRoots(sourceGroups, checkEnv(), exec);
     if (verdict === "stale") {
       decision = undefined; // a check that cannot answer names no debt
       // Once per session: an install that cannot answer is worth one sentence, not one per turn.
