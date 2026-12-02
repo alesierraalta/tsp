@@ -179,8 +179,8 @@ func piExtension(home, configDir string) *doctor.HostStatus {
 }
 
 // piProblems names what repair owes the Pi host: an extension that is there and wrong, and the
-// skills an installed extension needs. An absent extension is the opt-in default and stays
-// absent, and a current host has nothing to fix.
+// skills an installed extension still needs, even when the extension itself is current. An absent
+// extension is the opt-in default and owes nothing.
 func piProblems(status *doctor.HostStatus) []string {
 	if status == nil {
 		return nil

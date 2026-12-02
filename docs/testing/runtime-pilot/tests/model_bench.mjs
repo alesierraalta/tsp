@@ -67,6 +67,8 @@ try {
     });
     const timer = setTimeout(() => { summary.stopped = "wall-clock cap"; child.kill("SIGTERM"); }, summary.minutes * 60_000);
     child.on("close", (code, signal) => { clearTimeout(timer); summary.stderrTail = stderr; done({ code, signal }); });
+    // A pi that cannot start still resolves, so the finally block removes the credential link.
+    child.on("error", (error) => { clearTimeout(timer); summary.error = String(error?.message ?? error); done({ code: null, signal: null }); });
   });
   summary.exit = status;
   summary.durationS = Math.round((Date.now() - started) / 1000);

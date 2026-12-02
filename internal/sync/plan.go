@@ -121,11 +121,15 @@ func buildHostPlan(in PlanInput, deps PlanDeps, host Host) ([]Action, error) {
 		}
 	}
 	sort.Strings(orphanPaths)
+	kinds := make(map[string]manifest.Kind, len(in.Components))
+	for _, component := range in.Components {
+		kinds[component.ID] = component.Kind
+	}
 	for _, path := range orphanPaths {
 		actions = append(actions, Action{
 			Class:     ActionOrphan,
 			Host:      host.Name,
-			Component: orphanComponent(host, hostState, path),
+			Component: orphanComponent(host, hostState, path, kinds),
 			Path:      path,
 			Reason:    fmt.Sprintf("state records %s, but the manifest no longer ships this path", hostState.Assets[path].SHA256),
 		})
@@ -355,13 +359,19 @@ func hookReason(hook *state.HookState) string {
 	return "state has no expected Stop hook command; would wire it in settings.json"
 }
 
-func orphanComponent(host Host, hostState state.HostState, path string) string {
+// orphanComponent labels a recorded orphan with the installed component it belongs to. A component of a kind
+// the manifest still knows lives only under the root that kind installs into, so a name that matches a
+// component of the other kind is not its file; a component the manifest dropped is matched by name alone.
+func orphanComponent(host Host, hostState state.HostState, path string, kinds map[string]manifest.Kind) string {
 	for _, dir := range host.managedRoots() {
 		rel, err := filepath.Rel(dir, path)
 		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			continue
 		}
 		component := strings.Split(rel, string(filepath.Separator))[0]
+		if kind, known := kinds[component]; known && host.componentDir(kind) != dir {
+			continue
+		}
 		for _, installed := range hostState.Components {
 			if installed == component {
 				return component
