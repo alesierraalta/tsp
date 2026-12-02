@@ -40,13 +40,30 @@ func TestPiSkillsMissingOrStaleAreAProblemOnceTheExtensionIsInstalled(t *testing
 		t.Fatalf("problems after a full pi install = %q, want none", problems)
 	}
 
+	removed := filepath.Join(skillRoot, "breakcheck", "SKILL.md")
+	saved, err := os.ReadFile(removed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(removed); err != nil {
+		t.Fatal(err)
+	}
+	problems = HostProblems(HostInventory(home, ""))
+	if len(problems) != 1 || !strings.Contains(problems[0], "pi skills missing") || !strings.Contains(problems[0], "breakcheck") {
+		t.Fatalf("problems with one pi skill removed = %q, want one problem naming breakcheck", problems)
+	}
+	if err := os.WriteFile(removed, saved, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	stale := filepath.Join(skillRoot, "test-strategy", "SKILL.md")
 	if err := os.WriteFile(stale, []byte("older build\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	problems = HostProblems(HostInventory(home, ""))
-	if len(problems) != 1 || !strings.Contains(problems[0], "pi skills differ") || !strings.Contains(problems[0], "test-strategy") {
-		t.Fatalf("problems with a stale pi skill = %q, want one pi skills differ problem naming test-strategy", problems)
+	if len(problems) != 1 || !strings.Contains(problems[0], "pi skills differ") || !strings.Contains(problems[0], "test-strategy") ||
+		!strings.Contains(problems[0], "--force") {
+		t.Fatalf("problems with a stale pi skill = %q, want one pi skills differ problem naming test-strategy and --force for an edited copy", problems)
 	}
 }
 

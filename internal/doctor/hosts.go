@@ -233,13 +233,29 @@ func PiSkillProblems(host HostStatus) []string {
 	}
 	var problems []string
 	if total := len(assets.SkillNames()); host.SkillsPresent < total {
-		problems = append(problems, fmt.Sprintf("pi skills missing: %d of %d installed at %s (run: tsp sync --hosts pi)",
-			host.SkillsPresent, total, host.SkillRoot))
+		detail := fmt.Sprintf("%d of %d installed at %s", host.SkillsPresent, total, host.SkillRoot)
+		// Naming every skill of an empty root says nothing the count does not.
+		if missing := missingSkills(host.SkillRoot); len(missing) < total {
+			detail += ": " + strings.Join(missing, ", ")
+		}
+		problems = append(problems, "pi skills missing: "+detail+" (run: tsp sync --hosts pi)")
 	}
 	if host.SkillsDrifted > 0 {
-		problems = append(problems, "pi skills differ from this build: "+strings.Join(host.DriftedPaths, ", ")+" (run: tsp sync --hosts pi)")
+		problems = append(problems, "pi skills differ from this build: "+strings.Join(host.DriftedPaths, ", ")+
+			" (run: tsp sync --hosts pi; a skill edited after install is replaced only with --force, which backs it up first)")
 	}
 	return problems
+}
+
+// missingSkills names this build's skills whose SKILL.md is not readable in skillsDir.
+func missingSkills(skillsDir string) []string {
+	var missing []string
+	for _, name := range assets.SkillNames() {
+		if info, err := os.Stat(filepath.Join(skillsDir, name, "SKILL.md")); err != nil || info.IsDir() {
+			missing = append(missing, name)
+		}
+	}
+	return missing
 }
 
 // piVersion reads the host's version when it is on PATH. An unreadable or slow answer is empty:
