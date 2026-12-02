@@ -81,6 +81,12 @@ func Run(ctx context.Context, opts Options, d Deps) ([]Combination, error) {
 	if strings.TrimSpace(opts.Base) == "" {
 		return nil, fmt.Errorf("%w: no base to rehearse against: pass --base", ErrUsage)
 	}
+	// A rehearsal is not a merge: the repository's hooks (post-checkout, post-merge, ...) must not run for its
+	// throwaway worktrees, or a rehearsal could deploy, notify or rewrite what only a real merge should.
+	git := d.Git
+	d.Git = func(dir string, args ...string) (string, error) {
+		return git(dir, append([]string{"-c", "core.hooksPath=/dev/null"}, args...)...)
+	}
 	root, err := d.Git(opts.Dir, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s is not inside a git repository", ErrUsage, opts.Dir)

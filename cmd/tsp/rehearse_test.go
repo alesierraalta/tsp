@@ -275,6 +275,26 @@ func TestRehearseWithoutPullRequestListingIsUnavailable(t *testing.T) {
 	}
 }
 
+// A rehearsal is a dry run of a merge, not a merge: the operator's git hooks (post-merge, post-checkout) must not
+// run for the throwaway worktrees, so a rehearsal never deploys, notifies or rewrites anything a real merge would.
+func TestRehearseRunsNoGitHooks(t *testing.T) {
+	bin := buildCLI(t)
+	dir, _ := rehearsalRepo(t, bin)
+	marker := filepath.Join(t.TempDir(), "hook-ran")
+	hook := "#!/bin/sh\necho \"$0\" >> " + marker + "\n"
+	for _, name := range []string{"post-merge", "post-checkout", "pre-merge-commit"} {
+		if err := os.WriteFile(filepath.Join(dir, ".git", "hooks", name), []byte(hook), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, code, out := runRehearsal(t, dir, bin, "--base", "main", "--suite", "sh check.sh", "--with", "note"); code != 0 {
+		t.Fatalf("rehearsal exit %d\n%s", code, out)
+	}
+	if ran, err := os.ReadFile(marker); err == nil {
+		t.Fatalf("rehearsal ran the repository's git hooks:\n%s", ran)
+	}
+}
+
 // A change that is not committed cannot be rehearsed: the worktrees see only commits, so the answer is
 // unavailable with the reason, never clean, and exit 2 says nothing was judged.
 func TestRehearseRefusesToCallAnUncommittedChangeClean(t *testing.T) {
