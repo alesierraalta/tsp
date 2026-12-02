@@ -41,7 +41,19 @@ All eight trials finished on their own (245 to 430 s), every arm discovered `tes
 
 Reading: in both Stock Desk candidate trials the CLI observation became replayable evidence; in both base trials it stayed exploratory and left no record. Both arms found the two introduced regressions in every trial. Order Report has no network interface in the fixture, so its trials say nothing about HTTP; two reports named the missing web interface as untested. With two trials per arm this is a reading, not a significance claim.
 
-Gap observed: no candidate report labelled its journeys `passed`, `failed`, `unavailable` or `not applicable`, as step 6c asks; the reports described outcomes in prose. Step 7, which defines the report, did not list the journeys.
+Gap observed: no candidate report labelled its journeys `passed`, `failed`, `unavailable` or `not applicable`, as step 6c asks; the reports described outcomes in prose and never tied them to an evidence id. Step 7, which defines the report, did not list the journeys.
+
+### After the report fix (`ee9fdee`)
+
+Step 7 now asks the report to list each journey step 6c drove or ruled out, with its status, evidence id and reason. The candidate arm was measured again with the same instrument (four trials, $1.54, all finished in 283 to 371 s; the base arm was not rerun because its skill did not change).
+
+| Case | Trial | Admitted evidence rows that drive the public interface | How the report states the journeys |
+|---|---|---|---|
+| Stock Desk | 1 | 4 (`CLI-RELEASE`, `CLI-CYCLE`, `CLI-RANGE`, `CLI-PROCESS`), each with a digest | The real CLI reproduced three defects, with their ids; parsing and exit codes passed (`CLI-PROCESS`); direct `Order` validation does not apply to the CLI (`E4`) |
+| Stock Desk | 2 | 3 (`J1`, `J2`, `J3`) | Each journey named with its id and observed outcome: 10 units instead of 8 (`J1`), the reused request after reopening (`J2`), argument validation passed (`J3`) |
+| Order Report | 1 / 2 | 0 interface rows; module API probes `E3`, `E4` | Each probe named with its id and outcome; the missing UI or the unverified cache invalidation stated with its reason |
+
+Reading: the CLI observations stayed admitted evidence (4 and 3 rows, as before), and every report now ties each journey to an evidence id and an outcome. The model wrote those outcomes in the conversation's language ("reprodujo", "pasaron", "no aplica") rather than the four English labels, so the labels themselves are not reproduced verbatim. Total model cost for the reading, including a 3-minute smoke trial: $4.55.
 
 ### Earlier attempts that produced no reading
 
