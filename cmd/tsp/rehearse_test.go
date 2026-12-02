@@ -72,6 +72,7 @@ func rehearsalRepo(t *testing.T, bin string) (string, string) {
 
 type rehearsedCombination struct {
 	Name    string `json:"name"`
+	Change  string `json:"change"`
 	Verdict string `json:"verdict"`
 	Detail  string `json:"detail"`
 }
@@ -198,7 +199,7 @@ func runRehearsalEnv(t *testing.T, dir, bin string, env []string, args ...string
 // were not.
 func TestRehearseDiscoversOpenPullRequestsIntoTheSameBase(t *testing.T) {
 	bin := buildCLI(t)
-	dir, _ := rehearsalRepo(t, bin)
+	dir, head := rehearsalRepo(t, bin)
 	env := withPullRequests(t, dir, `[
  {"number":7,"headRefName":"legacy","baseRefName":"main","files":[{"path":"check.sh"}]},
  {"number":8,"headRefName":"note","baseRefName":"main","files":[{"path":"note.txt"}]},
@@ -211,6 +212,9 @@ func TestRehearseDiscoversOpenPullRequestsIntoTheSameBase(t *testing.T) {
 	got := map[string]rehearsedCombination{}
 	for _, c := range combos {
 		got[c.Name] = c
+		if c.Change != head[:7] {
+			t.Errorf("%s: change = %q, want %q", c.Name, c.Change, head[:7])
+		}
 	}
 	for name, verdict := range map[string]string{"base": "clean", "base+#7": "suite-failure", "base+#8": "refused-evidence",
 		"base+#11": "merge-conflict", "pr-selection": "clean"} {
@@ -331,6 +335,33 @@ func TestRehearseRunsNoMergeDriver(t *testing.T) {
 	}
 	if clash.Verdict != "merge-conflict" || code != 1 {
 		t.Fatalf("with the driver neutralised the merge is %q (exit %d), want merge-conflict and exit 1\n%s", clash.Verdict, code, out)
+	}
+}
+
+// Git applies smudge filters while creating the scratch worktree, before any merge.
+func TestRehearseDoesNotRunFiltersDuringCheckout(t *testing.T) {
+	bin := buildCLI(t)
+	dir, _ := rehearsalRepo(t, bin)
+	marker := filepath.Join(t.TempDir(), "filter-ran")
+	if err := os.WriteFile(filepath.Join(dir, ".gitattributes"), []byte("a.conf filter=probe\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"add", ".gitattributes"},
+		{"-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "attributes"},
+		{"branch", "-f", "main", "HEAD"},
+		{"config", "filter.probe.smudge", `printf ran > "` + marker + `"; cat`},
+	} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	combos, code, out := runRehearsal(t, dir, bin, "--base", "main", "--suite", "sh check.sh")
+	if code != 0 || len(combos) != 1 || combos[0].Verdict != "clean" {
+		t.Fatalf("rehearsal = %+v, exit %d\n%s", combos, code, out)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("checkout filter marker must not exist, stat returned %v", err)
 	}
 }
 

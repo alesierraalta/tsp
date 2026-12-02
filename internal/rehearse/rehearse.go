@@ -82,15 +82,18 @@ func Run(ctx context.Context, opts Options, d Deps) ([]Combination, error) {
 	if strings.TrimSpace(opts.Base) == "" {
 		return nil, fmt.Errorf("%w: no base to rehearse against: pass --base", ErrUsage)
 	}
-	// A rehearsal is not a merge: the repository's hooks (post-checkout, post-merge, ...) must not run for its
-	// throwaway worktrees, or a rehearsal could deploy, notify or rewrite what only a real merge should.
-	git := d.Git
-	d.Git = func(dir string, args ...string) (string, error) {
-		return git(dir, append([]string{"-c", "core.hooksPath=/dev/null"}, args...)...)
-	}
 	root, err := d.Git(opts.Dir, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s is not inside a git repository", ErrUsage, opts.Dir)
+	}
+	overrides, err := gitOverrides(root, d)
+	if err != nil {
+		return nil, fmt.Errorf("%w: cannot inspect git configuration before rehearsal: %v", ErrUsage, err)
+	}
+	git := d.Git
+	d.Git = func(dir string, args ...string) (string, error) {
+		cmd := make([]string, 0, len(overrides)+len(args))
+		return git(dir, append(append(cmd, overrides...), args...)...)
 	}
 	head, err := d.Git(root, "rev-parse", "HEAD")
 	if err != nil {
@@ -108,15 +111,15 @@ func Run(ctx context.Context, opts Options, d Deps) ([]Combination, error) {
 	if len(change) > 7 {
 		change = change[:7]
 	}
-	for i := range combos {
-		combos[i].Change = change
-	}
 	var selection []Combination
 	if opts.PRs {
 		prs, chosen := selectPulls(root, head, opts, d)
 		combos = append(combos, prs...)
 		chosen.Change = change
 		selection = []Combination{chosen}
+	}
+	for i := range combos {
+		combos[i].Change = change
 	}
 	// A worktree sees commits only: an uncommitted change would be rehearsed without the part that is not committed,
 	// and the answer would describe code nobody will merge.
@@ -280,14 +283,10 @@ func rehearseOne(ctx context.Context, root, head string, combo Combination, opts
 	if _, err := d.Git(root, "worktree", "add", "--detach", "--quiet", tree, opts.Base); err != nil {
 		return Unavailable, fmt.Sprintf("cannot check out %s: %v", opts.Base, err)
 	}
-	// A merge driver or a filter configured in the operator's repository is an arbitrary command. A rehearsal must
-	// not run one: it is not a merge. Turning each driver into `false` leaves the files it would have resolved in
-	// conflict, which is what a rehearsal reports.
-	drivers := neutraliseDrivers(root, d)
 	for _, ref := range append([]string{head}, companions...) {
 		// The merge commit lives only in the throwaway tree, so it carries its own identity rather than the operator's.
-		args := append([]string{"-c", "user.name=tsp rehearse", "-c", "user.email=rehearse@tsp.invalid", "-c", "commit.gpgsign=false"}, drivers...)
-		if _, err := d.Git(tree, append(args, "merge", "--no-edit", "--quiet", ref)...); err != nil {
+		if _, err := d.Git(tree, "-c", "user.name=tsp rehearse", "-c", "user.email=rehearse@tsp.invalid", "-c", "commit.gpgsign=false",
+			"merge", "--no-edit", "--quiet", ref); err != nil {
 			conflicted, _ := d.Git(tree, "diff", "--name-only", "--diff-filter=U")
 			_, _ = d.Git(tree, "merge", "--abort")
 			// A companion is named as the operator knows it (a ref, or #N for a pull request fetched by hash).
@@ -328,21 +327,23 @@ func rehearseOne(ctx context.Context, root, head string, combo Combination, opts
 	}
 }
 
-// neutraliseDrivers returns the `-c` overrides that turn every merge and filter driver the repository declares into
-// `false`, so neither the operator's nor a global configuration can run a command during a rehearsal.
-func neutraliseDrivers(root string, d Deps) []string {
-	out, err := d.Git(root, "config", "--get-regexp", `^(merge\..*\.driver|filter\..*\.(clean|smudge|process))$`)
+// gitOverrides disables operator-configured callbacks before status, checkout, or merge.
+// Read keys only: the values are commands and may include private arguments.
+func gitOverrides(root string, d Deps) ([]string, error) {
+	keys, err := d.Git(root, "config", "--name-only", "--list")
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	var overrides []string
-	for _, line := range strings.Split(out, "\n") {
-		key, _, ok := strings.Cut(strings.TrimSpace(line), " ")
-		if ok && key != "" {
+	overrides := []string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"}
+	for _, key := range strings.Split(keys, "\n") {
+		kind, _, _ := strings.Cut(key, ".")
+		field := key[strings.LastIndexByte(key, '.')+1:]
+		if (kind == "merge" && field == "driver") ||
+			(kind == "filter" && (field == "clean" || field == "smudge" || field == "process")) {
 			overrides = append(overrides, "-c", key+"=false")
 		}
 	}
-	return overrides
+	return overrides, nil
 }
 
 // Exit is the process status a rehearsal carries: 1 when any combination broke, else 2 when any could not be

@@ -192,8 +192,10 @@ promise × class is, and step 6 says when it is complete.
     Report every combination that is not clean with its detail and the pull request it involves, and the
     `pr-selection` line saying which pull requests were rehearsed and which were skipped. `unavailable` is
     never a pass: an uncommitted change, a missing `gh`, or a combination that could not be built is reported
-    as such, and the change is not called ready on that combination. Without a base (a repository with no
-    upstream), say the rehearsal was not applicable and why.
+    as such, and the change is not called ready on that combination. A worktree protects the checkout, not
+    the host: the suite and evidence can execute code from a companion. Use `--prs` only if all selected PR
+    code is trusted for local execution; otherwise use `--with` only for trusted refs and mark the remaining
+    combinations unavailable. Without a base (a repository with no upstream), say why rehearsal does not apply.
 
 7. **Finish by writing the plan, then the short list.** The plan is the record a later reviewer and
    `tsp plan gaps` read, so it is written before the chat summary: `tsp plan init` when the
