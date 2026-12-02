@@ -121,6 +121,11 @@ func rehearseSuite(_ context.Context, dir, command string, timeout time.Duration
 	if err != nil {
 		return false, "", err
 	}
+	// RunSuite leaves -1 when no process ran at all: a missing command or a suite that was killed. That is no
+	// verdict about the combination, so it is unavailable, never a failure the change caused.
+	if res.ExitCode < 0 {
+		return false, "", fmt.Errorf("cannot run %q to completion: %s", command, strings.TrimSpace(res.Output))
+	}
 	if res.Green {
 		return true, "", nil
 	}

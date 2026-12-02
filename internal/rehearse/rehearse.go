@@ -29,6 +29,7 @@ const (
 // Combination is one rehearsed integration: the base, the change, and the companions merged with it.
 type Combination struct {
 	Name       string   `json:"name"`
+	Change     string   `json:"change,omitempty"` // the change under rehearsal, short commit
 	Companions []string `json:"companions,omitempty"`
 	Verdict    Verdict  `json:"verdict"`
 	Detail     string   `json:"detail,omitempty"`
@@ -103,18 +104,30 @@ func Run(ctx context.Context, opts Options, d Deps) ([]Combination, error) {
 	for _, ref := range opts.With {
 		combos = append(combos, Combination{Name: "base+" + ref, Companions: []string{ref}})
 	}
+	change := head
+	if len(change) > 7 {
+		change = change[:7]
+	}
+	for i := range combos {
+		combos[i].Change = change
+	}
 	var selection []Combination
 	if opts.PRs {
 		prs, chosen := selectPulls(root, head, opts, d)
 		combos = append(combos, prs...)
+		chosen.Change = change
 		selection = []Combination{chosen}
 	}
 	// A worktree sees commits only: an uncommitted change would be rehearsed without the part that is not committed,
 	// and the answer would describe code nobody will merge.
 	if status, err := d.Git(root, "status", "--porcelain", "--untracked-files=no"); err != nil || status != "" {
+		const reason = "the change has uncommitted edits; commit them, then rehearse, so the worktrees see the change that will merge"
 		for i := range combos {
-			combos[i].Verdict = Unavailable
-			combos[i].Detail = "the change has uncommitted edits; commit them, then rehearse, so the worktrees see the change that will merge"
+			combos[i].Verdict, combos[i].Detail = Unavailable, reason
+		}
+		// Nothing ran, so the selection cannot claim anything was rehearsed.
+		for i := range selection {
+			selection[i].Verdict, selection[i].Detail = Unavailable, reason
 		}
 		return append(combos, selection...), nil
 	}
@@ -145,7 +158,11 @@ func selectPulls(root, head string, opts Options, d Deps) ([]Combination, Combin
 	if remote == "" {
 		remote = "origin"
 	}
+	// The base may be spelled origin/main or refs/remotes/origin/main; the pull request side speaks the first form.
 	baseBranch := strings.TrimPrefix(opts.Base, remote+"/")
+	if full, err := d.Git(root, "rev-parse", "--abbrev-ref", opts.Base); err == nil && full != "" && full != "HEAD" {
+		baseBranch = strings.TrimPrefix(full, remote+"/")
+	}
 	own, _ := d.Git(root, "rev-parse", "--abbrev-ref", "HEAD")
 	picked, skipped := partitionPulls(pulls, own, baseBranch)
 	picked, over := rankAndLimit(picked, changedPaths(root, opts.Base+"..."+head, d), opts.MaxPRs)
@@ -158,6 +175,9 @@ func selectPulls(root, head string, opts Options, d Deps) ([]Combination, Combin
 		candidates = append(candidates, fmt.Sprintf("#%d", p.Number))
 	}
 	selection.Verdict = Clean
+	if len(picked) == 0 {
+		selection.Verdict = Unavailable
+	}
 	selection.Detail = fmt.Sprintf("%d of %d open pull requests into %s rehearsed", len(picked), len(pulls), baseBranch)
 	if len(candidates) > 0 {
 		selection.Detail += ": " + strings.Join(candidates, ", ")
@@ -260,10 +280,14 @@ func rehearseOne(ctx context.Context, root, head string, combo Combination, opts
 	if _, err := d.Git(root, "worktree", "add", "--detach", "--quiet", tree, opts.Base); err != nil {
 		return Unavailable, fmt.Sprintf("cannot check out %s: %v", opts.Base, err)
 	}
+	// A merge driver or a filter configured in the operator's repository is an arbitrary command. A rehearsal must
+	// not run one: it is not a merge. Turning each driver into `false` leaves the files it would have resolved in
+	// conflict, which is what a rehearsal reports.
+	drivers := neutraliseDrivers(root, d)
 	for _, ref := range append([]string{head}, companions...) {
 		// The merge commit lives only in the throwaway tree, so it carries its own identity rather than the operator's.
-		if _, err := d.Git(tree, "-c", "user.name=tsp rehearse", "-c", "user.email=rehearse@tsp.invalid", "-c", "commit.gpgsign=false",
-			"merge", "--no-edit", "--quiet", ref); err != nil {
+		args := append([]string{"-c", "user.name=tsp rehearse", "-c", "user.email=rehearse@tsp.invalid", "-c", "commit.gpgsign=false"}, drivers...)
+		if _, err := d.Git(tree, append(args, "merge", "--no-edit", "--quiet", ref)...); err != nil {
 			conflicted, _ := d.Git(tree, "diff", "--name-only", "--diff-filter=U")
 			_, _ = d.Git(tree, "merge", "--abort")
 			// A companion is named as the operator knows it (a ref, or #N for a pull request fetched by hash).
@@ -290,8 +314,8 @@ func rehearseOne(ctx context.Context, root, head string, combo Combination, opts
 	if opts.Plan == "" {
 		return Clean, ""
 	}
-	if _, err := os.Stat(filepath.Join(tree, opts.Plan)); err != nil {
-		return Unavailable, fmt.Sprintf("the evidence plan %s is not in this combination", opts.Plan)
+	if body, err := os.ReadFile(filepath.Join(tree, opts.Plan)); err != nil || len(body) == 0 {
+		return Unavailable, fmt.Sprintf("the evidence plan %s cannot be read in this combination: %v", opts.Plan, err)
 	}
 	code, output := d.Admit(ctx, tree, filepath.Join(tree, opts.Plan), opts.Only, opts.Timeout)
 	switch code {
@@ -302,6 +326,23 @@ func rehearseOne(ctx context.Context, root, head string, combo Combination, opts
 	default:
 		return Unavailable, "the evidence could not be replayed: " + output
 	}
+}
+
+// neutraliseDrivers returns the `-c` overrides that turn every merge and filter driver the repository declares into
+// `false`, so neither the operator's nor a global configuration can run a command during a rehearsal.
+func neutraliseDrivers(root string, d Deps) []string {
+	out, err := d.Git(root, "config", "--get-regexp", `^(merge\..*\.driver|filter\..*\.(clean|smudge|process))$`)
+	if err != nil {
+		return nil
+	}
+	var overrides []string
+	for _, line := range strings.Split(out, "\n") {
+		key, _, ok := strings.Cut(strings.TrimSpace(line), " ")
+		if ok && key != "" {
+			overrides = append(overrides, "-c", key+"=false")
+		}
+	}
+	return overrides
 }
 
 // Exit is the process status a rehearsal carries: 1 when any combination broke, else 2 when any could not be

@@ -295,6 +295,95 @@ func TestRehearseRunsNoGitHooks(t *testing.T) {
 	}
 }
 
+// A merge driver is a command the operator's repository configures. A rehearsal is not a merge, so the driver must
+// not run; without it the same merge is a conflict, which is what the rehearsal reports.
+func TestRehearseRunsNoMergeDriver(t *testing.T) {
+	bin := buildCLI(t)
+	dir, _ := rehearsalRepo(t, bin)
+	marker := filepath.Join(t.TempDir(), "driver-ran")
+	for _, args := range [][]string{
+		{"-C", dir, "config", "merge.probe.driver", "cp %A " + marker + "; exit 0"},
+		{"-C", dir, "config", "merge.probe.name", "probe"},
+	} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".gitattributes"), []byte("a.conf merge=probe\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", dir, "add", ".gitattributes").CombinedOutput(); err != nil {
+		t.Fatalf("add attributes: %v\n%s", err, out)
+	}
+	if out, err := exec.Command("git", "-C", dir, "commit", "-qm", "attributes").CombinedOutput(); err != nil {
+		t.Fatalf("commit: %v\n%s", err, out)
+	}
+
+	combos, code, out := runRehearsal(t, dir, bin, "--base", "main", "--suite", "sh check.sh", "--with", "clash")
+	if ran, err := os.ReadFile(marker); err == nil {
+		t.Fatalf("rehearsal ran the repository's merge driver:\n%s", ran)
+	}
+	var clash rehearsedCombination
+	for _, c := range combos {
+		if c.Name == "base+clash" {
+			clash = c
+		}
+	}
+	if clash.Verdict != "merge-conflict" || code != 1 {
+		t.Fatalf("with the driver neutralised the merge is %q (exit %d), want merge-conflict and exit 1\n%s", clash.Verdict, code, out)
+	}
+}
+
+// A suite that never starts is no verdict about the combination: unavailable with the reason and exit 2, never the
+// suite-failure and exit 1 a broken change carries.
+func TestRehearseReportsAnUnrunnableSuiteAsUnavailable(t *testing.T) {
+	bin := buildCLI(t)
+	dir, _ := rehearsalRepo(t, bin)
+	combos, code, out := runRehearsal(t, dir, bin, "--base", "main", "--suite", "no-such-suite-binary-551")
+	if code != 2 || len(combos) != 1 || combos[0].Verdict != "unavailable" || !strings.Contains(combos[0].Detail, "cannot run") {
+		t.Fatalf("unrunnable suite = %+v, exit %d; want unavailable naming the suite and exit 2\n%s", combos, code, out)
+	}
+}
+
+// The base may be spelled as a full remote ref; pull request discovery must still match it against each pull
+// request's base branch instead of skipping every one and reporting a clean selection.
+func TestRehearseAcceptsAFullRemoteRefAsTheBase(t *testing.T) {
+	bin := buildCLI(t)
+	dir, _ := rehearsalRepo(t, bin)
+	env := withPullRequests(t, dir, `[{"number":7,"headRefName":"legacy","baseRefName":"main","files":[{"path":"check.sh"}]}]`)
+	if out, err := exec.Command("git", "-C", dir, "update-ref", "refs/remotes/origin/main", "main").CombinedOutput(); err != nil {
+		t.Fatalf("update-ref: %v\n%s", err, out)
+	}
+	combos, code, out := runRehearsalEnv(t, dir, bin, env, "--base", "refs/remotes/origin/main", "--suite", "sh check.sh", "--prs")
+	var selected bool
+	for _, c := range combos {
+		if c.Name == "base+#7" {
+			selected = true
+		}
+	}
+	if !selected || code != 1 {
+		t.Fatalf("full remote base: #7 was not rehearsed (exit %d)\n%s", code, out)
+	}
+}
+
+// With no pull request that can be rehearsed, the selection says so and is unavailable, so "nothing to rehearse"
+// never reads as "integrates cleanly".
+func TestRehearseSelectionWithoutRehearsablePullsIsUnavailable(t *testing.T) {
+	bin := buildCLI(t)
+	dir, _ := rehearsalRepo(t, bin)
+	env := withPullRequests(t, dir, `[{"number":10,"headRefName":"change","baseRefName":"main","files":[]}]`)
+	combos, code, out := runRehearsalEnv(t, dir, bin, env, "--base", "main", "--suite", "sh check.sh", "--prs")
+	var selection rehearsedCombination
+	for _, c := range combos {
+		if c.Name == "pr-selection" {
+			selection = c
+		}
+	}
+	if selection.Verdict != "unavailable" || code != 2 {
+		t.Fatalf("empty selection = %+v (exit %d), want unavailable and exit 2\n%s", selection, code, out)
+	}
+}
+
 // A change that is not committed cannot be rehearsed: the worktrees see only commits, so the answer is
 // unavailable with the reason, never clean, and exit 2 says nothing was judged.
 func TestRehearseRefusesToCallAnUncommittedChangeClean(t *testing.T) {
