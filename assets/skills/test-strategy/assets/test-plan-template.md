@@ -39,6 +39,9 @@ Decisions are `applied`, `not-applicable` and `open-question`; every row carries
 expected result the requirement never states is `open-question` with `-` in the Technique cell, and nothing is
 asserted about it until the operator answers. `tsp plan gaps` counts an open question as owed and refuses a row
 whose decision carries no reason.
+Techniques: `real-run-validation`, `integration-rehearsal`, `model-based`, `record-replay`, `environment-matrix`,
+`metamorphic`. Every promise decides all six, applied or not applicable with its reason; `tsp plan gaps` refuses a
+promise that stayed silent about one, because an omission and an inapplicable technique read the same.
 
 | Promise | Where it is written | Technique | Decision | Reason |
 |---|---|---|---|---|

@@ -10,6 +10,12 @@ A promise whose expected result the requirement never states is an **open questi
 decision is `open-question`, the Technique cell is `-`, and the operator is asked. Nothing is asserted about it in
 the meantime. A test that asserts a guessed value enforces a rule nobody wrote.
 
+The vocabulary is closed, and every promise decides all of it: `real-run-validation`, `integration-rehearsal`,
+`model-based`, `record-replay`, `environment-matrix`, `metamorphic`. A promise that decided one technique and said
+nothing about the others has not routed anything, because an omission and an inapplicable technique read the same;
+`tsp plan gaps` refuses the omission. Change-impact ordering only ranks what to check and mutation controls are part
+of every pin: neither is a technique a promise chooses between.
+
 Run the applicable techniques and report each one. A technique that does not apply is named with its reason, never
 silently dropped: "not applicable" and "not run" are different answers.
 

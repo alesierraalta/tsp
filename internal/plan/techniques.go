@@ -29,6 +29,29 @@ const (
 // check yet, so naming a technique there would claim a decision the answer has not been given for.
 const noTechnique = "-"
 
+// TechniqueNames is the vocabulary the table decides in. Every promise decides every one of them, applied or not
+// applicable with its reason, because a technique nobody wrote about and a technique somebody judged inapplicable
+// read the same to a later reviewer. Change-impact ordering and mutation controls are not here: the first ranks
+// what to check, the second is part of every pin, and neither is a technique a promise chooses between.
+var TechniqueNames = []string{
+	"real-run-validation",
+	"integration-rehearsal",
+	"model-based",
+	"record-replay",
+	"environment-matrix",
+	"metamorphic",
+}
+
+// isTechnique reports whether a name is one the table may decide.
+func isTechnique(name string) bool {
+	for _, known := range TechniqueNames {
+		if name == known {
+			return true
+		}
+	}
+	return false
+}
+
 // TechniqueDecision is one row of the Technique decisions table.
 type TechniqueDecision struct {
 	Promise   string `json:"promise"`
@@ -78,7 +101,7 @@ func techniqueDecisions(lines []string) ([]TechniqueDecision, []string) {
 	for _, r := range scan.rows {
 		d := TechniqueDecision{
 			Promise:   strings.TrimSpace(cell(r.cells, iPromise)),
-			Technique: strings.TrimSpace(cell(r.cells, iTechnique)),
+			Technique: strings.ToLower(strings.TrimSpace(cell(r.cells, iTechnique))),
 			Decision:  strings.ToLower(strings.TrimSpace(cell(r.cells, iDecision))),
 			Reason:    strings.TrimSpace(cell(r.cells, iReason)),
 			Line:      r.line,
@@ -91,6 +114,11 @@ func techniqueDecisions(lines []string) ([]TechniqueDecision, []string) {
 		case TechniqueApplied, TechniqueNotApplicable:
 			if d.Technique == "" || d.Technique == noTechnique {
 				problems = append(problems, fmt.Sprintf("(line %d): %s on %q names no technique", r.line, d.Decision, quote(d.Promise)))
+				continue
+			}
+			if !isTechnique(d.Technique) {
+				problems = append(problems, fmt.Sprintf("(line %d): %q is not a technique on %q: use one of %s",
+					r.line, quote(d.Technique), quote(d.Promise), strings.Join(TechniqueNames, ", ")))
 				continue
 			}
 		case TechniqueOpenQuestion:
@@ -111,5 +139,59 @@ func techniqueDecisions(lines []string) ([]TechniqueDecision, []string) {
 		}
 		out = append(out, d)
 	}
-	return out, problems
+	if len(problems) > 0 {
+		return out, problems
+	}
+	return out, decideEveryTechnique(out)
+}
+
+// decideEveryTechnique refuses a promise that decided some techniques and stayed silent about the rest: an omitted
+// technique and one somebody judged inapplicable read the same, and the omission is how a defect the promise needed
+// a technique for ships. An open question is exempt, because no technique can be chosen before its expected result
+// is stated; deciding one beside it would claim the answer the question is still waiting for.
+func decideEveryTechnique(rows []TechniqueDecision) []string {
+	var problems, order []string
+	byPromise := map[string][]TechniqueDecision{}
+	for _, r := range rows {
+		if _, seen := byPromise[r.Promise]; !seen {
+			order = append(order, r.Promise)
+		}
+		byPromise[r.Promise] = append(byPromise[r.Promise], r)
+	}
+	for _, promise := range order {
+		group := byPromise[promise]
+		var open bool
+		var decided []string
+		for _, r := range group {
+			open = open || r.OpenQuestion()
+			decided = append(decided, r.Technique)
+		}
+		if open {
+			if len(group) > 1 {
+				problems = append(problems, fmt.Sprintf("%q is recorded as an open question and also decides %s: until its expected result is stated no technique can be chosen",
+					quote(promise), strings.Join(decided, ", ")))
+			}
+			continue
+		}
+		count := map[string]int{}
+		for _, name := range decided {
+			count[name]++
+		}
+		var missing []string
+		for _, name := range TechniqueNames {
+			switch count[name] {
+			case 0:
+				missing = append(missing, name)
+			case 1:
+			default:
+				problems = append(problems, fmt.Sprintf("%q decides %s more than once: two rows for one decision leave the reader to guess which one counts",
+					quote(promise), name))
+			}
+		}
+		if len(missing) > 0 {
+			problems = append(problems, fmt.Sprintf("%q says nothing about %s: every promise decides every technique, applied or not applicable with its reason",
+				quote(promise), strings.Join(missing, ", ")))
+		}
+	}
+	return problems
 }

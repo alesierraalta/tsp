@@ -19,8 +19,82 @@ const applicableDecisions = `## Technique decisions
 | Promise | Where it is written | Technique | Decision | Reason |
 |---|---|---|---|---|
 | reject a negative amount | src/pay.js:12 | real-run-validation | applied | the refusal is visible at the public CLI |
-| retry the upload | src/upload.js:40 | model-based | not-applicable | the upload keeps no state across attempts |
+| reject a negative amount | src/pay.js:12 | integration-rehearsal | not-applicable | the change is committed alone on a single-commit repository |
+| reject a negative amount | src/pay.js:12 | model-based | not-applicable | a refusal is one operation, with no state that changes across a sequence |
+| reject a negative amount | src/pay.js:12 | record-replay | not-applicable | there is no recorded baseline whose differences would mean anything |
+| reject a negative amount | src/pay.js:12 | environment-matrix | not-applicable | the promise does not depend on the platform it runs on |
+| reject a negative amount | src/pay.js:12 | metamorphic | not-applicable | the expected result is stated, so no relation stands in for it |
+| retry the upload | src/upload.js:40 | real-run-validation | applied | the retry budget is observable through the public upload command |
+| retry the upload | src/upload.js:40 | integration-rehearsal | not-applicable | the change is committed alone on a single-commit repository |
+| retry the upload | src/upload.js:40 | model-based | applied | the retry budget is state that changes across attempts |
+| retry the upload | src/upload.js:40 | record-replay | not-applicable | there is no recorded baseline whose differences would mean anything |
+| retry the upload | src/upload.js:40 | environment-matrix | not-applicable | the promise does not depend on the platform it runs on |
+| retry the upload | src/upload.js:40 | metamorphic | not-applicable | the expected result is stated, so no relation stands in for it |
 `
+
+// A promise that decided one technique and said nothing about the others has not routed it: an omitted technique
+// and one judged inapplicable read the same, and the omission is where a needed check disappears.
+func TestEveryPromiseDecidesEveryTechnique(t *testing.T) {
+	partial := routerPlan(`## Technique decisions
+
+| Promise | Where it is written | Technique | Decision | Reason |
+|---|---|---|---|---|
+| reject a negative amount | src/pay.js:12 | real-run-validation | applied | the refusal is visible at the public CLI |
+`)
+	_, problems := TechniqueDecisionsFor(partial)
+	if len(problems) != 1 {
+		t.Fatalf("problems = %v, want one naming the techniques the promise never decided", problems)
+	}
+	for _, want := range []string{"says nothing about", "integration-rehearsal", "model-based", "record-replay", "environment-matrix", "metamorphic"} {
+		if !strings.Contains(problems[0], want) {
+			t.Errorf("problem %q does not name %q", problems[0], want)
+		}
+	}
+	if strings.Contains(problems[0], "real-run-validation") {
+		t.Errorf("problem %q blames the technique that was decided", problems[0])
+	}
+
+	// The control: the same promise deciding all six owes nothing, so the failure above is the omission.
+	if _, problems := TechniqueDecisionsFor(routerPlan(applicableDecisions)); len(problems) != 0 {
+		t.Fatalf("problems = %v, want a promise that decided every technique to owe nothing", problems)
+	}
+}
+
+// The table's vocabulary is closed: a name nobody routes to would sit in the plan looking like a decision while the
+// technique it was meant to be stays undecided.
+func TestUnknownTechniqueIsRefused(t *testing.T) {
+	doc := routerPlan(strings.Replace(applicableDecisions, "| record-replay |", "| record-and-replay |", 1))
+	_, problems := TechniqueDecisionsFor(doc)
+	if len(problems) != 1 || !strings.Contains(problems[0], "is not a technique") || !strings.Contains(problems[0], "record-replay") {
+		t.Fatalf("problems = %v, want one refusing the unknown name and listing the vocabulary", problems)
+	}
+}
+
+// Two rows for one decision make the reader pick which one counts, and the plan stops being the record it claims to
+// be.
+func TestDuplicateDecisionIsRefused(t *testing.T) {
+	doc := routerPlan(applicableDecisions + "| reject a negative amount | src/pay.js:12 | model-based | applied | it may apply after all |\n")
+	_, problems := TechniqueDecisionsFor(doc)
+	if len(problems) != 1 || !strings.Contains(problems[0], "more than once") || !strings.Contains(problems[0], "model-based") {
+		t.Fatalf("problems = %v, want one refusing the repeated decision", problems)
+	}
+}
+
+// An open question means the expected result is unknown, so a technique decision beside it claims the answer the
+// question is waiting for.
+func TestOpenQuestionCannotAlsoDecideATechnique(t *testing.T) {
+	doc := routerPlan(`## Technique decisions
+
+| Promise | Where it is written | Technique | Decision | Reason |
+|---|---|---|---|---|
+| rounding of a partial refund | docs/refunds.md | - | open-question | the requirement never states which side rounds |
+| rounding of a partial refund | docs/refunds.md | metamorphic | applied | a relation would compare both sides |
+`)
+	_, problems := TechniqueDecisionsFor(doc)
+	if len(problems) != 1 || !strings.Contains(problems[0], "also decides") {
+		t.Fatalf("problems = %v, want one refusing a decision beside an open question", problems)
+	}
+}
 
 // A decision is what somebody can read later: applied and skipped both say why, so the table records a decision
 // rather than a label.

@@ -222,6 +222,7 @@ func TestTestStrategyDecidesTheTechniquePerPromise(t *testing.T) {
 		{"`open-question` with `-` in the", "a promise with no stated expected result chooses no technique"},
 		{"never write a test that asserts a guessed value", "the guess is what the step exists to prevent"},
 		{"`tsp plan gaps` counts an open question as owed", "an open question cannot read as complete coverage"},
+		{"Every promise decides all six techniques", "a promise that omits a technique is refused, not routed"},
 	} {
 		if !strings.Contains(body, want.phrase) {
 			t.Errorf("test-strategy no longer names %q: %s", want.phrase, want.contract)
@@ -239,6 +240,17 @@ func TestTestStrategyDecidesTheTechniquePerPromise(t *testing.T) {
 		"## Record and replay, differentially", "## Environment matrix", "## Metamorphic relations",
 		"## Change-impact ordering (not applicability)",
 	} {
+		// The table decides in a closed vocabulary, so the identifiers the code accepts are the ones the criteria name:
+		// a run that copies a heading instead of a slug would have its decision refused with no way to discover the right
+		// name from the file it is reading.
+		for _, name := range []string{"`real-run-validation`", "`integration-rehearsal`", "`model-based`", "`record-replay`", "`environment-matrix`", "`metamorphic`"} {
+			if !strings.Contains(string(criteria), name) {
+				t.Errorf("the criteria never name the technique %s the router accepts", name)
+			}
+		}
+		if !strings.Contains(string(criteria), "The vocabulary is closed") {
+			t.Error("the criteria do not say the vocabulary is closed, so an invented technique reads as valid")
+		}
 		if !strings.Contains(string(criteria), want) {
 			t.Errorf("the criteria file never states when %q applies", strings.TrimPrefix(want, "## "))
 		}
@@ -253,5 +265,8 @@ func TestTestStrategyDecidesTheTechniquePerPromise(t *testing.T) {
 	}
 	if !strings.Contains(string(plan), "## Technique decisions") {
 		t.Error("the plan template has nowhere to record the decision, so the router writes it nowhere sync installs")
+	}
+	if !strings.Contains(string(plan), "Every promise decides all six") {
+		t.Error("the plan template does not say every promise decides every technique, so a partial table reads as complete")
 	}
 }

@@ -155,7 +155,7 @@ promise × class is, and step 6 says when it is complete.
 6a. **Decide, per promise, which technique applies, and record why the others do not.** Every promise from
     step 1 gets one decision per technique in `references/verification-techniques.md`, written in the plan's
     `Technique decisions` table as `applied` or `not-applicable` **with its reason**: a bare label is not a
-    decision somebody can read, and `tsp plan gaps` refuses a row that carries no reason. Read the criteria before
+    decision somebody can read, and `tsp plan gaps` refuses a row that carries no reason. Every promise decides all six techniques: a promise that decides some and omits the rest is refused too, because an omission and an inapplicable technique read the same. Read the criteria before
     choosing: applying a technique whose criteria the promise does not meet spends runs on a check that cannot fail
     for the right reason, and the controls on the bench measure that over-application as well as the catches. When
     the written requirement states no expected result for a promise, the row is `open-question` with `-` in the
