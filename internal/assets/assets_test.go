@@ -62,9 +62,13 @@ func TestTestStrategyRoutesRealRunsBeforeReporting(t *testing.T) {
 	}
 	const heading = "**Run applicable journeys through the real interface.**"
 	_, after, found := strings.Cut(string(data), heading)
-	step, _, beforeReport := strings.Cut(after, "7. **Finish by writing the plan, then the short list.**")
-	if !found || !beforeReport {
+	step, report, hasReportHeading := strings.Cut(after, "7. **Finish by writing the plan, then the short list.**")
+	if !found || !hasReportHeading {
 		t.Fatal("the installed test-strategy skill must route applicable real runs before reporting")
+	}
+	report, _, _ = strings.Cut(report, "8. **")
+	if !strings.Contains(report, "each journey step 6c drove or ruled out, with its status") {
+		t.Error("the chat report must list each real-interface journey with its status")
 	}
 	for _, required := range []string{
 		"`real-run-validation`", "`Real-run recipes`", "`tsp plan admit`",
