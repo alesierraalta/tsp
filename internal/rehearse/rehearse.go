@@ -116,7 +116,7 @@ func Run(ctx context.Context, opts Options, d Deps) ([]Combination, error) {
 		if combos[i].Verdict != "" {
 			continue
 		}
-		combos[i].Verdict, combos[i].Detail = rehearseOne(ctx, root, head, combos[i].Companions, opts, d)
+		combos[i].Verdict, combos[i].Detail = rehearseOne(ctx, root, head, combos[i], opts, d)
 	}
 	return append(combos, selection...), nil
 }
@@ -240,7 +240,8 @@ func fetchPull(root, remote string, p Pull, d Deps) Combination {
 	return combo
 }
 
-func rehearseOne(ctx context.Context, root, head string, companions []string, opts Options, d Deps) (Verdict, string) {
+func rehearseOne(ctx context.Context, root, head string, combo Combination, opts Options, d Deps) (Verdict, string) {
+	companions := combo.Companions
 	work, err := os.MkdirTemp("", "tsp-rehearse-")
 	if err != nil {
 		return Unavailable, "cannot make a worktree directory: " + err.Error()
@@ -259,7 +260,8 @@ func rehearseOne(ctx context.Context, root, head string, companions []string, op
 			"merge", "--no-edit", "--quiet", ref); err != nil {
 			conflicted, _ := d.Git(tree, "diff", "--name-only", "--diff-filter=U")
 			_, _ = d.Git(tree, "merge", "--abort")
-			label := ref
+			// A companion is named as the operator knows it (a ref, or #N for a pull request fetched by hash).
+			label := strings.TrimPrefix(combo.Name, "base+")
 			if ref == head {
 				label = "the change"
 			}

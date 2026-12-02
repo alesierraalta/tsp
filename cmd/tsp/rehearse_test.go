@@ -158,7 +158,7 @@ func withPullRequests(t *testing.T, dir string, listing string) []string {
 		{"init", "-q", "--bare", origin},
 		{"-C", dir, "remote", "add", "origin", origin},
 		{"-C", dir, "push", "-q", "origin", "main", "legacy:refs/pull/7/head", "note:refs/pull/8/head",
-			"clash:refs/pull/9/head", "change:refs/pull/10/head"},
+			"clash:refs/pull/9/head", "change:refs/pull/10/head", "clash:refs/pull/11/head"},
 	} {
 		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, out)
@@ -203,7 +203,8 @@ func TestRehearseDiscoversOpenPullRequestsIntoTheSameBase(t *testing.T) {
  {"number":7,"headRefName":"legacy","baseRefName":"main","files":[{"path":"check.sh"}]},
  {"number":8,"headRefName":"note","baseRefName":"main","files":[{"path":"note.txt"}]},
  {"number":9,"headRefName":"clash","baseRefName":"release","files":[{"path":"a.conf"}]},
- {"number":10,"headRefName":"change","baseRefName":"main","files":[{"path":"a.conf"}]}
+ {"number":10,"headRefName":"change","baseRefName":"main","files":[{"path":"a.conf"}]},
+ {"number":11,"headRefName":"clash-again","baseRefName":"main","files":[{"path":"a.conf"}]}
 ]`)
 	combos, code, out := runRehearsalEnv(t, dir, bin, env, "--base", "origin/main", "--suite", "sh check.sh", "--plan", "plan.md", "--prs")
 
@@ -211,7 +212,8 @@ func TestRehearseDiscoversOpenPullRequestsIntoTheSameBase(t *testing.T) {
 	for _, c := range combos {
 		got[c.Name] = c
 	}
-	for name, verdict := range map[string]string{"base": "clean", "base+#7": "suite-failure", "base+#8": "refused-evidence", "pr-selection": "clean"} {
+	for name, verdict := range map[string]string{"base": "clean", "base+#7": "suite-failure", "base+#8": "refused-evidence",
+		"base+#11": "merge-conflict", "pr-selection": "clean"} {
 		if got[name].Verdict != verdict {
 			t.Errorf("%s: verdict %q, want %q\n%s", name, got[name].Verdict, verdict, out)
 		}
@@ -222,8 +224,15 @@ func TestRehearseDiscoversOpenPullRequestsIntoTheSameBase(t *testing.T) {
 	if _, rehearsed := got["base+#10"]; rehearsed {
 		t.Errorf("the change's own pull request was rehearsed against itself\n%s", out)
 	}
+	if conflict := got["base+#11"].Detail; !strings.Contains(conflict, "#11") || !strings.Contains(conflict, "a.conf") {
+		t.Errorf("conflict detail %q must name the pull request and the file, not a commit hash", conflict)
+	}
+	// The pull request that touches the change's file is rehearsed before the ones that do not.
+	if strings.Index(out, `"base+#11"`) > strings.Index(out, `"base+#7"`) {
+		t.Errorf("the overlapping pull request #11 was not rehearsed first\n%s", out)
+	}
 	selection := got["pr-selection"].Detail
-	for _, want := range []string{"#7", "#8", "#9", "#10"} {
+	for _, want := range []string{"#7", "#8", "#9", "#10", "#11"} {
 		if !strings.Contains(selection, want) {
 			t.Errorf("selection %q does not account for %s", selection, want)
 		}
