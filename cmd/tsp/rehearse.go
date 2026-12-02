@@ -27,6 +27,9 @@ func runRehearse(args []string) int {
 	only := fs.String("only", "", "comma-separated evidence ids to replay; empty replays every admitted row")
 	timeout := fs.Duration("timeout", 10*time.Minute, "bound for the suite and for each evidence command, per combination")
 	asJSON := fs.Bool("json", false, "print the combinations as a JSON array")
+	prs := fs.Bool("prs", false, "also rehearse next to each open pull request into the same base, listed with gh and fetched as pull/N/head")
+	remote := fs.String("remote", "origin", "remote the pull request heads are fetched from (--prs)")
+	maxPRs := fs.Int("max-prs", 8, "most pull requests rehearsed; those touching the change's files come first (--prs)")
 	var with []string
 	fs.Func("with", "companion ref merged with the change in its own combination; repeat for each", func(v string) error {
 		if v = strings.TrimSpace(v); v != "" {
@@ -39,9 +42,9 @@ func runRehearse(args []string) int {
 	}
 
 	combos, err := rehearse.Run(context.Background(), rehearse.Options{
-		Dir: *cwd, Base: *baseRef, With: with, Suite: *suite, Plan: *planPath,
-		Only: splitList(*only), Timeout: *timeout,
-	}, rehearse.Deps{Git: rehearseGit, Suite: rehearseSuite, Admit: rehearseAdmit})
+		Dir: *cwd, Base: *baseRef, With: with, PRs: *prs, Remote: *remote, MaxPRs: *maxPRs,
+		Suite: *suite, Plan: *planPath, Only: splitList(*only), Timeout: *timeout,
+	}, rehearse.Deps{Git: rehearseGit, Pulls: rehearsePulls, Suite: rehearseSuite, Admit: rehearseAdmit})
 	if err != nil {
 		// Nothing was rehearsed, so nothing was judged: the same 2 every unjudged rehearsal carries.
 		fmt.Fprintln(os.Stderr, err)
@@ -75,6 +78,42 @@ func rehearseGit(dir string, args ...string) (string, error) {
 		return strings.TrimSpace(string(out)), fmt.Errorf("%v: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+// rehearsePulls lists the open pull requests with gh. Without gh there is no list, and the rehearsal says so
+// instead of rehearsing none and calling the change clean.
+func rehearsePulls(dir string) ([]rehearse.Pull, error) {
+	if _, err := exec.LookPath("gh"); err != nil {
+		return nil, fmt.Errorf("gh is not on PATH, so the open pull requests cannot be listed: install gh or name refs with --with")
+	}
+	cmd := exec.Command("gh", "pr", "list", "--state", "open", "--limit", "100", "--json", "number,headRefName,baseRefName,files")
+	cmd.Dir = dir
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("gh pr list: %v: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	var listed []struct {
+		Number      int    `json:"number"`
+		HeadRefName string `json:"headRefName"`
+		BaseRefName string `json:"baseRefName"`
+		Files       []struct {
+			Path string `json:"path"`
+		} `json:"files"`
+	}
+	if err := json.Unmarshal(out, &listed); err != nil {
+		return nil, fmt.Errorf("gh pr list printed something that is not a pull request list: %v", err)
+	}
+	pulls := make([]rehearse.Pull, 0, len(listed))
+	for _, p := range listed {
+		pull := rehearse.Pull{Number: p.Number, Head: p.HeadRefName, Base: p.BaseRefName}
+		for _, f := range p.Files {
+			pull.Paths = append(pull.Paths, f.Path)
+		}
+		pulls = append(pulls, pull)
+	}
+	return pulls, nil
 }
 
 func rehearseSuite(_ context.Context, dir, command string, timeout time.Duration) (bool, string, error) {
