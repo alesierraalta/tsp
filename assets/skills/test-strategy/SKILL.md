@@ -4,8 +4,8 @@ description: "Trigger: haz el TSP, haz TSP, TSP, haz test stragety, haz test str
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.7.27"
-  requires_tsp: "0.9.3"
+  version: "0.7.28"
+  requires_tsp: "0.9.4"
   requires_tpp: "0.5.1"
   scope: [common]
   auto_invoke: "Any request to test something: find the defects the green suite misses and pin each one with a failing test"
@@ -159,6 +159,29 @@ promise × class is, and step 6 says when it is complete.
    passes, so a pin is only a pin when it fails on this code — and `tsp pin --block <id> --reason` or
    `--refute <id> --reason` says why one could not be pinned. Never report a pin you did not record.
 
+6c. **Run applicable journeys through the real interface.** On this same TSP invocation, take each
+    changed or requested user-visible promise from its written contract; use the diff only to locate
+    the public surface. For an applicable journey, use `real-run-validation` when installed and drive
+    the built CLI, running service, or other real public interface. Do not stop at reading code or at
+    a green suite. Reuse an existing project recipe or the plan's `Real-run recipes`; otherwise write
+    the start command, isolated data, requests, and expected result there (or in the evidence row's
+    Inputs and parameters on a micro plan). Make a normal observation and the relevant failure, retry, or boundary the
+    contract calls for. For a cost or performance promise, measure the documented budget separately
+    from response correctness. Never invent a budget. Prefer temporary state and loopback; a shared
+    DEV or production environment is not required and is never targeted without explicit permission.
+
+    Before reporting, record the contract, candidate revision (and whether it is dirty), command,
+    actual outcome, and evidence ID in the plan. For reproducible observations, use `tsp plan admit`
+    with `--execute --only <ids>` scoped to the journeys driven in this run. Each Admit cell takes
+    one bare command; put multi-step setup in a bounded project-local script. Record a new digest only
+    for a new observation using `--record <ids>`; replay an existing digest without re-recording it.
+    Review the recipe before running it: do not auto-execute unrelated ledger entries. Report each
+    journey as `passed`, `failed`, `unavailable`, or `not applicable` with its reason. A product
+    mismatch is `failed`; missing permission, tooling, data, a safe target, or an unexercised required
+    budget is `unavailable` for that claim, not a pass. Use `not applicable` only when no affected
+    promise requires that interface. A recipe that reproduces a known failure proves the observation,
+    not that the defective variant passed. No second user request is needed to do this step.
+
 7. **Finish by writing the plan, then the short list.** The plan is the record a later reviewer and
    `tsp plan gaps` read, so it is written before the chat summary: `tsp plan init` when the
    repository has none (`--micro` for a single function), one `tsp plan add-finding` row per
@@ -168,8 +191,10 @@ promise × class is, and step 6 says when it is complete.
    only over an evidence row that was run and recorded: `tsp plan admit --execute --record <id>` writes
    the `Digest` and `Mode` that `plan check` reads back, and `open` is the honest status for a claim
    whose command cannot run. Then report in the chat: each defect as `path:line` plus
-   the test that pins it, the cells that stayed unprobed with their reason, and which witnesses
-   stayed local instead of landing in the suite. A run that leaves no plan leaves nothing to audit.
+   the test that pins it, the cells that stayed unprobed with their reason, which witnesses
+   stayed local instead of landing in the suite, and each journey step 6c drove or ruled out, with its status
+   (`passed`, `failed`, `unavailable` or `not applicable`), its evidence id and its reason. A run that
+   leaves no plan leaves nothing to audit.
    Every defect the chat report names is already a Findings row: a defect that lives only in the
    report is lost to every reader of the plan. Before sending the report, write it to a temporary
    file outside the repository (or pipe it) and run `tsp plan check --report <file>` (`--report -`

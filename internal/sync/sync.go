@@ -286,7 +286,7 @@ func syncHost(host Host, binPath string, opts Options, installationState *state.
 	if err != nil {
 		return report, err
 	}
-	payloads := payloadsForHost(host, files)
+	payloads := payloadsForHost(host, components, files)
 	if !opts.DryRun {
 		report.stateChanged = adoptHost(installationState, host, components)
 		if installationState.InstalledVersion != buildinfo.Version {
@@ -374,13 +374,13 @@ func applyAsset(action Action, host Host, opts Options, payloads map[string]mani
 	return nil
 }
 
-func payloadsForHost(host Host, files map[string][]manifest.File) map[string]manifest.File {
-	payloads := make(map[string]manifest.File)
-	for component, entries := range files {
-		for _, payload := range entries {
-			path := filepath.Join(host.SkillsDir, component, filepath.FromSlash(payload.Rel))
-			payloads[path] = payload
-		}
+// payloadsForHost maps each destination the planner claims on this host to the file it writes,
+// so the writer lands every component exactly where the plan put it.
+func payloadsForHost(host Host, components []manifest.Component, files map[string][]manifest.File) map[string]manifest.File {
+	claims, _ := manifestClaims(host, components, files)
+	payloads := make(map[string]manifest.File, len(claims))
+	for path, claim := range claims {
+		payloads[path] = claim.file
 	}
 	return payloads
 }

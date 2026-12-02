@@ -3,14 +3,23 @@
 //   { "text": "..." }                      answer with text and stop
 //   { "tool": "write", "args": { ... } }   ask Pi to run a tool, then continue with the next step
 //   { "hang": true }                       never answer; ends as aborted when Pi aborts the run
+// A tool step can require text in the preceding tool result; a mismatch stops the script.
 // A script that runs out answers "script exhausted", so a run the script did not plan is visible.
 // When PI_LIVE_SEEN names a file, each request appends what reached the model last ({ role, text }): the only way to see a
 // message an extension added at agent_before_settle, which Pi does not announce as a message event.
-import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, type Context } from "@earendil-works/pi-ai";
 import { appendFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-type Step = { text: string } | { tool: string; args: Record<string, unknown> } | { hang: true };
+type Step = { text: string } | { tool: string; args: Record<string, unknown>; requiresToolText?: string } | { hang: true };
+
+function matchesContext(step: Step, context: Context): boolean {
+  if (!("tool" in step)) return true;
+  const { requiresToolText } = step;
+  if (!requiresToolText) return true;
+  const last = context.messages.at(-1);
+  return last?.role === "toolResult" && last.content.some((block) => block.type === "text" && block.text.includes(requiresToolText));
+}
 
 export default function (pi: ExtensionAPI) {
   let steps: Step[];
@@ -32,7 +41,8 @@ export default function (pi: ExtensionAPI) {
         appendFileSync(process.env.PI_LIVE_SEEN, JSON.stringify({ role: last?.role ?? "", text: text.slice(0, 120) }) + "\n");
       }
       const stream = createAssistantMessageEventStream();
-      const step: Step = steps[next++] ?? { text: "script exhausted" };
+      const planned: Step = steps[next++] ?? { text: "script exhausted" };
+      const step: Step = matchesContext(planned, context) ? planned : { text: "script condition not met" };
       const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
       const output: any = {
         role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id,

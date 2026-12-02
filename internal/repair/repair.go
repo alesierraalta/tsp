@@ -108,9 +108,8 @@ func Run(opts Options) (Report, error) {
 	before := doctor.Run(opts.ConfigDir, exec.LookPath)
 	report.Problems = classify(before, desired)
 	piBefore := piExtension(home, opts.ConfigDir)
-	if piNeedsRepair(piBefore) {
-		report.Problems = append(report.Problems, "pi extension "+piBefore.ExtensionState)
-	}
+	piOwed := piProblems(piBefore)
+	report.Problems = append(report.Problems, piOwed...)
 	if len(report.Problems) == 0 {
 		report.AlreadyHealthy = true
 		return report, nil
@@ -131,7 +130,7 @@ func Run(opts Options) (Report, error) {
 		return report, err
 	}
 
-	if piNeedsRepair(piBefore) {
+	if len(piOwed) > 0 {
 		// The planner reads a destination before it decides, so a copy nobody can read fails the
 		// whole host plan. Repair is the explicit fixer: make it readable first, so the plan can
 		// back up what is there and replace it.
@@ -150,9 +149,7 @@ func Run(opts Options) (Report, error) {
 	if !opts.DryRun {
 		after := doctor.Run(opts.ConfigDir, exec.LookPath)
 		report.Remaining = classify(after, desired)
-		if piAfter := piExtension(home, opts.ConfigDir); piNeedsRepair(piAfter) {
-			report.Remaining = append(report.Remaining, "pi extension "+piAfter.ExtensionState)
-		}
+		report.Remaining = append(report.Remaining, piProblems(piExtension(home, opts.ConfigDir))...)
 		report.completed = true
 	}
 	return report, nil
@@ -181,17 +178,20 @@ func piExtension(home, configDir string) *doctor.HostStatus {
 	return nil
 }
 
-// piNeedsRepair is true only for an extension that is there and wrong: an absent one is the
-// opt-in default and stays absent, and a current one has nothing to fix.
-func piNeedsRepair(status *doctor.HostStatus) bool {
+// piProblems names what repair owes the Pi host: an extension that is there and wrong, and the
+// skills an installed extension still needs, even when the extension itself is current. An absent
+// extension is the opt-in default and owes nothing.
+func piProblems(status *doctor.HostStatus) []string {
 	if status == nil {
-		return false
+		return nil
 	}
+	var problems []string
 	switch status.ExtensionState {
 	case doctor.ExtensionCurrent, doctor.ExtensionAbsent:
-		return false
+	default:
+		problems = append(problems, "pi extension "+status.ExtensionState)
 	}
-	return true
+	return append(problems, doctor.PiSkillProblems(*status)...)
 }
 
 // classify extracts the four problems repair fixes from a doctor pass: a missing skill, a

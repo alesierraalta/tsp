@@ -92,9 +92,9 @@ Set up TSP on this machine and add its Pi extension.
 1. Run: curl -fsSL https://raw.githubusercontent.com/alesierraalta/tsp/main/install.sh | sh
    It verifies the release checksum, installs the binary to ~/.local/bin, and runs tsp setup.
 2. Then run: tsp sync --hosts pi
-   That installs the extension only; it is the one command that targets Pi.
-3. Report the exit code and last lines of both commands, and confirm the file it wrote at
-   ~/.pi/agent/extensions/tpp/index.ts.
+   That installs the extension and the skills Pi discovers; it is the one command that targets Pi.
+3. Report the exit code and last lines of both commands, and confirm the files it wrote at
+   ~/.pi/agent/extensions/tpp/index.ts and ~/.pi/agent/skills/test-strategy/SKILL.md.
 4. If a command refuses, report its exact message. Do not pass --force, and do not copy files into
    the Pi directories by hand.
 Report every command you ran and how each one ended.
@@ -511,7 +511,7 @@ duplicates nothing of Gentle's: ODD, Engram memory, and the review lifecycle rem
 
 | Command | Behavior |
 |---|---|
-| `tsp sync --hosts pi` | The explicit opt-in, and the only way Pi is ever installed — discovery never offers it. It installs only the `tpp` extension component at `~/.pi/agent/extensions/tpp/index.ts`, the path Pi loads; a pi-only sync writes no skills and no hook settings. |
+| `tsp sync --hosts pi` | The explicit opt-in, and the only way Pi is ever installed — discovery never offers it. It installs the `tpp` extension component at `~/.pi/agent/extensions/tpp/index.ts`, the path Pi loads, and the embedded skills at `~/.pi/agent/skills/`, the skill root Pi discovers on a normal request (it wins over a same-named skill in `~/.agents/skills`). A pi-only sync writes no hook settings. Once the extension is installed, `tsp doctor` reports Pi skills that are missing or differ from this build. |
 | `tsp setup --hosts pi` | Refused as a usage error (exit 2): setup's install and doctor pass are Claude-centered; only `sync` accepts `pi`. |
 | `tsp doctor` | Checks the selected Claude config directory — skill drift, hook wiring per host, capabilities — and names the stacks in the current repository with the tools each one needs but this machine cannot run. When `.pi` exists in the home holding the selected config directory it also reports the Pi host's extension by content — `absent` (not installed), `up-to-date`, `stale`, `broken` (no `export default`) or `unreadable` — with the command that restores it, and `pi --version` beside the 1.5.0 this build was tested with; the line never reads a file that merely exists as up-to-date, and an extension that is there and wrong (stale, broken, unreadable) fails the verdict instead of leaving it healthy. |
 | `tsp repair` | Re-syncs the managed skills and re-wires Claude's Stop hook, and re-syncs a `stale`, `broken` or `unreadable` Pi extension; an absent extension is the opt-in default and stays absent. |
@@ -549,7 +549,7 @@ ones win when both are present:
 - The OpenCode snippet and Pi's settings hook are copies, not managed files: re-copy
   `assets/hosts/opencode/tsp.ts` and the `tsp gate` hook from
   `assets/hosts/pi/settings.stop-hook.json`. The Pi extension is different: `tsp sync --hosts pi`
-  manages `~/.pi/agent/extensions/tpp/index.ts`.
+  manages `~/.pi/agent/extensions/tpp/index.ts` and the skills under `~/.pi/agent/skills/`.
 
 ### State and safety
 
