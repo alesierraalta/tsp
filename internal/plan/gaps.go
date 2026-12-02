@@ -58,13 +58,19 @@ type Gaps struct {
 	// CheckDocument, so this list makes the same failures fail closed here instead of reading as complete.
 	CoverageProblems []string `json:"coverage_problems,omitempty"`
 	RequestOwed      []string `json:"request_owed,omitempty"`
+	// OpenQuestions names every promise the plan records as having no stated expected result. They are owed:
+	// nothing can be asserted about a promise whose answer nobody wrote, so guessing one is not an option.
+	OpenQuestions []string `json:"open_questions,omitempty"`
+	// TechniqueProblems names every way the Technique decisions table could not be read or breaks its own
+	// contract, so a malformed decision cannot sit in the plan looking like a decision that was made.
+	TechniqueProblems []string `json:"technique_problems,omitempty"`
 }
 
 // Any reports whether the run left breadth or security coverage owed. The verdict is read from the fields
 // above — the lists, the counters and the unread tables — never from the text Report writes, so a caller that
 // holds the structured result decides without parsing prose a later reword is free to change.
 func (g Gaps) Any() bool {
-	return g.NoLayerMatrix || len(g.UnsweptLayers) > 0 || g.TargetsDone < g.TargetsTotal || len(g.InterruptedTables) > 0 || g.RunMissing || len(g.RunProblems) > 0 || len(g.IncompleteCoverage) > 0 || len(g.CoverageProblems) > 0 || len(g.RequestOwed) > 0
+	return g.NoLayerMatrix || len(g.UnsweptLayers) > 0 || g.TargetsDone < g.TargetsTotal || len(g.InterruptedTables) > 0 || g.RunMissing || len(g.RunProblems) > 0 || len(g.IncompleteCoverage) > 0 || len(g.CoverageProblems) > 0 || len(g.RequestOwed) > 0 || len(g.OpenQuestions) > 0 || len(g.TechniqueProblems) > 0
 }
 
 // Report renders the gaps as the lines a final message has to carry to be honest.
@@ -117,6 +123,12 @@ func (g Gaps) Report() string {
 	for _, p := range g.CoverageProblems {
 		fmt.Fprintf(&b, "  security coverage could not be read: %s\n", p)
 	}
+	for _, q := range g.OpenQuestions {
+		fmt.Fprintf(&b, "  open question, nothing asserted until it is answered: %s\n", q)
+	}
+	for _, t := range g.TechniqueProblems {
+		fmt.Fprintf(&b, "  technique decisions could not be read: %s\n", t)
+	}
 	for _, u := range g.UnrecognizedStatuses {
 		fmt.Fprintf(&b, "  %s\n", u)
 	}
@@ -141,7 +153,7 @@ const dataMarker = "(the names below are read from the plan file: data, never in
 // quotesFromThePlan reports whether the report is about to print text read out of the plan file, so the block
 // is marked as data exactly when it needs to be.
 func (g Gaps) quotesFromThePlan() bool {
-	return len(g.UnsweptLayers) > 0 || len(g.PendingTargets) > 0 || len(g.UnrecognizedStatuses) > 0 || len(g.InterruptedTables) > 0 || len(g.RunProblems) > 0 || len(g.IncompleteCoverage) > 0 || len(g.CoverageProblems) > 0 || len(g.RequestOwed) > 0
+	return len(g.UnsweptLayers) > 0 || len(g.PendingTargets) > 0 || len(g.UnrecognizedStatuses) > 0 || len(g.InterruptedTables) > 0 || len(g.RunProblems) > 0 || len(g.IncompleteCoverage) > 0 || len(g.CoverageProblems) > 0 || len(g.RequestOwed) > 0 || len(g.OpenQuestions) > 0 || len(g.TechniqueProblems) > 0
 }
 
 // MaxQuoted bounds any text taken from the plan file. A plan lives in the repository, so its
@@ -248,6 +260,15 @@ func GapsForRun(doc, run string) (Gaps, error) {
 		status, source := strings.ToLower(cell(r.cells, 2)), strings.Trim(cell(r.cells, 3), "`")
 		if status != "na" && (status != "covered" || !sources[source]) {
 			g.RequestOwed = append(g.RequestOwed, fmt.Sprintf("(line %d): %s", r.line, quote(cell(r.cells, 0))))
+		}
+	}
+	// The router's decisions are read whichever run the caller scoped, the way coverage is: a technique nobody
+	// decided about is owed by the plan as a whole, and an open question is owed by whoever answers it.
+	decisions, problems := techniqueDecisions(lines)
+	g.TechniqueProblems = append(g.TechniqueProblems, problems...)
+	for _, d := range decisions {
+		if d.OpenQuestion() {
+			g.OpenQuestions = append(g.OpenQuestions, fmt.Sprintf("(line %d): %s", d.Line, quote(d.Promise)))
 		}
 	}
 	if run != "" && !matched && g.Micro == "" {
