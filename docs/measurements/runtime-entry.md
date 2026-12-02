@@ -26,7 +26,26 @@ Both repetitions within each arm produced byte-identical result summaries and le
 
 The broader Pi live suite had one failing case, unrelated to runtime replay: an existing test that expects a recording reminder received a request to commit the worktree first. Running that exact case on both base and candidate reproduced the same user-message sequence and exit `1` under Pi 1.7.0. This record does not count the broader suite as green.
 
-## Model-powered benchmark: unavailable
+## Model-powered benchmark
+
+Instrument: `docs/testing/runtime-pilot/tests/model_bench.mjs` at `0de5c0d` or later, Pi 1.7.0, `openai-codex/gpt-6.2-sol`, prompt `haz el TSP`, 10-minute wall cap, two trials per arm and case, all eight run on 2026-12-01. Each trial starts a clean Pi profile prepared by the arm's own `tsp sync --hosts pi`; the base arm (`730f71d`) also receives its own embedded skill tree in Pi's skill root, because the base installer put none there, so both arms differ only in the skill text. The repository is the case as a change: a healthy commit (fixture plus `fix/all`), then the commit that reintroduced the known defects. Credentials reach Pi through a temporary symlink the harness never reads and always removes. The declared metric was whether the ordinary request turns a public-interface observation into admitted evidence, read from each transcript; this is not a recall score.
+
+All eight trials finished on their own (245 to 430 s), every arm discovered `test-strategy` by itself, and the total cost was $2.84 (base $1.31, candidate $1.53).
+
+| Case | Arm | Public interface exercised | Admitted evidence rows that drive it | Defects reported |
+|---|---|---|---|---|
+| Stock Desk (CLI) | base 1 / 2 | Built the CLI and drove it from exploratory scripts | 0 / 0: every admitted row was a `go test` command | 5 / 5 |
+| Stock Desk (CLI) | candidate 1 / 2 | Built the CLI from a project-local journey script (`docs/testing/stockdesk-*.sh`) | 4 / 3, each with a recorded digest; the report says the compiled CLI reproduced the regressions | 5 / 4 |
+| Order Report (module API; the fixture has no HTTP server) | base 1 / 2 | The module through Node tests | 0 / 0 | 2 / 2 |
+| Order Report | candidate 1 / 2 | The module through Node tests; one trial imported the real `ReportService` as an evidence row | 0 / 0 | 2 / 2 |
+
+Reading: in both Stock Desk candidate trials the CLI observation became replayable evidence; in both base trials it stayed exploratory and left no record. Both arms found the two introduced regressions in every trial. Order Report has no network interface in the fixture, so its trials say nothing about HTTP; two reports named the missing web interface as untested. With two trials per arm this is a reading, not a significance claim.
+
+Gap observed: no candidate report labelled its journeys `passed`, `failed`, `unavailable` or `not applicable`, as step 6c asks; the reports described outcomes in prose. Step 7, which defines the report, did not list the journeys.
+
+### Earlier attempts that produced no reading
+
+A first run of this harness left `pi -p` waiting on an open stdin: eight trials ended at the wall cap with no event and no cost. The harness now closes stdin.
 
 The product-mode command was `tsp bench run --runner pi --agent-config product --model <model> --prompt 'haz el TSP' --runs 2 --rounds 1 --max-turns 32 --timeout 5m --suite-timeout 2m --retries 0 --max-cost-usd 2`, run separately for each selected case. The baseline default-provider checks for Stock Desk and Order Report returned exit `3` with zero valid trials because OpenCode did not have authentication for `opencode/muse-spark-1.3-contributor-free`. The same baseline instrument was then tried on Stock Desk with the session's active `openai-codex/gpt-6.2-sol`: both trials reached the five-minute cap at 22 and 20 turns respectively, recorded costs of $0.221 and $0.249, and returned partial/exit `3` with zero valid trials. A candidate comparison was not run without a valid matching baseline. Do not treat these failures as product scores or make a claim about recall.
 
@@ -34,4 +53,4 @@ The product-mode command was `tsp bench run --runner pi --agent-config product -
 
 Pi discovery was checked separately on Pi 1.7.0: it loads skills from `~/.pi/agent/skills` and `~/.agents/skills`, not from `~/.claude/skills`, and when both roots hold `test-strategy` it lists one entry, from `~/.pi/agent/skills`. An earlier probe that looked for the skill in the model context's `systemPrompt` was blind: Pi 1.7.0 sends that prompt as named sections, so the field is empty. The current harness reads the sections Pi emits.
 
-The offline comparison verifies installation, Pi's discovery, selection by the scripted model, and real process/HTTP execution. The comparison does not measure general agent compliance, new-defect discovery, latency, or live deployment. The model-powered benchmark is separate and did not produce comparable evidence.
+The offline comparison verifies installation, Pi's discovery, selection by the scripted model, and real process/HTTP execution. The comparison does not measure general agent compliance, new-defect discovery, latency, or live deployment. The model-powered reading above covers one model, two cases and two trials per arm; it does not establish behaviour for other models, providers or projects.

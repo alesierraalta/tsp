@@ -32,9 +32,9 @@ const (
 	TransportAbsent = "absent"
 )
 
-// Extension states answer what the file an extension host loads actually is. A host whose
-// transport is an extension reports one of these instead of a skills count: its skills come from
-// the Claude directory Pi reads too, so counting them here said nothing about the transport.
+// Extension states answer what the file an extension host loads actually is. Pi reports one of
+// these for its transport, and counts its skills separately in its own skill root: Pi does not
+// read the Claude directory, so a skill installed only there is invisible to it.
 const (
 	// ExtensionCurrent means the file matches the copy this build ships.
 	ExtensionCurrent = "up-to-date"
