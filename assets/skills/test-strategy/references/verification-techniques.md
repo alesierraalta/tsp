@@ -80,6 +80,9 @@ difference cannot be simulated honestly. An unreachable cell is `unavailable`, a
 **Control:** a promise that holds identically everywhere must not select it; the matrix is not a ritual before
 reporting.
 
+**How:** `references/environment-matrix.md`: `tsp matrix` runs the suite in every declared environment, isolated, owes
+the declared minimum, and never reports an environment as passed without running it.
+
 ## Metamorphic relations
 
 **Applies when** no oracle exists for the expected output, but a relation between inputs and outputs must hold —
