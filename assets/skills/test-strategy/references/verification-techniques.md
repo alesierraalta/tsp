@@ -51,6 +51,9 @@ would be a second implementation of the code under test: a model that copies the
 
 **Control:** a single-call pure promise must not select it.
 
+**How:** `references/model-based-testing.md`: a model from the contract, generated sequences compared after every
+step, the failure shrunk and pinned as an ordinary example test; a run that finds nothing leaves no test.
+
 ## Record and replay, differentially
 
 **Applies when** the same request has a known-good recorded observation, and the promise is that the answer stays
