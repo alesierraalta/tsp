@@ -372,8 +372,12 @@ func Build(root string, changed []Symbol, checked map[string]bool, d Deps) Repor
 	// A checked entry names one dependant as path:name; a bare name marks a dependant only when no other one shares
 	// it, so a homonym nobody probed is never reported checked.
 	count := map[string]int{}
+	callers := map[string]bool{}
 	for _, d := range r.Dependants {
-		count[d.Symbol]++
+		if !callers[d.File+"\x00"+d.Symbol] {
+			callers[d.File+"\x00"+d.Symbol] = true
+			count[d.Symbol]++
+		}
 	}
 	for i, d := range r.Dependants {
 		r.Dependants[i].Checked = checked[d.File+":"+d.Symbol] || (checked[d.Symbol] && count[d.Symbol] == 1)

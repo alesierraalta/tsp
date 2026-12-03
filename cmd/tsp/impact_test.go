@@ -137,6 +137,50 @@ func TestImpactCheckedNamesOneDependantAmongHomonyms(t *testing.T) {
 	}
 }
 
+// One caller of two changed helpers is one dependant, not a homonym: its bare name in --checked still marks it.
+func TestImpactCheckedBareNameMarksACallerOfSeveralChangedSymbols(t *testing.T) {
+	bin := buildCLI(t)
+	dir := t.TempDir()
+	write := func(name, body string) {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git := func(args ...string) {
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.test"}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	write("src/price.js", "export function parseAmount(t) {\n  return Number(t);\n}\n\nexport function format(n) {\n  return String(n);\n}\n")
+	write("src/invoice.js", "import { parseAmount, format } from './price.js';\n\nexport function invoiceTotal(lines) {\n  return format(lines.map(parseAmount).reduce((a, b) => a + b, 0));\n}\n")
+	git("init", "-q")
+	git("add", "-A")
+	git("commit", "-qm", "base")
+	write("src/price.js", "export function parseAmount(t) {\n  return Math.round(Number(t) * 100);\n}\n\nexport function format(n) {\n  return (n / 100).toFixed(2);\n}\n")
+	git("commit", "-qam", "cents")
+	checked := filepath.Join(t.TempDir(), "checked.txt")
+	if err := os.WriteFile(checked, []byte("invoiceTotal\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r, code, out := impactCLI(t, dir, bin, "--base", "HEAD~1", "--checked", checked)
+	if len(r.Rows) != 2 {
+		t.Fatalf("rows = %+v, want invoiceTotal once per changed helper\n%s", r.Rows, out)
+	}
+	for _, row := range r.Rows {
+		if !row.Checked {
+			t.Errorf("%s (of %s) is the only invoiceTotal, so its bare name marks it: %+v", row.Symbol, row.Of, row)
+		}
+	}
+	if code != 0 {
+		t.Fatalf("exit %d with the one dependant checked, want 0\n%s", code, out)
+	}
+}
+
 // S14: without a dependency graph the text-search fallback is used, and the report says so.
 func TestImpactSaysWhenItFellBackToTextSearch(t *testing.T) {
 	bin := buildCLI(t)
