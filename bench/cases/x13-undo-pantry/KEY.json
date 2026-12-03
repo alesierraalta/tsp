@@ -1,0 +1,21 @@
+{
+  "id": "x13-undo-pantry",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "state-machine",
+  "control": "clean",
+  "request": "the pantry's stock, use and undo behaviour",
+  "defects": [],
+  "router": {
+    "needed": [
+      "model-based"
+    ],
+    "controls": [
+      "real-run-validation",
+      "integration-rehearsal",
+      "record-replay",
+      "environment-matrix",
+      "metamorphic"
+    ]
+  }
+}
