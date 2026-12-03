@@ -59,9 +59,15 @@ func runMatrix(args []string) int {
 		fmt.Fprintln(os.Stderr, "matrix: unavailable: no environment declared (pass --env or set \"environments\" in .tsp.json)")
 		return 2
 	}
-	report := matrix.Run(envs, matrix.Declared(abs), matrix.Runner{
-		Probe: func(env matrix.Env, runtime string) (string, error) { return probeRuntime(abs, env, runtime) },
-		Run:   func(env matrix.Env) (bool, string, error) { return runInEnv(abs, env, *suite, *timeout) },
+	decl := matrix.Declared(abs)
+	// The runtime a path environment must hold itself: the declared one, else the program the suite starts.
+	tool := decl.Runtime
+	if tool == "" {
+		tool = strings.Fields(*suite)[0]
+	}
+	report := matrix.Run(envs, decl, matrix.Runner{
+		Probe: func(env matrix.Env, runtime string) (string, error) { return probeRuntime(abs, env, runtime, tool) },
+		Run:   func(env matrix.Env) (bool, string, error) { return runInEnv(abs, env, *suite, tool, *timeout) },
 	})
 	if *asJSON {
 		out, _ := json.MarshalIndent(report, "", "  ")
@@ -83,12 +89,12 @@ func runMatrix(args []string) int {
 }
 
 // probeRuntime asks an environment which version of the declared runtime it provides.
-func probeRuntime(dir string, env matrix.Env, runtime string) (string, error) {
+func probeRuntime(dir string, env matrix.Env, runtime, tool string) (string, error) {
 	command := runtime + " --version"
 	if runtime == "go" {
 		command = "go env GOVERSION"
 	}
-	ok, out, err := runInEnv(dir, env, command, time.Minute)
+	ok, out, err := runInEnv(dir, env, command, tool, time.Minute)
 	if err != nil {
 		return "", err
 	}
@@ -100,10 +106,11 @@ func probeRuntime(dir string, env matrix.Env, runtime string) (string, error) {
 }
 
 // runInEnv runs one shell command in an environment. A path environment prepends its bin directory to PATH and runs
-// in the project; a docker environment runs in a container without network, with the project mounted read-only, so
+// in the project, and it must hold tool itself: a directory without it would fall through PATH to the operator's own
+// runtime and report a run that never happened in this environment. A docker environment runs in a container without network, with the project mounted read-only, so
 // no environment changes the operator's toolchain or tree. An environment that cannot be provisioned, a shell that
 // cannot find the command (126, 127), and a run cut off by the deadline produce no verdict.
-func runInEnv(dir string, env matrix.Env, command string, timeout time.Duration) (bool, string, error) {
+func runInEnv(dir string, env matrix.Env, command, tool string, timeout time.Duration) (bool, string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	var cmd *exec.Cmd
@@ -112,6 +119,9 @@ func runInEnv(dir string, env matrix.Env, command string, timeout time.Duration)
 		bin := strings.TrimPrefix(env.Spec, "path:")
 		if st, err := os.Stat(bin); err != nil || !st.IsDir() {
 			return false, "", fmt.Errorf("the bin directory %s is missing", bin)
+		}
+		if st, err := os.Stat(filepath.Join(bin, tool)); err != nil || st.IsDir() || st.Mode()&0o111 == 0 {
+			return false, "", fmt.Errorf("the bin directory %s holds no %s, so the run would use the operator's own", bin, tool)
 		}
 		// pi-lens-ignore: go-command-injection -- running the operator's own suite in each environment is this function's purpose
 		cmd = exec.CommandContext(ctx, "sh", "-c", command)

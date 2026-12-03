@@ -129,6 +129,26 @@ func TestMatrixNeverPassesAnEnvironmentThatDidNotRun(t *testing.T) {
 	}
 }
 
+// A path environment provides its runtime from its own bin directory. One that exists but holds no runtime would
+// fall through PATH to the operator's, so it is unavailable rather than passed or probed as the host's version.
+func TestMatrixNeverFallsThroughToTheOperatorsRuntime(t *testing.T) {
+	bin := buildCLI(t)
+	log := filepath.Join(t.TempDir(), "log")
+	empty := t.TempDir()
+	for _, engines := range []string{"", ">=18"} {
+		dir := matrixProject(t, engines)
+		r, code, out := matrixCLI(t, dir, bin, log, "--suite", "node suite.js",
+			"--env", "newest=path:"+fakeRuntime(t, 26), "--env", "hollow=path:"+empty)
+		got := matrixRows(r)["hollow"]
+		if got.Verdict != "unavailable" || !strings.Contains(got.Detail, "no node") || got.Runtime != "" {
+			t.Errorf("engines %q: hollow = %+v, want unavailable naming the missing node and no host version\n%s", engines, got, out)
+		}
+		if code != 2 {
+			t.Errorf("engines %q: exit %d, want 2\n%s", engines, code, out)
+		}
+	}
+}
+
 // The declared minimum is owed: when no environment runs it, the matrix says so instead of passing on newer runtimes.
 func TestMatrixOwesTheDeclaredMinimum(t *testing.T) {
 	bin := buildCLI(t)
