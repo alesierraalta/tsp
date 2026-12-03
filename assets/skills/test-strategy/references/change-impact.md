@@ -28,11 +28,12 @@ the plan as an unrun row, never silently dropped.
 
 ## 3. Report checked and unchecked
 
-Write the dependants already probed into a file, one name per line, and pass it back:
+Write the dependants already probed into a file, one per line as `path:name` (a bare name counts only when no other
+dependant shares it, so a homonym nobody probed is never reported checked), and pass it back:
 
 ```sh
 tsp impact --base origin/main --checked probed.txt
 ```
 
 The report lists checked and unchecked dependants apart. Exit 1 while any is unchecked, 0 once every one was probed,
-and 2 when the change could not be read. The final report quotes the unchecked list as what this run did not cover.
+and 2 when the change or some symbol's callers could not be read: an incomplete list is never an all-clear. The final report quotes the unchecked list as what this run did not cover.

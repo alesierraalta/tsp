@@ -6,8 +6,10 @@ package impact
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -39,6 +41,8 @@ type Report struct {
 	Source     string      `json:"source"`
 	Changed    []string    `json:"changed"`
 	Dependants []Dependant `json:"dependants"`
+	// Errors names each symbol whose callers could not be listed: the list above is incomplete, never all-clear.
+	Errors []string `json:"errors,omitempty"`
 }
 
 // Deps are the process boundaries: Git runs one git command in the repository, and Callers asks a dependency graph for
@@ -224,8 +228,12 @@ func Changed(root, base string, d Deps) ([]Symbol, error) {
 func TextCallers(root string, changed Symbol, d Deps) ([]Symbol, error) {
 	symbol := changed.Name
 	out, err := d.Git("grep", "--untracked", "-n", "-w", "-I", "--no-color", "-e", symbol, "--")
-	if err != nil && strings.TrimSpace(out) == "" {
-		return nil, nil // git grep exits 1 when nothing matches
+	var exit *exec.ExitError
+	switch {
+	case errors.As(err, &exit) && exit.ExitCode() == 1:
+		return nil, nil // git grep's "no match"
+	case err != nil:
+		return nil, fmt.Errorf("git grep %s: %v", symbol, err)
 	}
 	cache := map[string][]string{}
 	seen := map[string]bool{}
@@ -346,7 +354,9 @@ func Build(root string, changed []Symbol, checked map[string]bool, d Deps) Repor
 			if err != nil {
 				r.Source = fmt.Sprintf("text search (CodeGraph failed: %v): a whole-word match can name a caller that only mentions the symbol", err)
 			}
-			callers, _ = TextCallers(root, s, d)
+			if callers, err = TextCallers(root, s, d); err != nil {
+				r.Errors = append(r.Errors, fmt.Sprintf("the callers of %s could not be listed: %v", s.Name, err))
+			}
 		}
 		for _, c := range callers {
 			if isTest(c.File) || seen[c.File+"\x00"+c.Name+"\x00"+s.Name] {
@@ -355,9 +365,18 @@ func Build(root string, changed []Symbol, checked map[string]bool, d Deps) Repor
 			seen[c.File+"\x00"+c.Name+"\x00"+s.Name] = true
 			r.Dependants = append(r.Dependants, Dependant{
 				Symbol: c.Name, File: c.File, Line: c.Line, Of: s.Name,
-				Unchanged: !touched[c.File+"\x00"+c.Name], Public: public(c), Checked: checked[c.Name],
+				Unchanged: !touched[c.File+"\x00"+c.Name], Public: public(c),
 			})
 		}
+	}
+	// A checked entry names one dependant as path:name; a bare name marks a dependant only when no other one shares
+	// it, so a homonym nobody probed is never reported checked.
+	count := map[string]int{}
+	for _, d := range r.Dependants {
+		count[d.Symbol]++
+	}
+	for i, d := range r.Dependants {
+		r.Dependants[i].Checked = checked[d.File+":"+d.Symbol] || (checked[d.Symbol] && count[d.Symbol] == 1)
 	}
 	sort.SliceStable(r.Dependants, func(i, j int) bool {
 		a, b := r.Dependants[i], r.Dependants[j]
@@ -414,8 +433,12 @@ func CodeGraphCallers(raw []byte) ([]Symbol, error) {
 	return out, nil
 }
 
-// Exit is the status a report carries: 1 while any dependant is unchecked, else 0.
+// Exit is the status a report carries: 2 when some callers could not be listed, else 1 while any dependant is
+// unchecked, else 0.
 func Exit(r Report) int {
+	if len(r.Errors) > 0 {
+		return 2
+	}
 	for _, d := range r.Dependants {
 		if !d.Checked {
 			return 1

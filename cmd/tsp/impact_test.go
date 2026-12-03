@@ -111,6 +111,32 @@ func TestImpactReportsCheckedAndUncheckedDependants(t *testing.T) {
 	}
 }
 
+// Two dependants can share a name. A bare name in --checked marks one only when no other dependant shares it;
+// path:name marks exactly that one, so a homonym nobody probed is never reported checked.
+func TestImpactCheckedNamesOneDependantAmongHomonyms(t *testing.T) {
+	bin := buildCLI(t)
+	dir := impactRepo(t)
+	summary := "import { parseAmount } from './price.js';\n\nexport function largest(lines) {\n  return lines.map(parseAmount).sort()[0];\n}\n"
+	if err := os.WriteFile(filepath.Join(dir, "src", "summary.js"), []byte(summary), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	checked := filepath.Join(t.TempDir(), "checked.txt")
+	for list, want := range map[string]map[string]bool{
+		"largest\n":               {"src/report.js": false, "src/summary.js": false},
+		"src/report.js:largest\n": {"src/report.js": true, "src/summary.js": false},
+	} {
+		if err := os.WriteFile(checked, []byte(list), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r, _, out := impactCLI(t, dir, bin, "--base", "HEAD~1", "--checked", checked)
+		for _, row := range r.Rows {
+			if row.Symbol == "largest" && row.Checked != want[row.File] {
+				t.Errorf("--checked %q: %s:%s checked = %v, want %v\n%s", strings.TrimSpace(list), row.File, row.Symbol, row.Checked, want[row.File], out)
+			}
+		}
+	}
+}
+
 // S14: without a dependency graph the text-search fallback is used, and the report says so.
 func TestImpactSaysWhenItFellBackToTextSearch(t *testing.T) {
 	bin := buildCLI(t)

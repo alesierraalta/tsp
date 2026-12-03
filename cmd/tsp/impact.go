@@ -84,6 +84,9 @@ func runImpact(args []string) int {
 		return impact.Exit(report)
 	}
 	fmt.Println("source:", report.Source)
+	for _, e := range report.Errors {
+		fmt.Println("error:", e)
+	}
 	fmt.Println("changed:", strings.Join(report.Changed, ", "))
 	for _, group := range []struct {
 		title   string
