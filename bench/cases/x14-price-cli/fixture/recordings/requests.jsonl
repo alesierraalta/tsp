@@ -1,0 +1,6 @@
+{"name":"json A-1","args":["json","A-1"]}
+{"name":"json B-7","args":["json","B-7"]}
+{"name":"text A-1","args":["text","A-1"]}
+{"name":"text B-7","args":["text","B-7"]}
+{"name":"unknown order","args":["text","Z-0"]}
+{"name":"unknown format","args":["csv","A-1"]}
