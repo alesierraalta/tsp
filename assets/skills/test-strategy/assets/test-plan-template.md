@@ -32,6 +32,20 @@ sibling in the layer sweep name that sibling in "Sibling skill".
 Verdicts: probe · pin · none. Statuses: pending · in progress · done · blocked · n/a.
 A `none` verdict is created with status `n/a`; the execution ratio excludes `n/a` rows.
 
+## Technique decisions
+
+One row per promise and technique, written before any run: which technique applies and why the others do not.
+Decisions are `applied`, `not-applicable` and `open-question`; every row carries a reason. A promise whose
+expected result the requirement never states is `open-question` with `-` in the Technique cell, and nothing is
+asserted about it until the operator answers. `tsp plan gaps` counts an open question as owed and refuses a row
+whose decision carries no reason.
+Techniques: `real-run-validation`, `integration-rehearsal`, `model-based`, `record-replay`, `environment-matrix`,
+`metamorphic`. Every promise decides all six, applied or not applicable with its reason; `tsp plan gaps` refuses a
+promise that stayed silent about one, because an omission and an inapplicable technique read the same.
+
+| Promise | Where it is written | Technique | Decision | Reason |
+|---|---|---|---|---|
+
 ## Real-run recipes
 
 How each critical journey is driven for real (`real-run-validation`), so EXECUTE never rediscovers it.

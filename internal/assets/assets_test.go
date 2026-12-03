@@ -224,3 +224,68 @@ func TestTestStrategyRoutesSpecialSurfacesToEmbeddedSiblings(t *testing.T) {
 		}
 	}
 }
+
+// The router decides a technique per promise instead of running every technique everywhere, and a promise the
+// requirement leaves undefined is asked rather than guessed. This pins the step, the criteria it reads and the
+// plan section it writes: a citation to a file sync does not install sends a run to nothing.
+func TestTestStrategyDecidesTheTechniquePerPromise(t *testing.T) {
+	data, err := fs.ReadFile(Skills(), "test-strategy/SKILL.md")
+	if err != nil {
+		t.Fatalf("SKILL.md missing: %v", err)
+	}
+	body := string(data)
+	for _, want := range []struct{ phrase, contract string }{
+		{"6a. **Decide, per promise, which technique applies", "the router step"},
+		{"`references/verification-techniques.md`", "the criteria the run reads before choosing a technique"},
+		{"**with its reason**", "a decision without a reason is a label, not a decision"},
+		{"`open-question` with `-` in the", "a promise with no stated expected result chooses no technique"},
+		{"never write a test that asserts a guessed value", "the guess is what the step exists to prevent"},
+		{"`tsp plan gaps` counts an open question as owed", "an open question cannot read as complete coverage"},
+		{"Every promise decides all six techniques", "a promise that omits a technique is refused, not routed"},
+	} {
+		if !strings.Contains(body, want.phrase) {
+			t.Errorf("test-strategy no longer names %q: %s", want.phrase, want.contract)
+		}
+	}
+
+	criteria, err := fs.ReadFile(Skills(), "test-strategy/references/verification-techniques.md")
+	if err != nil {
+		t.Fatalf("the criteria file the step cites is not embedded: %v", err)
+	}
+	// Every technique of this milestone answers the same three questions, and the controls are the half the bench
+	// measures: a criterion with no control cannot show that the router stays quiet where it should.
+	for _, want := range []string{
+		"## Real-run validation", "## Integration rehearsal", "## Model-based stateful testing",
+		"## Record and replay, differentially", "## Environment matrix", "## Metamorphic relations",
+		"## Change-impact ordering (not applicability)",
+	} {
+		// The table decides in a closed vocabulary, so the identifiers the code accepts are the ones the criteria name:
+		// a run that copies a heading instead of a slug would have its decision refused with no way to discover the right
+		// name from the file it is reading.
+		for _, name := range []string{"`real-run-validation`", "`integration-rehearsal`", "`model-based`", "`record-replay`", "`environment-matrix`", "`metamorphic`"} {
+			if !strings.Contains(string(criteria), name) {
+				t.Errorf("the criteria never name the technique %s the router accepts", name)
+			}
+		}
+		if !strings.Contains(string(criteria), "The vocabulary is closed") {
+			t.Error("the criteria do not say the vocabulary is closed, so an invented technique reads as valid")
+		}
+		if !strings.Contains(string(criteria), want) {
+			t.Errorf("the criteria file never states when %q applies", strings.TrimPrefix(want, "## "))
+		}
+	}
+	if got := strings.Count(string(criteria), "**Control:**"); got < 7 {
+		t.Errorf("criteria carry %d controls, want one per technique: a technique with no control cannot show over-application", got)
+	}
+
+	plan, err := fs.ReadFile(Skills(), "test-strategy/assets/test-plan-template.md")
+	if err != nil {
+		t.Fatalf("plan template missing: %v", err)
+	}
+	if !strings.Contains(string(plan), "## Technique decisions") {
+		t.Error("the plan template has nowhere to record the decision, so the router writes it nowhere sync installs")
+	}
+	if !strings.Contains(string(plan), "Every promise decides all six") {
+		t.Error("the plan template does not say every promise decides every technique, so a partial table reads as complete")
+	}
+}

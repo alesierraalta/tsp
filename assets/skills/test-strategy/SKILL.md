@@ -152,6 +152,17 @@ promise × class is, and step 6 says when it is complete.
    input, the operation has no state). A green suite is not evidence of coverage: it only says the
    tests you wrote pass. When a class is left unprobed, say so instead of calling the work done.
 
+6a. **Decide, per promise, which technique applies, and record why the others do not.** Every promise from
+    step 1 gets one decision per technique in `references/verification-techniques.md`, written in the plan's
+    `Technique decisions` table as `applied` or `not-applicable` **with its reason**: a bare label is not a
+    decision somebody can read, and `tsp plan gaps` refuses a row that carries no reason. Every promise decides all six techniques: a promise that decides some and omits the rest is refused too, because an omission and an inapplicable technique read the same. Read the criteria before
+    choosing: applying a technique whose criteria the promise does not meet spends runs on a check that cannot fail
+    for the right reason, and the controls on the bench measure that over-application as well as the catches. When
+    the written requirement states no expected result for a promise, the row is `open-question` with `-` in the
+    Technique cell, and the operator is asked: never write a test that asserts a guessed value, because it enforces
+    a rule nobody wrote. `tsp plan gaps` counts an open question as owed, so a run that lists one cannot report
+    its coverage as complete.
+
 6b. **Chaining: pin what another reviewer found.** When a reviewer produced findings (a native review,
    another agent, a bug report), hand them to the plan and try to pin each with a test that fails now:
    `tsp pin --findings <the review's findings file>` adds one row per finding, `tsp pin --record <id>
