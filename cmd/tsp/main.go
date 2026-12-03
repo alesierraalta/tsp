@@ -98,6 +98,14 @@ commands:
            check output, and accepts only a structured verdict. Exit 0 pinned, 1 findings,
            2 the verifier could not answer (--session-cmd is required; --cwd, --base, --task,
            --include-untracked, --plan, --check-output, --redcheck-output, --timeout, --keep, --json)
+  rehearse merge the committed change onto --base, alone and next to each --with ref, in throwaway
+           worktrees, and judge each combination: clean, merge-conflict, suite-failure (--suite),
+           refused-evidence (--plan rows replayed, never recorded) or unavailable. An uncommitted
+           change is unavailable, never clean. --prs adds every open pull request into the same base
+           (listed with gh, fetched as pull/N/head; those touching the change's files first, at most
+           --max-prs, from --remote) and a pr-selection entry naming what was rehearsed and skipped.
+           Exit 0 all clean, 1 a combination broke, 2 nothing broke but something could not be judged
+           (--cwd, --only, --timeout, --json)
   findings record defect witnesses after a TSP run; check their state at the next review
            (record [--cwd <dir>] [--suite <test command>] [--timeout <duration>])
            (check [--cwd <dir>] [--timeout <duration>])
@@ -365,6 +373,7 @@ var dispatchedCommands = []dispatchedCommand{
 	{"check", runCheck},
 	{"redcheck", runRedcheck},
 	{"verify", runVerify},
+	{"rehearse", runRehearse},
 	{"mutate", runMutate},
 	{"replay", runReplay},
 	{"matrix", runMatrix},
