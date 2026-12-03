@@ -159,6 +159,11 @@ commands:
            (--suite, --env name=path:<bin dir>|name=docker:<image> (repeatable) or "environments" in .tsp.json,
            --timeout, --cwd, --json).
 
+  impact   list what depends on the symbols the change touched since --base, unchanged callers first, so a sweep
+           probes them before its budget runs out. Uses the project's CodeGraph index when it has one, else a
+           whole-word text search, and says which. --checked names the dependants already probed. Exit 0 every
+           dependant checked, 1 some are unchecked, 2 the change could not be read (--base, --checked, --cwd, --json).
+
   calibrate seed sealed defects into a throwaway worktree so a testing run can be measured against ground
            truth it never sees: applies K deterministic mutations, writes the answer key outside the tree
            with its sha256, and replays an existing key so two skill versions face identical mutants.
@@ -372,6 +377,7 @@ var dispatchedCommands = []dispatchedCommand{
 	{"mutate", runMutate},
 	{"replay", runReplay},
 	{"matrix", runMatrix},
+	{"impact", runImpact},
 	{"calibrate", runCalibrate},
 	{"scan", runScan},
 	{"findings", runFindings},
