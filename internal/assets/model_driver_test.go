@@ -259,3 +259,32 @@ func TestModelDriverFindsNothingInACorrectImplementation(t *testing.T) {
 		}
 	}
 }
+
+// The record-and-replay criteria point to how the technique runs with `tsp replay`, and the guide states the rules a
+// replay owes: a declared, sanitized source, noise that never hides the payload, and intended changes named from the
+// requirement.
+func TestRecordReplayTechniqueSaysHowItRuns(t *testing.T) {
+	criteria, err := fs.ReadFile(Skills(), "test-strategy/references/verification-techniques.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	section := string(criteria)
+	if i := strings.Index(section, "## Record and replay, differentially"); i >= 0 {
+		section = section[i:]
+		if j := strings.Index(section[3:], "\n## "); j >= 0 {
+			section = section[:j+3]
+		}
+	}
+	if !strings.Contains(section, "`references/record-replay.md`") {
+		t.Fatalf("the record-and-replay criteria do not point to how the technique runs:\n%s", section)
+	}
+	guide, err := fs.ReadFile(Skills(), "test-strategy/references/record-replay.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"tsp replay", "sanitized", "--normalize", "--intended", "unrequested", "unavailable", "personal data"} {
+		if !strings.Contains(string(guide), want) {
+			t.Errorf("references/record-replay.md does not say %q", want)
+		}
+	}
+}

@@ -65,6 +65,10 @@ is evidence about the normalizer, not about the promise.
 
 **Control:** a promise with no recording must not select it, and a stale recording is `unavailable`, never a pass.
 
+**How:** `references/record-replay.md`: `tsp replay` runs a declared, sanitized recording against the previous and the
+changed version, removes only declared noise, and reports every difference the requirement does not name as
+`unrequested`.
+
 ## Environment matrix
 
 **Applies when** the promise depends on the environment it runs in — OS, architecture, runtime version, filesystem
