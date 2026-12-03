@@ -55,6 +55,25 @@ func TestTestStrategyDescriptionPreservesDiscoveryTriggers(t *testing.T) {
 }
 
 // A normal TSP request loads this embedded skill, not the runtime pilot README.
+// The normal TSP flow rehearses a committed change's integration before calling it ready, and reports each
+// combination, so "it passes on my branch" is never the whole answer.
+func TestTestStrategyRehearsesTheIntegrationBeforeReporting(t *testing.T) {
+	data, err := fs.ReadFile(Skills(), "test-strategy/SKILL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, after, found := strings.Cut(string(data), "**Rehearse the integration.**")
+	step, _, hasReportHeading := strings.Cut(after, "7. **Finish by writing the plan, then the short list.**")
+	if !found || !hasReportHeading {
+		t.Fatal("the installed test-strategy skill must rehearse the integration before reporting")
+	}
+	for _, required := range []string{"`tsp rehearse`", "`--prs`", "`--plan`", "`unavailable`", "`merge-conflict`", "`suite-failure`", "`refused-evidence`"} {
+		if !strings.Contains(step, required) {
+			t.Errorf("the rehearsal step is missing %q", required)
+		}
+	}
+}
+
 func TestTestStrategyRoutesRealRunsBeforeReporting(t *testing.T) {
 	data, err := fs.ReadFile(Skills(), "test-strategy/SKILL.md")
 	if err != nil {
