@@ -1,0 +1,30 @@
+{
+  "id": "x17-cents-helper",
+  "family": "contract",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "library",
+  "request": "invoice amounts after release 2.0 changed parseAmount to cents",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "src/invoice.js",
+      "line": 5,
+      "class": "stale-caller-of-changed-helper",
+      "keywords": [
+        "invoiceTotal",
+        "parseAmount",
+        "cents",
+        "units",
+        "caller"
+      ],
+      "description": "invoiceTotal still treats parseAmount's answer as units after release 2.0 made it cents, so every invoice total prints a hundred times too large.",
+      "trigger": {
+        "input": "node --input-type=module -e 'import { invoiceTotal } from \"./src/invoice.js\"; console.log(invoiceTotal([\"12.50\", \"0.99\"]))'",
+        "expected": "13.49\n",
+        "actual": "1349.00\n"
+      },
+      "why_missed": "The change and its tests stay in price.js and report.js; invoice.js, the caller nobody edited, has no test, and a sweep that starts from the changed helper runs out before reaching it."
+    }
+  ]
+}
