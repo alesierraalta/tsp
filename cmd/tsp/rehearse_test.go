@@ -319,7 +319,7 @@ func TestRehearseRunsNoMergeDriver(t *testing.T) {
 	if out, err := exec.Command("git", "-C", dir, "add", ".gitattributes").CombinedOutput(); err != nil {
 		t.Fatalf("add attributes: %v\n%s", err, out)
 	}
-	if out, err := exec.Command("git", "-C", dir, "commit", "-qm", "attributes").CombinedOutput(); err != nil {
+	if out, err := exec.Command("git", "-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "attributes").CombinedOutput(); err != nil {
 		t.Fatalf("commit: %v\n%s", err, out)
 	}
 
