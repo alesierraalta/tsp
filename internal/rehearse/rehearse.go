@@ -327,8 +327,11 @@ func rehearseOne(ctx context.Context, root, head string, combo Combination, opts
 	}
 }
 
-// gitOverrides disables operator-configured callbacks before status, checkout, or merge.
-// Read keys only: the values are commands and may include private arguments.
+// gitOverrides disables the operator-configured callbacks a rehearsal is not: hooks and fsmonitor, which a merge
+// does not need, and merge drivers, which would decide a conflict the hosting service's merge would report. Checkout
+// filters stay on: they are how the repository turns what it stores into the files a suite reads (Git LFS), so a
+// rehearsal checks out exactly as a clone does. Read keys only: the values are commands and may carry private
+// arguments.
 func gitOverrides(root string, d Deps) ([]string, error) {
 	keys, err := d.Git(root, "config", "--name-only", "--list")
 	if err != nil {
@@ -336,10 +339,7 @@ func gitOverrides(root string, d Deps) ([]string, error) {
 	}
 	overrides := []string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"}
 	for _, key := range strings.Split(keys, "\n") {
-		kind, _, _ := strings.Cut(key, ".")
-		field := key[strings.LastIndexByte(key, '.')+1:]
-		if (kind == "merge" && field == "driver") ||
-			(kind == "filter" && (field == "clean" || field == "smudge" || field == "process")) {
+		if strings.HasPrefix(key, "merge.") && strings.HasSuffix(key, ".driver") {
 			overrides = append(overrides, "-c", key+"=false")
 		}
 	}

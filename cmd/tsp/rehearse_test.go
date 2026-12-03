@@ -338,30 +338,41 @@ func TestRehearseRunsNoMergeDriver(t *testing.T) {
 	}
 }
 
-// Git applies smudge filters while creating the scratch worktree, before any merge.
-func TestRehearseDoesNotRunFiltersDuringCheckout(t *testing.T) {
+// A checkout filter is how the repository turns what it stores into the files its suite reads (Git LFS stores a
+// pointer and smudges it into the content). The rehearsal checks out like any clone does, so a required filter
+// keeps working there: disabling it would fail every checkout, or run the suite against pointers.
+func TestRehearseKeepsTheRepositorysCheckoutFilters(t *testing.T) {
 	bin := buildCLI(t)
 	dir, _ := rehearsalRepo(t, bin)
-	marker := filepath.Join(t.TempDir(), "filter-ran")
-	if err := os.WriteFile(filepath.Join(dir, ".gitattributes"), []byte("a.conf filter=probe\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	for _, args := range [][]string{
-		{"add", ".gitattributes"},
-		{"-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "attributes"},
-		{"branch", "-f", "main", "HEAD"},
-		{"config", "filter.probe.smudge", `printf ran > "` + marker + `"; cat`},
+		{"config", "filter.probe.clean", "sed s/content/pointer/"},
+		{"config", "filter.probe.smudge", "sed s/pointer/content/"},
+		{"config", "filter.probe.required", "true"},
 	} {
 		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, out)
 		}
 	}
-	combos, code, out := runRehearsal(t, dir, bin, "--base", "main", "--suite", "sh check.sh")
-	if code != 0 || len(combos) != 1 || combos[0].Verdict != "clean" {
-		t.Fatalf("rehearsal = %+v, exit %d\n%s", combos, code, out)
+	for name, body := range map[string]string{".gitattributes": "data.txt filter=probe\n", "data.txt": "content\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, err := os.Stat(marker); !os.IsNotExist(err) {
-		t.Fatalf("checkout filter marker must not exist, stat returned %v", err)
+	for _, args := range [][]string{
+		{"add", ".gitattributes", "data.txt"},
+		{"-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "filtered data"},
+		{"branch", "-f", "main", "HEAD"},
+	} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	if stored, err := exec.Command("git", "-C", dir, "show", "HEAD:data.txt").Output(); err != nil || string(stored) != "pointer\n" {
+		t.Fatalf("the filter did not store a pointer: %q, %v", stored, err)
+	}
+	combos, code, out := runRehearsal(t, dir, bin, "--base", "main", "--suite", "grep -qx content data.txt")
+	if code != 0 || len(combos) != 1 || combos[0].Verdict != "clean" {
+		t.Fatalf("a required checkout filter must keep working in the rehearsal: %+v, exit %d\n%s", combos, code, out)
 	}
 }
 
