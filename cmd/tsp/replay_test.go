@@ -3,9 +3,11 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // replayFixture writes two versions of a tiny price CLI and a recording of real invocations. The changed version
@@ -163,6 +165,9 @@ func TestReplayWithoutARecordingSourceIsUnavailable(t *testing.T) {
 // invocations of release 1.4 reports that change as intended and the text total it also changed as unrequested; on
 // the fixed release nothing is unrequested.
 func TestReplayOnTheBenchCaseFindsTheUnrequestedChange(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node is not installed")
+	}
 	bin := buildCLI(t)
 	caseDir := filepath.Join("..", "..", "bench", "cases", "x14-price-cli")
 	for variant, wantText := range map[string]string{"fixture": "unrequested", "fix": "same"} {
@@ -231,6 +236,41 @@ func TestReplayRefusesAnIntendedChangeTheRecordingDoesNotHold(t *testing.T) {
 		"--after", "sh current.sh", "--intended", "intended.txt")
 	if code != 2 || !strings.Contains(out, `"json totals" names no recorded input`) {
 		t.Fatalf("exit %d, output %q; want exit 2 naming the intended change that matches nothing", code, out)
+	}
+}
+
+// The deadline bounds the whole version, not only its shell: a descendant that keeps the output pipes open must not
+// hold the replay past --timeout, and the input it never answered is unavailable.
+func TestReplayDeadlineEndsAVersionThatLeftADescendantRunning(t *testing.T) {
+	bin := buildCLI(t)
+	dir := t.TempDir()
+	for name, body := range map[string]string{
+		"slow.sh":   "sleep 30 &\nwait\n",
+		"rec.jsonl": `{"name":"one","args":[]}` + "\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	started := time.Now()
+	rows, code, out := replayCLI(t, dir, bin, "--recording", "rec.jsonl", "--before", "true", "--after", "sh slow.sh", "--timeout", "1s")
+	if took := time.Since(started); took > 12*time.Second {
+		t.Fatalf("the replay took %s past a 1s deadline", took)
+	}
+	if got := verdicts(rows)["one"]; got.Verdict != "unavailable" || !strings.Contains(got.Detail, "changed") || code != 2 {
+		t.Fatalf("%+v, exit %d; want unavailable naming the changed version and exit 2\n%s", got, code, out)
+	}
+}
+
+// When both versions fail, the report names the same one every time.
+func TestReplayNamesTheSameVersionWhenBothFail(t *testing.T) {
+	bin := buildCLI(t)
+	dir := replayFixture(t)
+	for i := 0; i < 6; i++ {
+		rows, _, out := replayCLI(t, dir, bin, "--recording", "recording.jsonl", "--before", "no-such-previous", "--after", "no-such-changed")
+		if d := verdicts(rows)["json total"].Detail; !strings.Contains(d, "previous version") {
+			t.Fatalf("run %d named %q, want the previous version first every time\n%s", i, d, out)
+		}
 	}
 }
 

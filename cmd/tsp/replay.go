@@ -128,13 +128,18 @@ func runVersion(dir, command string, e replay.Entry, timeout time.Duration) repl
 	cmd := exec.CommandContext(ctx, "sh", append([]string{"-c", command + ` "$@"`, "sh"}, e.Args...)...)
 	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader(e.Stdin)
+	// The deadline ends the version's whole process group, and WaitDelay bounds the wait for pipes a descendant kept
+	// open, so a version that left something running is reported as unanswered instead of holding the replay.
+	processGroup(cmd)
+	cmd.WaitDelay = waitDelayAfterKill
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
+	defer killGroup(cmd)
 	a := replay.Answer{Stdout: stdout.String(), Stderr: stderr.String()}
 	var exit *exec.ExitError
 	switch {
-	case ctx.Err() != nil:
+	case ctx.Err() != nil, errors.Is(err, exec.ErrWaitDelay):
 		a.Err = fmt.Errorf("no answer within %s", timeout)
 	case errors.As(err, &exit) && (exit.ExitCode() == 126 || exit.ExitCode() == 127):
 		a.Err = fmt.Errorf("%q could not be executed (exit %d): %s", command, exit.ExitCode(), strings.TrimSpace(stderr.String()))

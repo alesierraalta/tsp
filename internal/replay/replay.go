@@ -52,9 +52,6 @@ type Result struct {
 // Runner runs one version on one input.
 type Runner func(version string, e Entry) Answer
 
-// A noise pattern removes instrument noise (a timestamp, an id) and leaves the payload. One that leaves no letter or
-// digit of an answer is hiding the answer itself, and an input it would call "same" is unavailable instead.
-
 // Load reads a recording: one JSON object per line, blank lines and lines starting with # ignored. A name is required
 // and unique, because the intended list and the report address inputs by name.
 func Load(path string) ([]Entry, error) {
@@ -131,9 +128,12 @@ func Run(entries []Entry, run Runner, noise []*regexp.Regexp, intended map[strin
 
 func judge(name string, before, after Answer, noise []*regexp.Regexp, intended bool) Result {
 	r := Result{Name: name}
-	for version, a := range map[string]Answer{"previous": before, "changed": after} {
-		if a.Err != nil {
-			r.Verdict, r.Detail = Unavailable, fmt.Sprintf("the %s version could not answer: %v", version, a.Err)
+	for _, v := range []struct {
+		name   string
+		answer Answer
+	}{{"previous", before}, {"changed", after}} {
+		if v.answer.Err != nil {
+			r.Verdict, r.Detail = Unavailable, fmt.Sprintf("the %s version could not answer: %v", v.name, v.answer.Err)
 			return r
 		}
 	}
@@ -164,6 +164,9 @@ func render(a Answer, noise []*regexp.Regexp) (string, bool) {
 	return fmt.Sprintf("exit %d | stdout %s | stderr %s", a.Exit, out, errText), outHidden || errHidden
 }
 
+// normalise replaces declared noise. A noise pattern removes instrument noise (a timestamp, an id) and leaves the
+// payload; one that leaves no letter or digit of an answer is hiding the answer itself, so hidden is true and the
+// input is unavailable rather than "same".
 func normalise(s string, noise []*regexp.Regexp) (string, bool) {
 	s = strings.TrimRight(s, " \t\r\n")
 	if s == "" {
