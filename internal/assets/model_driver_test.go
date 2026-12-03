@@ -288,3 +288,31 @@ func TestRecordReplayTechniqueSaysHowItRuns(t *testing.T) {
 		}
 	}
 }
+
+// The environment-matrix criteria point to how the technique runs with `tsp matrix`, and the guide states what a
+// matrix owes: the declared range read from the project, isolated runtimes, and no environment passed without running.
+func TestEnvironmentMatrixTechniqueSaysHowItRuns(t *testing.T) {
+	criteria, err := fs.ReadFile(Skills(), "test-strategy/references/verification-techniques.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	section := string(criteria)
+	if i := strings.Index(section, "## Environment matrix"); i >= 0 {
+		section = section[i:]
+		if j := strings.Index(section[3:], "\n## "); j >= 0 {
+			section = section[:j+3]
+		}
+	}
+	if !strings.Contains(section, "`references/environment-matrix.md`") {
+		t.Fatalf("the environment-matrix criteria do not point to how the technique runs:\n%s", section)
+	}
+	guide, err := fs.ReadFile(Skills(), "test-strategy/references/environment-matrix.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"tsp matrix", "engines", "go.mod", "docker:", "path:", "never", "unavailable", "not applicable", "minimum"} {
+		if !strings.Contains(string(guide), want) {
+			t.Errorf("references/environment-matrix.md does not say %q", want)
+		}
+	}
+}
