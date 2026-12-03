@@ -137,6 +137,13 @@ commands:
            1 survivors, 2 nothing was measured
            (--cwd, --base, --max-mutants, --workers, --timeout, --fail-on-survivors, --json).
 
+  replay   run recorded real inputs against the previous and the changed version and judge every difference:
+           intended when the requirement names the input, unrequested otherwise. Declared noise (timestamps,
+           ids) is removed first; a pattern that leaves no payload makes the input unavailable. Exit 0 no
+           unrequested difference, 1 an unrequested difference or an intended change that did not happen,
+           2 nothing could be judged (--recording or "recording" in .tsp.json, --before, --after,
+           --intended, --normalize (repeatable), --timeout, --cwd, --json).
+
   calibrate seed sealed defects into a throwaway worktree so a testing run can be measured against ground
            truth it never sees: applies K deterministic mutations, writes the answer key outside the tree
            with its sha256, and replays an existing key so two skill versions face identical mutants.
@@ -347,6 +354,7 @@ var dispatchedCommands = []dispatchedCommand{
 	{"redcheck", runRedcheck},
 	{"verify", runVerify},
 	{"mutate", runMutate},
+	{"replay", runReplay},
 	{"calibrate", runCalibrate},
 	{"scan", runScan},
 	{"findings", runFindings},
