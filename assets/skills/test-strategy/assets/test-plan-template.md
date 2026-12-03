@@ -46,6 +46,14 @@ promise that stayed silent about one, because an omission and an inapplicable te
 | Promise | Where it is written | Technique | Decision | Reason |
 |---|---|---|---|---|
 
+## Metamorphic relations
+
+One row per relation a `metamorphic` decision uses, with the contract line it comes from: a relation no line of the
+contract states is a guessed rule and is not used (`references/metamorphic-testing.md`).
+
+| Relation | Source in the contract | Inputs generated | Result |
+|---|---|---|---|
+
 ## Real-run recipes
 
 How each critical journey is driven for real (`real-run-validation`), so EXECUTE never rediscovers it.

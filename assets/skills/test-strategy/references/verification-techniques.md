@@ -94,6 +94,9 @@ Relations come from the contract, never from what the code happens to do.
 
 **Control:** a promise whose contract names no relation must not select it.
 
+**How:** `references/metamorphic-testing.md`: each relation recorded with its source in the contract, related pairs
+generated from a seed, and the pair that breaks the relation shrunk and pinned.
+
 ## Change-impact ordering (not applicability)
 
 **Applies when** anything must run at all: it decides what to run first, not whether a technique is applicable. The
