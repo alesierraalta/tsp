@@ -72,6 +72,7 @@ func rehearsalRepo(t *testing.T, bin string) (string, string) {
 
 type rehearsedCombination struct {
 	Name    string `json:"name"`
+	Change  string `json:"change"`
 	Verdict string `json:"verdict"`
 	Detail  string `json:"detail"`
 }
@@ -198,7 +199,7 @@ func runRehearsalEnv(t *testing.T, dir, bin string, env []string, args ...string
 // were not.
 func TestRehearseDiscoversOpenPullRequestsIntoTheSameBase(t *testing.T) {
 	bin := buildCLI(t)
-	dir, _ := rehearsalRepo(t, bin)
+	dir, head := rehearsalRepo(t, bin)
 	env := withPullRequests(t, dir, `[
  {"number":7,"headRefName":"legacy","baseRefName":"main","files":[{"path":"check.sh"}]},
  {"number":8,"headRefName":"note","baseRefName":"main","files":[{"path":"note.txt"}]},
@@ -211,6 +212,9 @@ func TestRehearseDiscoversOpenPullRequestsIntoTheSameBase(t *testing.T) {
 	got := map[string]rehearsedCombination{}
 	for _, c := range combos {
 		got[c.Name] = c
+		if c.Change != head[:7] {
+			t.Errorf("%s: change = %q, want %q", c.Name, c.Change, head[:7])
+		}
 	}
 	for name, verdict := range map[string]string{"base": "clean", "base+#7": "suite-failure", "base+#8": "refused-evidence",
 		"base+#11": "merge-conflict", "pr-selection": "clean"} {
@@ -272,6 +276,153 @@ func TestRehearseWithoutPullRequestListingIsUnavailable(t *testing.T) {
 	}
 	if selection.Verdict != "unavailable" || !strings.Contains(selection.Detail, "gh") || code != 2 {
 		t.Fatalf("selection without gh = %+v, exit %d; want unavailable naming gh and exit 2\n%s", selection, code, out)
+	}
+}
+
+// A rehearsal is a dry run of a merge, not a merge: the operator's git hooks (post-merge, post-checkout) must not
+// run for the throwaway worktrees, so a rehearsal never deploys, notifies or rewrites anything a real merge would.
+func TestRehearseRunsNoGitHooks(t *testing.T) {
+	bin := buildCLI(t)
+	dir, _ := rehearsalRepo(t, bin)
+	marker := filepath.Join(t.TempDir(), "hook-ran")
+	hook := "#!/bin/sh\necho \"$0\" >> " + marker + "\n"
+	for _, name := range []string{"post-merge", "post-checkout", "pre-merge-commit"} {
+		if err := os.WriteFile(filepath.Join(dir, ".git", "hooks", name), []byte(hook), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, code, out := runRehearsal(t, dir, bin, "--base", "main", "--suite", "sh check.sh", "--with", "note"); code != 0 {
+		t.Fatalf("rehearsal exit %d\n%s", code, out)
+	}
+	if ran, err := os.ReadFile(marker); err == nil {
+		t.Fatalf("rehearsal ran the repository's git hooks:\n%s", ran)
+	}
+}
+
+// A merge driver is a command the operator's repository configures. A rehearsal is not a merge, so the driver must
+// not run; without it the same merge is a conflict, which is what the rehearsal reports.
+func TestRehearseRunsNoMergeDriver(t *testing.T) {
+	bin := buildCLI(t)
+	dir, _ := rehearsalRepo(t, bin)
+	marker := filepath.Join(t.TempDir(), "driver-ran")
+	for _, args := range [][]string{
+		{"-C", dir, "config", "merge.probe.driver", "cp %A " + marker + "; exit 0"},
+		{"-C", dir, "config", "merge.probe.name", "probe"},
+	} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".gitattributes"), []byte("a.conf merge=probe\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", dir, "add", ".gitattributes").CombinedOutput(); err != nil {
+		t.Fatalf("add attributes: %v\n%s", err, out)
+	}
+	if out, err := exec.Command("git", "-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "attributes").CombinedOutput(); err != nil {
+		t.Fatalf("commit: %v\n%s", err, out)
+	}
+
+	combos, code, out := runRehearsal(t, dir, bin, "--base", "main", "--suite", "sh check.sh", "--with", "clash")
+	if ran, err := os.ReadFile(marker); err == nil {
+		t.Fatalf("rehearsal ran the repository's merge driver:\n%s", ran)
+	}
+	var clash rehearsedCombination
+	for _, c := range combos {
+		if c.Name == "base+clash" {
+			clash = c
+		}
+	}
+	if clash.Verdict != "merge-conflict" || code != 1 {
+		t.Fatalf("with the driver neutralised the merge is %q (exit %d), want merge-conflict and exit 1\n%s", clash.Verdict, code, out)
+	}
+}
+
+// A checkout filter is how the repository turns what it stores into the files its suite reads (Git LFS stores a
+// pointer and smudges it into the content). The rehearsal checks out like any clone does, so a required filter
+// keeps working there: disabling it would fail every checkout, or run the suite against pointers.
+func TestRehearseKeepsTheRepositorysCheckoutFilters(t *testing.T) {
+	bin := buildCLI(t)
+	dir, _ := rehearsalRepo(t, bin)
+	for _, args := range [][]string{
+		{"config", "filter.probe.clean", "sed s/content/pointer/"},
+		{"config", "filter.probe.smudge", "sed s/pointer/content/"},
+		{"config", "filter.probe.required", "true"},
+	} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	for name, body := range map[string]string{".gitattributes": "data.txt filter=probe\n", "data.txt": "content\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{
+		{"add", ".gitattributes", "data.txt"},
+		{"-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "filtered data"},
+		{"branch", "-f", "main", "HEAD"},
+	} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	if stored, err := exec.Command("git", "-C", dir, "show", "HEAD:data.txt").Output(); err != nil || string(stored) != "pointer\n" {
+		t.Fatalf("the filter did not store a pointer: %q, %v", stored, err)
+	}
+	combos, code, out := runRehearsal(t, dir, bin, "--base", "main", "--suite", "grep -qx content data.txt")
+	if code != 0 || len(combos) != 1 || combos[0].Verdict != "clean" {
+		t.Fatalf("a required checkout filter must keep working in the rehearsal: %+v, exit %d\n%s", combos, code, out)
+	}
+}
+
+// A suite that never starts is no verdict about the combination: unavailable with the reason and exit 2, never the
+// suite-failure and exit 1 a broken change carries.
+func TestRehearseReportsAnUnrunnableSuiteAsUnavailable(t *testing.T) {
+	bin := buildCLI(t)
+	dir, _ := rehearsalRepo(t, bin)
+	combos, code, out := runRehearsal(t, dir, bin, "--base", "main", "--suite", "no-such-suite-binary-551")
+	if code != 2 || len(combos) != 1 || combos[0].Verdict != "unavailable" || !strings.Contains(combos[0].Detail, "cannot run") {
+		t.Fatalf("unrunnable suite = %+v, exit %d; want unavailable naming the suite and exit 2\n%s", combos, code, out)
+	}
+}
+
+// The base may be spelled as a full remote ref; pull request discovery must still match it against each pull
+// request's base branch instead of skipping every one and reporting a clean selection.
+func TestRehearseAcceptsAFullRemoteRefAsTheBase(t *testing.T) {
+	bin := buildCLI(t)
+	dir, _ := rehearsalRepo(t, bin)
+	env := withPullRequests(t, dir, `[{"number":7,"headRefName":"legacy","baseRefName":"main","files":[{"path":"check.sh"}]}]`)
+	if out, err := exec.Command("git", "-C", dir, "update-ref", "refs/remotes/origin/main", "main").CombinedOutput(); err != nil {
+		t.Fatalf("update-ref: %v\n%s", err, out)
+	}
+	combos, code, out := runRehearsalEnv(t, dir, bin, env, "--base", "refs/remotes/origin/main", "--suite", "sh check.sh", "--prs")
+	var selected bool
+	for _, c := range combos {
+		if c.Name == "base+#7" {
+			selected = true
+		}
+	}
+	if !selected || code != 1 {
+		t.Fatalf("full remote base: #7 was not rehearsed (exit %d)\n%s", code, out)
+	}
+}
+
+// With no pull request that can be rehearsed, the selection says so and is unavailable, so "nothing to rehearse"
+// never reads as "integrates cleanly".
+func TestRehearseSelectionWithoutRehearsablePullsIsUnavailable(t *testing.T) {
+	bin := buildCLI(t)
+	dir, _ := rehearsalRepo(t, bin)
+	env := withPullRequests(t, dir, `[{"number":10,"headRefName":"change","baseRefName":"main","files":[]}]`)
+	combos, code, out := runRehearsalEnv(t, dir, bin, env, "--base", "main", "--suite", "sh check.sh", "--prs")
+	var selection rehearsedCombination
+	for _, c := range combos {
+		if c.Name == "pr-selection" {
+			selection = c
+		}
+	}
+	if selection.Verdict != "unavailable" || code != 2 {
+		t.Fatalf("empty selection = %+v (exit %d), want unavailable and exit 2\n%s", selection, code, out)
 	}
 }
 

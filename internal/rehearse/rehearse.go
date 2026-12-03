@@ -29,6 +29,7 @@ const (
 // Combination is one rehearsed integration: the base, the change, and the companions merged with it.
 type Combination struct {
 	Name       string   `json:"name"`
+	Change     string   `json:"change,omitempty"` // the change under rehearsal, short commit
 	Companions []string `json:"companions,omitempty"`
 	Verdict    Verdict  `json:"verdict"`
 	Detail     string   `json:"detail,omitempty"`
@@ -85,6 +86,15 @@ func Run(ctx context.Context, opts Options, d Deps) ([]Combination, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s is not inside a git repository", ErrUsage, opts.Dir)
 	}
+	overrides, err := gitOverrides(root, d)
+	if err != nil {
+		return nil, fmt.Errorf("%w: cannot inspect git configuration before rehearsal: %v", ErrUsage, err)
+	}
+	git := d.Git
+	d.Git = func(dir string, args ...string) (string, error) {
+		cmd := make([]string, 0, len(overrides)+len(args))
+		return git(dir, append(append(cmd, overrides...), args...)...)
+	}
 	head, err := d.Git(root, "rev-parse", "HEAD")
 	if err != nil {
 		return nil, fmt.Errorf("%w: the repository has no commit to rehearse", ErrUsage)
@@ -97,18 +107,30 @@ func Run(ctx context.Context, opts Options, d Deps) ([]Combination, error) {
 	for _, ref := range opts.With {
 		combos = append(combos, Combination{Name: "base+" + ref, Companions: []string{ref}})
 	}
+	change := head
+	if len(change) > 7 {
+		change = change[:7]
+	}
 	var selection []Combination
 	if opts.PRs {
 		prs, chosen := selectPulls(root, head, opts, d)
 		combos = append(combos, prs...)
+		chosen.Change = change
 		selection = []Combination{chosen}
+	}
+	for i := range combos {
+		combos[i].Change = change
 	}
 	// A worktree sees commits only: an uncommitted change would be rehearsed without the part that is not committed,
 	// and the answer would describe code nobody will merge.
 	if status, err := d.Git(root, "status", "--porcelain", "--untracked-files=no"); err != nil || status != "" {
+		const reason = "the change has uncommitted edits; commit them, then rehearse, so the worktrees see the change that will merge"
 		for i := range combos {
-			combos[i].Verdict = Unavailable
-			combos[i].Detail = "the change has uncommitted edits; commit them, then rehearse, so the worktrees see the change that will merge"
+			combos[i].Verdict, combos[i].Detail = Unavailable, reason
+		}
+		// Nothing ran, so the selection cannot claim anything was rehearsed.
+		for i := range selection {
+			selection[i].Verdict, selection[i].Detail = Unavailable, reason
 		}
 		return append(combos, selection...), nil
 	}
@@ -139,7 +161,11 @@ func selectPulls(root, head string, opts Options, d Deps) ([]Combination, Combin
 	if remote == "" {
 		remote = "origin"
 	}
+	// The base may be spelled origin/main or refs/remotes/origin/main; the pull request side speaks the first form.
 	baseBranch := strings.TrimPrefix(opts.Base, remote+"/")
+	if full, err := d.Git(root, "rev-parse", "--abbrev-ref", opts.Base); err == nil && full != "" && full != "HEAD" {
+		baseBranch = strings.TrimPrefix(full, remote+"/")
+	}
 	own, _ := d.Git(root, "rev-parse", "--abbrev-ref", "HEAD")
 	picked, skipped := partitionPulls(pulls, own, baseBranch)
 	picked, over := rankAndLimit(picked, changedPaths(root, opts.Base+"..."+head, d), opts.MaxPRs)
@@ -152,6 +178,9 @@ func selectPulls(root, head string, opts Options, d Deps) ([]Combination, Combin
 		candidates = append(candidates, fmt.Sprintf("#%d", p.Number))
 	}
 	selection.Verdict = Clean
+	if len(picked) == 0 {
+		selection.Verdict = Unavailable
+	}
 	selection.Detail = fmt.Sprintf("%d of %d open pull requests into %s rehearsed", len(picked), len(pulls), baseBranch)
 	if len(candidates) > 0 {
 		selection.Detail += ": " + strings.Join(candidates, ", ")
@@ -284,8 +313,8 @@ func rehearseOne(ctx context.Context, root, head string, combo Combination, opts
 	if opts.Plan == "" {
 		return Clean, ""
 	}
-	if _, err := os.Stat(filepath.Join(tree, opts.Plan)); err != nil {
-		return Unavailable, fmt.Sprintf("the evidence plan %s is not in this combination", opts.Plan)
+	if body, err := os.ReadFile(filepath.Join(tree, opts.Plan)); err != nil || len(body) == 0 {
+		return Unavailable, fmt.Sprintf("the evidence plan %s cannot be read in this combination: %v", opts.Plan, err)
 	}
 	code, output := d.Admit(ctx, tree, filepath.Join(tree, opts.Plan), opts.Only, opts.Timeout)
 	switch code {
@@ -296,6 +325,25 @@ func rehearseOne(ctx context.Context, root, head string, combo Combination, opts
 	default:
 		return Unavailable, "the evidence could not be replayed: " + output
 	}
+}
+
+// gitOverrides disables the operator-configured callbacks a rehearsal is not: hooks and fsmonitor, which a merge
+// does not need, and merge drivers, which would decide a conflict the hosting service's merge would report. Checkout
+// filters stay on: they are how the repository turns what it stores into the files a suite reads (Git LFS), so a
+// rehearsal checks out exactly as a clone does. Read keys only: the values are commands and may carry private
+// arguments.
+func gitOverrides(root string, d Deps) ([]string, error) {
+	keys, err := d.Git(root, "config", "--name-only", "--list")
+	if err != nil {
+		return nil, err
+	}
+	overrides := []string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"}
+	for _, key := range strings.Split(keys, "\n") {
+		if strings.HasPrefix(key, "merge.") && strings.HasSuffix(key, ".driver") {
+			overrides = append(overrides, "-c", key+"=false")
+		}
+	}
+	return overrides, nil
 }
 
 // Exit is the process status a rehearsal carries: 1 when any combination broke, else 2 when any could not be
