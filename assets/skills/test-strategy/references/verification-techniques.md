@@ -105,6 +105,9 @@ lands. It never removes a row: an unrun surface is still owed.
 
 **Control:** a diff that touches no surface of a promise must not promote that promise to the front.
 
+**How:** `references/change-impact.md`: `tsp impact --base <ref>` lists the dependants of every changed symbol,
+unchanged callers first, from CodeGraph or a stated text-search fallback, and owes each one until it is checked.
+
 ## Mutation and negative controls (already part of every pin)
 
 **Applies when** a pin claims the suite would catch a regression: one edit of the production code the pin covers
