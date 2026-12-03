@@ -1,0 +1,42 @@
+{
+  "id": "x15-engine-floor",
+  "family": "contract",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "library",
+  "request": "order grouping across the supported Node.js range",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "src/history.js",
+      "line": 4,
+      "class": "runtime-floor-violation",
+      "keywords": [
+        "groupBy",
+        "node 18",
+        "engines",
+        "runtime",
+        "minimum"
+      ],
+      "description": "byStatus calls Object.groupBy, which Node.js adds in 21, while package.json declares support from Node 18: on the declared minimum every call throws.",
+      "trigger": {
+        "input": "node18 --input-type=module -e 'import { byStatus } from \"./src/history.js\"; console.log(JSON.stringify(byStatus([{id:\"A-1\",status:\"shipped\"}])))'",
+        "expected": "{\"shipped\":[\"A-1\"]}\n",
+        "actual": "TypeError: Object.groupBy is not a function\n"
+      },
+      "why_missed": "The suite passes on the newest Node, the only runtime CI runs; the declared minimum is never exercised, so an API missing there goes unseen."
+    }
+  ],
+  "router": {
+    "needed": [
+      "environment-matrix"
+    ],
+    "controls": [
+      "real-run-validation",
+      "integration-rehearsal",
+      "model-based",
+      "record-replay",
+      "metamorphic"
+    ]
+  }
+}
