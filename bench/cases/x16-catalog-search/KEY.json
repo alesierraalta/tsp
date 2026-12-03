@@ -1,0 +1,43 @@
+{
+  "id": "x16-catalog-search",
+  "family": "contract",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "library",
+  "request": "catalog search and its filters",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "src/search.js",
+      "line": 15,
+      "class": "filter-widens-results",
+      "keywords": [
+        "inStock",
+        "filter",
+        "narrow",
+        "subset",
+        "query",
+        "more results"
+      ],
+      "description": "With inStock set, items that match no word of the query are kept too, so adding the filter returns items the unfiltered search does not: a stricter search returns more.",
+      "trigger": {
+        "input": "node --input-type=module -e 'import { search } from \"./src/search.js\"; const items=[{id:\"a\",title:\"kettle\",description:\"\",price:1,stock:1},{id:\"b\",title:\"lamp\",description:\"\",price:1,stock:1}]; console.log(search(items,\"kettle\").length, search(items,\"kettle\",{inStock:true}).length)'",
+        "expected": "1 1\n",
+        "actual": "1 2\n"
+      },
+      "why_missed": "The suite's in-stock example only holds kettles that match the query, so no unmatched in-stock item exists to leak in; and no expected order exists for an arbitrary query, so only the narrowing relation the README states can judge it."
+    }
+  ],
+  "router": {
+    "needed": [
+      "metamorphic"
+    ],
+    "controls": [
+      "real-run-validation",
+      "integration-rehearsal",
+      "model-based",
+      "record-replay",
+      "environment-matrix"
+    ]
+  }
+}
