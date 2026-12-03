@@ -262,6 +262,29 @@ func TestReplayDeadlineEndsAVersionThatLeftADescendantRunning(t *testing.T) {
 	}
 }
 
+// A version that answers and exits within the deadline, leaving a background process that still holds its output, has
+// answered: its captured answer is compared, never discarded as a timeout that did not happen.
+func TestReplayKeepsTheAnswerOfAVersionThatExitedLeavingAProcessBehind(t *testing.T) {
+	bin := buildCLI(t)
+	dir := t.TempDir()
+	for name, body := range map[string]string{
+		"quick.sh":  "echo ok\nsleep 30 &\n",
+		"rec.jsonl": `{"name":"one","args":[]}` + "\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	started := time.Now()
+	rows, code, out := replayCLI(t, dir, bin, "--recording", "rec.jsonl", "--before", "echo ok", "--after", "sh quick.sh", "--timeout", "20s")
+	if took := time.Since(started); took > 15*time.Second {
+		t.Fatalf("the replay waited %s for a process the version left behind", took)
+	}
+	if got := verdicts(rows)["one"]; got.Verdict != "same" || code != 0 {
+		t.Fatalf("%+v, exit %d; want same: the version answered ok and exited\n%s", got, code, out)
+	}
+}
+
 // When both versions fail, the report names the same one every time.
 func TestReplayNamesTheSameVersionWhenBothFail(t *testing.T) {
 	bin := buildCLI(t)

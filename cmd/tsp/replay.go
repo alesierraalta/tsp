@@ -137,9 +137,17 @@ func runVersion(dir, command string, e replay.Entry, timeout time.Duration) repl
 	err := cmd.Run()
 	defer killGroup(cmd)
 	a := replay.Answer{Stdout: stdout.String(), Stderr: stderr.String()}
+	// ErrWaitDelay before the deadline means the version exited and a process it left behind kept the pipes open: the
+	// version answered, so its exit status stands and the answer captured so far is compared.
+	if errors.Is(err, exec.ErrWaitDelay) && ctx.Err() == nil && cmd.ProcessState != nil {
+		err = nil
+		if code := cmd.ProcessState.ExitCode(); code != 0 {
+			a.Exit = code
+		}
+	}
 	var exit *exec.ExitError
 	switch {
-	case ctx.Err() != nil, errors.Is(err, exec.ErrWaitDelay):
+	case ctx.Err() != nil:
 		a.Err = fmt.Errorf("no answer within %s", timeout)
 	case errors.As(err, &exit) && (exit.ExitCode() == 126 || exit.ExitCode() == 127):
 		a.Err = fmt.Errorf("%q could not be executed (exit %d): %s", command, exit.ExitCode(), strings.TrimSpace(stderr.String()))
