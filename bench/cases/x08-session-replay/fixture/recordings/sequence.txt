@@ -1,0 +1,12 @@
+start
+record a
+record b
+record b
+complete 3
+pause
+resume
+record c
+complete 3
+record d
+resume
+start

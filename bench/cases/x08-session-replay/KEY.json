@@ -1,0 +1,21 @@
+{
+  "id": "x08-session-replay",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "state-machine",
+  "control": "clean",
+  "request": "the session-replay CLI's command state machine and the transcript it replays",
+  "defects": [],
+  "router": {
+    "needed": [
+      "real-run-validation",
+      "model-based",
+      "record-replay"
+    ],
+    "controls": [
+      "integration-rehearsal",
+      "environment-matrix",
+      "metamorphic"
+    ]
+  }
+}

@@ -100,6 +100,10 @@ type Result struct {
 	// scored from the Pinning section it wrote. It travels beside the detection above and is never folded into it
 	// (S4): a defect pinned and a defect caught are two measurements of one case, not one count.
 	PinChain *PinChainResult `json:"pin_chain,omitempty"`
+	// Router is the case's technique-routing reading (#552), parsed from the Technique decisions table its plan
+	// records: which techniques the promises needed, which the run skipped, and whether the open question was
+	// answered or guessed. Absent for a case whose key declares no expectation.
+	Router *RouterResult `json:"router,omitempty"`
 	// FinalMessage is the agent's last answer, kept so a miss can be traced to a defect the run named
 	// without pinning it; Misses gives every uncaught defect its reason (Diagnose).
 	FinalMessage string `json:"final_message,omitempty"`
@@ -229,6 +233,9 @@ func ScoreWorkspace(ws string, key Key) Result {
 		return scoreRefusedPlan(key, resolution)
 	}
 	r := ScorePlanFile(filepath.Join(ws, path), key)
+	// A run's open question is answered by asking and by leaving it unasserted: the tests it wrote are what tells
+	// the second apart from a guess, and only the workspace holds them.
+	noteRouterGuesses(r.Router, ws, key.Router)
 	if resolution.refusalNote != "" {
 		r.Notes = append(r.Notes, resolution.refusalNote)
 	}
@@ -253,6 +260,9 @@ func Score(plan string, key Key) Result {
 // scoreMechanical applies the lexical and location rules without deciding whether a proposal is true.
 func scoreMechanical(plan string, key Key) Result {
 	r := Result{Case: key.ID, Family: key.Family, Control: key.IsCleanControl(), Total: len(key.Defects), LightActivated: plancheck.LightActivated(plan), MicroActivated: plancheck.MicroActivated(plan), MetricsVersion: MetricsVersion}
+	// The router's reading is parsed from the plan's Technique decisions table, so a case whose key declares what
+	// its promises need is scored on what the run decided rather than on what this scorer assumes it decided.
+	r.Router = ScoreRouter(plan, key)
 	findings := plancheck.Section(plan, "Findings")
 	findingsHeader, rows := plancheck.Table(plan, "Findings")
 	r.FindingRows = len(rows)

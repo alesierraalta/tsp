@@ -227,6 +227,13 @@ type Aggregate struct {
 	// MicroActivated counts the valid runs whose own plan is an activated micro plan, apart from
 	// LightActivated, so a reading can say how often the micro path ran and what it cost.
 	MicroActivated int `json:"micro_activated"`
+	// RouterNeeded, RouterSelected, RouterControls and RouterSkipped sum the technique-routing reading over the
+	// runs whose case declares router expectations (#552). Both rates are arithmetic over these four numbers;
+	// they stay zero for a reading whose corpus declares none, so every reading taken before it reads the same.
+	RouterNeeded   int `json:"router_needed,omitempty"`
+	RouterSelected int `json:"router_selected,omitempty"`
+	RouterControls int `json:"router_controls,omitempty"`
+	RouterSkipped  int `json:"router_skipped,omitempty"`
 	// FixLoop is the --fix-loop measurement: per-arm totals over the runs whose loop completed. A reading that
 	// did not run one carries none, so its summary and its comparisons stay what they were.
 	FixLoop        *FixLoopTotals `json:"fix_loop,omitempty"`
@@ -601,6 +608,7 @@ func finalizeAggregate(agg *Aggregate) {
 	agg.ClaimedPinned, agg.FalsePositives, agg.ControlInventions = 0, 0, 0
 	agg.Pinned, agg.Refuted, agg.Blocked = 0, 0, 0
 	agg.Invalid, agg.Failed, agg.NoPlan, agg.LightActivated, agg.MicroActivated = 0, 0, 0, 0, 0
+	agg.RouterNeeded, agg.RouterSelected, agg.RouterControls, agg.RouterSkipped = 0, 0, 0, 0
 	agg.AdjudicatedTrue, agg.AdjudicatedFalse, agg.OutOfScope = 0, 0, 0
 	agg.PendingAdjudication = 0
 	agg.CaughtByRound, agg.BrokenByRound = nil, nil
@@ -642,6 +650,14 @@ func finalizeAggregate(agg *Aggregate) {
 		}
 		if r.MicroActivated {
 			agg.MicroActivated++
+		}
+		// The router's numbers are summed before the control skip below: a clean control can carry router
+		// expectations, and its decisions are the other half of what the benchmark measures here.
+		if r.Router != nil {
+			agg.RouterNeeded += r.Router.Needed
+			agg.RouterSelected += r.Router.SelectedInNeeded
+			agg.RouterControls += r.Router.Controls
+			agg.RouterSkipped += r.Router.SkippedInControl
 		}
 		if r.Control {
 			continue
@@ -1222,6 +1238,7 @@ func Summary(agg Aggregate) string {
 	b.WriteString(familySection(agg))
 	b.WriteString(indexSection(agg))
 	b.WriteString(missSection(agg))
+	b.WriteString(routerSection(agg))
 	return b.String()
 }
 

@@ -64,6 +64,10 @@ type Key struct {
 	// Traps holds documented false-positive bait; optional, and read only by adjudication — never
 	// by defect scoring, which must stay trap-blind by construction.
 	Traps []Trap `json:"traps,omitempty"`
+	// Router is what the case's promises demand of the technique router: which techniques they need, which they
+	// must not choose, and the one promise whose expected result the requirement never states. Optional, so a case
+	// written before the router existed keeps scoring what it always scored.
+	Router *RouterExpectation `json:"router,omitempty"`
 }
 
 // RequestText is the case's bounded request, or "" when it declares none.
@@ -143,6 +147,7 @@ func (k Key) Validate() error {
 	}
 	problems = append(problems, controlProblems(k.Control, len(k.Defects))...)
 	problems = append(problems, familyProblems(k.Family)...)
+	problems = append(problems, k.Router.problems()...)
 	seen := map[string]bool{}
 	for i, d := range k.Defects {
 		switch {
