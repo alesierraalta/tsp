@@ -144,6 +144,13 @@ commands:
            2 nothing could be judged (--recording or "recording" in .tsp.json, --before, --after,
            --intended, --normalize (repeatable), --timeout, --cwd, --json).
 
+  matrix   run the suite in every environment the project declares and name the one that fails. An environment
+           that cannot be provisioned is unavailable, never passed; one environment runs once and the matrix is
+           not applicable; the minimum package.json engines or go.mod declares is owed. Exit 0 every environment
+           passed, 1 the suite failed in one, 2 one could not run or the declared minimum ran nowhere
+           (--suite, --env name=path:<bin dir>|name=docker:<image> (repeatable) or "environments" in .tsp.json,
+           --timeout, --cwd, --json).
+
   calibrate seed sealed defects into a throwaway worktree so a testing run can be measured against ground
            truth it never sees: applies K deterministic mutations, writes the answer key outside the tree
            with its sha256, and replays an existing key so two skill versions face identical mutants.
@@ -355,6 +362,7 @@ var dispatchedCommands = []dispatchedCommand{
 	{"verify", runVerify},
 	{"mutate", runMutate},
 	{"replay", runReplay},
+	{"matrix", runMatrix},
 	{"calibrate", runCalibrate},
 	{"scan", runScan},
 	{"findings", runFindings},
