@@ -4,8 +4,8 @@ description: "Trigger: haz el TSP, haz TSP, TSP, haz test stragety, haz test str
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.7.28"
-  requires_tsp: "0.9.4"
+  version: "0.7.29"
+  requires_tsp: "0.9.5"
   requires_tpp: "0.5.1"
   scope: [common]
   auto_invoke: "Any request to test something: find the defects the green suite misses and pin each one with a failing test"
@@ -182,6 +182,19 @@ promise × class is, and step 6 says when it is complete.
     promise requires that interface. A recipe that reproduces a known failure proves the observation,
     not that the defective variant passed. No second user request is needed to do this step.
 
+6d. **Rehearse the integration.** A change that passes on its own branch can still break once it lands next
+    to other work. When the change is committed and has a base it will merge into, run `tsp rehearse` with
+    `--base <upstream>` and `--suite '<suite command>'`, `--plan` with the plan path so the change's admitted evidence
+    is replayed in each combination, and `--prs` so every open pull request into the same base is rehearsed
+    (add `--with <ref>` for a branch that has no pull request). It merges the change onto the base, alone and
+    next to each of them, in throwaway worktrees, and judges each combination: `clean`, `merge-conflict`,
+    `suite-failure`, `refused-evidence` (a pinned observation no longer holds there) or `unavailable`.
+    Report every combination that is not clean with its detail and the pull request it involves, and the
+    `pr-selection` line saying which pull requests were rehearsed and which were skipped. `unavailable` is
+    never a pass: an uncommitted change, a missing `gh`, or a combination that could not be built is reported
+    as such, and the change is not called ready on that combination. Without a base (a repository with no
+    upstream), say the rehearsal was not applicable and why.
+
 7. **Finish by writing the plan, then the short list.** The plan is the record a later reviewer and
    `tsp plan gaps` read, so it is written before the chat summary: `tsp plan init` when the
    repository has none (`--micro` for a single function), one `tsp plan add-finding` row per
@@ -193,8 +206,8 @@ promise × class is, and step 6 says when it is complete.
    whose command cannot run. Then report in the chat: each defect as `path:line` plus
    the test that pins it, the cells that stayed unprobed with their reason, which witnesses
    stayed local instead of landing in the suite, and each journey step 6c drove or ruled out, with its status
-   (`passed`, `failed`, `unavailable` or `not applicable`), its evidence id and its reason. A run that
-   leaves no plan leaves nothing to audit.
+   (`passed`, `failed`, `unavailable` or `not applicable`), its evidence id and its reason, and the
+   rehearsal's verdict for each combination step 6d ran. A run that leaves no plan leaves nothing to audit.
    Every defect the chat report names is already a Findings row: a defect that lives only in the
    report is lost to every reader of the plan. Before sending the report, write it to a temporary
    file outside the repository (or pipe it) and run `tsp plan check --report <file>` (`--report -`

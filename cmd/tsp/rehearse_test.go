@@ -149,6 +149,132 @@ func TestRehearseReportsACleanIntegrationAsClean(t *testing.T) {
 	}
 }
 
+// withPullRequests gives the rehearsal repository an origin whose refs/pull/N/head carry the companion branches,
+// as GitHub publishes them, and a gh on PATH that lists those pull requests. It returns the environment to run with.
+func withPullRequests(t *testing.T, dir string, listing string) []string {
+	t.Helper()
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	for _, args := range [][]string{
+		{"init", "-q", "--bare", origin},
+		{"-C", dir, "remote", "add", "origin", origin},
+		{"-C", dir, "push", "-q", "origin", "main", "legacy:refs/pull/7/head", "note:refs/pull/8/head",
+			"clash:refs/pull/9/head", "change:refs/pull/10/head", "clash:refs/pull/11/head"},
+	} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	bin := t.TempDir()
+	script := "#!/bin/sh\ncat <<'JSON'\n" + listing + "\nJSON\n"
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return []string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH")}
+}
+
+func runRehearsalEnv(t *testing.T, dir, bin string, env []string, args ...string) ([]rehearsedCombination, int, string) {
+	t.Helper()
+	cmd := exec.Command(bin, append([]string{"rehearse", "--json"}, args...)...)
+	cmd.Dir = dir
+	cmd.Env = append(append(os.Environ(), "XDG_CACHE_HOME="+t.TempDir()), env...)
+	out, err := cmd.Output()
+	code := 0
+	var ee exec.ExitError
+	if asExit(err, &ee) {
+		code = ee.ExitCode()
+	} else if err != nil {
+		t.Fatalf("rehearse: %v", err)
+	}
+	var combos []rehearsedCombination
+	if json.Unmarshal(out, &combos) != nil {
+		t.Fatalf("rehearse --json printed no combinations (exit %d): %s", code, out)
+	}
+	return combos, code, string(out)
+}
+
+// --prs rehearses the change next to every open pull request into the same base, not only those that touch its
+// files: the legacy pull request edits a different file and still breaks the change. The change's own pull
+// request and one into another base are skipped, and the selection says which were rehearsed and why others
+// were not.
+func TestRehearseDiscoversOpenPullRequestsIntoTheSameBase(t *testing.T) {
+	bin := buildCLI(t)
+	dir, _ := rehearsalRepo(t, bin)
+	env := withPullRequests(t, dir, `[
+ {"number":7,"headRefName":"legacy","baseRefName":"main","files":[{"path":"check.sh"}]},
+ {"number":8,"headRefName":"note","baseRefName":"main","files":[{"path":"note.txt"}]},
+ {"number":9,"headRefName":"clash","baseRefName":"release","files":[{"path":"a.conf"}]},
+ {"number":10,"headRefName":"change","baseRefName":"main","files":[{"path":"a.conf"}]},
+ {"number":11,"headRefName":"clash-again","baseRefName":"main","files":[{"path":"a.conf"}]}
+]`)
+	combos, code, out := runRehearsalEnv(t, dir, bin, env, "--base", "origin/main", "--suite", "sh check.sh", "--plan", "plan.md", "--prs")
+
+	got := map[string]rehearsedCombination{}
+	for _, c := range combos {
+		got[c.Name] = c
+	}
+	for name, verdict := range map[string]string{"base": "clean", "base+#7": "suite-failure", "base+#8": "refused-evidence",
+		"base+#11": "merge-conflict", "pr-selection": "clean"} {
+		if got[name].Verdict != verdict {
+			t.Errorf("%s: verdict %q, want %q\n%s", name, got[name].Verdict, verdict, out)
+		}
+	}
+	if _, rehearsed := got["base+#9"]; rehearsed {
+		t.Errorf("a pull request into another base was rehearsed\n%s", out)
+	}
+	if _, rehearsed := got["base+#10"]; rehearsed {
+		t.Errorf("the change's own pull request was rehearsed against itself\n%s", out)
+	}
+	if conflict := got["base+#11"].Detail; !strings.Contains(conflict, "#11") || !strings.Contains(conflict, "a.conf") {
+		t.Errorf("conflict detail %q must name the pull request and the file, not a commit hash", conflict)
+	}
+	// The pull request that touches the change's file is rehearsed before the ones that do not.
+	if strings.Index(out, `"base+#11"`) > strings.Index(out, `"base+#7"`) {
+		t.Errorf("the overlapping pull request #11 was not rehearsed first\n%s", out)
+	}
+	selection := got["pr-selection"].Detail
+	for _, want := range []string{"#7", "#8", "#9", "#10", "#11"} {
+		if !strings.Contains(selection, want) {
+			t.Errorf("selection %q does not account for %s", selection, want)
+		}
+	}
+	if code != 1 {
+		t.Fatalf("exit = %d, want 1\n%s", code, out)
+	}
+}
+
+// Without a way to list open pull requests, --prs cannot say the change integrates with them: the selection is
+// unavailable with the reason, and the exit is 2, never the 0 of a clean rehearsal.
+func TestRehearseWithoutPullRequestListingIsUnavailable(t *testing.T) {
+	bin := buildCLI(t)
+	dir, _ := rehearsalRepo(t, bin)
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is required")
+	}
+	bare := t.TempDir()
+	if err := os.Symlink(gitPath, filepath.Join(bare, "git")); err != nil {
+		t.Fatal(err)
+	}
+	shPath, _ := exec.LookPath("sh")
+	if err := os.Symlink(shPath, filepath.Join(bare, "sh")); err != nil {
+		t.Fatal(err)
+	}
+	catPath, _ := exec.LookPath("cat")
+	if err := os.Symlink(catPath, filepath.Join(bare, "cat")); err != nil {
+		t.Fatal(err)
+	}
+	combos, code, out := runRehearsalEnv(t, dir, bin, []string{"PATH=" + bare}, "--base", "main", "--suite", "sh check.sh", "--prs")
+	var selection rehearsedCombination
+	for _, c := range combos {
+		if c.Name == "pr-selection" {
+			selection = c
+		}
+	}
+	if selection.Verdict != "unavailable" || !strings.Contains(selection.Detail, "gh") || code != 2 {
+		t.Fatalf("selection without gh = %+v, exit %d; want unavailable naming gh and exit 2\n%s", selection, code, out)
+	}
+}
+
 // A change that is not committed cannot be rehearsed: the worktrees see only commits, so the answer is
 // unavailable with the reason, never clean, and exit 2 says nothing was judged.
 func TestRehearseRefusesToCallAnUncommittedChangeClean(t *testing.T) {
