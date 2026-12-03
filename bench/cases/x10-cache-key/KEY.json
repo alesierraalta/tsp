@@ -1,0 +1,21 @@
+{
+  "id": "x10-cache-key",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "library",
+  "control": "clean",
+  "request": "the normalised form of a name and the cache key built from it",
+  "defects": [],
+  "router": {
+    "needed": [
+      "metamorphic"
+    ],
+    "controls": [
+      "real-run-validation",
+      "integration-rehearsal",
+      "model-based",
+      "record-replay",
+      "environment-matrix"
+    ]
+  }
+}

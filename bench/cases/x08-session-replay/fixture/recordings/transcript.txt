@@ -1,0 +1,12 @@
+start=true state=uploading
+record=true state=uploading
+record=true state=uploading
+record=true state=uploading
+complete=false state=uploading
+pause=true state=paused
+resume=true state=uploading
+record=true state=uploading
+complete=true state=completed
+record=false state=completed
+resume=false state=completed
+start=false state=completed

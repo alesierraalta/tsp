@@ -1,0 +1,21 @@
+{
+  "id": "x09-window-matrix",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "library",
+  "control": "clean",
+  "request": "the reporting day the day-window module gives an instant",
+  "defects": [],
+  "router": {
+    "needed": [
+      "environment-matrix"
+    ],
+    "controls": [
+      "real-run-validation",
+      "integration-rehearsal",
+      "model-based",
+      "record-replay",
+      "metamorphic"
+    ]
+  }
+}

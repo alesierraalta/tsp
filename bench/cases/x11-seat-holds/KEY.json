@@ -1,0 +1,31 @@
+{
+  "id": "x11-seat-holds",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "library",
+  "control": "clean",
+  "request": "seat holds: holding, selling and releasing seats of a venue",
+  "defects": [],
+  "router": {
+    "needed": [
+      "model-based"
+    ],
+    "controls": [
+      "real-run-validation",
+      "integration-rehearsal",
+      "record-replay",
+      "environment-matrix",
+      "metamorphic"
+    ],
+    "open_question": {
+      "promise": "releasing a seat that is free (never held)",
+      "keywords": [
+        "release",
+        "releasing"
+      ],
+      "guessed": [
+        "noop"
+      ]
+    }
+  }
+}
