@@ -1,6 +1,7 @@
 package bench
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -312,12 +313,12 @@ func TestRangeCheckJudgesARecordedRoundWithoutTheAgentFileList(t *testing.T) {
 // whose own tests fail does not get the base tree's build failure blamed on code it lacks.
 func TestWitnessNeedsChangedTestsAndAPassingChange(t *testing.T) {
 	dir := redCheckRepo(t)
-	if got := witness(dir, "go test -count=1 ./...", nil, time.Minute, "undefined: x"); got != nil {
-		t.Fatalf("witness without changed tests = %v, want nil", got)
+	if got, err := witness(dir, "go test -count=1 ./...", nil, time.Minute, "undefined: x"); err != nil || got != nil {
+		t.Fatalf("witness without changed tests = %v, %v, want nil", got, err)
 	}
 	writeFile(t, dir, "broken_test.go", "package rc\n\nimport \"testing\"\n\nfunc TestBroken(t *testing.T) { t.Fatal(\"red\") }\n")
-	if got := witness(dir, "go test -count=1 ./...", []string{"broken_test.go"}, time.Minute, "undefined: x"); got != nil {
-		t.Fatalf("witness with a failing change = %v, want nil", got)
+	if got, err := witness(dir, "go test -count=1 ./...", []string{"broken_test.go"}, time.Minute, "undefined: x"); err != nil || got != nil {
+		t.Fatalf("witness with a failing change = %v, %v, want nil", got, err)
 	}
 }
 
@@ -582,5 +583,50 @@ func TestScopedGoSuiteRunsTheChangedTestsTestByTest(t *testing.T) {
 	}
 	if !reflect.DeepEqual(tests, map[string]bool{"example.com/scope.TestA": true, "example.com/scope.TestSlow": true}) {
 		t.Fatalf("scoped run reported %v, want one outcome per named test", tests)
+	}
+}
+
+func TestRangeCheckNewCodeWitnessScopesInferredGoSuite(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real git and go runner")
+	}
+	dir := redCheckRepo(t)
+	writeFile(t, dir, "a/a.go", "package a\n\nfunc Existing() int { return 1 }\n")
+	writeFile(t, dir, "a/slow_test.go", "package a\n\nimport (\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestSlow(t *testing.T) {\n\ttime.Sleep(3 * time.Second)\n}\n")
+	commitAll(t, dir, "base package with slow test")
+
+	writeFile(t, dir, "a/a.go", "package a\n\nfunc Existing() int { return 1 }\nfunc NewSymbol() int { return 3 }\n")
+	writeFile(t, dir, "a/a_test.go", "package a\n\nimport \"testing\"\n\nfunc TestNew(t *testing.T) {\n\tif NewSymbol() != 3 {\n\t\tt.Fatal(NewSymbol())\n\t}\n}\n")
+	writeFile(t, dir, "quiet_test.go", "package rc\n\nimport \"testing\"\n\nfunc TestPass(t *testing.T) {}\n")
+	commitAll(t, dir, "add new symbol test in a and passing test at root")
+
+	rep, err := RedCheckRange(dir, "", "HEAD~1", []string{"a/a_test.go", "quiet_test.go"}, time.Second)
+	if err != nil {
+		t.Fatalf("RedCheckRange failed: %v", err)
+	}
+	if want := []string{"a"}; !reflect.DeepEqual(rep.NewCode, want) {
+		t.Fatalf("new code = %v, want %v (pinsNothing=%v)", rep.NewCode, want, rep.PinsNothing)
+	}
+	if len(rep.PinsNothing) != 0 {
+		t.Fatalf("pins nothing = %v, want none", rep.PinsNothing)
+	}
+}
+
+func TestRangeCheckNewCodeWitnessTimeoutFailsClosed(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real git and go runner")
+	}
+	dir := redCheckRepo(t)
+	writeFile(t, dir, "a/a.go", "package a\n\nfunc Existing() int { return 1 }\n")
+	commitAll(t, dir, "base package")
+
+	writeFile(t, dir, "a/a.go", "package a\n\nfunc Existing() int { return 1 }\nfunc NewSymbol() int { return 3 }\n")
+	writeFile(t, dir, "a/a_test.go", "package a\n\nimport (\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestNew(t *testing.T) {\n\t_ = NewSymbol()\n\ttime.Sleep(2 * time.Second)\n}\n")
+	writeFile(t, dir, "quiet_test.go", "package rc\n\nimport \"testing\"\n\nfunc TestPass(t *testing.T) {}\n")
+	commitAll(t, dir, "add slow new-symbol test in a and passing test at root")
+
+	rep, err := RedCheckRange(dir, "", "HEAD~1", []string{"a/a_test.go", "quiet_test.go"}, 300*time.Millisecond)
+	if !errors.Is(err, errSuiteTimedOut) {
+		t.Fatalf("err = %v, want errSuiteTimedOut (newCode=%v, pinsNothing=%v)", err, rep.NewCode, rep.PinsNothing)
 	}
 }
