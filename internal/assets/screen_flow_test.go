@@ -7,8 +7,10 @@ import (
 	"testing"
 )
 
-// Accepted step kinds and assert checks from PR Review's flow-run.mjs
+// Accepted step kinds and the three shared assert checks come from PR Review's flow-run.mjs
 // (/home/ale/.claude/skills/pr-review/assets/flow-run.mjs: STEP_TYPES, ASSERT_CHECKS).
+// requestCount and disabledWhilePending are this skill's own screen-flow-run.mjs checks (#588), not
+// flow-run.mjs ones: they are additive, so a recipe that uses only the shared three still runs in both.
 var (
 	flowRunStepTypes = map[string]bool{
 		"goto":       true,
