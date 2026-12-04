@@ -62,8 +62,8 @@ func ScaffoldAsChangeFrom(caseDir, ws string, key Key, suiteTimeout time.Duratio
 	}
 	steps := [][]string{
 		{"init", "-q"},
-		{"config", "user.email", "bench@rdd-plus"},
-		{"config", "user.name", "rdd-plus bench"},
+		{"config", "--local", "user.email", "bench@rdd-plus"},
+		{"config", "--local", "user.name", "rdd-plus bench"},
 	}
 	if emptyBase {
 		steps = append(steps, []string{"commit", "-q", "--allow-empty", "-m", "base: empty"})
@@ -76,7 +76,13 @@ func ScaffoldAsChangeFrom(caseDir, ws string, key Key, suiteTimeout time.Duratio
 		}
 		steps = append(steps, []string{"add", "-A"}, []string{"commit", "-qm", "base: fixed"})
 	}
+	if err := refuseGitDirFile(ws); err != nil {
+		return SuiteResult{}, err
+	}
 	if err := gitSteps(ws, steps); err != nil {
+		return SuiteResult{}, err
+	}
+	if err := verifyScaffoldGitDir(ws); err != nil {
 		return SuiteResult{}, err
 	}
 	if err := clearWorktree(ws); err != nil {
@@ -91,7 +97,7 @@ func ScaffoldAsChangeFrom(caseDir, ws string, key Key, suiteTimeout time.Duratio
 	if err := gitSteps(ws, [][]string{{"add", "-A"}}); err != nil {
 		return SuiteResult{}, err
 	}
-	if _, err := gitRun(ws, "diff", "--cached", "--quiet"); err == nil {
+	if _, err := scaffoldGit(ws, "diff", "--cached", "--quiet"); err == nil {
 		return SuiteResult{}, fmt.Errorf("case %s: fix/all does not change the fixture, so there is no change to review", caseDir)
 	}
 	if err := gitSteps(ws, [][]string{{"commit", "-qm", "candidate"}}); err != nil {
@@ -102,7 +108,7 @@ func ScaffoldAsChangeFrom(caseDir, ws string, key Key, suiteTimeout time.Duratio
 
 func gitSteps(ws string, steps [][]string) error {
 	for _, args := range steps {
-		if out, err := gitRun(ws, args...); err != nil {
+		if out, err := scaffoldGit(ws, args...); err != nil {
 			return fmt.Errorf("git %s: %v: %s", args[0], err, strings.TrimSpace(out))
 		}
 	}
