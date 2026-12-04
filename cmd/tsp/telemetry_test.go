@@ -1,7 +1,7 @@
 package main
 
 import (
-	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -16,21 +16,9 @@ import (
 // because the contract is that telemetry never touches stdout.
 func telemetryRun(t *testing.T, bin, home, stdin string, env []string, args ...string) (string, string, int) {
 	t.Helper()
-	cmd := exec.Command(bin, args...)
-	cmd.Env = append(os.Environ(), append([]string{"TSP_HOME=" + home, "TPP_HOME=", "RDD_PLUS_HOME=", "TSP_RUN_ID="}, env...)...)
-	cmd.Stdin = strings.NewReader(stdin)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err := cmd.Run()
-	var ee *exec.ExitError
-	switch {
-	case err == nil:
-		return stdout.String(), stderr.String(), 0
-	case errors.As(err, &ee):
-		return stdout.String(), stderr.String(), ee.ExitCode()
-	}
-	t.Fatalf("run %v: %v", args, err)
-	return "", "", -1
+	ctx, cancel := context.WithTimeout(context.Background(), cliChildTimeout)
+	defer cancel()
+	return cliRun(t, ctx, "", bin, stdin, cliEnv(home, "", env), args...)
 }
 
 func enableTelemetry(t *testing.T, bin, home string) {
@@ -234,8 +222,10 @@ func TestTelemetryConcurrentWritersKeepWholeLines(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			cmd := exec.Command(bin, "version")
-			cmd.Env = append(os.Environ(), "TSP_HOME="+home, "TPP_HOME=", "RDD_PLUS_HOME=")
+			cmd := exec.CommandContext(context.Background(), bin, "version")
+			cmd.Env = cliEnv(home, "", nil)
+			processGroup(cmd)
+			defer killGroup(cmd)
 			_ = cmd.Run()
 		}()
 	}
@@ -249,7 +239,6 @@ func TestTelemetryConcurrentWritersKeepWholeLines(t *testing.T) {
 // resolution answers and the legacy-migration path is the one under test.
 func telemetryRunConfig(t *testing.T, bin, configDir string, args ...string) (string, string, int) {
 	t.Helper()
-	cmd := exec.Command(bin, args...)
 	env := make([]string, 0, len(os.Environ())+4)
 	for _, entry := range os.Environ() {
 		if strings.HasPrefix(entry, "TSP_HOME=") || strings.HasPrefix(entry, "TPP_HOME=") ||
@@ -259,19 +248,10 @@ func telemetryRunConfig(t *testing.T, bin, configDir string, args ...string) (st
 		}
 		env = append(env, entry)
 	}
-	cmd.Env = append(env, "XDG_CONFIG_HOME="+configDir, "TSP_HOME=", "TPP_HOME=", "RDD_PLUS_HOME=", "TSP_RUN_ID=")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err := cmd.Run()
-	var ee *exec.ExitError
-	switch {
-	case err == nil:
-		return stdout.String(), stderr.String(), 0
-	case errors.As(err, &ee):
-		return stdout.String(), stderr.String(), ee.ExitCode()
-	}
-	t.Fatalf("run %v: %v", args, err)
-	return "", "", -1
+	env = append(env, "XDG_CONFIG_HOME="+configDir, "TSP_HOME=", "TPP_HOME=", "RDD_PLUS_HOME=", "TSP_RUN_ID=")
+	ctx, cancel := context.WithTimeout(context.Background(), cliChildTimeout)
+	defer cancel()
+	return cliRun(t, ctx, "", bin, "", env, args...)
 }
 
 // D1: an argument that is not a dispatched command is never stored as the command name.

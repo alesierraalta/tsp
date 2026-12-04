@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
+	"github.com/alesierraalta/tsp/internal/gitdiff"
 	"github.com/alesierraalta/tsp/internal/quality"
 )
 
@@ -23,6 +25,9 @@ func runProbeQuality(args []string) int {
 		fmt.Fprintln(stderr, "probe quality:", err)
 		return 2
 	}
+	if note := analysedNote(parsed.dir); note != "" {
+		fmt.Fprintln(stderr, "probe quality:", note)
+	}
 	if code := printQualityReport(report, parsed.asJSON, stderr); code != 0 {
 		return code
 	}
@@ -30,6 +35,22 @@ func runProbeQuality(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// analysedNote names the repository a probe analysed when that is not the directory it was given: a --cwd
+// inside a larger repository is analysed as that repository, whose change may name files the caller never
+// mentioned, so the command says what it measured instead of reporting silently (#502 S3). The note is empty
+// when the directory is its own repository root, or is no repository at all.
+func analysedNote(dir string) string {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return ""
+	}
+	root, err := gitdiff.Root(abs, nil)
+	if err != nil || root == abs {
+		return ""
+	}
+	return "analysed the repository at " + root + ", which contains " + abs
 }
 
 // qualityFlags are the probe's inputs after parsing.
