@@ -1,0 +1,30 @@
+{
+  "id": "x21-double-submit",
+  "family": "state-logic",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "web",
+  "request": "Add an expense form that saves a new expense when the user clicks Save",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "src/app.js",
+      "line": 23,
+      "class": "double-submit-creates-duplicate",
+      "keywords": [
+        "submit",
+        "double click",
+        "duplicate",
+        "in-flight",
+        "isSubmitting"
+      ],
+      "description": "The form submit handler does not guard against a second submit while a save is already in flight, so rapid double-clicks create two expense records.",
+      "trigger": {
+        "input": "Fill title and amount, then click Save twice rapidly",
+        "expected": "1 expense item in #expense-list",
+        "actual": "2 expense items in #expense-list"
+      },
+      "why_missed": "The unit tests only exercise formatExpense() in isolation and never drive the DOM submit handler with rapid clicks."
+    }
+  ]
+}
