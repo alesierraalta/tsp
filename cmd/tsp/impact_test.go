@@ -258,6 +258,9 @@ func TestImpactUsesTheCodeGraphIndexWhenThereIsOne(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, ".codegraph"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, ".codegraph", "codegraph.db"), []byte("index"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	fake := t.TempDir()
 	script := `#!/bin/sh
 echo '{"definitions":[{"callers":[{"name":"invoiceTotal","filePath":"src/invoice.js","startLine":3},{"name":"checkParse","filePath":"tests/price.test.js","startLine":3}]}]}'
@@ -411,5 +414,27 @@ func TestImpactRanksUnchangedCallersFirst(t *testing.T) {
 	}
 	if r.Rows[1].Symbol != "invoiceTotal" || r.Rows[1].Unchanged {
 		t.Fatalf("second dependant = %+v, want invoiceTotal marked as changed by this diff\n%s", r.Rows[1], out)
+	}
+}
+
+// A repository can track .codegraph/.gitignore, so the directory exists in every clone while no index was ever built.
+// Then the graph is not asked, and the report says the index is missing rather than that CodeGraph failed.
+func TestImpactWithoutABuiltIndexUsesTextSearch(t *testing.T) {
+	bin := buildCLI(t)
+	dir := impactRepo(t)
+	if err := os.Mkdir(filepath.Join(dir, ".codegraph"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".codegraph", ".gitignore"), []byte("*\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fake := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fake, "codegraph"), []byte("#!/bin/sh\necho 'CodeGraph not initialized'\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fake+string(os.PathListSeparator)+os.Getenv("PATH"))
+	r, _, out := impactCLI(t, dir, bin, "--base", "HEAD~1")
+	if !strings.Contains(r.Source, "no CodeGraph index") || strings.Contains(r.Source, "failed") || len(r.Rows) == 0 {
+		t.Fatalf("source %q, rows %d; want the text search named with no CodeGraph index\n%s", r.Source, len(r.Rows), out)
 	}
 }

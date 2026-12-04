@@ -48,7 +48,9 @@ func runImpact(args []string) int {
 		return 2
 	}
 	deps := impact.Deps{Git: git}
-	if st, err := os.Stat(filepath.Join(root, ".codegraph")); err == nil && st.IsDir() {
+	// The index is the database, not the directory: a repository may track .codegraph/.gitignore, so the directory
+	// exists in every clone while no index was ever built there.
+	if st, err := os.Stat(filepath.Join(root, ".codegraph", "codegraph.db")); err == nil && st.Mode().IsRegular() {
 		if cg, err := exec.LookPath("codegraph"); err == nil {
 			deps.Callers = func(symbol string) ([]impact.Symbol, error) {
 				out, err := exec.Command(cg, "callers", "--json", "--limit", "200", "--path", root, symbol).Output()
