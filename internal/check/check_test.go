@@ -652,3 +652,24 @@ func TestBaseModeRecordsAWaiverForTheRange(t *testing.T) {
 		t.Fatalf("exit = %d, want 0 recording the waiver:\n%s", res.Exit, res.Text)
 	}
 }
+
+func TestRedCheckTimeoutErrorVerdict(t *testing.T) {
+	repo := &fakeRepo{
+		root:     "/r",
+		diffOut:  "internal/a.go\x00internal/a_test.go\x00",
+		plan:     owing,
+		judgeErr: errors.New("timed out after 150ms"),
+	}
+	d := repo.deps()
+	d.Base = "origin/main"
+	res := Run(".", d)
+	if res.Exit != 1 {
+		t.Fatalf("exit = %d, want 1:\n%s", res.Exit, res.Text)
+	}
+	if !strings.Contains(res.Text, "the new tests could not be judged: timed out after") || strings.Contains(res.Text, "no new test fails") {
+		t.Fatalf("unexpected text:\n%s", res.Text)
+	}
+	if res.ReasonCode != ReasonError {
+		t.Fatalf("unexpected reasonCode=%q reason=%q", res.ReasonCode, res.Reason)
+	}
+}
