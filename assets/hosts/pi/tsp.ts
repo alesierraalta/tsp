@@ -683,7 +683,7 @@ export function statusFor(decision: string | undefined, loop: LoopStatus | undef
 interface OfferState {
   declined: string[]; lastFix: string; pending: string; ran: boolean; recordNudged: boolean;
   own?: OwnMessage; loop?: LoopStatus;
-  continues?: number; cap?: number; commitPending?: boolean; // the headless loop's own brake, kept with the loop
+  continues?: number; cap?: number; commitPending?: boolean; committedTests?: string[]; // the headless loop's own brake, kept with the loop
 }
 const STATE_TYPE = "tsp-state";
 
@@ -974,16 +974,17 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   let ran = false; // a TSP run already happened on this branch: one run per branch, never one per turn
   let continued = false;
   let recordNudged = false; // the run that pinned a test was already asked to record it: once per branch, kept in the state like ran
+  let committedTests: string[] = [];
   let pendingRecord = ""; // the recording notice waiting for a turn of its own (#398)
   let decision: string | undefined; // the debt the last check named, for the status line
   let loop: LoopStatus | undefined; // the loop the branch is in, for the status line
   // A user's message that merely starts like one of the extension's own is the user's: it never runs the loop.
   let own: OwnMessage | undefined;
   // The decisions live on the session branch, so a reload, a resume and a fork rebuild them instead of forgetting them.
-  const persist = () => pi.appendEntry(STATE_TYPE, { declined: [...declined], lastFix, pending, ran, recordNudged, own, loop, continues, cap: loopCap, commitPending } satisfies OfferState);
+  const persist = () => pi.appendEntry(STATE_TYPE, { declined: [...declined], lastFix, pending, ran, recordNudged, own, loop, continues, cap: loopCap, commitPending, committedTests } satisfies OfferState);
   const restore = (ctx: { sessionManager?: { getBranch?: () => readonly unknown[] } }) => {
     declined.clear(); lastFix = ""; pending = ""; ran = false; recordNudged = false; own = undefined; loop = undefined; decision = undefined;
-    continues = 0; loopCap = 0; commitPending = false; pendingOffer = undefined;
+    continues = 0; loopCap = 0; commitPending = false; committedTests = []; pendingOffer = undefined;
     try {
       let data: unknown;
       for (const entry of (ctx.sessionManager?.getBranch?.() ?? []) as { type?: unknown; customType?: unknown; data?: unknown }[]) {
@@ -998,6 +999,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       if (typeof s.continues === "number" && Number.isFinite(s.continues) && s.continues >= 0) continues = s.continues;
       if (typeof s.cap === "number" && Number.isFinite(s.cap) && s.cap >= 0) loopCap = s.cap;
       if (s.commitPending === true) commitPending = true;
+      if (Array.isArray(s.committedTests)) committedTests = s.committedTests.filter((p): p is string => typeof p === "string");
       const saved = s.loop as Partial<LoopStatus> | undefined;
       loop = saved !== null && typeof saved === "object" && typeof saved.next === "string" && ["fix", "tsp", "done", "stop", "error"].includes(saved.next)
         && [saved.round, saved.maxRounds, saved.open].every((n) => typeof n === "number" && Number.isFinite(n) && n >= 0)
@@ -1300,6 +1302,8 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         // Only the change's tests and its tracked source may be named; an untracked secret beside them is not.
         const stillChanged = probe.state(loopCwd);
         const named = commitTargets(stillChanged === undefined ? [] : [...stillChanged.files.keys()]);
+        const namedTests = named.filter((p) => TEST_PATH.test(p));
+        committedTests = namedTests.length > 0 ? namedTests : [...freshTests];
         const request = commitRequest(step.refused, named);
         if (!(await queueFeedback(request))) continueLoop(request, "commit");
         return;
@@ -1319,7 +1323,8 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       // it goes out (#398).
       if (tspRun && !recordNudged) {
         const count = await planFindingCount(loopCwd, env, exec);
-        const noticeText = count === undefined ? "" : unrecordedRunNotice(count, freshTests);
+        const noticeText = count === undefined ? "" : unrecordedRunNotice(count, [...freshTests, ...committedTests]);
+        committedTests = [];
         if (noticeText !== "") { recordNudged = true; pendingRecord = noticeText; persist(); }
       }
       if (await queueFeedback(step.message)) return;
@@ -1416,12 +1421,13 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
 }
 
 export default function (pi: ExtensionAPI, offer: OfferOptions = {}) {
+  const env = offer.env ?? process.env;
   const startRun = registerOffer(pi, offer);
   const register = (name: "tsp" | "tpp") => pi.registerCommand(name, {
     description: `${name} run · check · feedback --summary · doctor [--mode auto|gentle] in this session`,
     handler: (args: string, ctx: ExtensionCommandContext) =>
       runTppCommand(args, {
-        tools: pi.getAllTools(), cwd: ctx.cwd, env: process.env, hasUI: ctx.hasUI, exec: execTpp,
+        tools: pi.getAllTools(), cwd: ctx.cwd, env, hasUI: ctx.hasUI, exec: execTpp,
         notify: (message, type) => ctx.ui.notify(message, type),
         setStatus: (text) => ctx.ui.setStatus("tsp", text),
         startRun,

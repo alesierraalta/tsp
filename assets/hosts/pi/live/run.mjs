@@ -89,10 +89,12 @@ const CASES = [
     script: [text("nothing to change")], prompts: ["explain it"], answer: () => "No", want: (r) => offers(r).length === 0 && checks(r) === 0 },
   { name: "a required verdict without a UI asks the model to run TSP, once", mode: "json", files: { ".tsp.json": '{"gate":"always"}\n' },
     script: [edit("src/add.js"), text(), ...fillers], prompts: ["change it"], want: (r) => tspAsked(r) === 1 },
-  // A run that wrote a test and recorded no finding loses it: the plan is what every later reader sees (#398).
+  // A run that wrote a test and recorded no finding loses it: the plan is what every later reader sees (#398). The loop
+  // judges commits (#471), so the run is first asked to commit the test; the recording ask comes on the committed tree.
   { name: "a TSP run that pinned a test and recorded nothing is asked to record it",
     files: { "docs/testing/test-plan.md": PLAN_WITHOUT_FINDINGS },
-    script: [edit("src/add.test.js"), text(), ...fillers], prompts: ["haz el TSP"], answer: () => "No",
+    script: [edit("src/add.test.js"), text(), { tool: "bash", args: { command: "git add -- src/add.test.js && git commit -qm tests" } }, text(), ...fillers],
+    prompts: ["haz el TSP"], answer: () => "No",
     want: (r) => r.users.filter((u) => u.includes("tsp plan add-finding")).length === 1 },
   // #471: without a UI and with the automatic run on, the extension drives the loop itself. The fix continuation it
   // sends is a user message, which Pi defers out of `agent_settled` and runs as the next request of the same

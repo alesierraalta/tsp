@@ -1384,6 +1384,42 @@ test("headless: an uncommitted tree is asked to commit, and the loop records and
   rendersNothing(h);
 });
 
+test("headless: an uncommitted tree that wrote a test is asked to record it after committing when plan count is 0", async () => {
+  const records = [
+    { stdout: UNCOMMITTED_RECORD + "\n", stderr: "", code: 2 },
+    { stdout: "F1 recorded src/add.test.js TestAdd\n", stderr: "", code: 0 },
+  ];
+  const replies = [{ stdout: JSON.stringify({ next: "done", round: 1, max_rounds: 3, items: [], message: "", review: "review", lines: [] }), stderr: "", code: 0 }];
+  const h = offerHarness({
+    hasUI: false,
+    planCount: { stdout: '{"findings":0,"evidence":0}\n', stderr: "", code: 0 },
+    findings: { get record() { return records.shift(); }, get next() { return replies.shift(); } },
+  });
+  await h.run("haz el TSP", [["write", "src/add.test.js"]]);
+  assert.equal(h.sent.length, 1, "first settle asks to commit");
+  assert.ok(h.sent[0].startsWith(COMMIT_LEAD));
+  await h.run(h.sent[0], [["bash", "git add src/add.test.js && git commit -qm tests"]]);
+  const asked = h.sent.filter((m) => m.includes("tsp plan add-finding"));
+  assert.equal(asked.length, 1, `expected one add-finding message, got: ${JSON.stringify(h.sent)}`);
+});
+
+test("headless: an uncommitted tree that wrote a test sends no add-finding when plan count is 1", async () => {
+  const records = [
+    { stdout: UNCOMMITTED_RECORD + "\n", stderr: "", code: 2 },
+    { stdout: "F1 recorded src/add.test.js TestAdd\n", stderr: "", code: 0 },
+  ];
+  const replies = [loopReply("fix", "settle it")];
+  const h = offerHarness({
+    hasUI: false,
+    planCount: { stdout: '{"findings":1,"evidence":0}\n', stderr: "", code: 0 },
+    findings: { get record() { return records.shift(); }, get next() { return replies.shift(); } },
+  });
+  await h.run("haz el TSP", [["write", "src/add.test.js"]]);
+  await h.run(h.sent[0], [["bash", "git add src/add.test.js && git commit -qm tests"]]);
+  const asked = h.sent.filter((m) => m.includes("tsp plan add-finding"));
+  assert.equal(asked.length, 0, `expected no add-finding message, got: ${JSON.stringify(h.sent)}`);
+});
+
 test("headless: a model that never commits is asked once, and the unanswered request ends the loop", async () => {
   const h = offerHarness({ hasUI: false, findings: { record: { stdout: UNCOMMITTED_RECORD + "\n", stderr: "", code: 2 } } });
   await h.run("haz el TSP", []);
