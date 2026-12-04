@@ -246,3 +246,49 @@ func TestInferRedCheckSuiteSkipsIgnoredWorkspaces(t *testing.T) {
 		t.Fatalf("suite = %q, want %q for a round whose only witness is ignored", suite, want)
 	}
 }
+
+// S3: a Go suite the cap cuts mid-run keeps the outcomes the parser actually reported and is scored by
+// the rule that already existed. The differential is the disposable case from the #499 relay: the
+// defect-side run finishes TestACompleted and is killed inside TestBWaits, so every test that reported
+// passed and nothing named a failure. A defect is then not caught, exactly as on origin/main: the
+// timeout is reported to the gate, not turned into a catch of a test that never reported.
+func TestDiscriminateGoTimeoutKeepsTheReportedOutcomes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs go test")
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go not installed")
+	}
+	caseDir := t.TempDir()
+	files := map[string]string{
+		"fixture/go.mod":     "module example.invalid/observe\n\ngo 1.21\n",
+		"fixture/observe.go": "package observe\n\nconst fixed = false\n",
+		"fix/all/observe.go": "package observe\n\nconst fixed = true\n",
+	}
+	for p, c := range files {
+		full := filepath.Join(caseDir, p)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(c), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := Key{ID: "go", Suite: "go test -count=1 .", Defects: []Defect{{ID: "D1", File: "observe.go", Line: 3}}}
+	ws := agentWorkspace(t, caseDir, map[string]string{"app_test.go": "package observe\n\nimport (\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestACompleted(t *testing.T) {}\n\nfunc TestBWaits(t *testing.T) {\n\tif !fixed {\n\t\ttime.Sleep(time.Minute)\n\t}\n}\n"})
+	got := Discriminate(caseDir, ws, key, 4*time.Second)
+	// Control: the case was checked, both tests are green on the fully fixed code and the defective
+	// variant really was run, so the verdict below answers evidence the run did produce.
+	if !got.Checked || !got.AllGreen || got.Attempts["D1"] == 0 {
+		t.Fatalf("checked = %v, all green = %v, attempts = %v (notes = %v)", got.Checked, got.AllGreen, got.Attempts, got.Notes)
+	}
+	if len(got.TestFiles) != 1 || got.TestFiles[0] != "app_test.go" {
+		t.Fatalf("test files = %v, want [app_test.go]", got.TestFiles)
+	}
+	if got.Caught["D1"] {
+		t.Fatalf("D1 caught by %v: a run the cap cut reported a pass for every test it named, and the test it cut never reported", got.CaughtBy["D1"])
+	}
+	if by := got.CaughtBy["D1"]; len(by) != 0 {
+		t.Fatalf("caught by = %v, want no attribution", by)
+	}
+}

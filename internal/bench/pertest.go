@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/build"
 	"os"
 	"os/exec"
@@ -58,6 +59,11 @@ func perTestCommand(suite string) (argv []string, parser func(string) map[string
 
 // runCapture runs argv in dir and returns the exit code with the complete combined output.
 func runCapture(dir string, argv []string, timeout time.Duration) (int, string) {
+	code, out, _ := runCaptureTimed(dir, argv, timeout)
+	return code, out
+}
+
+func runCaptureTimed(dir string, argv []string, timeout time.Duration) (int, string, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	// A repository interpreter under /tmp must remain visible in staged runs.
@@ -87,7 +93,11 @@ func runCapture(dir string, argv []string, timeout time.Duration) (int, string) 
 		buf.WriteString("\n")
 		buf.Write(data)
 	}
-	return code, buf.String()
+	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
+	if timedOut {
+		code = -1
+	}
+	return code, buf.String(), timedOut
 }
 
 // goValueFlags are the go test and build flags whose value may be the next word, so that word is
@@ -302,6 +312,10 @@ func PerTest(dir, suite string, timeout time.Duration) (map[string]bool, int, st
 	return perTest(dir, suite, timeout)
 }
 
+// errSuiteTimedOut marks a run the cap cut: the outcomes returned with it are the ones that completed
+// before the kill, and every test it does not name never ran.
+var errSuiteTimedOut = errors.New("timed out")
+
 // perTest runs the suite and returns each test's outcome by name. A runner without a per-test
 // format yields the single entry "suite". A suite the splitter cannot read is refused before it runs.
 // Go and pytest suites also run agent tests outside their scoped paths.
@@ -320,14 +334,17 @@ func perTest(dir, suite string, timeout time.Duration, testFiles ...string) (map
 	} else if len(argv) > 2 && argv[1] == "-m" && argv[2] == "pytest" {
 		argv = withPythonTestFiles(dir, argv, testFiles, 3)
 	}
-	code, out := runCapture(dir, argv, timeout)
-	if parser == nil {
-		return map[string]bool{"suite": code == 0}, code, out, nil
-	}
-	tests := parser(out)
-	if len(tests) == 0 {
+	code, out, timedOut := runCaptureTimed(dir, argv, timeout)
+	tests := map[string]bool{"suite": code == 0}
+	if parser != nil {
 		// A build failure or an empty run: the whole suite stands as one result.
-		tests = map[string]bool{"suite": code == 0}
+		if parsed := parser(out); len(parsed) > 0 {
+			tests = parsed
+		}
+	}
+	if timedOut {
+		// A cut run keeps the outcomes that completed and carries the error, so no caller reads it as complete.
+		return tests, code, out, fmt.Errorf("%w after %s", errSuiteTimedOut, timeout)
 	}
 	return tests, code, out, nil
 }

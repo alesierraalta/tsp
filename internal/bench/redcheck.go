@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"os"
 	"os/exec"
@@ -83,14 +86,15 @@ func redCheckDetail(dir, suite, rev string, agentFiles []string, timeout time.Du
 	if len(files) == 0 {
 		return rep, nil, nil, "", nil
 	}
-	if suite == "" {
+	inferred := suite == ""
+	if inferred {
 		if suite, err = inferRedCheckSuite(root, files); err != nil {
 			return rep, nil, nil, "", err
 		}
 	}
 	rep.Suite = suite
 	run := runFiles(root, files)
-	before, after, out, err = runSuites(head, root, run, suite, timeout)
+	before, after, out, err = runSuites(head, root, run, suite, timeout, inferred)
 	if err != nil {
 		return rep, before, after, out, err
 	}
@@ -179,9 +183,18 @@ func inNestedModule(root, dir string) bool {
 }
 
 // runSuites runs the suite at HEAD and again with the change's test files: the two outcomes judgeTests compares.
-func runSuites(head, root string, files []string, suite string, timeout time.Duration) (before, after map[string]bool, out string, err error) {
-	before, _, _, _ = perTest(head, suite, timeout)
-	after, _, out, err = testsOn(head, "", root, files, suite, timeout)
+// Both runs of an inferred suite carry the same -run filter, which is why it is built here and not in the inferred
+// suite: the report names the whole suite the record stores and the loop replays.
+func runSuites(head, root string, files []string, suite string, timeout time.Duration, inferred bool) (before, after map[string]bool, out string, err error) {
+	run := suite
+	if inferred {
+		run = scopedGoSuite(root, suite, files)
+	}
+	before, _, out, err = perTest(head, run, timeout)
+	if err != nil {
+		return nil, nil, out, err
+	}
+	after, _, out, err = testsOn(head, "", root, files, run, timeout)
 	return before, after, out, err
 }
 
@@ -495,6 +508,50 @@ func goSuite(root string, files []string) (string, bool) {
 	}
 	sort.Strings(pkgs)
 	return "go test -count=1 " + strings.Join(pkgs, " "), true
+}
+
+// scopedGoSuite narrows an inferred Go suite to the tests the change's test files declare, so a package whose
+// other tests outlive the cap still gets its new test judged. Only the runs that judge new tests are scoped: the
+// inferred suite itself stays whole, because the record stores it and every later round replays that string.
+func scopedGoSuite(root, suite string, files []string) string {
+	if !strings.HasPrefix(suite, "go test ") {
+		return suite
+	}
+	names := goTestNames(root, files)
+	if len(names) == 0 {
+		return suite
+	}
+	return suite + " -run '^(" + strings.Join(names, "|") + ")$'"
+}
+
+// goTestNames names the top-level tests the change's Go test files declare: the filter both runs share. A file
+// that declares only TestMain yields no name, so the suite falls back to running the whole package.
+func goTestNames(root string, files []string) []string {
+	fset := token.NewFileSet()
+	seen := map[string]bool{}
+	var names []string
+	for _, f := range files {
+		if !strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		parsed, err := parser.ParseFile(fset, filepath.Join(root, f), nil, 0)
+		if err != nil {
+			continue
+		}
+		for _, decl := range parsed.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil {
+				continue
+			}
+			name := fn.Name.Name
+			if strings.HasPrefix(name, "Test") && name != "TestMain" && !seen[name] {
+				seen[name] = true
+				names = append(names, name)
+			}
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 // pySuite runs the changed Python files under the nearest repository environment.

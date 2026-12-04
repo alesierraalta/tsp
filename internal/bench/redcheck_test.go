@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -529,5 +530,57 @@ func TestLinkDependenciesGivesTheBaseTreeTheInstalledModules(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(plain, "node_modules")); err == nil {
 		t.Fatal("linked node_modules that do not exist in the worktree")
+	}
+}
+
+func TestRedCheckTimeoutFailsClosed(t *testing.T) {
+	dir := redCheckRepo(t)
+	writeFile(t, dir, "slow_test.go", "package rc\n\nimport (\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestSlow(t *testing.T) {\n\ttime.Sleep(2 * time.Second)\n}\n")
+	commitAll(t, dir, "add slow test")
+	writeFile(t, dir, "new_test.go", "package rc\n\nimport \"testing\"\n\nfunc TestOrder(t *testing.T) {\n\tif Order() != \"abc\" {\n\t\tt.Fatal(Order())\n\t}\n}\n")
+	_, err := RedCheck(dir, "go test -count=1 .", 150*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "timed out after") {
+		t.Fatalf("got err = %v, want timed out after", err)
+	}
+}
+
+func TestRedCheckInferredGoSuiteScopesToChangedTests(t *testing.T) {
+	dir := redCheckRepo(t)
+	writeFile(t, dir, "slow_test.go", "package rc\n\nimport (\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestSlow(t *testing.T) {\n\ttime.Sleep(3 * time.Second)\n}\n")
+	commitAll(t, dir, "add slow test")
+	writeFile(t, dir, "new_test.go", "package rc\n\nimport \"testing\"\n\nfunc TestOrder(t *testing.T) {\n\tif Order() != \"abc\" {\n\t\tt.Fatal(Order())\n\t}\n}\n")
+	rep, err := RedCheck(dir, "", time.Second)
+	if err != nil {
+		t.Fatalf("RedCheck failed: %v", err)
+	}
+	if !reflect.DeepEqual(rep.Red, []string{"example.com/rc.TestOrder"}) {
+		t.Fatalf("got Red = %v, want [example.com/rc.TestOrder]", rep.Red)
+	}
+	// Only the runs that judge are scoped: the record stores the inferred suite as it is and later rounds replay it.
+	if rep.Suite != "go test -count=1 ." {
+		t.Fatalf("Suite = %q, want the unscoped inferred suite", rep.Suite)
+	}
+}
+
+// The filter the judging runs carry is a real go test invocation that still reports test by test, which is what
+// lets a suite slower than the cap name the test the change added.
+func TestScopedGoSuiteRunsTheChangedTestsTestByTest(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "go.mod", "module example.com/scope\n\ngo 1.21\n")
+	writeFile(t, dir, "a_test.go", "package scope\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n\nfunc TestSlow(t *testing.T) {}\n\nfunc helper() {}\n")
+	if got, want := scopedGoSuite(dir, "go test -count=1 .", []string{"a_test.go"}), "go test -count=1 . -run '^(TestA|TestSlow)$'"; got != want {
+		t.Fatalf("scoped suite = %q, want %q", got, want)
+	}
+	// A file whose only top-level entry is TestMain declares no test to name: the whole package runs.
+	writeFile(t, dir, "main_test.go", "package scope\n\nimport \"testing\"\n\nfunc TestMain(m *testing.M) { m.Run() }\n")
+	if got, want := scopedGoSuite(dir, "go test -count=1 .", []string{"main_test.go"}), "go test -count=1 ."; got != want {
+		t.Fatalf("scoped suite = %q, want the whole package %q", got, want)
+	}
+	tests, code, out, err := perTest(dir, scopedGoSuite(dir, "go test -count=1 .", []string{"a_test.go"}), time.Minute)
+	if err != nil || code != 0 {
+		t.Fatalf("scoped run = %d %v\n%s", code, err, out)
+	}
+	if !reflect.DeepEqual(tests, map[string]bool{"example.com/scope.TestA": true, "example.com/scope.TestSlow": true}) {
+		t.Fatalf("scoped run reported %v, want one outcome per named test", tests)
 	}
 }
