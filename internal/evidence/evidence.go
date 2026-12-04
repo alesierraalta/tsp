@@ -476,7 +476,7 @@ func admitCommand(id, admit string) (command, reason, detail string) {
 	command, _ = admitSpan(cell)
 	if absentCommand[strings.ToLower(command)] {
 		return command, ReasonNoAdmitCommand, fmt.Sprintf(
-			"evidence %s declares no command in its Admit cell (%q is a placeholder, not a command)", id, command)
+			"%s declares no command in its Admit cell (%q is a placeholder, not a command)", evidenceSubject(id), command)
 	}
 	// One command whose output is the observation: anything that chains, pipelines, backgrounds,
 	// groups, or substitutes a command is refused, because the tool cannot tell what a second process
@@ -486,13 +486,13 @@ func admitCommand(id, admit string) (command, reason, detail string) {
 	}
 	if strings.Contains(command, "`") {
 		return command, ReasonHasMarkup, fmt.Sprintf(
-			"evidence %s carries backticks in its Admit cell (%q) that are not one wrapping span: Admit carries one bare command, unlike Executed, which is prose a human reads and may quote with backticks",
-			id, cell)
+			"%s carries backticks in its Admit cell (%q) that are not one wrapping span: Admit carries one bare command, unlike Executed, which is prose a human reads and may quote with backticks",
+			evidenceSubject(id), cell)
 	}
 	if placeholder := commandPlaceholder(command); placeholder != "" {
 		return command, ReasonHasPlaceholder, fmt.Sprintf(
-			"evidence %s admits %q, which still holds the unexpanded placeholder %q: the row runs only once its author fills it in",
-			id, command, placeholder)
+			"%s admits %q, which still holds the unexpanded placeholder %q: the row runs only once its author fills it in",
+			evidenceSubject(id), command, placeholder)
 	}
 	if marker, reason, ok := commandMarker(command, true); ok {
 		return command, reason, markerDetail(id, command, marker, reason)
@@ -744,16 +744,39 @@ func expansionInterior(command string, i int) (string, int) {
 	return command[i+2:], len(command) - 1
 }
 
+func evidenceSubject(id string) string {
+	if strings.TrimSpace(id) == "" {
+		return "evidence"
+	}
+	return "evidence " + id
+}
+
+func quoteHint(command, marker string) string {
+	fields := strings.Fields(command)
+	for i, tok := range fields {
+		if !strings.Contains(tok, marker) || tok == marker {
+			continue
+		}
+		quoted := "'" + strings.ReplaceAll(tok, "'", `'\''`) + "'"
+		if i > 0 && strings.HasPrefix(fields[i-1], "-") {
+			quoted = fields[i-1] + " " + quoted
+		}
+		return fmt.Sprintf("; if %q is literal text, quote it as %s", tok, quoted)
+	}
+	return ""
+}
+
 // markerDetail is the human sentence a metacharacter refusal carries: it names the row, the command,
 // and the marker, then says what that marker does that one pinned observation cannot cover.
 func markerDetail(id, command, marker, reason string) string {
+	subj := evidenceSubject(id)
 	switch reason {
 	case ReasonHasSubstitution:
-		return fmt.Sprintf("evidence %s admits %q, which carries the command substitution %q: a second process runs inside the cell, so the output is not this command's own observation", id, command, marker)
+		return fmt.Sprintf("%s admits %q, which carries the command substitution %q: a second process runs inside the cell, so the output is not this command's own observation", subj, command, marker)
 	case ReasonHasRedirection:
-		return fmt.Sprintf("evidence %s admits %q, which redirects I/O with %q: the file the shell writes or reads is a side effect the pinned digest does not cover, so the row is refused before the shell sees it", id, command, marker)
+		return fmt.Sprintf("%s admits %q, which redirects I/O with %q: the file the shell writes or reads is a side effect the pinned digest does not cover, so the row is refused before the shell sees it", subj, command, marker)
 	default:
-		return fmt.Sprintf("evidence %s admits %q, which carries the shell metacharacter %q: the row owes one command whose output is one stream, so chained, piped, grouped, sequenced, or backgrounded commands are refused", id, command, marker)
+		return fmt.Sprintf("%s admits %q, which carries the shell metacharacter %q: the row owes one command whose output is one stream, so chained, piped, grouped, sequenced, or backgrounded commands are refused%s", subj, command, marker, quoteHint(command, marker))
 	}
 }
 
