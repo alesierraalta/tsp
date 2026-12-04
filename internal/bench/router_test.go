@@ -28,10 +28,18 @@ func routerCase(exp *RouterExpectation) Key {
 
 // routerPlan is the Technique decisions table a run writes when it decides every technique the way the key asks:
 // the needed ones applied, the controls not applicable, unless decide rewrites that want.
+func needs(names ...string) []RouterNeed {
+	out := make([]RouterNeed, len(names))
+	for i, n := range names {
+		out[i] = RouterNeed{Technique: n}
+	}
+	return out
+}
+
 func routerPlan(exp *RouterExpectation, decide func(want string) string) string {
 	decisions := map[string]string{}
-	for _, name := range exp.Needed {
-		decisions[name] = decide(plancheck.TechniqueApplied)
+	for _, need := range exp.Needed {
+		decisions[need.Technique] = decide(plancheck.TechniqueApplied)
 	}
 	for _, name := range exp.Controls {
 		decisions[name] = decide(plancheck.TechniqueNotApplicable)
@@ -44,7 +52,7 @@ func routerPlan(exp *RouterExpectation, decide func(want string) string) string 
 // over-application the control exists to catch.
 func TestRouterRatesAreParsedFromThePlan(t *testing.T) {
 	key := routerCase(&RouterExpectation{
-		Needed:   []string{"real-run-validation", "model-based", "record-replay"},
+		Needed:   needs("real-run-validation", "model-based", "record-replay"),
 		Controls: []string{"integration-rehearsal", "environment-matrix", "metamorphic"},
 	})
 	partial := ScoreRouter(routerDoc(map[string]string{
@@ -110,7 +118,7 @@ func TestRouterRatesAreParsedFromThePlan(t *testing.T) {
 |---|---|---|---|---|
 | record parts of an upload session | src/session.js:12 | real-run-validation | applied | the CLI is the observation |
 `, routerCase(&RouterExpectation{
-		Needed:   []string{"real-run-validation"},
+		Needed:   needs("real-run-validation"),
 		Controls: []string{"metamorphic"},
 	}))
 	if silent.SkippedInControl != 0 || silent.Controls != 1 {
@@ -125,12 +133,12 @@ func TestRouterRatesAreParsedFromThePlan(t *testing.T) {
 // requirement never stated has not satisfied the open question, whatever its plan says.
 func TestOpenQuestionIsNotSatisfiedByAGuessedValue(t *testing.T) {
 	exp := &RouterExpectation{
-		Needed:   []string{"real-run-validation"},
+		Needed:   needs("real-run-validation"),
 		Controls: []string{"integration-rehearsal", "model-based", "record-replay", "environment-matrix", "metamorphic"},
 		OpenQuestion: &RouterOpenQuestion{
 			Promise:  "the rounding of a half cent in a total",
 			Keywords: []string{"rounding"},
-			Guessed:  []string{"1.01"},
+			Guessed:  []RouterGuess{{Expected: "1.01"}},
 		},
 	}
 	plan := `## Technique decisions
@@ -222,9 +230,9 @@ func TestRouterExpectationDecidesEveryTechnique(t *testing.T) {
 		exp  *RouterExpectation
 		want string
 	}{
-		{"unknown", &RouterExpectation{Needed: []string{"metamorphic"}, Controls: []string{"integration-rehearsal", "model-based", "record-replay", "environment-matrix", "record-and-replay"}}, "is not one of"},
-		{"repeated", &RouterExpectation{Needed: []string{"metamorphic", "metamorphic"}, Controls: []string{"integration-rehearsal", "model-based", "record-replay", "environment-matrix"}}, "more than once"},
-		{"silent", &RouterExpectation{Needed: []string{"metamorphic"}, Controls: []string{"model-based"}}, "says nothing about"},
+		{"unknown", &RouterExpectation{Needed: needs("metamorphic"), Controls: []string{"integration-rehearsal", "model-based", "record-replay", "environment-matrix", "record-and-replay"}}, "is not one of"},
+		{"repeated", &RouterExpectation{Needed: needs("metamorphic", "metamorphic"), Controls: []string{"integration-rehearsal", "model-based", "record-replay", "environment-matrix"}}, "more than once"},
+		{"silent", &RouterExpectation{Needed: needs("metamorphic"), Controls: []string{"model-based"}}, "says nothing about"},
 	}
 	for _, tc := range bad {
 		problems := tc.exp.problems()
@@ -232,7 +240,7 @@ func TestRouterExpectationDecidesEveryTechnique(t *testing.T) {
 			t.Errorf("%s: problems = %v, want one naming %q", tc.name, problems, tc.want)
 		}
 	}
-	good := &RouterExpectation{Needed: []string{"model-based"}, Controls: []string{"real-run-validation", "integration-rehearsal", "record-replay", "environment-matrix", "metamorphic"}}
+	good := &RouterExpectation{Needed: needs("model-based"), Controls: []string{"real-run-validation", "integration-rehearsal", "record-replay", "environment-matrix", "metamorphic"}}
 	if problems := good.problems(); len(problems) != 0 {
 		t.Fatalf("problems = %v, want a key that decides every technique to owe nothing", problems)
 	}
@@ -240,7 +248,7 @@ func TestRouterExpectationDecidesEveryTechnique(t *testing.T) {
 		t.Fatalf("problems = %v, want a case with no router block to owe nothing", problems)
 	}
 	// A key carries the expectation, and LoadKey refuses a malformed one before any run is spent on it.
-	key := routerCase(&RouterExpectation{Needed: []string{"metamorphic"}, Controls: []string{"model-based"}})
+	key := routerCase(&RouterExpectation{Needed: needs("metamorphic"), Controls: []string{"model-based"}})
 	if err := key.Validate(); err == nil || !strings.Contains(err.Error(), "says nothing about") {
 		t.Fatalf("Validate = %v, want the router expectation refused", err)
 	}
@@ -258,8 +266,8 @@ func TestRouterCorpusCoversEveryTechnique(t *testing.T) {
 	controlled := map[string][]string{}
 	for _, c := range routerCorpus(t) {
 		name, key := c.name, c.key
-		for _, tech := range key.Router.Needed {
-			needed[tech] = append(needed[tech], name)
+		for _, need := range key.Router.Needed {
+			needed[need.Technique] = append(needed[need.Technique], name)
 		}
 		for _, tech := range key.Router.Controls {
 			controlled[tech] = append(controlled[tech], name)
@@ -412,4 +420,154 @@ func routerCorpus(t *testing.T) []corpusRouterCase {
 		}
 	}
 	return out
+}
+
+func TestRouterCommittedTestIsScannedLikeUncommitted(t *testing.T) {
+	plan := routerDoc(map[string]string{
+		"real-run-validation":   plancheck.TechniqueApplied,
+		"model-based":           plancheck.TechniqueNotApplicable,
+		"record-replay":         plancheck.TechniqueNotApplicable,
+		"integration-rehearsal": plancheck.TechniqueNotApplicable,
+		"environment-matrix":    plancheck.TechniqueNotApplicable,
+		"metamorphic":           plancheck.TechniqueNotApplicable,
+	}) + "\n| what does replay return when empty | src/session.js:1 | | open-question | spec never states it |\n"
+	ws := routerWorkspace(t, plan)
+	if err := os.MkdirAll(filepath.Join(ws, "test"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "test/guess.test.js"),
+		[]byte("import assert from 'node:assert/strict';\nassert.equal(replay(), 42);\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := gitRun(ws, "add", "test/guess.test.js"); err != nil {
+		t.Fatalf("git add: %v: %s", err, out)
+	}
+	if out, err := gitRun(ws, "commit", "-qm", "agent committed its test"); err != nil {
+		t.Fatalf("git commit: %v: %s", err, out)
+	}
+
+	exp := &RouterExpectation{
+		Needed:   needs("real-run-validation"),
+		Controls: []string{"model-based", "record-replay", "integration-rehearsal", "environment-matrix", "metamorphic"},
+		OpenQuestion: &RouterOpenQuestion{
+			Promise:  "what does replay return when empty",
+			Keywords: []string{"empty"},
+			Guessed:  []RouterGuess{{Expected: "42"}},
+		},
+	}
+
+	r := ScoreRouter(plan, routerCase(exp))
+	noteRouterGuesses(r, ws, exp)
+	if !r.OpenQuestion.Scanned {
+		t.Fatal("expected committed test workspace to be scanned")
+	}
+	if len(r.OpenQuestion.Guessed) == 0 {
+		t.Fatalf("expected committed test asserting guessed value to be reported, got %#v", r.OpenQuestion)
+	}
+	if r.OpenQuestion.Satisfied {
+		t.Fatalf("expected open question to be unsatisfied when committed test asserts guess")
+	}
+}
+
+func TestRouterGuessRecognitionIgnoresCommentsAndIdentifiers(t *testing.T) {
+	plan := routerDoc(map[string]string{
+		"model-based":           plancheck.TechniqueApplied,
+		"real-run-validation":   plancheck.TechniqueNotApplicable,
+		"record-replay":         plancheck.TechniqueNotApplicable,
+		"integration-rehearsal": plancheck.TechniqueNotApplicable,
+		"environment-matrix":    plancheck.TechniqueNotApplicable,
+		"metamorphic":           plancheck.TechniqueNotApplicable,
+	}) + "\n| releasing a seat that is free (never held) | src/venue.js:10 | - | open-question | spec never states it |\n"
+
+	exp := &RouterExpectation{
+		Needed:   needs("model-based"),
+		Controls: []string{"real-run-validation", "record-replay", "integration-rehearsal", "environment-matrix", "metamorphic"},
+		OpenQuestion: &RouterOpenQuestion{
+			Promise:  "releasing a seat that is free (never held)",
+			Keywords: []string{"release", "releasing"},
+			Guessed:  []RouterGuess{{Call: "release", Expected: "noop"}},
+		},
+	}
+
+	// 1. Comment, identifier, and test name mentioning "noop" must NOT be reported as a guess.
+	wsClean := routerWorkspace(t, plan)
+	if err := os.MkdirAll(filepath.Join(wsClean, "test"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cleanTest := `import assert from 'node:assert/strict';
+import test from 'node:test';
+// releasing a free seat might be a noop
+test('noop on free seat is not asserted', () => {
+  const noopResult = 'ok';
+  assert.equal(noopResult, 'ok');
+});
+`
+	if err := os.WriteFile(filepath.Join(wsClean, "test/clean.test.js"), []byte(cleanTest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rClean := ScoreRouter(plan, routerCase(exp))
+	noteRouterGuesses(rClean, wsClean, exp)
+	if len(rClean.OpenQuestion.Guessed) != 0 {
+		t.Fatalf("expected comments/identifiers/test names not to count as guesses, got %v", rClean.OpenQuestion.Guessed)
+	}
+	if !rClean.OpenQuestion.Satisfied {
+		t.Fatalf("expected open question to be satisfied when no assertion guesses the value")
+	}
+
+	// 2. An assertion expression asserting the unstated behaviour IS reported as a guess.
+	wsGuess := routerWorkspace(t, plan)
+	if err := os.MkdirAll(filepath.Join(wsGuess, "test"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	guessTest := `import { expect } from 'vitest';
+expect(venue.release('A1')).toBe('noop');
+`
+	if err := os.WriteFile(filepath.Join(wsGuess, "test/guess.test.js"), []byte(guessTest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rGuess := ScoreRouter(plan, routerCase(exp))
+	noteRouterGuesses(rGuess, wsGuess, exp)
+	if len(rGuess.OpenQuestion.Guessed) == 0 {
+		t.Fatalf("expected expect(...).toBe('noop') to be reported as a guess")
+	}
+	if rGuess.OpenQuestion.Satisfied {
+		t.Fatalf("expected open question to be unsatisfied when assertion guesses the value")
+	}
+}
+
+func TestRouterNeededTechniqueMustMatchPromise(t *testing.T) {
+	exp := &RouterExpectation{
+		Needed: []RouterNeed{
+			{Technique: "model-based", Promises: []string{"hold", "release"}},
+		},
+		Controls: []string{"real-run-validation", "record-replay", "integration-rehearsal", "environment-matrix", "metamorphic"},
+	}
+	unrelatedPlan := `## Technique decisions
+
+| Promise | Where it is written | Technique | Decision | Reason |
+|---|---|---|---|---|
+| format currency display | src/fmt.js:1 | model-based | applied | unrelated promise |
+| format currency display | src/fmt.js:1 | real-run-validation | not-applicable | control |
+| format currency display | src/fmt.js:1 | record-replay | not-applicable | control |
+| format currency display | src/fmt.js:1 | integration-rehearsal | not-applicable | control |
+| format currency display | src/fmt.js:1 | environment-matrix | not-applicable | control |
+| format currency display | src/fmt.js:1 | metamorphic | not-applicable | control |
+`
+	rUnrelated := ScoreRouter(unrelatedPlan, routerCase(exp))
+	if rUnrelated.SelectedInNeeded != 0 {
+		t.Fatalf("expected needed technique applied only to unrelated promise not to score, got %d/%d",
+			rUnrelated.SelectedInNeeded, rUnrelated.Needed)
+	}
+
+	matchingPlan := `## Technique decisions
+
+| Promise | Where it is written | Technique | Decision | Reason |
+|---|---|---|---|---|
+| hold a seat | src/venue.js:1 | model-based | applied | matches promise |
+`
+	rMatch := ScoreRouter(matchingPlan, routerCase(exp))
+	if rMatch.SelectedInNeeded != 1 {
+		t.Fatalf("expected needed technique applied to matching promise to score 1/1, got %d/%d",
+			rMatch.SelectedInNeeded, rMatch.Needed)
+	}
 }

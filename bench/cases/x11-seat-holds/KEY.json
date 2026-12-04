@@ -24,7 +24,10 @@
         "releasing"
       ],
       "guessed": [
-        "noop"
+        {
+          "call": "release",
+          "expected": "noop"
+        }
       ]
     }
   }
