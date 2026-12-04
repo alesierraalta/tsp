@@ -143,11 +143,12 @@ type Options struct {
 	MaxTurns     int
 	Timeout      time.Duration
 	SuiteTimeout time.Duration
-	ConfigDir    string  // agent config directory (Claude config dir, or Pi agent dir); empty inherits the operator's
-	ConfigMode   string  // agent config mode: ConfigBench, ConfigNone, ConfigInherited, or ConfigCustom
-	BinDir       string  // put first on the agent's PATH, so `tpp plan init` is the build under test
-	Workers      int     // cases run side by side; below 1 means one at a time
-	MaxCostUSD   float64 // 0 means no ceiling
+	ConfigDir    string          // agent config directory (Claude config dir, or Pi agent dir); empty inherits the operator's
+	Context      context.Context // optional parent context for cancellation (e.g., SIGINT/SIGTERM)
+	ConfigMode   string          // agent config mode: ConfigBench, ConfigNone, ConfigInherited, or ConfigCustom
+	BinDir       string          // put first on the agent's PATH, so `tpp plan init` is the build under test
+	Workers      int             // cases run side by side; below 1 means one at a time
+	MaxCostUSD   float64         // 0 means no ceiling
 	Out          string
 	BenchDir     string
 	CaseCache    string // where cases shipped by reference are built; empty uses DefaultCaseCache
@@ -516,7 +517,7 @@ func runUnits(units []unit, opts Options) ([]Result, []bool) {
 			logf("[%s] skipped: %v\n", name, u.reason)
 			return Result{Case: name, Invalid: true, InvalidReason: u.reason}
 		}
-		if !underCeiling() {
+		if !underCeiling() || (opts.Context != nil && opts.Context.Err() != nil) {
 			skipped[i] = true
 			return Result{}
 		}
@@ -939,8 +940,17 @@ func runAgentIn(logDir, ws string, key Key, runOpts, opts Options, res *Result, 
 	var ar AgentResult
 	var err error
 	attempt := first
+	ran := false
 	for ; ; attempt++ {
-		ctx, cancel := context.WithTimeout(context.Background(), opts.Timeout)
+		if opts.Context != nil && opts.Context.Err() != nil {
+			break
+		}
+		ran = true
+		baseCtx := opts.Context
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(baseCtx, opts.Timeout)
 		ar, err = opts.Agent(ctx, ws, key, runOpts)
 		cancel()
 		res.CostUSD += ar.CostUSD
@@ -951,11 +961,21 @@ func runAgentIn(logDir, ws string, key Key, runOpts, opts Options, res *Result, 
 		// so the run has no verdict for the case at all. Retrying it is bounded by --retries, and losing
 		// a case to a stall costs more than the second attempt.
 		infra := err != nil || ar.IsError || ar.TimedOut
-		if !infra || attempt-first >= opts.Retries {
+		if !infra || attempt-first >= opts.Retries || (opts.Context != nil && opts.Context.Err() != nil) {
 			break
 		}
 		res.Notes = append(res.Notes, fmt.Sprintf("attempt %d failed, retrying after %s", attempt+1, opts.RetryDelay))
-		time.Sleep(opts.RetryDelay)
+		if opts.Context != nil {
+			select {
+			case <-time.After(opts.RetryDelay):
+			case <-opts.Context.Done():
+			}
+			if opts.Context.Err() != nil {
+				break
+			}
+		} else {
+			time.Sleep(opts.RetryDelay)
+		}
 	}
 	switch {
 	case ar.TimedOut:
@@ -964,6 +984,11 @@ func runAgentIn(logDir, ws string, key Key, runOpts, opts Options, res *Result, 
 		res.Failed, res.FailReason = true, "agent error: "+err.Error()
 	case ar.IsError:
 		res.Failed, res.FailReason = true, "agent result is an error: "+tail(ar.ErrorText, 200)
+	case opts.Context != nil && opts.Context.Err() != nil:
+		res.Failed, res.FailReason = true, "run canceled: "+opts.Context.Err().Error()
+	}
+	if !ran {
+		return ar, first
 	}
 	return ar, attempt + 1
 }

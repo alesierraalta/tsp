@@ -9,6 +9,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"os/signal"
+	"syscall"
 
 	"github.com/alesierraalta/tsp/internal/admit"
 	"github.com/alesierraalta/tsp/internal/base"
@@ -2416,6 +2418,8 @@ func runBenchRun(args []string) (exitCode int) {
 	if *out == "" {
 		*out = filepath.Join(*benchDir, "results", bench.Stamp(time.Now()))
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	cfgDir, skillFile := *agentConfig, filepath.Join(defaultConfigDir(), "skills", "test-strategy", "SKILL.md")
 	var ownedCfgDir string
 	defer func() {
@@ -2528,9 +2532,13 @@ func runBenchRun(args []string) (exitCode int) {
 		fmt.Fprintln(os.Stderr, "bench run: --runner gentle-review reviews a change, so it needs --as-change")
 		return 2
 	}
+	if ctx.Err() != nil {
+		return 1
+	}
 	binDir, unstage := selfDir()
 	defer unstage()
 	_, code := bench.Run(bench.Options{
+		Context:   ctx,
 		CasesGlob: *cases, Model: *model, EscalateModel: *escalateModel, Rounds: *rounds, Sessions: *sessions, FixLoop: *fixLoop, AsChange: *asChange, EmptyBase: *emptyBase, RecordNudge: *recordNudge, PinFrom: *pinFrom, Runner: *runner, Runs: *runs, Prompt: *prompt, MaxTurns: *maxTurns,
 		Families:     commaList(*families),
 		Prior:        prior,
@@ -2545,6 +2553,9 @@ func runBenchRun(args []string) (exitCode int) {
 	summaryPath := filepath.Join(*out, "summary.md")
 	if _, err := os.Stat(summaryPath); err == nil {
 		fmt.Printf("results: %s\n", summaryPath)
+	}
+	if ctx.Err() != nil && code == 0 {
+		code = 1
 	}
 	return code
 }
