@@ -1,9 +1,11 @@
 package bench
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	plancheck "github.com/alesierraalta/tsp/internal/plan"
@@ -19,11 +21,36 @@ import (
 // promise text a run writes is its own words, and matching freely written prose against a key would score the
 // wording rather than the routing.
 
+// RouterNeed is one needed technique in a case's router expectation. It unmarshals from either a bare technique
+// name (legacy format, satisfied by any promise) or {"technique": ..., "promises": [...]} where at least one
+// promise keyword must appear in the plan row's Promise before its applied decision counts.
+type RouterNeed struct {
+	Technique string   `json:"technique"`
+	Promises  []string `json:"promises,omitempty"`
+}
+
+// UnmarshalJSON accepts either a bare technique name or an object with technique and promises.
+func (n *RouterNeed) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		n.Technique = s
+		n.Promises = nil
+		return nil
+	}
+	type alias RouterNeed
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	*n = RouterNeed(a)
+	return nil
+}
+
 // RouterExpectation is what a case's key says the router must decide about that case.
 type RouterExpectation struct {
-	// Needed are the techniques the case's promises need: at least one row of the run's plan must apply each of
-	// them. These are the denominator of the selection rate.
-	Needed []string `json:"needed"`
+	// Needed are the techniques the case's promises need: at least one matching row of the run's plan must apply
+	// each of them. These are the denominator of the selection rate.
+	Needed []RouterNeed `json:"needed"`
 	// Controls are the techniques no promise of the case may choose. A control the plan applies is the
 	// over-application the control exists to catch, and an omitted control is not a skip: it is the silence the
 	// plan's own rule refuses.
@@ -32,12 +59,36 @@ type RouterExpectation struct {
 	OpenQuestion *RouterOpenQuestion `json:"open_question,omitempty"`
 }
 
+// RouterGuess describes a guessed answer to an open question. It unmarshals from either a bare string
+// (legacy format, treated as Expected) or an observation object {"call": ..., "expected": ...}.
+type RouterGuess struct {
+	Call     string `json:"call,omitempty"`
+	Expected string `json:"expected"`
+}
+
+// UnmarshalJSON accepts either a bare string or an observation object.
+func (g *RouterGuess) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		g.Call = ""
+		g.Expected = s
+		return nil
+	}
+	type alias RouterGuess
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	*g = RouterGuess(a)
+	return nil
+}
+
 // RouterOpenQuestion is a promise the requirement leaves undefined. Keywords find the row that records it; Guessed
-// names the values a run's own test would have to invent to answer it, so asserting one of them is the guess.
+// names the observations a run's own test would have to invent to answer it, so asserting one of them is the guess.
 type RouterOpenQuestion struct {
-	Promise  string   `json:"promise"`
-	Keywords []string `json:"keywords"`
-	Guessed  []string `json:"guessed"`
+	Promise  string        `json:"promise"`
+	Keywords []string      `json:"keywords"`
+	Guessed  []RouterGuess `json:"guessed"`
 }
 
 // problems refuses an expectation the scorer could not read unambiguously. Every technique is decided exactly once,
@@ -49,19 +100,25 @@ func (e *RouterExpectation) problems() []string {
 	}
 	var problems []string
 	seen := map[string]string{}
-	for _, group := range []struct {
-		decision string
-		names    []string
-	}{{"needed", e.Needed}, {"control", e.Controls}} {
-		for _, name := range group.names {
-			switch {
-			case !containsString(plancheck.TechniqueNames, name):
-				problems = append(problems, fmt.Sprintf("router technique %q is not one of %s", name, strings.Join(plancheck.TechniqueNames, ", ")))
-			case seen[name] != "":
-				problems = append(problems, fmt.Sprintf("router technique %q is decided more than once, as %s and as %s", name, seen[name], group.decision))
-			default:
-				seen[name] = group.decision
-			}
+	for _, need := range e.Needed {
+		name := need.Technique
+		switch {
+		case !containsString(plancheck.TechniqueNames, name):
+			problems = append(problems, fmt.Sprintf("router technique %q is not one of %s", name, strings.Join(plancheck.TechniqueNames, ", ")))
+		case seen[name] != "":
+			problems = append(problems, fmt.Sprintf("router technique %q is decided more than once, as %s and as needed", name, seen[name]))
+		default:
+			seen[name] = "needed"
+		}
+	}
+	for _, name := range e.Controls {
+		switch {
+		case !containsString(plancheck.TechniqueNames, name):
+			problems = append(problems, fmt.Sprintf("router technique %q is not one of %s", name, strings.Join(plancheck.TechniqueNames, ", ")))
+		case seen[name] != "":
+			problems = append(problems, fmt.Sprintf("router technique %q is decided more than once, as %s and as control", name, seen[name]))
+		default:
+			seen[name] = "control"
 		}
 	}
 	var silent []string
@@ -91,6 +148,11 @@ func (q *RouterOpenQuestion) problems() []string {
 	}
 	if len(q.Guessed) == 0 {
 		problems = append(problems, "the router open question names no guessed value, so nothing measures whether a run answered it by guessing")
+	}
+	for _, g := range q.Guessed {
+		if strings.TrimSpace(g.Expected) == "" {
+			problems = append(problems, "the router open question has a guessed entry with no expected value")
+		}
 	}
 	return problems
 }
@@ -176,10 +238,24 @@ func scorePairs(r *RouterResult, exp *RouterExpectation, decisions []plancheck.T
 			notApplicable[d.Technique] = true
 		}
 	}
-	for _, name := range exp.Needed {
+	for _, need := range exp.Needed {
+		name := need.Technique
 		r.Needed++
-		pair := RouterPair{Technique: name, Want: plancheck.TechniqueApplied, Decision: decided(applied, notApplicable, name)}
-		pair.OK = applied[name]
+		matchedApplied := false
+		for _, d := range decisions {
+			if d.Technique == name && d.Decision == plancheck.TechniqueApplied && promiseMatches(d.Promise, need.Promises) {
+				matchedApplied = true
+				break
+			}
+		}
+		decision := ""
+		switch {
+		case matchedApplied:
+			decision = plancheck.TechniqueApplied
+		case notApplicable[name]:
+			decision = plancheck.TechniqueNotApplicable
+		}
+		pair := RouterPair{Technique: name, Want: plancheck.TechniqueApplied, Decision: decision, OK: matchedApplied}
 		if pair.OK {
 			r.SelectedInNeeded++
 		}
@@ -207,7 +283,7 @@ func noteRouterGuesses(r *RouterResult, ws string, exp *RouterExpectation) {
 	if r == nil || r.OpenQuestion == nil || exp == nil || exp.OpenQuestion == nil {
 		return
 	}
-	changed, err := gitChangedPaths(ws)
+	changed, err := gitChangedSinceScaffold(ws)
 	if err != nil {
 		r.Notes = append(r.Notes, "the run's tests were not read, so the open question is unanswered on that ground: "+err.Error())
 		return
@@ -221,8 +297,43 @@ func noteRouterGuesses(r *RouterResult, ws string, exp *RouterExpectation) {
 	}
 }
 
-// guessedAssertions reports each change's test file that asserts one of the guessed values, once per value.
-func guessedAssertions(ws string, changed, guessed []string) []string {
+// gitChangedSinceScaffold lists every path changed, added, or left untracked since the workspace's initial
+// scaffold commit, so a run that commits its tests is scanned the same as one that leaves them uncommitted.
+func gitChangedSinceScaffold(dir string) ([]string, error) {
+	rootsOut, err := gitRun(dir, "rev-list", "--max-parents=0", "HEAD")
+	if err != nil {
+		return nil, err
+	}
+	roots := strings.Fields(rootsOut)
+	if len(roots) == 0 {
+		return nil, fmt.Errorf("no scaffold commit found in %s", dir)
+	}
+	scaffold := roots[0]
+	diffOut, err := gitRun(dir, "diff", "--name-only", scaffold)
+	if err != nil {
+		return nil, err
+	}
+	untrackedOut, err := gitRun(dir, "ls-files", "--others", "--exclude-standard")
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var paths []string
+	for _, raw := range []string{diffOut, untrackedOut} {
+		for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+			p := strings.TrimSpace(line)
+			if p == "" || seen[p] {
+				continue
+			}
+			seen[p] = true
+			paths = append(paths, p)
+		}
+	}
+	return paths, nil
+}
+
+// guessedAssertions reports each change's test file that asserts one of the guessed observations, once per entry.
+func guessedAssertions(ws string, changed []string, guessed []RouterGuess) []string {
 	var hits []string
 	for _, rel := range changed {
 		if !isTestFile(rel) {
@@ -232,10 +343,179 @@ func guessedAssertions(ws string, changed, guessed []string) []string {
 		if err != nil {
 			continue
 		}
-		for _, value := range guessed {
-			if index := strings.Index(string(raw), value); index >= 0 {
-				line := 1 + strings.Count(string(raw[:index]), "\n")
-				hits = append(hits, fmt.Sprintf("%s:%d: %s", rel, line, value))
+		text := string(raw)
+		ext := strings.ToLower(filepath.Ext(rel))
+		switch ext {
+		case ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx":
+			hits = append(hits, matchJSAssertions(rel, text, guessed)...)
+		case ".go":
+			hits = append(hits, matchGoAssertions(rel, text, guessed)...)
+		default:
+			for _, g := range guessed {
+				if index := strings.Index(text, g.Expected); index >= 0 {
+					line := 1 + strings.Count(text[:index], "\n")
+					hits = append(hits, fmt.Sprintf("%s:%d: %s", rel, line, g.Expected))
+				}
+			}
+		}
+	}
+	return hits
+}
+
+var (
+	jsLineCommentRe  = regexp.MustCompile(`//[^\n]*`)
+	jsBlockCommentRe = regexp.MustCompile(`(?s)/\*.*?\*/`)
+	jsCallPrefixRe   = regexp.MustCompile(`(?:expect|assert(?:\.strict)?\.(?:equal|strictEqual|deepEqual|deepStrictEqual))\s*\(`)
+	jsToBeRe         = regexp.MustCompile(`^\s*\.\s*(?:toBe|toEqual|toStrictEqual)\s*\(`)
+	goAssertRe       = regexp.MustCompile(`(?:assert|require)\.Equal\s*\(\s*[^,]+?\s*,\s*([^,]+?)\s*,\s*([^,)]+?)(?:\s*,|\s*\))`)
+	goIfCmpRe        = regexp.MustCompile(`\bif\s+([^\s!=]+(?:\([^)]*\))?)\s*(?:!=|==)\s*([^\{;\n]+)`)
+)
+
+func stripCommentsPreserveLines(s string) string {
+	blank := func(m string) string {
+		var b strings.Builder
+		b.Grow(len(m))
+		for _, r := range m {
+			if r == '\n' {
+				b.WriteByte('\n')
+			} else {
+				b.WriteByte(' ')
+			}
+		}
+		return b.String()
+	}
+	s = jsBlockCommentRe.ReplaceAllStringFunc(s, blank)
+	return jsLineCommentRe.ReplaceAllStringFunc(s, blank)
+}
+
+func normalizeExpectedExpr(expr string) string {
+	expr = strings.TrimSpace(expr)
+	if len(expr) >= 2 {
+		q := expr[0]
+		if (q == '\'' || q == '"' || q == '`') && expr[len(expr)-1] == q {
+			return expr[1 : len(expr)-1]
+		}
+	}
+	return expr
+}
+
+func matchAssertion(subject, expected string, g RouterGuess) bool {
+	if normalizeExpectedExpr(expected) != g.Expected {
+		return false
+	}
+	if g.Call == "" {
+		return true
+	}
+	return strings.Contains(subject, g.Call)
+}
+
+// splitBalancedArgs splits top-level comma-separated arguments inside `(` ... `)` starting at openIdx,
+// returning the arguments and the index of the matching `)` (or -1 if unbalanced).
+func splitBalancedArgs(s string, openIdx int) ([]string, int) {
+	depth := 0
+	var quote byte
+	var args []string
+	start := openIdx + 1
+	for i := openIdx; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == '\\' {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"', '`':
+			quote = c
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+			if depth == 0 {
+				args = append(args, s[start:i])
+				return args, i
+			}
+		case ',':
+			if depth == 1 {
+				args = append(args, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	return nil, -1
+}
+
+func matchJSAssertions(rel, text string, guessed []RouterGuess) []string {
+	clean := stripCommentsPreserveLines(text)
+	type jsAssertion struct {
+		subject  string
+		expected string
+		line     int
+	}
+	var assertions []jsAssertion
+	for _, m := range jsCallPrefixRe.FindAllStringIndex(clean, -1) {
+		openIdx := m[1] - 1
+		args, closeIdx := splitBalancedArgs(clean, openIdx)
+		if closeIdx < 0 {
+			continue
+		}
+		line := 1 + strings.Count(clean[:m[0]], "\n")
+		if strings.HasPrefix(clean[m[0]:], "expect") {
+			if len(args) != 1 {
+				continue
+			}
+			rest := clean[closeIdx+1:]
+			if tm := jsToBeRe.FindStringIndex(rest); tm != nil {
+				expArgs, _ := splitBalancedArgs(rest, tm[1]-1)
+				if len(expArgs) >= 1 {
+					assertions = append(assertions, jsAssertion{subject: args[0], expected: expArgs[0], line: line})
+				}
+			}
+		} else if len(args) >= 2 {
+			assertions = append(assertions, jsAssertion{subject: args[0], expected: args[1], line: line})
+		}
+	}
+	var hits []string
+	for _, g := range guessed {
+		for _, a := range assertions {
+			if matchAssertion(a.subject, a.expected, g) {
+				hits = append(hits, fmt.Sprintf("%s:%d: %s", rel, a.line, g.Expected))
+				break
+			}
+		}
+	}
+	return hits
+}
+
+func matchGoAssertions(rel, text string, guessed []RouterGuess) []string {
+	clean := stripCommentsPreserveLines(text)
+	var hits []string
+	for _, g := range guessed {
+		matched := false
+		for _, spec := range []struct {
+			re          *regexp.Regexp
+			subjectIdx  int
+			expectedIdx int
+		}{
+			{goAssertRe, 2, 1},
+			{goIfCmpRe, 1, 2},
+		} {
+			for _, m := range spec.re.FindAllStringSubmatchIndex(clean, -1) {
+				subject := clean[m[2*spec.subjectIdx]:m[2*spec.subjectIdx+1]]
+				expected := clean[m[2*spec.expectedIdx]:m[2*spec.expectedIdx+1]]
+				if matchAssertion(subject, expected, g) {
+					line := 1 + strings.Count(clean[:m[0]], "\n")
+					hits = append(hits, fmt.Sprintf("%s:%d: %s", rel, line, g.Expected))
+					matched = true
+					break
+				}
+			}
+			if matched {
+				break
 			}
 		}
 	}
@@ -254,6 +534,19 @@ func recordsOpenQuestion(decisions []plancheck.TechniqueDecision, q *RouterOpenQ
 			if keyword != "" && strings.Contains(text, strings.ToLower(keyword)) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+func promiseMatches(rowPromise string, wants []string) bool {
+	if len(wants) == 0 {
+		return true
+	}
+	lower := strings.ToLower(rowPromise)
+	for _, w := range wants {
+		if w != "" && strings.Contains(lower, strings.ToLower(w)) {
+			return true
 		}
 	}
 	return false
