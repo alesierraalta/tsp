@@ -66,6 +66,11 @@ func locate(root, name string, files []string) (string, string, string) {
 		case strings.HasSuffix(file, ".js") || strings.HasSuffix(file, ".mjs") || strings.HasSuffix(file, ".cjs") || strings.HasSuffix(file, ".ts") || strings.HasSuffix(file, ".tsx") || strings.HasSuffix(file, ".jsx") || strings.HasSuffix(file, ".mts") || strings.HasSuffix(file, ".cts"):
 			body, promise = nodeBody(source, name)
 		}
+		// A runner that cannot load a test file reports it under the file's own name: the whole file is the witness.
+		// A test named after its own path is read above, so the narrower body stays what a review compares.
+		if body == "" && filepath.ToSlash(name) == filepath.ToSlash(file) {
+			body = source
+		}
 		if body != "" {
 			return file, digest(body), promise
 		}

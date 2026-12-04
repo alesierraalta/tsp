@@ -325,6 +325,11 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 	witnesses := []classWitness{}
 	for _, name := range rep.Red {
 		file, fingerprint, promise := locate(top, name, rep.TestFiles)
+		// A witness the tree cannot place is not recorded: a finding with no file reads as debt no review can
+		// settle, and the round would report a defect as pinned that nothing here can judge.
+		if file == "" {
+			return failure(fmt.Errorf("cannot judge %s: no test of that name is in %s, so the round would pin a witness no review could read", name, top))
+		}
 		if ignored(top, file) {
 			fmt.Fprintf(&skipped, "skipped %s %s: witness under a git-ignored path\n", file, name)
 			continue
