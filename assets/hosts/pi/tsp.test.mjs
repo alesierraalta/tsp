@@ -697,7 +697,8 @@ test("with feedback off the loop message follows the TSP run at once, and a stop
   assert.equal(h.sent.length, 1);
   assert.ok(h.sent[0].startsWith(FEEDBACK_LEAD));
   await h.run(h.sent[0], []);
-  assert.equal(h.sent.length, 1, "a stopped loop sends nothing once the feedback run ends");
+  assert.equal(h.sent.length, 2, "a stopped loop sends its closing message once the feedback run ends");
+  assert.equal(h.sent[1], "The TSP run finished: stop.");
   assert.deepEqual(h.asked, []);
 });
 
@@ -2300,4 +2301,43 @@ test("S4: continued, decision, and pendingReturn survive reload, resume, and for
   await forked.start("fork");
   await forked.run("haz el TSP", []);
   assert.deepEqual(forked.sent, ["The TSP run is finished. ¿A o B?"]);
+});
+
+test("S1/S2: done with feedback enabled and a pending question asks the question once after the feedback run", async () => {
+  const h = offerHarness({
+    check: requiredVerdict("policy"),
+    entries: [{ type: "message", message: { role: "assistant", content: "I finished A. ¿A o B?" } }],
+    findings: {
+      next: loopReply("done", "settled"),
+      "--template": { stdout: TEMPLATE, stderr: "", code: 0 },
+    },
+  });
+  await h.run("normal turn", [["edit", "src/a.go"]]);
+  assert.deepEqual(h.sent, ["haz el TSP"]);
+  await h.run("haz el TSP", []);
+  assert.equal(h.sent.length, 2);
+  assert.ok(h.sent[1].startsWith(FEEDBACK_LEAD), "feedback is requested first");
+  await h.run(h.sent[1], []);
+  assert.equal(h.sent.length, 3);
+  assert.equal(h.sent[2], "The TSP run is finished. ¿A o B?", "pending question is re-asked once after feedback");
+  await h.run("unrelated turn", []);
+  assert.equal(h.sent.length, 3, "does not leak onto a later unrelated turn");
+});
+
+test("openQuestion handles multi-line questions, abbreviations, ellipses, and unclosed fences", () => {
+  assert.equal(openQuestion("Should I update foo.ts\nand bar.ts?"), "Should I update foo.ts\nand bar.ts?");
+  assert.equal(openQuestion("Should we use e.g. foo.ts?"), "Should we use e.g. foo.ts?");
+  assert.equal(openQuestion("Wait... what?"), "Wait... what?");
+  assert.equal(openQuestion("```ts\nconst x = a ? b : c;"), undefined);
+  assert.equal(openQuestion("Here is code:\n```ts\nconst x = a ?\nb : c;"), undefined);
+});
+
+test("S5: suppressed ask dialog persists decision across reload", async () => {
+  const entries = [{ type: "message", message: { role: "assistant", content: "I finished A. ¿A o B?" } }];
+  const h = offerHarness({ entries });
+  await h.run("normal turn", [["edit", "src/a.go"]]);
+  assert.deepEqual(h.asked, []);
+  const resumed = offerHarness({ entries });
+  await resumed.start("resume");
+  assert.equal(resumed.statuses.at(-1), "tsp: ask", "decision survives reload");
 });

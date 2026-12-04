@@ -683,11 +683,12 @@ export function statusFor(decision: string | undefined, loop: LoopStatus | undef
 export function openQuestion(text: string): string | undefined {
   const trimmed = text.trim();
   if (trimmed === "" || trimmed.endsWith("```")) return undefined;
+  if (((trimmed.match(/```/g)?.length ?? 0) % 2) === 1) return undefined;
   const fence = trimmed.lastIndexOf("```");
   const tail = (fence === -1 ? trimmed : trimmed.slice(fence + 3)).trim();
   if (!tail.endsWith("?")) return undefined;
-  const line = tail.split(/\n+/).map((l) => l.trim()).filter(Boolean).pop() ?? "";
-  const parts = line.split(/(?<=[.!?])\s+/);
+  const para = tail.split(/\n\s*\n+/).map((p) => p.trim()).filter(Boolean).pop() ?? "";
+  const parts = para.split(/(?<=[.!?])(?<!\.\.\.)(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\betc\.)(?<!\bvs\.)(?<!\bcf\.)\s+/i);
   const last = (parts[parts.length - 1] ?? "").trim();
   return last.endsWith("?") ? last : undefined;
 }
@@ -730,7 +731,7 @@ interface OfferState {
   declined: string[]; lastFix: string; pending: string; ran: boolean; recordNudged: boolean;
   own?: OwnMessage; loop?: LoopStatus;
   continues?: number; cap?: number; commitPending?: boolean; committedTests?: string[]; // the headless loop's own brake, kept with the loop
-  continued?: boolean; decision?: string; pendingReturn?: PendingReturn;
+  continued?: boolean; decision?: string; pendingReturn?: PendingReturn; pendingClosing?: string;
 }
 const STATE_TYPE = "tsp-state";
 
@@ -1026,13 +1027,14 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   let decision: string | undefined; // the debt the last check named, for the status line
   let loop: LoopStatus | undefined; // the loop the branch is in, for the status line
   let pendingReturn: PendingReturn | undefined;
+  let pendingClosing: string | undefined;
   // A user's message that merely starts like one of the extension's own is the user's: it never runs the loop.
   let own: OwnMessage | undefined;
   // The decisions live on the session branch, so a reload, a resume and a fork rebuild them instead of forgetting them.
-  const persist = () => pi.appendEntry(STATE_TYPE, { declined: [...declined], lastFix, pending, ran, recordNudged, own, loop, continues, cap: loopCap, commitPending, committedTests, continued, decision, pendingReturn } satisfies OfferState);
+  const persist = () => pi.appendEntry(STATE_TYPE, { declined: [...declined], lastFix, pending, ran, recordNudged, own, loop, continues, cap: loopCap, commitPending, committedTests, continued, decision, pendingReturn, pendingClosing } satisfies OfferState);
   const restore = (ctx: { sessionManager?: { getBranch?: () => readonly unknown[] } }) => {
     declined.clear(); lastFix = ""; pending = ""; ran = false; recordNudged = false; own = undefined; loop = undefined; decision = undefined;
-    continues = 0; loopCap = 0; commitPending = false; committedTests = []; pendingOffer = undefined; continued = false; pendingReturn = undefined;
+    continues = 0; loopCap = 0; commitPending = false; committedTests = []; pendingOffer = undefined; continued = false; pendingReturn = undefined; pendingClosing = undefined;
     try {
       let data: unknown;
       for (const entry of (ctx.sessionManager?.getBranch?.() ?? []) as { type?: unknown; customType?: unknown; data?: unknown }[]) {
@@ -1046,6 +1048,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       if (s.continued === true) continued = true;
       if (typeof s.decision === "string") decision = s.decision;
       const pr = s.pendingReturn as { question?: unknown; resumed?: unknown } | undefined;
+      if (typeof s.pendingClosing === "string" && s.pendingClosing !== "") pendingClosing = s.pendingClosing;
       pendingReturn = pr !== null && typeof pr === "object" && typeof pr.question === "string" && pr.question !== "" && typeof pr.resumed === "boolean" ? { question: pr.question, resumed: pr.resumed } : undefined;
       if (s.recordNudged === true) recordNudged = true;
       if (typeof s.continues === "number" && Number.isFinite(s.continues) && s.continues >= 0) continues = s.continues;
@@ -1331,11 +1334,12 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       send(prompt, kind);
       return true;
     };
-    const queueFeedback = async (next: string) => {
+    const queueFeedback = async (next: string, closingOutcome?: string) => {
       if (!tspRun || commitRun || feedbackGiven) return false;
       const request = await feedbackRequest(loopCwd, env, exec, notify);
       if (request === "") return false;
       pending = next;
+      if (next === "" && closingOutcome !== undefined) pendingClosing = closingOutcome;
       persist();
       continueLoop(request, "feedback");
       return true;
@@ -1350,6 +1354,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     }
     if (feedbackRun) {
       if (pending !== "") { const next = pending; pending = ""; continueLoop(next, loopKind(next)); }
+      else if (pendingClosing !== undefined) { const outcome = pendingClosing; pendingClosing = undefined; persist(); sendClosing(outcome); return; }
       persist();
       return;
     }
@@ -1400,7 +1405,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         committedTests = [];
         if (noticeText !== "") { recordNudged = true; pendingRecord = noticeText; persist(); }
       }
-      if (await queueFeedback(step.message)) return;
+      if (await queueFeedback(step.message, step.answer)) return;
       if (step.message !== "") { continueLoop(step.message, loopKind(step.message)); return; }
       // Nothing else is owed this turn, so the recording notice goes now rather than waiting for a turn that may
       // never come; when the loop did send its message, it went out on the next settle instead.
@@ -1469,7 +1474,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     const undecided = paths.filter((p) => !declined.has(p));
     if (undecided.length === 0) return;
     decision = DECISION_ASK;
-    if (question !== undefined) { paint(ctx); return; }
+    if (question !== undefined) { persist(); paint(ctx); return; }
     const owed = verdict.named ? verdict.debt : verdict.reason;
     if (owed === "") return;
     // The line names the debt while the question is open: the paint after settle runs once the human has answered,
