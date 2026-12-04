@@ -53,10 +53,7 @@ func runReplay(args []string) int {
 		fmt.Fprintln(os.Stderr, "replay: unavailable: no recording source declared (pass --recording or set \"recording\" in .tsp.json)")
 		return 2
 	}
-	if !filepath.IsAbs(source) {
-		source = filepath.Join(dir, source)
-	}
-	entries, err := replay.Load(source)
+	entries, err := replay.Load(resolveFrom(dir, source))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "replay: unavailable:", err)
 		return 2
@@ -72,11 +69,7 @@ func runReplay(args []string) int {
 	}
 	names := map[string]bool{}
 	if *intended != "" {
-		path := *intended
-		if !filepath.IsAbs(path) {
-			path = filepath.Join(dir, path)
-		}
-		if names, err = replay.LoadIntended(path); err != nil {
+		if names, err = replay.LoadIntended(resolveFrom(dir, *intended)); err != nil {
 			fmt.Fprintln(os.Stderr, "replay:", err)
 			return 2
 		}
@@ -102,6 +95,21 @@ func runReplay(args []string) int {
 		}
 	}
 	return replay.Exit(results)
+}
+
+// resolveFrom finds a file a flag names: relative to dir, as it always was, or, when nothing is there, relative to
+// where the command runs, which is how an operator in another directory writes it.
+func resolveFrom(dir, path string) string {
+	if filepath.IsAbs(path) {
+		return path
+	}
+	joined := filepath.Join(dir, path)
+	if _, err := os.Stat(joined); err != nil {
+		if _, err := os.Stat(path); err == nil {
+			return path
+		}
+	}
+	return joined
 }
 
 // declaredRecording is the recording source the project declares in .tsp.json, or "" when it declares none.

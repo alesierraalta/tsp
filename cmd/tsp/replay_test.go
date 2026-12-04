@@ -312,3 +312,28 @@ func TestReplayReportsAVersionThatCannotRunAsUnavailable(t *testing.T) {
 		t.Fatalf("exit %d, want 2\n%s", code, out)
 	}
 }
+
+// A recording and an intended list named on the command line may be relative to where the command runs, not only to
+// --cwd: an operator pointing --cwd at the project from its parent names the files as the shell sees them.
+func TestReplayFindsFilesNamedFromTheInvokingDirectory(t *testing.T) {
+	bin := buildCLI(t)
+	dir := replayFixture(t)
+	parent, project := filepath.Dir(dir), filepath.Base(dir)
+	rows, code, out := replayCLI(t, parent, bin, "--cwd", project,
+		"--recording", filepath.Join(project, "recording.jsonl"), "--intended", filepath.Join(project, "intended.txt"),
+		"--before", "sh previous.sh", "--after", "sh current.sh", "--normalize", replayNoise)
+	got := verdicts(rows)
+	for name, want := range map[string]string{"json total": "intended", "text total": "unrequested", "missing order": "same"} {
+		if got[name].Verdict != want {
+			t.Errorf("%s: %q, want %q\n%s", name, got[name].Verdict, want, out)
+		}
+	}
+	if code != 1 {
+		t.Fatalf("exit %d, want 1\n%s", code, out)
+	}
+	// The established form, a path relative to --cwd, still works.
+	if _, code, out := replayCLI(t, parent, bin, "--cwd", project, "--recording", "recording.jsonl",
+		"--intended", "intended.txt", "--before", "sh previous.sh", "--after", "sh current.sh", "--normalize", replayNoise); code != 1 {
+		t.Fatalf("--cwd-relative paths: exit %d, want 1\n%s", code, out)
+	}
+}
