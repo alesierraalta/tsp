@@ -32,6 +32,11 @@ func TestInferPackageTestRunner(t *testing.T) {
 		{"vitest", "npx vitest run a.test.ts"},
 		{"node scripts/jest-helper.js", "node --test a.test.ts"},
 		{"echo jest", "node --test a.test.ts"},
+		// The environment a real project sets before its runner is not the runner (#575).
+		{"cross-env BROWSERSLIST_IGNORE_OLD_DATA=true jest", "npx jest a.test.ts"},
+		{"NODE_ENV=test vitest", "npx vitest run a.test.ts"},
+		{"cross-env CI=1 npx jest --ci", "npx jest a.test.ts"},
+		{"cross-env CI=1 echo jest", "node --test a.test.ts"},
 		{"node --test", "node --test a.test.ts"},
 	} {
 		t.Run(tc.script, func(t *testing.T) {

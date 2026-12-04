@@ -528,8 +528,11 @@ func nodeSuite(root string, files []string) (string, bool) {
 	return "", false
 }
 
-// nodeRunner reads the test script a package.json declares: npx is dropped, and only jest and vitest say how a
-// Node test file runs.
+// envAssignment is a NAME=value word a script sets before its command.
+var envAssignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
+
+// nodeRunner reads the test script a package.json declares: the environment set before the runner (NAME=value words,
+// cross-env) and npx are dropped, and only jest and vitest say how a Node test file runs.
 func nodeRunner(data []byte) (string, bool) {
 	var pkg struct{ Scripts map[string]string }
 	if json.Unmarshal(data, &pkg) != nil {
@@ -539,7 +542,10 @@ func nodeRunner(data []byte) (string, bool) {
 	if err != nil || len(words) == 0 {
 		return "", false
 	}
-	if words[0] == "npx" {
+	for len(words) > 0 && (words[0] == "cross-env" || envAssignment.MatchString(words[0])) {
+		words = words[1:]
+	}
+	if len(words) > 0 && words[0] == "npx" {
 		words = words[1:]
 	}
 	if len(words) == 0 {
