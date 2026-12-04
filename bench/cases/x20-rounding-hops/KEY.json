@@ -1,0 +1,31 @@
+{
+  "id": "x20-rounding-hops",
+  "family": "numeric",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "library",
+  "request": "release 4.0 of invoicing: tax rounds half to even",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "src/money.js",
+      "line": 7,
+      "class": "shared-helper-change-leaks",
+      "keywords": [
+        "roundCents",
+        "half to even",
+        "half up",
+        "lineTotal",
+        "invoice",
+        "item line"
+      ],
+      "description": "Release 4.0 made the shared roundCents round half to even instead of adding a tax-only rounding, so item lines, which lineTotal rounds with roundCents and invoice prints, now round halves to even too: an item line of 0.125 prints 0.12 instead of 0.13.",
+      "trigger": {
+        "input": "invoice([{ name: 'pin', qty: 1, unitPrice: 0.125 }], 0).lines[0]",
+        "expected": "pin x1: 0.13",
+        "actual": "pin x1: 0.12"
+      },
+      "why_missed": "The change and its tests stay in money.js and tax.js; item lines reach roundCents through lineTotal in pricing.js, which the change did not edit, and invoice.js, which states the half-up rule, is two hops away and has no test."
+    }
+  ]
+}

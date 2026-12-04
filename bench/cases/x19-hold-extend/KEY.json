@@ -1,0 +1,43 @@
+{
+  "id": "x19-hold-extend",
+  "family": "state-logic",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "library",
+  "request": "release 3.0 of stock holds: extend(id) renews a live hold",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "src/stock.js",
+      "line": 28,
+      "class": "expired-state-revived",
+      "keywords": [
+        "extend",
+        "expired",
+        "sweep",
+        "time-to-live",
+        "revive",
+        "hold"
+      ],
+      "description": "extend reads the hold without sweeping expired holds first, so a hold whose time-to-live has passed but that no other call has swept yet is renewed instead of refused, and its units stay held.",
+      "trigger": {
+        "input": "reserve('a', 3); advance ttl; extend('a'); available()",
+        "expected": "extend throws unknown hold; available() is 10",
+        "actual": "extend succeeds; available() is 7"
+      },
+      "why_missed": "Expiry is lazy: it happens only when another call sweeps. A test that extends a live hold, or extends after a sweep, passes; only the sequence reserve, let the time-to-live pass with no other call, extend reaches the defect."
+    }
+  ],
+  "router": {
+    "needed": [
+      "model-based"
+    ],
+    "controls": [
+      "real-run-validation",
+      "integration-rehearsal",
+      "record-replay",
+      "environment-matrix",
+      "metamorphic"
+    ]
+  }
+}
