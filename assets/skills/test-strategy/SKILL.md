@@ -22,6 +22,8 @@ the plan's rows settled rather than the code repaired and the ledger still pendi
 probes and tests, not on prose: the one document a run writes is the plan, because it is the record a
 later reader audits.
 
+`tsp` is on PATH: confirm it with `tsp version`. Never probe with `command -v tsp` or `which` under `timeout`: `timeout` cannot run a shell builtin, so the probe fails and reads as "tsp is missing". Only when `tsp version` itself fails is TSP unavailable; say so in the report.
+
 ## Core Invariants
 
 1. **No claim without execution**: every finding and every "works" carries an evidence record; a
