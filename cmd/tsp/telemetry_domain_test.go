@@ -1,11 +1,10 @@
 package main
 
 import (
-	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
-	"os/exec"
 	"strings"
 	"testing"
 )
@@ -14,22 +13,9 @@ import (
 // observed against a real repository without changing the process's own directory.
 func telemetryRunIn(t *testing.T, dir, bin, home, stdin string, env []string, args ...string) (string, string, int) {
 	t.Helper()
-	cmd := exec.Command(bin, args...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), append([]string{"TSP_HOME=" + home, "TPP_HOME=", "RDD_PLUS_HOME=", "TSP_RUN_ID="}, env...)...)
-	cmd.Stdin = strings.NewReader(stdin)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err := cmd.Run()
-	var ee *exec.ExitError
-	switch {
-	case err == nil:
-		return stdout.String(), stderr.String(), 0
-	case errors.As(err, &ee):
-		return stdout.String(), stderr.String(), ee.ExitCode()
-	}
-	t.Fatalf("run %v in %s: %v", args, dir, err)
-	return "", "", -1
+	ctx, cancel := context.WithTimeout(context.Background(), cliChildTimeout)
+	defer cancel()
+	return cliRun(t, ctx, dir, bin, stdin, cliEnv(home, cliCeiling(dir), env), args...)
 }
 
 func domainBody(t *testing.T, event map[string]any, kind string) map[string]any {
