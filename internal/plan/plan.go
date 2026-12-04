@@ -22,6 +22,10 @@ const TemplatePath = "test-strategy/assets/test-plan-template.md"
 // DefaultPath is where the skill persists the plan.
 const DefaultPath = "docs/testing/test-plan.md"
 
+// ErrPlanExists is init's refusal to overwrite: the plan there may belong to another topic, so replacing it is a
+// decision the caller makes with --force, and a new topic takes its own --path.
+var ErrPlanExists = errors.New("already exists")
+
 // Template returns the shipped plan skeleton.
 func Template() (string, error) {
 	return embeddedTemplate(TemplatePath)
@@ -69,7 +73,7 @@ func InitRequest(path, shown string, force, micro bool, request []byte) error {
 
 func initFromRequest(path, shown, template string, force bool, request []byte) error {
 	if _, err := os.Stat(path); err == nil && !force {
-		return fmt.Errorf("%s already exists; pass --force to replace it", path)
+		return fmt.Errorf("%s %w; for a new topic pass --path docs/testing/test-plan-<topic>.md, or --force to replace it", path, ErrPlanExists)
 	}
 	body, err := embeddedTemplate(template)
 	if err != nil {

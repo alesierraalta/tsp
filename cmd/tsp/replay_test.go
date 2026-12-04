@@ -312,3 +312,59 @@ func TestReplayReportsAVersionThatCannotRunAsUnavailable(t *testing.T) {
 		t.Fatalf("exit %d, want 2\n%s", code, out)
 	}
 }
+
+// A recording and an intended list named on the command line may be relative to where the command runs, not only to
+// --cwd: an operator pointing --cwd at the project from its parent names the files as the shell sees them.
+func TestReplayFindsFilesNamedFromTheInvokingDirectory(t *testing.T) {
+	bin := buildCLI(t)
+	dir := replayFixture(t)
+	parent, project := filepath.Dir(dir), filepath.Base(dir)
+	rows, code, out := replayCLI(t, parent, bin, "--cwd", project,
+		"--recording", filepath.Join(project, "recording.jsonl"), "--intended", filepath.Join(project, "intended.txt"),
+		"--before", "sh previous.sh", "--after", "sh current.sh", "--normalize", replayNoise)
+	got := verdicts(rows)
+	for name, want := range map[string]string{"json total": "intended", "text total": "unrequested", "missing order": "same"} {
+		if got[name].Verdict != want {
+			t.Errorf("%s: %q, want %q\n%s", name, got[name].Verdict, want, out)
+		}
+	}
+	if code != 1 {
+		t.Fatalf("exit %d, want 1\n%s", code, out)
+	}
+	// The established form, a path relative to --cwd, still works.
+	if _, code, out := replayCLI(t, parent, bin, "--cwd", project, "--recording", "recording.jsonl",
+		"--intended", "intended.txt", "--before", "sh previous.sh", "--after", "sh current.sh", "--normalize", replayNoise); code != 1 {
+		t.Fatalf("--cwd-relative paths: exit %d, want 1\n%s", code, out)
+	}
+}
+
+// --cwd wins when the named file exists in both places; a file .tsp.json declares is the project's own and never falls
+// back to the invoking directory; and a path found in neither place names both, so a typo is easy to see.
+func TestReplayPathPrecedence(t *testing.T) {
+	bin := buildCLI(t)
+	dir := replayFixture(t)
+	parent, project := filepath.Dir(dir), filepath.Base(dir)
+	// The invoking directory holds a different recording under the same name: every input there is unknown to both.
+	if err := os.WriteFile(filepath.Join(parent, "recording.jsonl"), []byte(`{"name":"decoy","args":["zzz"]}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rows, _, out := replayCLI(t, parent, bin, "--cwd", project, "--recording", "recording.jsonl",
+		"--before", "sh previous.sh", "--after", "sh current.sh", "--normalize", replayNoise)
+	if got := verdicts(rows); got["decoy"].Verdict != "" || got["json total"].Verdict == "" {
+		t.Fatalf("the --cwd recording must win over the invoking directory's: %s", out)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".tsp.json"), []byte(`{"recording":"gone.jsonl"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(parent, "gone.jsonl"), []byte(`{"name":"decoy","args":["zzz"]}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, code := runCLIAt(t, parent, bin, "replay", "--cwd", project, "--before", "sh previous.sh", "--after", "sh current.sh")
+	if code != 2 || !strings.Contains(out, "gone.jsonl") || strings.Contains(out, "decoy") {
+		t.Fatalf("a declared recording missing under --cwd: exit %d, want 2 naming it\n%s", code, out)
+	}
+	out, code = runCLIAt(t, parent, bin, "replay", "--cwd", project, "--recording", "typo.jsonl", "--before", "sh previous.sh", "--after", "sh current.sh")
+	if code != 2 || !strings.Contains(out, filepath.Join(project, "typo.jsonl")) || !strings.Contains(out, "or typo.jsonl") {
+		t.Fatalf("a missing recording names both places it was looked for: exit %d\n%s", code, out)
+	}
+}

@@ -4,8 +4,8 @@ description: "Trigger: haz el TSP, haz TSP, TSP, haz test stragety, haz test str
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.7.29"
-  requires_tsp: "0.9.5"
+  version: "0.7.30"
+  requires_tsp: "0.9.6"
   requires_tpp: "0.5.1"
   scope: [common]
   auto_invoke: "Any request to test something: find the defects the green suite misses and pin each one with a failing test"
@@ -69,9 +69,10 @@ promise × class is, and step 6 says when it is complete.
      promises, including the callers nobody named.
    When the branch or the working tree has a change against its base, **read that diff first**, before any
    sweep: `git diff --stat origin/main...HEAD` (or the repository's base branch) and `git diff HEAD` for work
-   not committed yet. A defect this work introduced sits on a changed line or in what the change calls, so
-   the changed files and their direct callers are probed first and the rest of the surface is swept after
-   them. Record which base you read, and if git cannot answer for the workspace, say so and sweep as usual.
+   not committed yet. A defect this work introduced sits on a changed line or in code that calls it without
+   having been edited, so run `tsp impact --base <base>` next: it lists every caller of the changed code, and
+   the callers the change did not edit are probed first, against the contract they state, then the changed
+   files, then the rest of the surface. Record which base you read, and if git cannot answer for the workspace, say so and sweep as usual.
    Keep the list as `path:line — promise` while you work; the plan records what you concluded,
    not the narration of how you got there.
 

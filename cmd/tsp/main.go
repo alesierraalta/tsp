@@ -1885,8 +1885,8 @@ func runPlan(args []string) int {
 			var data []byte
 			if *spec == "-" {
 				data, initErr = io.ReadAll(os.Stdin)
-			} else {
-				data, initErr = os.ReadFile(*spec)
+			} else if data, initErr = os.ReadFile(*spec); errors.Is(initErr, os.ErrNotExist) {
+				initErr = fmt.Errorf("--spec names a request file, or - for stdin; %q is not a file (pass text through stdin: printf '%%s\\n' '<request>' | tsp plan init --spec -)", *spec)
 			}
 			if initErr == nil {
 				if data == nil {

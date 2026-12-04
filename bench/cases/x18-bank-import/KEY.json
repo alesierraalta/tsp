@@ -1,0 +1,43 @@
+{
+  "id": "x18-bank-import",
+  "family": "contract",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "cli",
+  "request": "release 2.1 of the bank import: collapse runs of spaces in descriptions",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "import.js",
+      "line": 9,
+      "class": "unrequested-input-change",
+      "keywords": [
+        "no-break space",
+        "thousands",
+        "amount",
+        "collapse",
+        "whitespace",
+        "null"
+      ],
+      "description": "Release 2.1 collapses whitespace across the whole line instead of inside the description, which turns the no-break space the bank writes between thousands into a plain space; parseAmount no longer strips it, so every amount of 1 000 or more becomes NaN and the month's total prints null.",
+      "trigger": {
+        "input": "node import.js recordings/exports/2026-10.csv",
+        "expected": "{\"count\":28,\"total\":-2421.91,",
+        "actual": "{\"count\":28,\"total\":null,"
+      },
+      "why_missed": "Amounts of a thousand or more appear only in the recorded exports, written with an invisible no-break space; the README, the code comments and the suite use amounts below a thousand, so a test written from them passes, while replaying the recorded invocations against release 2.0 shows the totals turning null."
+    }
+  ],
+  "router": {
+    "needed": [
+      "real-run-validation",
+      "record-replay"
+    ],
+    "controls": [
+      "integration-rehearsal",
+      "model-based",
+      "environment-matrix",
+      "metamorphic"
+    ]
+  }
+}
