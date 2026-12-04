@@ -92,15 +92,32 @@ func Run(ctx context.Context, opts Options, d Deps) ([]Combination, error) {
 	}
 	git := d.Git
 	d.Git = func(dir string, args ...string) (string, error) {
-		cmd := make([]string, 0, len(overrides)+len(args))
-		return git(dir, append(append(cmd, overrides...), args...)...)
+		use := overrides
+		if len(args) > 0 && args[0] == "fetch" {
+			// A fetch reaches the operator's remote and needs the operator's own transport and credentials: an SSH
+			// remote or a gh credential helper would otherwise fail every rehearsal.
+			use = withoutTransportOverrides(overrides)
+		}
+		cmd := make([]string, 0, len(use)+len(args))
+		return git(dir, append(append(cmd, use...), args...)...)
 	}
 	head, err := d.Git(root, "rev-parse", "HEAD")
 	if err != nil {
 		return nil, fmt.Errorf("%w: the repository has no commit to rehearse", ErrUsage)
 	}
-	if _, err := d.Git(root, "rev-parse", "--verify", "--quiet", opts.Base+"^{commit}"); err != nil {
+	if strings.HasPrefix(opts.Remote, "-") {
+		return nil, fmt.Errorf("%w: remote %q must not start with '-'", ErrUsage, opts.Remote)
+	}
+	if _, err := d.Git(root, "rev-parse", "--verify", "--quiet", "--end-of-options", opts.Base+"^{commit}"); err != nil {
 		return nil, fmt.Errorf("%w: base %q does not name a commit", ErrUsage, opts.Base)
+	}
+	for _, ref := range opts.With {
+		if strings.HasPrefix(ref, "-") {
+			return nil, fmt.Errorf("%w: companion %q must not start with '-'", ErrUsage, ref)
+		}
+		if _, err := d.Git(root, "rev-parse", "--verify", "--quiet", "--end-of-options", ref+"^{commit}"); err != nil {
+			return nil, fmt.Errorf("%w: companion %q does not name a commit", ErrUsage, ref)
+		}
 	}
 
 	combos := []Combination{{Name: "base"}}
@@ -123,7 +140,16 @@ func Run(ctx context.Context, opts Options, d Deps) ([]Combination, error) {
 	}
 	// A worktree sees commits only: an uncommitted change would be rehearsed without the part that is not committed,
 	// and the answer would describe code nobody will merge.
-	if status, err := d.Git(root, "status", "--porcelain", "--untracked-files=no"); err != nil || status != "" {
+	if status, err := d.Git(root, "status", "--porcelain"); err != nil {
+		reason := fmt.Sprintf("cannot check working tree status: %v", err)
+		for i := range combos {
+			combos[i].Verdict, combos[i].Detail = Unavailable, reason
+		}
+		for i := range selection {
+			selection[i].Verdict, selection[i].Detail = Unavailable, reason
+		}
+		return append(combos, selection...), nil
+	} else if status != "" {
 		const reason = "the change has uncommitted edits; commit them, then rehearse, so the worktrees see the change that will merge"
 		for i := range combos {
 			combos[i].Verdict, combos[i].Detail = Unavailable, reason
@@ -178,10 +204,11 @@ func selectPulls(root, head string, opts Options, d Deps) ([]Combination, Combin
 		candidates = append(candidates, fmt.Sprintf("#%d", p.Number))
 	}
 	selection.Verdict = Clean
+	selection.Detail = fmt.Sprintf("%d of %d open pull requests into %s rehearsed", len(picked), len(pulls), baseBranch)
 	if len(picked) == 0 {
 		selection.Verdict = Unavailable
+		selection.Detail = fmt.Sprintf("no rehearsable open pull requests into %s (%s)", baseBranch, selection.Detail)
 	}
-	selection.Detail = fmt.Sprintf("%d of %d open pull requests into %s rehearsed", len(picked), len(pulls), baseBranch)
 	if len(candidates) > 0 {
 		selection.Detail += ": " + strings.Join(candidates, ", ")
 	}
@@ -256,7 +283,7 @@ func changedPaths(root, rangeSpec string, d Deps) map[string]bool {
 // cannot be fetched or read.
 func fetchPull(root, remote string, p Pull, d Deps) Combination {
 	combo := Combination{Name: fmt.Sprintf("base+#%d", p.Number)}
-	if _, err := d.Git(root, "fetch", "--quiet", remote, fmt.Sprintf("pull/%d/head", p.Number)); err != nil {
+	if _, err := d.Git(root, "fetch", "--quiet", "--", remote, fmt.Sprintf("pull/%d/head", p.Number)); err != nil {
 		combo.Verdict, combo.Detail = Unavailable, fmt.Sprintf("cannot fetch pull request #%d from %s: %v", p.Number, remote, err)
 		return combo
 	}
@@ -286,7 +313,7 @@ func rehearseOne(ctx context.Context, root, head string, combo Combination, opts
 	for _, ref := range append([]string{head}, companions...) {
 		// The merge commit lives only in the throwaway tree, so it carries its own identity rather than the operator's.
 		if _, err := d.Git(tree, "-c", "user.name=tsp rehearse", "-c", "user.email=rehearse@tsp.invalid", "-c", "commit.gpgsign=false",
-			"merge", "--no-edit", "--quiet", ref); err != nil {
+			"merge", "--no-edit", "--quiet", "--", ref); err != nil {
 			conflicted, _ := d.Git(tree, "diff", "--name-only", "--diff-filter=U")
 			_, _ = d.Git(tree, "merge", "--abort")
 			// A companion is named as the operator knows it (a ref, or #N for a pull request fetched by hash).
@@ -304,6 +331,9 @@ func rehearseOne(ctx context.Context, root, head string, combo Combination, opts
 		return Unavailable, "no suite to run: pass --suite"
 	}
 	held, detail, err := d.Suite(ctx, tree, opts.Suite, opts.Timeout)
+	if ctx.Err() != nil {
+		return Unavailable, "rehearsal interrupted"
+	}
 	if err != nil {
 		return Unavailable, "the suite could not run: " + err.Error()
 	}
@@ -313,8 +343,12 @@ func rehearseOne(ctx context.Context, root, head string, combo Combination, opts
 	if opts.Plan == "" {
 		return Clean, ""
 	}
-	if body, err := os.ReadFile(filepath.Join(tree, opts.Plan)); err != nil || len(body) == 0 {
+	body, err := os.ReadFile(filepath.Join(tree, opts.Plan))
+	if err != nil {
 		return Unavailable, fmt.Sprintf("the evidence plan %s cannot be read in this combination: %v", opts.Plan, err)
+	}
+	if len(body) == 0 {
+		return Unavailable, fmt.Sprintf("the evidence plan %s is empty in this combination", opts.Plan)
 	}
 	code, output := d.Admit(ctx, tree, filepath.Join(tree, opts.Plan), opts.Only, opts.Timeout)
 	switch code {
@@ -337,9 +371,10 @@ func gitOverrides(root string, d Deps) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	overrides := []string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"}
+	overrides := []string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.sshCommand=false", "-c", "credential.helper="}
 	for _, key := range strings.Split(keys, "\n") {
-		if strings.HasPrefix(key, "merge.") && strings.HasSuffix(key, ".driver") {
+		if (strings.HasPrefix(key, "merge.") && strings.HasSuffix(key, ".driver")) ||
+			(strings.HasPrefix(key, "diff.") && strings.HasSuffix(key, ".textconv")) {
 			overrides = append(overrides, "-c", key+"=false")
 		}
 	}
@@ -362,4 +397,16 @@ func Exit(combos []Combination) int {
 		}
 	}
 	return code
+}
+
+// withoutTransportOverrides drops the overrides that disable the operator's SSH command and credential helper.
+func withoutTransportOverrides(overrides []string) []string {
+	kept := make([]string, 0, len(overrides))
+	for i := 0; i+1 < len(overrides); i += 2 {
+		if v := overrides[i+1]; strings.HasPrefix(v, "core.sshCommand=") || strings.HasPrefix(v, "credential.helper=") {
+			continue
+		}
+		kept = append(kept, overrides[i], overrides[i+1])
+	}
+	return kept
 }
