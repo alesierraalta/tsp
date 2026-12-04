@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Settings (Bad)</title></head>
+<body>
+  <h1>Settings</h1>
+  <label for="display-name">Display name</label>
+  <input id="display-name" type="text" />
+  <button id="save-btn" type="button">Save</button>
+  <div id="status" role="status"></div>
+  <script>
+    const btn = document.getElementById('save-btn');
+    const input = document.getElementById('display-name');
+    const status = document.getElementById('status');
+    btn.addEventListener('click', async () => {
+      // Bad: does not disable button and sends one POST per click
+      try {
+        const res = await fetch('/api/save', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: input.value })
+        });
+        if (!res.ok) {
+          status.textContent = 'Something went wrong';
+        } else {
+          status.textContent = 'Saved';
+        }
+      } catch (e) {
+        status.textContent = 'Something went wrong';
+      }
+    });
+  </script>
+</body>
+</html>

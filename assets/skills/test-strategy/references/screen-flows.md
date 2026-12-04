@@ -42,8 +42,24 @@ TSP never starts the whole application locally. Recipes target an environment al
 - **Open questions (S3):** An expectation the request does not state (such as exact error copy, post-save redirect, or disabled-state behavior) becomes an open question in the plan's `## Open questions` section, never a guessed assertion.
 - **Open debt (S4):** Record each recipe in the plan as open debt using `tsp plan add-finding` with `--status open` (pointing to `docs/testing/flows/<promise>.json`) until a run's evidence closes it.
 
-## Execution (future / other work)
+## Running recipes with `screen-flow-run.mjs`
 
-This capability is **optional** and currently writes recipes only. Execution is handled separately by:
-- **#588:** opt-in local/target runner (not yet available)
-- **#589:** PR Review stage 2 integration (not yet available)
+This capability is **optional**. When a project declares a target, run a recipe against it:
+
+1. **Declare the target** in `docs/testing/screen-target.json`:
+   ```json
+   {
+     "url": "https://dev.example.com",
+     "shared": true,
+     "account": { "storageState": "docs/testing/.auth/storageState.json" }
+   }
+   ```
+   - With no declared target, the runner refuses and names `screen-target.json` and its fields.
+   - Recipes that write data declare `"writes": ["<what it creates>"]`; on `shared: true` without `account.storageState`, the runner refuses.
+   - Playwright is resolved from `node_modules` or `npm root -g` (never installed); if absent, the runner reports `unavailable` / `unmeasured`.
+2. **Run and record** via `tsp plan admit --execute`:
+   ```bash
+   node assets/screen-flow-run.mjs --target docs/testing/screen-target.json --recipe docs/testing/flows/<promise>.json --out docs/testing/flows/out/<promise>
+   ```
+   The runner outputs `report.json`, screenshots per assertion, a screen-grouped plain text report, and `sha256:<digest>` on the last line.
+3. **Asserting request count and disabled while pending:** `screen-flow-run.mjs` supports `requestCount` (`{ method, path, equals }`) and `disabledWhilePending` assertions in addition to `textVisible`, `elementHidden`, and `ariaPressed`. Both read only a window of the run: from the screenshot step named by `since`, otherwise from the previous `requestCount`/`disabledWhilePending` assert, otherwise from the screen load. A variant that follows earlier actions on the same screen sets `since` to the screenshot taken just before it (`"since": "normal-after"` in `assets/save-button.json`), so its count covers its own clicks and nothing earlier; `disabledWhilePending` passes only when every click in that window left the control disabled.
