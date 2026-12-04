@@ -44,6 +44,24 @@ func writeJSON(t *testing.T, path string, v any) {
 	}
 }
 
+// screenFlowBrowserUnavailableReason runs the runner once with a recipe that has
+// no steps, so the fixtures below run only where the runner itself can resolve
+// Playwright, and returns the runner's own unavailable text when it cannot.
+func screenFlowBrowserUnavailableReason(t *testing.T, runner, targetPath string) string {
+	t.Helper()
+	dir := filepath.Dir(runner)
+	probePath := filepath.Join(dir, "browser-probe.json")
+	writeJSON(t, probePath, map[string]any{"id": "browser-probe", "steps": []any{}})
+
+	cmd := exec.Command("node", runner, "--target", targetPath, "--recipe", probePath, "--out", filepath.Join(dir, "out-probe"))
+	out, _ := cmd.CombinedOutput()
+	text := string(out)
+	if strings.Contains(strings.ToLower(text), "unavailable") {
+		return strings.TrimSpace(text)
+	}
+	return ""
+}
+
 func TestScreenFlowRunner_MissingTargetRefused(t *testing.T) {
 	runner := copyRunnerToTemp(t)
 	dir := filepath.Dir(runner)
@@ -187,6 +205,14 @@ func TestScreenFlowRunner_GoodAndBadFixtures(t *testing.T) {
 		"url":    srv.URL,
 		"shared": false,
 	})
+
+	// The runner reuses Playwright from the project or the machine and never
+	// installs it, so a host without it makes this test meaningless: skip with
+	// the runner's own reason instead of failing. A host with Playwright still
+	// fails the test when the fixtures misbehave.
+	if reason := screenFlowBrowserUnavailableReason(t, runner, targetPath); reason != "" {
+		t.Skipf("the runner cannot drive a browser on this machine: %s", reason)
+	}
 
 	recipePath := filepath.Join(dir, "recipe.json")
 	writeJSON(t, recipePath, map[string]any{
