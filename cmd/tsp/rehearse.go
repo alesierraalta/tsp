@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/alesierraalta/tsp/internal/admit"
@@ -41,10 +43,18 @@ func runRehearse(args []string) int {
 		return code
 	}
 
-	combos, err := rehearse.Run(context.Background(), rehearse.Options{
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	combos, err := rehearse.Run(ctx, rehearse.Options{
 		Dir: *cwd, Base: *baseRef, With: with, PRs: *prs, Remote: *remote, MaxPRs: *maxPRs,
 		Suite: *suite, Plan: *planPath, Only: splitList(*only), Timeout: *timeout,
-	}, rehearse.Deps{Git: rehearseGit, Pulls: rehearsePulls, Suite: rehearseSuite, Admit: rehearseAdmit})
+	}, rehearse.Deps{
+		Git:   func(dir string, args ...string) (string, error) { return rehearseGitCtx(ctx, *timeout, dir, args...) },
+		Pulls: func(dir string) ([]rehearse.Pull, error) { return rehearsePullsCtx(ctx, *timeout, dir) },
+		Suite: rehearseSuite,
+		Admit: rehearseAdmit,
+	})
 	if err != nil {
 		// Nothing was rehearsed, so nothing was judged: the same 2 every unjudged rehearsal carries.
 		fmt.Fprintln(os.Stderr, err)
@@ -69,8 +79,20 @@ func runRehearse(args []string) int {
 	return rehearse.Exit(combos)
 }
 
-func rehearseGit(dir string, args ...string) (string, error) {
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+func rehearseGitCtx(ctx context.Context, timeout time.Duration, dir string, args ...string) (string, error) {
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if isWorktreeRemove(args) && ctx.Err() != nil {
+		runCtx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+	} else if hasArg(args, "fetch") && timeout > 0 {
+		runCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	cmd := exec.CommandContext(runCtx, "git", append([]string{"-C", dir}, args...)...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -80,13 +102,39 @@ func rehearseGit(dir string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-// rehearsePulls lists the open pull requests with gh. Without gh there is no list, and the rehearsal says so
+func isWorktreeRemove(args []string) bool {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "worktree" && args[i+1] == "remove" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasArg(args []string, target string) bool {
+	for _, a := range args {
+		if a == target {
+			return true
+		}
+	}
+	return false
+}
+
+// rehearsePullsCtx lists the open pull requests with gh. Without gh there is no list, and the rehearsal says so
 // instead of rehearsing none and calling the change clean.
-func rehearsePulls(dir string) ([]rehearse.Pull, error) {
+func rehearsePullsCtx(ctx context.Context, timeout time.Duration, dir string) ([]rehearse.Pull, error) {
 	if _, err := exec.LookPath("gh"); err != nil {
 		return nil, fmt.Errorf("gh is not on PATH, so the open pull requests cannot be listed: install gh or name refs with --with")
 	}
-	cmd := exec.Command("gh", "pr", "list", "--state", "open", "--limit", "100", "--json", "number,headRefName,baseRefName,files")
+	runCtx := ctx
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	cmd := exec.CommandContext(runCtx, "gh", "pr", "list", "--state", "open", "--limit", "101", "--json", "number,headRefName,baseRefName,files")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.Dir = dir
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -104,6 +152,9 @@ func rehearsePulls(dir string) ([]rehearse.Pull, error) {
 	}
 	if err := json.Unmarshal(out, &listed); err != nil {
 		return nil, fmt.Errorf("gh pr list printed something that is not a pull request list: %v", err)
+	}
+	if len(listed) > 100 {
+		return nil, fmt.Errorf("open pull request listing was truncated at 100; narrow with --base or pass --with")
 	}
 	pulls := make([]rehearse.Pull, 0, len(listed))
 	for _, p := range listed {
