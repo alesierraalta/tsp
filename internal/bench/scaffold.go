@@ -48,18 +48,24 @@ func Scaffold(caseDir, ws string, key Key, suiteTimeout time.Duration) (SuiteRes
 	if _, err := os.Stat(filepath.Join(ws, KeyFile)); err == nil {
 		return SuiteResult{}, errors.New("answer key leaked into the workspace")
 	}
+	if err := refuseGitDirFile(ws); err != nil {
+		return SuiteResult{}, err
+	}
 	// The commit identity keeps its pre-rename name on purpose: recorded runs were scaffolded under it, and
 	// the scaffold commit must stay the same object for a run today as for the runs it is compared with.
 	for _, args := range [][]string{
 		{"init", "-q"},
-		{"config", "user.email", "bench@rdd-plus"},
-		{"config", "user.name", "rdd-plus bench"},
+		{"config", "--local", "user.email", "bench@rdd-plus"},
+		{"config", "--local", "user.name", "rdd-plus bench"},
 		{"add", "-A"},
 		{"commit", "-qm", "fixture"},
 	} {
-		if out, err := gitRun(ws, args...); err != nil {
+		if out, err := scaffoldGit(ws, args...); err != nil {
 			return SuiteResult{}, fmt.Errorf("git %s: %v: %s", args[0], err, strings.TrimSpace(out))
 		}
+	}
+	if err := verifyScaffoldGitDir(ws); err != nil {
+		return SuiteResult{}, err
 	}
 	return RunSuite(ws, key.Suite, suiteTimeout)
 }
@@ -126,12 +132,94 @@ func tail(s string, n int) string {
 }
 
 func gitRun(dir string, args ...string) (string, error) {
+	return gitCommand(dir, nil, args...)
+}
+
+// scaffoldGit runs the git commands that build a workspace. Only they drop the inherited GIT_* variables that
+// name a repository and get the ceiling, so a bench started from a shell that exported GIT_DIR — or from under
+// the operator's own checkout — still writes into this workspace alone (#501). gitRun keeps the inherited
+// environment, because the bench's later questions about a workspace ask what git itself resolves there: the
+// enclosing-root refusal in commitWorkspace needs to see the repository around the workspace, not a ceiling.
+func scaffoldGit(dir string, args ...string) (string, error) {
+	return gitCommand(dir, benchProcessEnv(dir, withoutGitRepoVars(os.Environ())), args...)
+}
+
+// gitCommand runs git in dir with env, or with the inherited environment when env is nil.
+func gitCommand(dir string, env []string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
+	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	return string(out), err
+}
+
+// withoutGitRepoVars drops the inherited git variables that name a repository, its object store, or its config
+// file, so a bench started from a shell that exported GIT_DIR scaffolds its own workspace instead of that shell's
+// repository. GIT_CONFIG_GLOBAL is kept on purpose: it carries no repository identity, and the scaffold writes its
+// own identity with --local, so leaving the operator's global config readable changes nothing here. The ceiling is
+// not stripped here because benchProcessEnv already replaces any inherited one.
+func withoutGitRepoVars(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		if key, _, ok := strings.Cut(entry, "="); !ok || isInheritedGitRepoVar(key) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func isInheritedGitRepoVar(key string) bool {
+	switch key {
+	case "GIT_DIR",
+		"GIT_WORK_TREE",
+		"GIT_INDEX_FILE",
+		"GIT_OBJECT_DIRECTORY",
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+		"GIT_COMMON_DIR",
+		"GIT_CONFIG",
+		"GIT_CONFIG_COUNT",
+		"GIT_NAMESPACE":
+		return true
+	}
+	return strings.HasPrefix(key, "GIT_CONFIG_KEY_") || strings.HasPrefix(key, "GIT_CONFIG_VALUE_")
+}
+
+// refuseGitDirFile refuses a workspace whose .git is already a file — a gitdir pointer a fixture shipped or an
+// earlier run left — before the first git write reaches it. `git init` in such a workspace re-initialises the
+// repository the pointer names, and the config step after it writes the bench identity into that repository, so
+// reading the git dir afterwards would report the leak only once it had happened (#501).
+func refuseGitDirFile(ws string) error {
+	gitPath := filepath.Join(ws, ".git")
+	info, err := os.Lstat(gitPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.IsDir() {
+		return nil
+	}
+	return fmt.Errorf("%s is a file, want the workspace's own git directory: the scaffold would adopt the repository it points at", gitPath)
+}
+
+// verifyScaffoldGitDir refuses a workspace that did not become the root of its own repository. Anything else — an
+// inherited GIT_DIR, a .git pointer file, a workspace inside another checkout — would make every later bench
+// commit land in someone else's repository (#501). The command is read from inside ws and must answer `.git`,
+// git's own spelling for the workspace's directory: an absolute spelling would also have to match git's
+// resolution of symlinked paths, which it need not.
+func verifyScaffoldGitDir(ws string) error {
+	out, err := scaffoldGit(ws, "rev-parse", "--git-dir")
+	if err != nil {
+		return fmt.Errorf("git -C %s rev-parse --git-dir: %v: %s", ws, err, strings.TrimSpace(out))
+	}
+	if got := strings.TrimSpace(out); got != ".git" {
+		return fmt.Errorf("git -C %s rev-parse --git-dir = %q, want %q", ws, got, ".git")
+	}
+	return nil
 }
 
 // copyTree copies files and directories, following the source's permissions. A symlink is copied as a
