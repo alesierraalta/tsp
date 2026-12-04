@@ -679,11 +679,59 @@ export function statusFor(decision: string | undefined, loop: LoopStatus | undef
   return undefined;
 }
 
+/** Returns the final assistant message's last question sentence verbatim when it ends asking the human something. */
+export function openQuestion(text: string): string | undefined {
+  const trimmed = text.trim();
+  if (trimmed === "" || trimmed.endsWith("```")) return undefined;
+  if (((trimmed.match(/```/g)?.length ?? 0) % 2) === 1) return undefined;
+  const fence = trimmed.lastIndexOf("```");
+  const tail = (fence === -1 ? trimmed : trimmed.slice(fence + 3)).trim();
+  if (!tail.endsWith("?")) return undefined;
+  const para = tail.split(/\n\s*\n+/).map((p) => p.trim()).filter(Boolean).pop() ?? "";
+  const parts = para.split(/(?<=[.!?])(?<!\.\.\.)(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\betc\.)(?<!\bvs\.)(?<!\bcf\.)\s+/i);
+  const last = (parts[parts.length - 1] ?? "").trim();
+  return last.endsWith("?") ? last : undefined;
+}
+
+function messageText(msg: unknown): string {
+  if (msg === null || typeof msg !== "object") return "";
+  const m = msg as { content?: unknown };
+  if (typeof m.content === "string") return m.content;
+  if (Array.isArray(m.content)) {
+    return m.content
+      .filter((p): p is { type?: unknown; text?: unknown } => p !== null && typeof p === "object" && (p as { type?: unknown }).type === "text" && typeof (p as { text?: unknown }).text === "string")
+      .map((p) => p.text as string)
+      .join("\n");
+  }
+  return "";
+}
+
+function lastAssistantFromList(list: readonly unknown[] | undefined): string {
+  if (!Array.isArray(list)) return "";
+  for (let i = list.length - 1; i >= 0; i--) {
+    const item = list[i] as { type?: unknown; role?: unknown; message?: unknown } | undefined;
+    if (!item || typeof item !== "object") continue;
+    const msg = item.type === "message" ? item.message : item;
+    if (msg !== null && typeof msg === "object" && (msg as { role?: unknown }).role === "assistant") {
+      return messageText(msg);
+    }
+  }
+  return "";
+}
+
+function lastAssistantText(event: unknown, ctx: { sessionManager?: { getBranch?: () => readonly unknown[] } }): string {
+  const ev = event as { messages?: readonly unknown[]; entries?: readonly unknown[] } | undefined;
+  return lastAssistantFromList(ev?.messages) || lastAssistantFromList(ev?.entries) || lastAssistantFromList(ctx.sessionManager?.getBranch?.());
+}
+
+interface PendingReturn { question: string; resumed: boolean }
+
 /** What the offer remembers on the session branch: a reload, a resume or a fork rebuilds exactly this. */
 interface OfferState {
   declined: string[]; lastFix: string; pending: string; ran: boolean; recordNudged: boolean;
   own?: OwnMessage; loop?: LoopStatus;
   continues?: number; cap?: number; commitPending?: boolean; committedTests?: string[]; // the headless loop's own brake, kept with the loop
+  continued?: boolean; decision?: string; pendingReturn?: PendingReturn; pendingClosing?: string;
 }
 const STATE_TYPE = "tsp-state";
 
@@ -978,13 +1026,15 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   let pendingRecord = ""; // the recording notice waiting for a turn of its own (#398)
   let decision: string | undefined; // the debt the last check named, for the status line
   let loop: LoopStatus | undefined; // the loop the branch is in, for the status line
+  let pendingReturn: PendingReturn | undefined;
+  let pendingClosing: string | undefined;
   // A user's message that merely starts like one of the extension's own is the user's: it never runs the loop.
   let own: OwnMessage | undefined;
   // The decisions live on the session branch, so a reload, a resume and a fork rebuild them instead of forgetting them.
-  const persist = () => pi.appendEntry(STATE_TYPE, { declined: [...declined], lastFix, pending, ran, recordNudged, own, loop, continues, cap: loopCap, commitPending, committedTests } satisfies OfferState);
+  const persist = () => pi.appendEntry(STATE_TYPE, { declined: [...declined], lastFix, pending, ran, recordNudged, own, loop, continues, cap: loopCap, commitPending, committedTests, continued, decision, pendingReturn, pendingClosing } satisfies OfferState);
   const restore = (ctx: { sessionManager?: { getBranch?: () => readonly unknown[] } }) => {
     declined.clear(); lastFix = ""; pending = ""; ran = false; recordNudged = false; own = undefined; loop = undefined; decision = undefined;
-    continues = 0; loopCap = 0; commitPending = false; committedTests = []; pendingOffer = undefined;
+    continues = 0; loopCap = 0; commitPending = false; committedTests = []; pendingOffer = undefined; continued = false; pendingReturn = undefined; pendingClosing = undefined;
     try {
       let data: unknown;
       for (const entry of (ctx.sessionManager?.getBranch?.() ?? []) as { type?: unknown; customType?: unknown; data?: unknown }[]) {
@@ -995,6 +1045,11 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       if (typeof s.lastFix === "string") lastFix = s.lastFix;
       if (typeof s.pending === "string") pending = s.pending;
       if (s.ran === true) ran = true;
+      if (s.continued === true) continued = true;
+      if (typeof s.decision === "string") decision = s.decision;
+      const pr = s.pendingReturn as { question?: unknown; resumed?: unknown } | undefined;
+      if (typeof s.pendingClosing === "string" && s.pendingClosing !== "") pendingClosing = s.pendingClosing;
+      pendingReturn = pr !== null && typeof pr === "object" && typeof pr.question === "string" && pr.question !== "" && typeof pr.resumed === "boolean" ? { question: pr.question, resumed: pr.resumed } : undefined;
       if (s.recordNudged === true) recordNudged = true;
       if (typeof s.continues === "number" && Number.isFinite(s.continues) && s.continues >= 0) continues = s.continues;
       if (typeof s.cap === "number" && Number.isFinite(s.cap) && s.cap >= 0) loopCap = s.cap;
@@ -1196,6 +1251,8 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     // The toggle decides who acts on the debt. Off there is nobody to ask in a session without a UI, so the required
     // run is not requested either: the debt stands and the human keeps deciding (#471).
     if (!(await readFeatures(ctx.cwd, env, exec)).autoRun) return;
+    const q = openQuestion(lastAssistantText(event, ctx));
+    if (q !== undefined) { pendingReturn = { question: q, resumed: false }; persist(); }
     continued = true;
     return {
       entries: [...((event as { entries?: readonly unknown[] }).entries ?? []), { type: "custom_message", customType: "tsp-required", content: TSP_PROMPT, display: false }],
@@ -1240,12 +1297,30 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       pi.appendEntry(LOOP_TYPE, { next: step.answer, round: step.loop?.round ?? 0, maxRounds: step.loop?.maxRounds ?? 0, open: step.loop?.open ?? 0 });
     };
     /** Ends the loop with its reason on the session, once, and clears what this branch was carrying. */
+    let closingSent = false;
+    const sendClosing = (outcome: string) => {
+      if (closingSent) return;
+      if (!ctx.hasUI) {
+        if (continues >= (loopCap > 0 ? loopCap : HEADLESS_FALLBACK_CAP)) return;
+        continues += 1;
+      }
+      closingSent = true;
+      if (pendingReturn !== undefined && !pendingReturn.resumed) {
+        const q = pendingReturn.question;
+        pendingReturn = { question: q, resumed: true };
+        persist();
+        pi.sendUserMessage(`The TSP run is finished. ${q}`);
+        return;
+      }
+      pi.sendUserMessage(`The TSP run finished: ${outcome}.`);
+    };
     const endLoop = (command: string, why: string) => {
       if (!capped) { capped = true; pi.appendEntry(LOOP_FAILURE_TYPE, loopFailure(command, 0, why)); }
       loop = undefined;
       commitPending = false;
       pending = ""; // a loop message the bound will never deliver must not be replayed after a resume
       persist();
+      if (command !== "headless-bound") sendClosing(why);
     };
     /** Sends one loop continuation; a session without a UI stops at its bound instead of sending past it. */
     const continueLoop = (prompt: string, kind: OwnMessage["kind"]): boolean => {
@@ -1259,11 +1334,12 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       send(prompt, kind);
       return true;
     };
-    const queueFeedback = async (next: string) => {
+    const queueFeedback = async (next: string, closingOutcome?: string) => {
       if (!tspRun || commitRun || feedbackGiven) return false;
       const request = await feedbackRequest(loopCwd, env, exec, notify);
       if (request === "") return false;
       pending = next;
+      if (next === "" && closingOutcome !== undefined) pendingClosing = closingOutcome;
       persist();
       continueLoop(request, "feedback");
       return true;
@@ -1278,6 +1354,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     }
     if (feedbackRun) {
       if (pending !== "") { const next = pending; pending = ""; continueLoop(next, loopKind(next)); }
+      else if (pendingClosing !== undefined) { const outcome = pendingClosing; pendingClosing = undefined; persist(); sendClosing(outcome); return; }
       persist();
       return;
     }
@@ -1314,6 +1391,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         loop = undefined; // the loop stopped: nothing is running any more
         persist();
         notify(notice("the fix run changed nothing tsp findings next can see: the TSP loop stops here and needs your decision"), "warning");
+        sendClosing("fix changed nothing");
         return;
       }
       lastFix = step.fix;
@@ -1327,7 +1405,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         committedTests = [];
         if (noticeText !== "") { recordNudged = true; pendingRecord = noticeText; persist(); }
       }
-      if (await queueFeedback(step.message)) return;
+      if (await queueFeedback(step.message, step.answer)) return;
       if (step.message !== "") { continueLoop(step.message, loopKind(step.message)); return; }
       // Nothing else is owed this turn, so the recording notice goes now rather than waiting for a turn that may
       // never come; when the loop did send its message, it went out on the next settle instead.
@@ -1336,7 +1414,13 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         pendingRecord = "";
         notify(notice("this TSP run pinned a test and recorded no finding, so the plan does not hold it"), "warning");
         continueLoop(text, "record");
+        return;
       }
+      if (step.answer !== undefined) sendClosing(step.answer);
+      return;
+    }
+    if (pendingReturn !== undefined && !pendingReturn.resumed && !feedbackRun && !commitRun && pendingRecord === "") {
+      sendClosing("done");
       return;
     }
     // The offer is a question: only a human can answer it, so a session without a UI stops here.
@@ -1370,6 +1454,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       return;
     }
     if (verdict.decision === DECISION_NONE) { decision = DECISION_NONE; return; }
+    const question = openQuestion(lastAssistantText(event, ctx));
     if (verdict.decision === DECISION_REQUIRED) {
       decision = DECISION_REQUIRED;
       const why = verdict.reason === "" ? "the repository requires it" : verdict.reason;
@@ -1378,6 +1463,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       if ((await readFeatures(ctx.cwd, env, exec)).autoRun) {
         // The repository decided this run happens; asking would be a question whose answer is already known.
         declined.clear();
+        if (question !== undefined) pendingReturn = { question, resumed: false };
         persist();
         ctx.ui.notify(notice(`TSP required: ${why}`), "info");
         pi.sendUserMessage(TSP_PROMPT);
@@ -1388,6 +1474,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     const undecided = paths.filter((p) => !declined.has(p));
     if (undecided.length === 0) return;
     decision = DECISION_ASK;
+    if (question !== undefined) { persist(); paint(ctx); return; }
     const owed = verdict.named ? verdict.debt : verdict.reason;
     if (owed === "") return;
     // The line names the debt while the question is open: the paint after settle runs once the human has answered,
@@ -1400,6 +1487,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     if (answer === OFFER_YES) {
       pendingOffer = "accepted"; // the TSP run this starts is recorded as accepted
       declined.clear();
+      if (question !== undefined) pendingReturn = { question, resumed: false };
       persist();
       pi.sendUserMessage(TSP_PROMPT);
     } else if (answer === OFFER_NO) {

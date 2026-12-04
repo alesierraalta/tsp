@@ -15,6 +15,7 @@ import tppExtension, {
   GENTLE_OBSERVATION_ENV,
   GENTLE_OBSERVATION_VALUE,
   OFFER_TYPE,
+  openQuestion,
   WORKTREE_PROBE_CAP,
   WORKTREE_PROBE_TIMEOUT_MS,
   WORKTREE_PROBE_BUDGET_MS,
@@ -696,7 +697,8 @@ test("with feedback off the loop message follows the TSP run at once, and a stop
   assert.equal(h.sent.length, 1);
   assert.ok(h.sent[0].startsWith(FEEDBACK_LEAD));
   await h.run(h.sent[0], []);
-  assert.equal(h.sent.length, 1, "a stopped loop sends nothing once the feedback run ends");
+  assert.equal(h.sent.length, 2, "a stopped loop sends its closing message once the feedback run ends");
+  assert.equal(h.sent[1], "The TSP run finished: stop.");
   assert.deepEqual(h.asked, []);
 });
 
@@ -713,7 +715,7 @@ test("the notice shows every finding's review line, and for an end the whole mes
   const h = offerHarness({ findings: { next: done } });
   await h.run("haz el TSP", []);
   assert.deepEqual(h.notes, [{ message: "review 5 on feat/x: 0 fixed, 0 open, 0 new, 0 regressed\nF1 fixed a_test.go TestA — A holds\nF2 rejected b_test.go TestB — not promised\nconverged after 2 rounds: 1 fixed, 1 rejected, 0 wontfix\nF2 rejected b_test.go TestB — not promised\nnot measured: probe arch: no rules", type: "info" }]);
-  assert.deepEqual(h.sent, []);
+  assert.deepEqual(h.sent, ["The TSP run finished: done."]);
   const fix = { stdout: JSON.stringify({ next: "fix", review: "review 2", lines: ["F1 open a_test.go TestA — A holds"], reason: "round 1 of 5 left 1 item unsettled", message: "F1 open a_test.go TestA — A holds\nsettle each item", notes: [] }), stderr: "", code: 1 };
   const f = offerHarness({ findings: { next: fix } });
   await f.run("haz el TSP", []);
@@ -729,7 +731,7 @@ test("a fix run that changes nothing ends the loop instead of sending the same f
   await h.run(sent, [["edit", "a.go"]]);
   await h.run(sent, []);
   assert.deepEqual(h.calls.map((c) => c.argv[1]), ["record", "next", "count", "--template", "next", "next"]);
-  assert.deepEqual(h.sent, [sent, sent], "the same fix over the same tree is never sent again");
+  assert.deepEqual(h.sent, [sent, sent, "The TSP run finished: fix changed nothing."], "the same fix over the same tree is never sent again, and sends one closing message");
   assert.deepEqual(h.notes.at(-1), { message: "the fix run changed nothing tsp findings next can see: the TSP loop stops here and needs your decision", type: "warning" });
   assert.deepEqual(h.asked, []);
 });
@@ -737,7 +739,7 @@ test("a fix run that changes nothing ends the loop instead of sending the same f
 const loopReply = (next, message) => ({ stdout: JSON.stringify({ next, review: "review", reason: "reason", message }), stderr: "", code: 1 });
 
 test("loop verdicts drive the next turn without an offer", async () => {
-  for (const [next, type, sent, shown] of [["fix", "info", "The TSP loop found defects to settle.\n\nwork", "review\nreason"], ["tsp", "info", "haz el TSP — work", "review\nreason"], ["done", "info", "", "review\nwork"], ["stop", "warning", "", "review\nwork"], ["error", "warning", "", "review\nwork"]]) {
+  for (const [next, type, sent, shown] of [["fix", "info", "The TSP loop found defects to settle.\n\nwork", "review\nreason"], ["tsp", "info", "haz el TSP — work", "review\nreason"], ["done", "info", "The TSP run finished: done.", "review\nwork"], ["stop", "warning", "The TSP run finished: stop.", "review\nwork"], ["error", "warning", "The TSP run finished: error.", "review\nwork"]]) {
     const replies = [loopReply("fix", "fix"), loopReply(next, "work")];
     const h = offerHarness({ findings: { get next() { return replies.shift(); } } });
     await h.run("haz el TSP", []);
@@ -1021,7 +1023,7 @@ test("a fix run that repeats the same answer after a reload stops instead of sen
   const resumed = offerHarness({ entries, findings: { next: fix } });
   await resumed.start("resume");
   await resumed.run("The TSP loop found defects to settle.\n\nF1 open a_test.go TestA", []);
-  assert.deepEqual(resumed.sent, [], "the same fix is not sent twice");
+  assert.deepEqual(resumed.sent, ["The TSP run finished: fix changed nothing."], "the same fix is not sent twice");
   assert.ok(resumed.notes.some((n) => /changed nothing/.test(n.message)), "the loop says why it stopped");
 });
 
@@ -1302,7 +1304,8 @@ test("headless with the automatic run on drives the fix, and the same fix twice 
   rendersNothing(h);
   await h.run(h.sent[0], [["edit", "internal/a.go"]]);
   assert.deepEqual(h.calls.at(-1).argv, ["findings", "next", "--cwd", "/repo", "--json"], "a fix run asks next again, without recording");
-  assert.equal(h.sent.length, 1, "the same fix over the same tree ends the loop instead of sending it twice");
+  assert.equal(h.sent.length, 2, "the same fix over the same tree ends the loop with one closing message");
+  assert.equal(h.sent[1], "The TSP run finished: fix changed nothing.");
   rendersNothing(h);
 });
 
@@ -1318,7 +1321,7 @@ test("headless with the automatic run on sends the round and the record continua
   for (const next of ["done", "stop", "error"]) {
     const end = offerHarness({ hasUI: false, findings: { next: loopReply(next, "the end") } });
     await end.run("haz el TSP", []);
-    assert.deepEqual(end.sent, [], `${next} ends the loop normally`);
+    assert.deepEqual(end.sent, [`The TSP run finished: ${next}.`], `${next} ends the loop with one closing message`);
     rendersNothing(end);
   }
 });
@@ -1426,7 +1429,7 @@ test("headless: a model that never commits is asked once, and the unanswered req
   assert.equal(h.sent.length, 1);
   assert.ok(h.sent[0].startsWith(COMMIT_LEAD));
   await h.run(h.sent[0], []);
-  assert.equal(h.sent.length, 1, "an unanswered commit request ends the loop instead of asking forever");
+  assert.equal(h.sent.length, 2, "an unanswered commit request ends the loop with one closing message");
   assert.equal(h.calls.filter((c) => c.argv[1] === "record").length, 2, "every settle tried to record once, and nothing more");
   const [end] = loopErrors(h).filter((e) => e.data.command === "commit-request-unanswered");
   assert.ok(end, "the end is explained on the session");
@@ -1468,7 +1471,7 @@ test("with a UI the uncommitted tree is one warning and one commit request, neve
   assert.ok(h.sent[0].includes("`tsp findings record`"), "names the unblock command");
   assert.deepEqual(h.asked, []);
   await h.run(h.sent[0], []);
-  assert.equal(h.sent.length, 1, "the request is not repeated per turn");
+  assert.equal(h.sent.length, 2, "the request is not repeated per turn, and ends with one closing message");
   assert.deepEqual(h.notes, [{ message: UNCOMMITTED_RECORD, type: "warning" }], "the warning is not repeated either");
   const [end] = h.entries.filter((e) => e.customType === "tsp-loop-error").map((e) => e.data);
   assert.ok(end && end.command === "commit-request-unanswered", "an unanswered request ends the loop instead of asking forever");
@@ -1487,7 +1490,7 @@ test("a dirty TSP run asks for feedback once before the commit continuation", as
     assert.equal(h.sent.length, 2);
     assert.ok(h.sent[1].startsWith(COMMIT_LEAD), "feedback hands off the exact commit continuation");
     await h.run(h.sent[1], []);
-    assert.equal(h.sent.length, 2, "an unanswered request does not repeat feedback or the commit request");
+    assert.equal(h.sent.length, 3, "an unanswered request does not repeat feedback or the commit request, and ends with one closing message");
     assert.equal(h.calls.filter(c => c.argv[0] === "feedback" && c.argv[1] === "--template").length, 1);
     assert.equal(loopErrors(h).at(-1)?.data.command, "commit-request-unanswered");
   }
@@ -1500,7 +1503,7 @@ test("an unanswered next refusal does not clear the pending commit request", asy
     await h.run("haz el TSP", []);
     assert.equal(h.sent.length, 1);
     await h.run(h.sent[0], []);
-    assert.equal(h.sent.length, 1, "do not ask again if the same tree cannot be judged");
+    assert.equal(h.sent.length, 2, "do not ask again if the same tree cannot be judged, and ends with one closing message");
     assert.deepEqual(h.notes, hasUI ? [{ message: UNCOMMITTED_NEXT, type: "warning" }] : []);
     assert.equal(loopErrors(h).at(-1)?.data.command, "commit-request-unanswered");
   }
@@ -1701,7 +1704,7 @@ test("headless: a pending commit request survives a resume, so a reload does not
   const resumed = offerHarness({ hasUI: false, entries, findings: { record: { stdout: UNCOMMITTED_RECORD + "\n", stderr: "", code: 2 } } });
   await resumed.start("resume");
   await resumed.run(first.sent[0], []);
-  assert.deepEqual(resumed.sent, [], "after a resume the unanswered request still ends the loop");
+  assert.deepEqual(resumed.sent, ["The TSP run finished: the agent did not commit after the commit request, so the loop stopped: tsp findings: the working tree has uncommitted changes: commit them, then record, so the loop judges a commit."], "after a resume the unanswered request still ends the loop");
   assert.ok(loopErrors(resumed).some((e) => e.data.command === "commit-request-unanswered"));
 });
 
@@ -2228,4 +2231,113 @@ test("a TSP run an accepted offer started is recorded as accepted, and the offer
   await h.run("haz el TSP", [["edit", "a.go"]], { usage: [assistantTurn(1, 2, 0, 0)] });
   assert.equal(h.recorded.length, 1);
   assert.equal(h.recorded[0].event.host.offer, "accepted");
+});
+
+test("openQuestion extracts a trailing question verbatim and ignores middle or code-block questions", () => {
+  assert.equal(openQuestion("¿A o B?"), "¿A o B?");
+  assert.equal(openQuestion("I updated foo.ts.\n\nShould I also update bar.ts?"), "Should I also update bar.ts?");
+  assert.equal(openQuestion("Done. ¿A o B?"), "¿A o B?");
+  assert.equal(openQuestion("Should I update bar.ts?\nI will wait."), undefined);
+  assert.equal(openQuestion("```ts\nconst x = a ? b : c;\n```"), undefined);
+  assert.equal(openQuestion("Here is code:\n```ts\nconst x = a ? b : c;\n```"), undefined);
+  assert.equal(openQuestion(""), undefined);
+});
+
+test("S5: an open question in the final message suppresses the ask offer dialog while keeping debt visible, and required still runs", async () => {
+  const hAsk = offerHarness({
+    entries: [{ type: "message", message: { role: "assistant", content: "I finished A. ¿A o B?" } }],
+  });
+  await hAsk.run("normal turn", [["edit", "src/a.go"]]);
+  assert.deepEqual(hAsk.asked, [], "ask dialog is not shown over an open question");
+  assert.equal(hAsk.statuses.at(-1), "tsp: ask", "debt remains visible on status line");
+
+  const hReq = offerHarness({
+    check: requiredVerdict("policy"),
+    entries: [{ type: "message", message: { role: "assistant", content: "I finished A. ¿A o B?" } }],
+  });
+  await hReq.run("normal turn", [["edit", "src/a.go"]]);
+  assert.deepEqual(hReq.sent, ["haz el TSP"], "required still starts TSP");
+});
+
+test("S1: a run that ends with an open question and triggers TSP re-asks the question verbatim once after the run", async () => {
+  const h = offerHarness({
+    check: requiredVerdict("policy"),
+    entries: [{ type: "message", message: { role: "assistant", content: "I finished A. ¿A o B?" } }],
+    findings: { next: loopReply("done", "settled") },
+  });
+  await h.run("normal turn", [["edit", "src/a.go"]]);
+  assert.deepEqual(h.sent, ["haz el TSP"]);
+  await h.run("haz el TSP", []);
+  assert.deepEqual(h.sent, ["haz el TSP", "The TSP run is finished. ¿A o B?"]);
+  await h.run("user answered", []);
+  assert.equal(h.sent.length, 2, "a second settle does not re-ask the question");
+});
+
+test("S4: continued, decision, and pendingReturn survive reload, resume, and fork", async () => {
+  const h = offerHarness({
+    check: requiredVerdict("policy"),
+    entries: [{ type: "message", message: { role: "assistant", content: "Done. ¿A o B?" } }],
+    findings: { next: loopReply("done", "settled") },
+  });
+  await h.run("normal turn", [["edit", "src/a.go"]]);
+  const saved = h.entries.filter((e) => e.type === "custom" && e.customType === "tsp-state").at(-1);
+  assert.ok(saved, "tsp-state entry was persisted");
+  assert.equal(saved.data.pendingReturn?.question, "¿A o B?");
+  assert.equal(saved.data.pendingReturn?.resumed, false);
+  assert.equal(saved.data.decision, "required");
+
+  const resumed = offerHarness({
+    entries: [...h.entries],
+    findings: { next: loopReply("done", "settled") },
+  });
+  await resumed.start("resume");
+  await resumed.run("haz el TSP", []);
+  assert.deepEqual(resumed.sent, ["The TSP run is finished. ¿A o B?"]);
+
+  const forked = offerHarness({
+    entries: [...h.entries],
+    findings: { next: loopReply("done", "settled") },
+  });
+  await forked.start("fork");
+  await forked.run("haz el TSP", []);
+  assert.deepEqual(forked.sent, ["The TSP run is finished. ¿A o B?"]);
+});
+
+test("S1/S2: done with feedback enabled and a pending question asks the question once after the feedback run", async () => {
+  const h = offerHarness({
+    check: requiredVerdict("policy"),
+    entries: [{ type: "message", message: { role: "assistant", content: "I finished A. ¿A o B?" } }],
+    findings: {
+      next: loopReply("done", "settled"),
+      "--template": { stdout: TEMPLATE, stderr: "", code: 0 },
+    },
+  });
+  await h.run("normal turn", [["edit", "src/a.go"]]);
+  assert.deepEqual(h.sent, ["haz el TSP"]);
+  await h.run("haz el TSP", []);
+  assert.equal(h.sent.length, 2);
+  assert.ok(h.sent[1].startsWith(FEEDBACK_LEAD), "feedback is requested first");
+  await h.run(h.sent[1], []);
+  assert.equal(h.sent.length, 3);
+  assert.equal(h.sent[2], "The TSP run is finished. ¿A o B?", "pending question is re-asked once after feedback");
+  await h.run("unrelated turn", []);
+  assert.equal(h.sent.length, 3, "does not leak onto a later unrelated turn");
+});
+
+test("openQuestion handles multi-line questions, abbreviations, ellipses, and unclosed fences", () => {
+  assert.equal(openQuestion("Should I update foo.ts\nand bar.ts?"), "Should I update foo.ts\nand bar.ts?");
+  assert.equal(openQuestion("Should we use e.g. foo.ts?"), "Should we use e.g. foo.ts?");
+  assert.equal(openQuestion("Wait... what?"), "Wait... what?");
+  assert.equal(openQuestion("```ts\nconst x = a ? b : c;"), undefined);
+  assert.equal(openQuestion("Here is code:\n```ts\nconst x = a ?\nb : c;"), undefined);
+});
+
+test("S5: suppressed ask dialog persists decision across reload", async () => {
+  const entries = [{ type: "message", message: { role: "assistant", content: "I finished A. ¿A o B?" } }];
+  const h = offerHarness({ entries });
+  await h.run("normal turn", [["edit", "src/a.go"]]);
+  assert.deepEqual(h.asked, []);
+  const resumed = offerHarness({ entries });
+  await resumed.start("resume");
+  assert.equal(resumed.statuses.at(-1), "tsp: ask", "decision survives reload");
 });
