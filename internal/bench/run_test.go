@@ -771,3 +771,61 @@ func TestControlPromptAsksForThePlanAndForbidsInvention(t *testing.T) {
 		t.Fatalf("a defective case got the control instruction: %q", other)
 	}
 }
+
+func TestRunAgentInCanceledBeforeAttempt(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	called := false
+	opts := Options{
+		Context: ctx,
+		Timeout: time.Second,
+		Retries: 1,
+		Agent: func(ctx context.Context, ws string, key Key, opts Options) (AgentResult, error) {
+			called = true
+			return AgentResult{}, nil
+		},
+	}
+	var res Result
+	_, nextAttempt := runAgentIn(t.TempDir(), t.TempDir(), Key{}, opts, opts, &res, 1)
+	if called {
+		t.Fatal("agent must not be invoked when parent context is already canceled")
+	}
+	if !res.Failed {
+		t.Fatal("expected res.Failed = true when canceled before attempt")
+	}
+	if !strings.Contains(res.FailReason, "canceled") {
+		t.Fatalf("expected FailReason to mention canceled, got %q", res.FailReason)
+	}
+	if nextAttempt != 1 {
+		t.Fatalf("expected nextAttempt = 1 when no attempt ran, got %d", nextAttempt)
+	}
+}
+
+func TestRunAgentInCancelableRetryDelay(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	calls := 0
+	opts := Options{
+		Context:    ctx,
+		Timeout:    time.Second,
+		Retries:    2,
+		RetryDelay: 10 * time.Second,
+		Agent: func(ctx context.Context, ws string, key Key, opts Options) (AgentResult, error) {
+			calls++
+			cancel()
+			return AgentResult{IsError: true, ErrorText: "transient"}, nil
+		},
+	}
+	start := time.Now()
+	var res Result
+	_, _ = runAgentIn(t.TempDir(), t.TempDir(), Key{}, opts, opts, &res, 1)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("retry delay was not canceled promptly: took %s", elapsed)
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 attempt before cancellation, got %d", calls)
+	}
+	if !res.Failed {
+		t.Fatal("expected res.Failed = true")
+	}
+}
