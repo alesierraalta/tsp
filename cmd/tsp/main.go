@@ -2308,7 +2308,7 @@ func configModeFor(runner, agentConfig string) string {
 	}
 }
 
-func runBenchRun(args []string) int {
+func runBenchRun(args []string) (exitCode int) {
 	fs := flag.NewFlagSet("bench run", flag.ContinueOnError)
 	cases := fs.String("cases", "bench/cases/*", "glob of case directories (each with fixture/ and KEY.json)")
 	runner := fs.String("runner", bench.RunnerPi, "agent runner: pi (default), codex (bare baseline only), agy, claude (last resort), or gentle-review (Gentle AI native review of the change; needs --as-change)")
@@ -2417,6 +2417,12 @@ func runBenchRun(args []string) int {
 		*out = filepath.Join(*benchDir, "results", bench.Stamp(time.Now()))
 	}
 	cfgDir, skillFile := *agentConfig, filepath.Join(defaultConfigDir(), "skills", "test-strategy", "SKILL.md")
+	var ownedCfgDir string
+	defer func() {
+		if err := cleanupOwnedBenchConfig(ownedCfgDir, os.Stderr); err != nil && exitCode == 0 {
+			exitCode = 1
+		}
+	}()
 	switch {
 	case configModeFor(*runner, *agentConfig) == bench.ConfigNone:
 		// The bare baseline: the operator's login, an empty home, and no skill, AGENTS.md or user config.
@@ -2426,13 +2432,23 @@ func runBenchRun(args []string) int {
 		} else if *runner == bench.RunnerAgy {
 			from = bench.DefaultAgyConfigDir()
 		}
-		cfgDir = filepath.Join(*out, "."+*runner+"-none-config")
+		if *runner == bench.RunnerPi || *runner == bench.RunnerCodex {
+			var err error
+			cfgDir, err = allocOwnedBenchConfig(*out, "."+*runner+"-none-config")
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "bench config:", err)
+				return 1
+			}
+			ownedCfgDir = cfgDir
+		} else {
+			cfgDir = filepath.Join(*out, "."+*runner+"-none-config")
+			if abs, err := filepath.Abs(cfgDir); err == nil {
+				cfgDir = abs
+			}
+		}
 		if err := bench.WriteNoneConfig(cfgDir, *runner, from); err != nil {
 			fmt.Fprintln(os.Stderr, "bench config:", err)
 			return 1
-		}
-		if abs, err := filepath.Abs(cfgDir); err == nil {
-			cfgDir = abs
 		}
 		skillFile = ""
 	case *runner == bench.RunnerAgy:
@@ -2465,7 +2481,13 @@ func runBenchRun(args []string) int {
 			// measures the product a user runs, not the skill alone.
 			write = bench.WriteBenchProductPiConfig
 		}
-		cfgDir = filepath.Join(*out, ".pi-agent-config")
+		var err error
+		cfgDir, err = allocOwnedBenchConfig(*out, ".pi-agent-config")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "bench config:", err)
+			return 1
+		}
+		ownedCfgDir = cfgDir
 		if err := write(cfgDir, from); err != nil {
 			fmt.Fprintln(os.Stderr, "bench config:", err)
 			return 1
@@ -2474,9 +2496,6 @@ func runBenchRun(args []string) int {
 			// Nothing to copy and nothing to link: the run stays alive and reports the authentication
 			// failure itself, with the CLI's own message, instead of failing here for a wrong reason.
 			fmt.Fprintf(os.Stderr, "bench config: no %s in %s; the run will report the authentication error itself\n", bench.PiAuthFile, from)
-		}
-		if abs, err := filepath.Abs(cfgDir); err == nil {
-			cfgDir = abs
 		}
 	case cfgDir == "bench":
 		// A throwaway configuration holding only the skill under test, so the run measures it

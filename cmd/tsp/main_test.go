@@ -2616,26 +2616,68 @@ func TestBenchRunRefusesAConfigTheRunnerCannotHonor(t *testing.T) {
 // The product arm builds the bench config plus the tsp extension at the path `tsp sync --hosts pi` installs it,
 // under the results directory the run owns: an arm that loaded the skill alone would measure the bench again.
 func TestBenchRunBuildsThePiProductConfig(t *testing.T) {
-	none := filepath.Join(t.TempDir(), "none-*")
+	t.Setenv("HOME", t.TempDir())
+	piSrc := t.TempDir()
+	if err := os.WriteFile(filepath.Join(piSrc, bench.PiAuthFile), []byte(`{"synthetic":"pi"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PI_CODING_AGENT_DIR", piSrc)
+
+	caseDir := filepath.Join(t.TempDir(), "case-prod")
+	if err := os.MkdirAll(filepath.Join(caseDir, "fixture"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(caseDir, "KEY.json"), []byte(`{"id":"case-prod","language":"node","suite":"sh run-tests.sh","defects":[{"id":"D1","file":"src.txt","line":1,"keywords":["unused"]}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(caseDir, "fixture", "run-tests.sh"), []byte("exit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(caseDir, "fixture", "src.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	binDir := t.TempDir()
+	seenFile := filepath.Join(t.TempDir(), "seen.txt")
+	fakePi := filepath.Join(binDir, "pi")
+	script := "#!/bin/sh\n" +
+		"echo \"$PI_CODING_AGENT_DIR\" > " + seenFile + "\n" +
+		"test -f \"$PI_CODING_AGENT_DIR/extensions/tpp/index.ts\" || exit 11\n" +
+		"test -f \"$PI_CODING_AGENT_DIR/skills/test-strategy/SKILL.md\" || exit 12\n" +
+		"exit 0\n"
+	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
 	out := t.TempDir()
-	if code := runBenchRun([]string{"--runner", "pi", "--agent-config", "product", "--dry-run", "--cases", none, "--out", out}); code != 1 {
-		t.Fatalf("product exit = %d, want 1 (config built, no case matched)", code)
+	_ = runBenchRun([]string{"--runner", "pi", "--agent-config", "product", "--cases", caseDir, "--out", out, "--bench-dir", t.TempDir(), "--retries", "0"})
+	if _, err := os.Stat(seenFile); err != nil {
+		t.Fatalf("fake pi did not run or extension/skill missing during run: %v", err)
 	}
 	cfg := filepath.Join(out, ".pi-agent-config")
-	if _, err := os.Stat(bench.PiExtensionFile(cfg)); err != nil {
-		t.Fatalf("the product config must hold the tsp extension: %v", err)
+	if _, err := os.Stat(cfg); !os.IsNotExist(err) {
+		t.Fatalf("product config dir %s must be cleaned up after runBenchRun: %v", cfg, err)
 	}
-	if _, err := os.Stat(filepath.Join(cfg, "skills", "test-strategy", "SKILL.md")); err != nil {
-		t.Fatalf("the product config must hold the skill under test: %v", err)
-	}
+
 	// The bench config the same runner builds carries the skill and no extension, so the two arms differ in
 	// exactly the thing being measured.
-	benchOut := t.TempDir()
-	if code := runBenchRun([]string{"--runner", "pi", "--agent-config", "bench", "--dry-run", "--cases", none, "--out", benchOut}); code != 1 {
-		t.Fatalf("bench exit = %d, want 1", code)
+	benchSeen := filepath.Join(t.TempDir(), "bench-seen.txt")
+	benchScript := "#!/bin/sh\n" +
+		"echo \"$PI_CODING_AGENT_DIR\" > " + benchSeen + "\n" +
+		"test ! -e \"$PI_CODING_AGENT_DIR/extensions/tpp/index.ts\" || exit 13\n" +
+		"test -f \"$PI_CODING_AGENT_DIR/skills/test-strategy/SKILL.md\" || exit 14\n" +
+		"exit 0\n"
+	if err := os.WriteFile(fakePi, []byte(benchScript), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(bench.PiExtensionFile(filepath.Join(benchOut, ".pi-agent-config"))); !os.IsNotExist(err) {
-		t.Fatal("the bench config must load no extension")
+	benchOut := t.TempDir()
+	_ = runBenchRun([]string{"--runner", "pi", "--agent-config", "bench", "--cases", caseDir, "--out", benchOut, "--bench-dir", t.TempDir(), "--retries", "0"})
+	if _, err := os.Stat(benchSeen); err != nil {
+		t.Fatalf("fake pi did not run for bench config or unexpected extension found: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(benchOut, ".pi-agent-config")); !os.IsNotExist(err) {
+		t.Fatalf("bench config dir must be cleaned up after runBenchRun: %v", err)
 	}
 }
 
