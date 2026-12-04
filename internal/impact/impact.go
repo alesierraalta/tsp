@@ -12,9 +12,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 )
 
@@ -50,6 +52,8 @@ type Report struct {
 type Deps struct {
 	Git     func(args ...string) (string, error)
 	Callers func(symbol string) ([]Symbol, error)
+	// Concurrency bounds how many Callers queries run in parallel; <= 0 defaults to min(runtime.NumCPU(), 8).
+	Concurrency int
 }
 
 // definition matches the line that starts a function or method in the languages the harness supports.
@@ -343,22 +347,67 @@ func Build(root string, changed []Symbol, checked map[string]bool, d Deps) Repor
 			r.Changed = append(r.Changed, s.Name)
 		}
 	}
-	seen := map[string]bool{}
+	// Every lookup runs in a bounded pool: one CodeGraph query per distinct name (two files can change homonyms), and
+	// the text search a failed or absent index falls back to. The report is then assembled in changed order, so the
+	// output never depends on which lookup finished first.
+	type lookup struct {
+		callers []Symbol
+		cgErr   error // the CodeGraph query failed, so the text search answered
+		textErr error // the text search failed too: the callers could not be listed
+	}
+	results := make([]lookup, len(changed))
+	type cgAnswer struct {
+		once    sync.Once
+		callers []Symbol
+		err     error
+	}
+	byName := map[string]*cgAnswer{}
 	for _, s := range changed {
-		var callers []Symbol
-		var err error
-		if d.Callers != nil {
-			callers, err = d.Callers(s.Name)
+		if byName[s.Name] == nil {
+			byName[s.Name] = &cgAnswer{}
 		}
-		if d.Callers == nil || err != nil {
-			if err != nil {
-				r.Source = fmt.Sprintf("text search (CodeGraph failed: %v): a whole-word match can name a caller that only mentions the symbol", err)
+	}
+	workers := d.Concurrency
+	if workers <= 0 {
+		workers = min(runtime.NumCPU(), 8)
+	}
+	workers = min(workers, len(changed))
+	jobs := make(chan int, len(changed))
+	for i := range changed {
+		jobs <- i
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				s := changed[i]
+				var res lookup
+				if d.Callers != nil {
+					a := byName[s.Name]
+					a.once.Do(func() { a.callers, a.err = d.Callers(s.Name) })
+					res.callers, res.cgErr = a.callers, a.err
+				}
+				if d.Callers == nil || res.cgErr != nil {
+					res.callers, res.textErr = TextCallers(root, s, d)
+				}
+				results[i] = res
 			}
-			if callers, err = TextCallers(root, s, d); err != nil {
-				r.Errors = append(r.Errors, fmt.Sprintf("the callers of %s could not be listed: %v", s.Name, err))
-			}
+		}()
+	}
+	wg.Wait()
+	seen := map[string]bool{}
+	for i, s := range changed {
+		res := results[i]
+		if res.cgErr != nil {
+			r.Source = fmt.Sprintf("text search (CodeGraph failed: %v): a whole-word match can name a caller that only mentions the symbol", res.cgErr)
 		}
-		for _, c := range callers {
+		if res.textErr != nil {
+			r.Errors = append(r.Errors, fmt.Sprintf("the callers of %s could not be listed: %v", s.Name, res.textErr))
+		}
+		for _, c := range res.callers {
 			if isTest(c.File) || seen[c.File+"\x00"+c.Name+"\x00"+s.Name] {
 				continue
 			}
