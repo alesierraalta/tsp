@@ -30,9 +30,9 @@ wording.
 
 | | 0.7.29 | Corrected wording |
 |---|---|---|
-| Caught, `--as-change` (x10, x17, x20; 9 runs) | 6/6 | 6/6 |
-| Caught, plain (x11, x13, x18, x19; 12 runs) | 6/6 | 6/6 |
-| Runs that ran `tsp impact` | 1 | 3 |
+| Defect-runs caught, `--as-change` (x17, x20; x10 is a clean control) | 6/6 | 6/6 |
+| Defect-runs caught, plain (x18, x19; x11 and x13 are clean controls) | 6/6 | 6/6 |
+| Runs, of 21, that ran `tsp impact` | 1 | 3 |
 | Cost | $0.093 | $0.087 |
 | Turns per run (as-change / plain) | 8.8 / 10.3 | 8.6 / 10.6 |
 

@@ -46,14 +46,24 @@ func runReplay(args []string) int {
 		return 2
 	}
 	source := *recording
-	if source == "" {
-		source = declaredRecording(dir)
+	if source != "" {
+		source = resolveFrom(dir, source)
+	} else if declared := declaredRecording(dir); declared != "" {
+		// The project declares its own recording, so it is read from the project and nowhere else.
+		source = declared
+		if !filepath.IsAbs(source) {
+			source = filepath.Join(dir, source)
+		}
 	}
 	if source == "" {
 		fmt.Fprintln(os.Stderr, "replay: unavailable: no recording source declared (pass --recording or set \"recording\" in .tsp.json)")
 		return 2
 	}
-	entries, err := replay.Load(resolveFrom(dir, source))
+	entries, err := replay.Load(source)
+	if errors.Is(err, os.ErrNotExist) && *recording != "" && !filepath.IsAbs(*recording) {
+		fmt.Fprintf(os.Stderr, "replay: unavailable: no recording at %s or %s\n", filepath.Join(dir, *recording), *recording)
+		return 2
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "replay: unavailable:", err)
 		return 2
@@ -97,14 +107,15 @@ func runReplay(args []string) int {
 	return replay.Exit(results)
 }
 
-// resolveFrom finds a file a flag names: relative to dir, as it always was, or, when nothing is there, relative to
-// where the command runs, which is how an operator in another directory writes it.
+// resolveFrom finds a file a command-line flag names: relative to dir, as it always was, or, only when nothing exists
+// there, relative to where the command runs, which is how an operator in another directory writes it. Any other error
+// under dir keeps the dir path, so the read reports it instead of silently using another file.
 func resolveFrom(dir, path string) string {
 	if filepath.IsAbs(path) {
 		return path
 	}
 	joined := filepath.Join(dir, path)
-	if _, err := os.Stat(joined); err != nil {
+	if _, err := os.Stat(joined); errors.Is(err, os.ErrNotExist) {
 		if _, err := os.Stat(path); err == nil {
 			return path
 		}
