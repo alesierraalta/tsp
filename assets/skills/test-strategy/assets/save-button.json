@@ -85,6 +85,19 @@
       "exact": false
     },
     {
+      "type": "assert",
+      "check": "requestCount",
+      "method": "POST",
+      "path": "/api/save",
+      "equals": 1,
+      "since": "normal-after"
+    },
+    {
+      "type": "assert",
+      "check": "disabledWhilePending",
+      "since": "normal-after"
+    },
+    {
       "type": "screenshot",
       "name": "rapid-clicks"
     },
@@ -159,9 +172,5 @@
       "type": "screenshot",
       "name": "api-error-4xx-5xx"
     }
-  ],
-  "unverified": [
-    "rapid-clicks: one request or one record (not assertable by flow-run.mjs)",
-    "rapid-clicks: control disabled while pending (not assertable by flow-run.mjs)"
   ]
 }

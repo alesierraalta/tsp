@@ -23,9 +23,11 @@ var (
 		"assert":     true,
 	}
 	flowRunAssertChecks = map[string]bool{
-		"textVisible":   true,
-		"elementHidden": true,
-		"ariaPressed":   true,
+		"textVisible":          true,
+		"elementHidden":        true,
+		"ariaPressed":          true,
+		"requestCount":         true,
+		"disabledWhilePending": true,
 	}
 )
 
