@@ -2,6 +2,7 @@ package bench
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -203,10 +204,12 @@ func discriminateDefect(caseDir, fixture, ws string, key Key, d Defect, tests, t
 	var lastErr error
 	for a := 0; a < attempts; a++ {
 		outcomes, _, _, err := testsOn(fixture, overlay, ws, tests, key.Suite, timeout)
-		if err != nil {
+		if err != nil && !errors.Is(err, errSuiteTimedOut) {
 			lastErr = err
 			continue
 		}
+		// A run the cap cut is scored on the outcomes it did report: the timeout says the run is
+		// incomplete, not that a test which never reported is red.
 		for name, passed := range outcomes {
 			ranOnKeep[name] = true
 			if !passed {
