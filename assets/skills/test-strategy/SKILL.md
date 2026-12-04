@@ -47,6 +47,7 @@ promise × class is, and step 6 says when it is complete.
 - Files or durable state that must survive a kill or a full disk, CLIs, signal handlers: `crash-and-process-testing`
 - Calls to remote dependencies (timeouts, retries, circuit breakers): `resilience-fault-injection`
 - Authentication, permissions, parsing untrusted input, secrets: `appsec-adversarial-auditor`
+- Screens, routes, or UI components a user sees (optional): `references/screen-flows.md`
 
 1. **Harvest the promises, from four sources, not one.** A promise is anything the code says it
    will do; every sentence and every name that makes a claim is a probe waiting to happen.

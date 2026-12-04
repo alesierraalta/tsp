@@ -1,0 +1,167 @@
+{
+  "id": "save-button",
+  "claim_ids": [
+    "S1",
+    "S2"
+  ],
+  "steps": [
+    {
+      "type": "goto",
+      "path": "/settings"
+    },
+    {
+      "type": "waitFor",
+      "role": "button",
+      "name": "Save",
+      "exact": true,
+      "timeout": 10000
+    },
+    {
+      "type": "fill",
+      "role": "textbox",
+      "name": "Display name",
+      "value": "Ada Lovelace"
+    },
+    {
+      "type": "screenshot",
+      "name": "normal-before"
+    },
+    {
+      "type": "click",
+      "role": "button",
+      "name": "Save",
+      "exact": true
+    },
+    {
+      "type": "waitFor",
+      "text": "Saved",
+      "exact": false,
+      "timeout": 10000
+    },
+    {
+      "type": "assert",
+      "check": "textVisible",
+      "text": "Saved",
+      "exact": false
+    },
+    {
+      "type": "screenshot",
+      "name": "normal-after"
+    },
+    {
+      "type": "fill",
+      "role": "textbox",
+      "name": "Display name",
+      "value": "Grace Hopper"
+    },
+    {
+      "type": "click",
+      "role": "button",
+      "name": "Save",
+      "exact": true
+    },
+    {
+      "type": "click",
+      "role": "button",
+      "name": "Save",
+      "exact": true
+    },
+    {
+      "type": "click",
+      "role": "button",
+      "name": "Save",
+      "exact": true
+    },
+    {
+      "type": "waitFor",
+      "text": "Saved",
+      "exact": false,
+      "timeout": 10000
+    },
+    {
+      "type": "assert",
+      "check": "textVisible",
+      "text": "Saved",
+      "exact": false
+    },
+    {
+      "type": "screenshot",
+      "name": "rapid-clicks"
+    },
+    {
+      "type": "fill",
+      "role": "textbox",
+      "name": "Display name",
+      "value": "Margaret Hamilton"
+    },
+    {
+      "type": "press",
+      "role": "textbox",
+      "name": "Display name",
+      "key": "Enter"
+    },
+    {
+      "type": "click",
+      "role": "button",
+      "name": "Save",
+      "exact": true
+    },
+    {
+      "type": "waitFor",
+      "text": "Saved",
+      "exact": false,
+      "timeout": 10000
+    },
+    {
+      "type": "screenshot",
+      "name": "double-submit"
+    },
+    {
+      "type": "fill",
+      "role": "textbox",
+      "name": "Display name",
+      "value": "Unsaved Draft"
+    },
+    {
+      "type": "click",
+      "role": "button",
+      "name": "Save",
+      "exact": true
+    },
+    {
+      "type": "goto",
+      "path": "/settings"
+    },
+    {
+      "type": "waitFor",
+      "role": "button",
+      "name": "Save",
+      "exact": true,
+      "timeout": 10000
+    },
+    {
+      "type": "screenshot",
+      "name": "reload-mid-flow"
+    },
+    {
+      "type": "waitFor",
+      "text": "Something went wrong",
+      "exact": false,
+      "timeout": 5000
+    },
+    {
+      "type": "assert",
+      "check": "textVisible",
+      "text": "Something went wrong",
+      "exact": false
+    },
+    {
+      "type": "screenshot",
+      "name": "api-error-4xx-5xx"
+    }
+  ],
+  "unverified": [
+    "rapid-clicks: one request or one record (not assertable by flow-run.mjs)",
+    "rapid-clicks: control disabled while pending (not assertable by flow-run.mjs)"
+  ]
+}
