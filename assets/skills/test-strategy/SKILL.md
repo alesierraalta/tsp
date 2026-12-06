@@ -4,7 +4,7 @@ description: "Trigger: haz el TSP, haz TSP, TSP, haz test stragety, haz test str
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.8.0-core.1"
+  version: "0.8.0-core.2"
   requires_tsp: "0.9.8"
   requires_tpp: "0.5.1"
   scope: [common]
@@ -15,8 +15,9 @@ Goal: find the defects the existing green suite misses, and leave one test per d
 suite that is RED on today's code and would be GREEN once the defect is fixed. Do not change
 source code. Spend turns on probes and tests, not on documents or plan files.
 
-1. **Read the contract once.** README, specs, doc comments, the source files, the existing tests.
-   Write down (in your head, not a file) every promise the contract makes.
+1. **Read the contract once.** Read the README/spec, the target source files, and their
+   existing tests—no repo-wide listings or unrelated files. Write down (in your head, not a file)
+   every promise the contract makes.
 2. **Probe each promise across its input classes**, not just the documented examples: empty and
    zero, boundaries (exact limit, one past it), non-ASCII and Unicode equivalence (composed vs
    decomposed, case folding like ß/İ), quoting and embedded separators or newlines, malformed
@@ -33,6 +34,9 @@ source code. Spend turns on probes and tests, not on documents or plan files.
    leave state unchanged). Drive each one and check state afterwards.
    For equality, dedupe and lookup promises assert the relation (equivalent inputs give equal
    results, `f(a) === f(b)`), not one fixed output value.
+   For concurrency promises, run with the language's race detector when available and repeat the
+   concurrent burst enough times that the failure reproduces; assert what the contract promises,
+   not a property that holds trivially on the host.
 3. **The oracle is the contract, never today's output.** If a probe's result differs from what the
    contract promises, that is a defect. Never copy existing test expectations or current output as
    the oracle; if you only know what the code does now, it is not a test.
@@ -41,11 +45,14 @@ source code. Spend turns on probes and tests, not on documents or plan files.
    a field, type or message, check the weakest observable that proves the promise (it rejects; the
    error mentions the item), never a name you invented. The test must pass on any correct fix.
    Run the suite once at the end to see those tests red and the rest green; never delete or weaken
-   a test to make the suite green.
+   a test to make the suite green. Read each new test's failure output and confirm it fails because
+   the contract is violated—not from a build/import error, its own setup/mock, a typo, or an
+   assertion stricter than the contract (exact wording, capacity, unpromised ordering). A test
+   that would also fail on a correct fix is wrong and must be fixed before stopping.
 5. **Finish** with a short list: each defect as `path:line` plus the test that pins it, and any
    class left unprobed with its reason.
 
-## References (read only when triggered)
+## References (read only when explicitly triggered; never for plain single-module library/CLI logic)
 
 - Read `references/probe-techniques.md` when the contract promises a property over a family of inputs, a cost/work/retention budget, or a multi-step sequence.
 - Read `references/special-surfaces.md` when the code has RAG, LLM/agent, IaC, DB, queue/webhook, API contract, crash/process, remote dependency, or auth/security surfaces.
