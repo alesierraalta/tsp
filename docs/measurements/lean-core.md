@@ -15,7 +15,7 @@ Results are stored under `~/.cache/tsp-full/results-<arm>` with logs at `~/.cach
 | `leancore2b` (0.8.0-core.2) | `openai-codex/gpt-6-luna` | 672 | 799/958 | 294/320 | $1.718 | $0.00215 | 8 | 0 |
 | `leancore2c` (0.8.0-core.2 repeat) | `openai-codex/gpt-6-luna` | 672 | 783/960 | 292/320 | $1.910 | $0.00244 | 12 | 0 |
 
-Total cost of lean-core v2 is still about **1.1–1.2x native** ($1.718–$1.910 vs $1.460–$1.552), while **cost per caught defect is lower** ($0.00215–$0.00244 vs $0.00297–$0.00322) and total catches are ~1.6x native (783–799 vs 453–502) and well above published 0.7.x (645/959 at $3.271).
+Total cost of lean-core v2 is still about **1.1–1.2x native** ($1.718–$1.910 vs $1.460–$1.552), while **cost per caught defect is lower** ($0.00215–$0.00244 vs $0.00297–$0.00322) and total catches are ~1.6x native (783–799 vs 453–502) and well above published 0.7.x (645/959 at $3.271). The `tsp redcheck --falsify` procedure left the default path in the measured skill and now lives in `references/plan-and-audit.md`.
 
 ## Per-Family Readings (`native2b`, `native3` vs `leancore2b`)
 
@@ -40,8 +40,8 @@ From `git show 1b2c6bd6:docs/measurements/lean-core-families.md` (case-level `ca
 
 ```bash
 # Native baseline
-tsp bench --runner pi --model openai-codex/gpt-6-luna --runs 3 --concurrency 3 --native --out ~/.cache/tsp-full/results-native
+TMPDIR=/tmp/tsp-full-native timeout 8h tsp bench run --runner pi --model openai-codex/gpt-6-luna --agent-config none --runs 3 --concurrency 3 --out "$HOME/.cache/tsp-full/results-native"
 
 # Lean-core v2 (0.8.0)
-tsp bench --runner pi --model openai-codex/gpt-6-luna --runs 3 --concurrency 3 --out ~/.cache/tsp-full/results-leancore2b
+TMPDIR=/tmp/tsp-full-leancore2b timeout 8h tsp bench run --runner pi --model openai-codex/gpt-6-luna --agent-config bench --runs 3 --concurrency 3 --out "$HOME/.cache/tsp-full/results-leancore2b"
 ```

@@ -12,6 +12,8 @@ Use this reference when an audit-grade plan/ledger (`tsp plan`), request criteri
 
 What a run leaves behind is the suite it committed, not a regression net: a witness that stays local (a `testLocales/` directory, an untracked file, a probe that only exists as a command someone ran) is not in the repository's suite, so the run names the ones that stayed local instead of implying a wider net than it cast. Do not change source code except the candidate fix you write for `tsp redcheck --falsify`, which the command restores.
 
+To verify a pinning test mechanically, write the candidate fix in the source, run `tsp redcheck --falsify` (never revert by hand: the command restores the source), and count only tests it names `witness`; a `wrong_reason` test is not a witness.
+
 ## Request Criteria & Published Contracts
 
 - Treat the plan's `## Request` or the issue text pasted by the operator as promises; probe every acceptance criterion. Write one `## Request criteria` row per criterion: disposition `covered`, `blocked`, or `na`; `covered` names the Finding or Evidence row answering it in Source, while `blocked` and `na` require a reason.
