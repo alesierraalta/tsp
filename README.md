@@ -490,7 +490,13 @@ receive skills but their transports are documented rather than wired. Claude's s
 `~/.claude/settings.json`: every existing hook and setting is preserved, the gate is added once,
 and running it again changes nothing. A file modified after tsp installed it is not replaced
 by default; pass `--force` to replace it after tsp snapshots the edited file in the central
-backup store described below. Edit skills in `assets/skills` in the repository, never in an installed copy: an edit made on
+backup store described below. A same-named skill that tsp did not install (`state.json` does not
+record it and its `SKILL.md` frontmatter `metadata.author` differs from tsp's) is reported as
+`<name>: another tool's skill (author <author>), left alone`, is never replaced (even with `--force`),
+and does not make `tsp doctor` unhealthy; to switch to tsp's copy, remove the other tool's
+directory and run `tsp sync`. When an unowned on-disk `SKILL.md` has no `author` field, tsp treats
+it as an untracked local file: `sync` replaces it after backing it up and `doctor` reports
+`installed, differs from the embedded version`. Edit skills in `assets/skills` in the repository, never in an installed copy: an edit made on
 disk is skipped by sync and replaced by `--force`, so nothing else holds it. `tsp doctor` counts
 the skills that no longer match the build and names the remedy. It also reports the Pi host's
 extension state by content and `pi --version` against the tested 1.5.0, so an extension that is

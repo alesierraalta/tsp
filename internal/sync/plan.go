@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/alesierraalta/tsp/internal/assets"
 	"github.com/alesierraalta/tsp/internal/hookcmd"
 	"github.com/alesierraalta/tsp/internal/manifest"
 	"github.com/alesierraalta/tsp/internal/state"
@@ -21,13 +22,14 @@ import (
 type ActionClass string
 
 const (
-	ActionCreate   ActionClass = "create"    // absent on disk
-	ActionUpdate   ActionClass = "update"    // ours, stale: safe to overwrite, with a backup
-	ActionOK       ActionClass = "ok"        // already exactly right
-	ActionModified ActionClass = "modified"  // our record says we wrote it, the disk says someone changed it
-	ActionOrphan   ActionClass = "orphan"    // in state, no longer shipped by the manifest
-	ActionForeign  ActionClass = "skip-user" // in the host's directory, claimed by neither
-	ActionHook     ActionClass = "hook"      // the Stop gate needs a settings.json decision
+	ActionCreate       ActionClass = "create"        // absent on disk
+	ActionUpdate       ActionClass = "update"        // ours, stale: safe to overwrite, with a backup
+	ActionOK           ActionClass = "ok"            // already exactly right
+	ActionModified     ActionClass = "modified"      // our record says we wrote it, the disk says someone changed it
+	ActionOrphan       ActionClass = "orphan"        // in state, no longer shipped by the manifest
+	ActionForeign      ActionClass = "skip-user"     // in the host's directory, claimed by neither
+	ActionForeignSkill ActionClass = "foreign-skill" // same-named skill installed by another tool
+	ActionHook         ActionClass = "hook"          // the Stop gate needs a settings.json decision
 )
 
 // Action is one planned step. Nothing here writes anything.
@@ -99,6 +101,17 @@ func buildHostPlan(in PlanInput, deps PlanDeps, host Host) ([]Action, error) {
 	hostState := hostState(in.State, host.Name)
 	actions := make([]Action, 0, len(claims)+len(hostState.Assets)+1)
 
+	foreignSkills := detectForeignSkills(in.Components, claims, host, hostState, deps)
+	for component, author := range foreignSkills {
+		actions = append(actions, Action{
+			Class:     ActionForeignSkill,
+			Host:      host.Name,
+			Component: component,
+			Path:      filepath.Join(host.componentDir(manifest.KindSkill), component),
+			Reason:    author,
+		})
+	}
+
 	paths := make([]string, 0, len(claims))
 	for path := range claims {
 		paths = append(paths, path)
@@ -106,6 +119,9 @@ func buildHostPlan(in PlanInput, deps PlanDeps, host Host) ([]Action, error) {
 	sort.Strings(paths)
 	for _, path := range paths {
 		claim := claims[path]
+		if _, foreign := foreignSkills[claim.component]; foreign {
+			continue
+		}
 		record, recorded := hostState.Assets[path]
 		action, err := planAsset(deps, host.Name, claim, record, recorded)
 		if err != nil {
@@ -150,6 +166,9 @@ func buildHostPlan(in PlanInput, deps PlanDeps, host Host) ([]Action, error) {
 		if _, recorded := hostState.Assets[path]; recorded {
 			continue
 		}
+		if underForeignSkill(host, foreignSkills, path) {
+			continue
+		}
 		actions = append(actions, Action{
 			Class:  ActionForeign,
 			Host:   host.Name,
@@ -169,6 +188,48 @@ func buildHostPlan(in PlanInput, deps PlanDeps, host Host) ([]Action, error) {
 
 	sortActions(actions)
 	return actions, nil
+}
+
+func detectForeignSkills(components []manifest.Component, claims map[string]assetClaim, host Host, hostState state.HostState, deps PlanDeps) map[string]string {
+	recordedComponents := make(map[string]bool)
+	for path, claim := range claims {
+		if _, ok := hostState.Assets[path]; ok {
+			recordedComponents[claim.component] = true
+		}
+	}
+	foreign := make(map[string]string)
+	for _, component := range components {
+		if component.Kind != manifest.KindSkill || !manifest.AppliesTo(host.Name, component) {
+			continue
+		}
+		if recordedComponents[component.ID] {
+			continue
+		}
+		skillMD := filepath.Join(host.componentDir(manifest.KindSkill), component.ID, "SKILL.md")
+		data, err := deps.ReadFile(skillMD)
+		if err != nil {
+			continue
+		}
+		if author, ok := assets.ForeignSkillAuthor(component.ID, data); ok {
+			foreign[component.ID] = author
+		}
+	}
+	return foreign
+}
+
+func underForeignSkill(host Host, foreignSkills map[string]string, path string) bool {
+	if len(foreignSkills) == 0 {
+		return false
+	}
+	skillsRoot := host.componentDir(manifest.KindSkill)
+	for component := range foreignSkills {
+		dir := filepath.Join(skillsRoot, component)
+		rel, err := filepath.Rel(dir, path)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
 }
 
 func manifestClaims(host Host, components []manifest.Component, files map[string][]manifest.File) (map[string]assetClaim, string) {

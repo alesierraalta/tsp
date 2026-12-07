@@ -30,6 +30,12 @@ type Options struct {
 	Force  bool
 }
 
+// ForeignSkill names a same-named skill directory installed by another tool.
+type ForeignSkill struct {
+	Name   string
+	Author string
+}
+
 // HostReport says what sync did, or would do, for one host.
 type HostReport struct {
 	Host            Host
@@ -45,6 +51,7 @@ type HostReport struct {
 	Modified        []string
 	Orphans         []string
 	Foreign         []string
+	ForeignSkills   []ForeignSkill
 	Warnings        []string
 
 	stateChanged bool
@@ -138,6 +145,9 @@ func (r Report) String() string {
 			}
 			if len(host.Foreign) > 0 {
 				fmt.Fprintf(&b, "%sskip-user: %d files not managed by tsp (left untouched)\n", prefix, len(host.Foreign))
+			}
+			for _, fs := range host.ForeignSkills {
+				fmt.Fprintf(&b, "%s%s: another tool's skill (author %s), left alone\n", prefix, fs.Name, fs.Author)
 			}
 			for _, h := range host.RemovedHooks {
 				fmt.Fprintf(&b, "%sremoved previous gate hook: %s\n", prefix, h)
@@ -326,6 +336,13 @@ func executeAction(action Action, host Host, binPath string, opts Options, setti
 		appendUniqueString(&report.Orphans, action.Path)
 	case ActionForeign:
 		appendUniqueString(&report.Foreign, action.Path)
+	case ActionForeignSkill:
+		for _, existing := range report.ForeignSkills {
+			if existing.Name == action.Component {
+				return nil
+			}
+		}
+		report.ForeignSkills = append(report.ForeignSkills, ForeignSkill{Name: action.Component, Author: action.Reason})
 	case ActionHook:
 		if err := applyHook(host, binPath, opts, settings, raw, report); err != nil {
 			return err

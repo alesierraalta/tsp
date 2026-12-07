@@ -15,13 +15,16 @@ import (
 	"github.com/alesierraalta/tsp/internal/assets"
 	"github.com/alesierraalta/tsp/internal/hookcmd"
 	"github.com/alesierraalta/tsp/internal/skilltree"
+	"github.com/alesierraalta/tsp/internal/state"
 )
 
 // SkillStatus is one embedded skill's presence and freshness in the config dir.
 type SkillStatus struct {
-	Name      string `json:"name"`
-	Installed bool   `json:"installed"`
-	Matches   bool   `json:"matches"`
+	Name          string `json:"name"`
+	Installed     bool   `json:"installed"`
+	Matches       bool   `json:"matches"`
+	Foreign       bool   `json:"foreign,omitempty"`
+	ForeignAuthor string `json:"foreign_author,omitempty"`
 }
 
 // Capability is one external tool and what the flow loses without it.
@@ -76,12 +79,28 @@ func Run(cfgDir string, lookPath func(string) (string, error)) Report {
 func RunWith(cfgDir string, lookPath func(string) (string, error), probe func(command string) error) Report {
 	r := Report{ConfigDir: cfgDir, Problems: []string{}}
 	skills := assets.Skills()
+	installState, _ := state.Load()
+	var claudeAssets map[string]state.AssetRecord
+	if installState != nil && installState.Hosts != nil {
+		claudeAssets = installState.Hosts["claude"].Assets
+	}
 	for _, name := range assets.SkillNames() {
 		st := SkillStatus{Name: name}
 		target := filepath.Join(cfgDir, "skills", name)
-		if _, err := os.Stat(filepath.Join(target, "SKILL.md")); err == nil {
+		skillMD := filepath.Join(target, "SKILL.md")
+		if _, err := os.Stat(skillMD); err == nil {
 			st.Installed = true
 			st.Matches = matches(skills, name, target)
+			if !st.Matches {
+				if _, recorded := claudeAssets[skillMD]; !recorded {
+					if data, err := os.ReadFile(skillMD); err == nil {
+						if author, foreign := assets.ForeignSkillAuthor(name, data); foreign {
+							st.Foreign = true
+							st.ForeignAuthor = author
+						}
+					}
+				}
+			}
 		}
 		r.Skills = append(r.Skills, st)
 		if !st.Installed {
@@ -140,7 +159,9 @@ func (r Report) String() string {
 func (r Report) writeSkills(b *strings.Builder) {
 	for _, s := range r.Skills {
 		state := "missing"
-		if s.Installed && s.Matches {
+		if s.Foreign {
+			state = fmt.Sprintf("another tool's skill (author %s), left alone", s.ForeignAuthor)
+		} else if s.Installed && s.Matches {
 			state = "ok"
 		} else if s.Installed {
 			state = "installed, differs from the embedded version"
