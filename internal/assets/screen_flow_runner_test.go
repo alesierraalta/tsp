@@ -30,6 +30,13 @@ func copyRunnerToTemp(t *testing.T) string {
 	if err := os.WriteFile(runnerPath, src, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	helperSrc, err := fs.ReadFile(Skills(), "test-strategy/assets/playwright-helper.mjs")
+	if err != nil {
+		t.Fatalf("read playwright-helper.mjs: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "playwright-helper.mjs"), helperSrc, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	return runnerPath
 }
 
