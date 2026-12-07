@@ -26,7 +26,8 @@ source code. Spend turns on probes and tests, not on documents or plan files.
    every error, rejection and exit-status path.
    Batch many probes into one bounded command (`timeout 20 node --input-type=module -e '...'`,
    a scratch `go test -timeout 30s`, `node --test --test-timeout=5000`) so one turn checks many
-   inputs and a hang fails fast.
+   inputs and a hang fails fast. Read each source file once and work from what you read; re-read
+   only a file you have changed since.
    Code under test usually hides more than one defect: after you pin one, keep probing every
    remaining promise and every public operation (each exported function, each command path).
    An invariant ("never", "always", "at most") must hold after every operation that changes
@@ -54,6 +55,8 @@ source code. Spend turns on probes and tests, not on documents or plan files.
 
 ## References (read only when explicitly triggered; never for plain single-module library/CLI logic)
 
+Read at most one reference, and only when its trigger names what the change itself does.
+
 - Read `references/probe-techniques.md` when the contract promises a property over a family of inputs, a cost/work/retention budget, or a multi-step sequence.
 - Read `references/special-surfaces.md` when the code has RAG, LLM/agent, IaC, DB, queue/webhook, API contract, crash/process, remote dependency, or auth/security surfaces.
 - Read `references/screen-flows.md` when the change includes screens, routes, or UI components a user sees.
@@ -63,4 +66,5 @@ source code. Spend turns on probes and tests, not on documents or plan files.
 - Read `references/metamorphic-testing.md` when there is no simple oracle and equivalent/transformed inputs must yield related outputs.
 - Read `references/environment-matrix.md` when behavior depends on OS, runtime version, locale, timezone, or feature flags.
 - Read `references/change-impact.md` when scoping probes to a diff or blast radius.
+- Read `references/family-concurrency.md` when the change touches shared state across goroutines, threads, async tasks or processes.
 - Read `references/plan-and-audit.md` when an audit-grade `tsp plan` ledger, request criteria table, `tsp pin` chaining, `tsp plan admit` real-run journey, `tsp rehearse`, or a repair round is requested.
