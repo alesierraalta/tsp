@@ -39,6 +39,9 @@ type Action struct {
 	Component string // component id; empty for foreign files
 	Path      string // absolute destination; empty for the hook
 	Reason    string // one line for --dry-run, naming what was compared
+	// Recorded is set for ActionForeignSkill when state records that tsp installed this
+	// skill earlier: the directory is another tool's now, but tsp wrote it once.
+	Recorded bool
 }
 
 // PlanDeps injects disk access so the planner is testable without a filesystem.
@@ -101,14 +104,15 @@ func buildHostPlan(in PlanInput, deps PlanDeps, host Host) ([]Action, error) {
 	hostState := hostState(in.State, host.Name)
 	actions := make([]Action, 0, len(claims)+len(hostState.Assets)+1)
 
-	foreignSkills := detectForeignSkills(in.Components, host, deps)
-	for component, author := range foreignSkills {
+	foreignSkills := detectForeignSkills(in.Components, host, hostState, deps)
+	for component, foreign := range foreignSkills {
 		actions = append(actions, Action{
 			Class:     ActionForeignSkill,
 			Host:      host.Name,
 			Component: component,
 			Path:      filepath.Join(host.componentDir(manifest.KindSkill), component),
-			Reason:    author,
+			Reason:    foreign.author,
+			Recorded:  foreign.recorded,
 		})
 	}
 
@@ -190,13 +194,19 @@ func buildHostPlan(in PlanInput, deps PlanDeps, host Host) ([]Action, error) {
 	return actions, nil
 }
 
+// foreignSkill is one same-named skill another tool owns, plus what state says about it.
+type foreignSkill struct {
+	author   string
+	recorded bool // state records that tsp installed this skill earlier
+}
+
 // detectForeignSkills names the same-named skills another tool owns. A non-empty SKILL.md author
 // that differs from the embedded skill's author is direct evidence about who owns the directory now,
 // so it wins over a state record: tsp may have installed the skill earlier and another tool later
 // replaced it. A copy with no author, or with tsp's own author, stays tsp's, so a user edit still
-// reads as modified.
-func detectForeignSkills(components []manifest.Component, host Host, deps PlanDeps) map[string]string {
-	foreign := make(map[string]string)
+// reads as modified. The record is kept only to explain the situation, never to change the action.
+func detectForeignSkills(components []manifest.Component, host Host, hostState state.HostState, deps PlanDeps) map[string]foreignSkill {
+	foreign := make(map[string]foreignSkill)
 	for _, component := range components {
 		if component.Kind != manifest.KindSkill || !manifest.AppliesTo(host.Name, component) {
 			continue
@@ -207,13 +217,26 @@ func detectForeignSkills(components []manifest.Component, host Host, deps PlanDe
 			continue
 		}
 		if author, ok := assets.ForeignSkillAuthor(component.ID, data); ok {
-			foreign[component.ID] = author
+			foreign[component.ID] = foreignSkill{author: author, recorded: componentRecorded(host, hostState, component.ID)}
 		}
 	}
 	return foreign
 }
 
-func underForeignSkill(host Host, foreignSkills map[string]string, path string) bool {
+// componentRecorded answers whether state holds any file of this skill, which is the evidence
+// that tsp installed it at some point even if another tool owns the directory now.
+func componentRecorded(host Host, hostState state.HostState, component string) bool {
+	dir := filepath.Join(host.componentDir(manifest.KindSkill), component)
+	for path := range hostState.Assets {
+		rel, err := filepath.Rel(dir, path)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+func underForeignSkill(host Host, foreignSkills map[string]foreignSkill, path string) bool {
 	if len(foreignSkills) == 0 {
 		return false
 	}

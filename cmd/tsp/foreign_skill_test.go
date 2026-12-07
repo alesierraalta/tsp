@@ -289,3 +289,74 @@ func TestForeignSkillOverwrittenAfterInitialSync(t *testing.T) {
 	}
 	assertNoBackup(t, "repair")
 }
+
+// A skill tsp installed earlier and another tool (or a user renaming the author) has since
+// overwritten is still foreign, but the line has to explain why its updates stopped.
+func TestForeignSkillRecordedEarlierExplainsWhyUpdatesStopped(t *testing.T) {
+	home := syncTestHome(t)
+	bin := buildCLI(t)
+	run := func(args ...string) (string, int) {
+		t.Helper()
+		return runCLIEnv(t, bin, []string{"HOME=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, ".config")}, args...)
+	}
+	if out, code := run("sync"); code != 0 {
+		t.Fatalf("initial sync exited %d:\n%s", code, out)
+	}
+
+	skillMD := filepath.Join(home, ".claude", "skills", "test-strategy", "SKILL.md")
+	foreignBody := []byte("---\nname: test-strategy\ndescription: \"Renamed by its user\"\nmetadata:\n  author: \"jane-user\"\n---\n\n# Renamed\n")
+	if err := os.WriteFile(skillMD, foreignBody, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wantDigest := sha256.Sum256(foreignBody)
+	wantLine := "test-strategy: another tool's skill (author jane-user), left alone; tsp installed it earlier: remove the directory and run tsp sync to restore tsp's copy"
+
+	for _, args := range [][]string{{"sync"}, {"sync", "--force"}, {"doctor"}} {
+		out, code := run(args...)
+		if code != 0 {
+			t.Fatalf("%v exited %d:\n%s", args, code, out)
+		}
+		if !strings.Contains(out, wantLine) {
+			t.Fatalf("%v output missing %q:\n%s", args, wantLine, out)
+		}
+		got, err := os.ReadFile(skillMD)
+		if err != nil || sha256.Sum256(got) != wantDigest {
+			t.Fatalf("%v changed the foreign SKILL.md (err=%v)", args, err)
+		}
+	}
+
+	backups := filepath.Join(home, ".config", "tsp", "backups")
+	entries, err := os.ReadDir(backups)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("read backup store: %v", err)
+	}
+	if len(entries) > 0 {
+		t.Fatalf("a backup snapshot was written for a foreign skill: %v", entries)
+	}
+}
+
+// A same-named skill nobody recorded keeps the plain line: there is no earlier install to explain.
+func TestForeignSkillNeverRecordedKeepsThePlainLine(t *testing.T) {
+	home := syncTestHome(t)
+	bin := buildCLI(t)
+	skillDir := filepath.Join(home, ".claude", "skills", "go-testing")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	foreignBody := []byte("---\nname: go-testing\ndescription: \"Gentle AI go-testing\"\nmetadata:\n  author: \"gentleman-programming\"\n---\n\n# Gentle AI Go Testing\n")
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), foreignBody, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, code := runCLIEnv(t, bin, []string{"HOME=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, ".config")}, "sync")
+	if code != 0 {
+		t.Fatalf("sync exited %d:\n%s", code, out)
+	}
+	wantLine := "go-testing: another tool's skill (author gentleman-programming), left alone\n"
+	if !strings.Contains(out, wantLine) {
+		t.Fatalf("sync output missing %q:\n%s", wantLine, out)
+	}
+	if strings.Contains(out, "tsp installed it earlier") {
+		t.Fatalf("sync explained an earlier install it has no record of:\n%s", out)
+	}
+}

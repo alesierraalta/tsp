@@ -15,6 +15,8 @@ import (
 	"github.com/alesierraalta/tsp/internal/assets"
 	"github.com/alesierraalta/tsp/internal/hookcmd"
 	"github.com/alesierraalta/tsp/internal/skilltree"
+	"github.com/alesierraalta/tsp/internal/state"
+	"github.com/alesierraalta/tsp/internal/sync"
 )
 
 // SkillStatus is one embedded skill's presence and freshness in the config dir.
@@ -24,6 +26,9 @@ type SkillStatus struct {
 	Matches       bool   `json:"matches"`
 	Foreign       bool   `json:"foreign,omitempty"`
 	ForeignAuthor string `json:"foreign_author,omitempty"`
+	// RecordedEarlier is true when state.json records that tsp installed this skill before
+	// another tool's author appeared in its SKILL.md.
+	RecordedEarlier bool `json:"recorded_earlier,omitempty"`
 }
 
 // Capability is one external tool and what the flow loses without it.
@@ -78,6 +83,12 @@ func Run(cfgDir string, lookPath func(string) (string, error)) Report {
 func RunWith(cfgDir string, lookPath func(string) (string, error), probe func(command string) error) Report {
 	r := Report{ConfigDir: cfgDir, Problems: []string{}}
 	skills := assets.Skills()
+	// State is read only to explain a foreign skill it once held; ownership is decided by the
+	// SKILL.md author, never by the record.
+	var claudeAssets map[string]state.AssetRecord
+	if installState, err := state.Load(); err == nil && installState != nil && installState.Hosts != nil {
+		claudeAssets = installState.Hosts["claude"].Assets
+	}
 	for _, name := range assets.SkillNames() {
 		st := SkillStatus{Name: name}
 		target := filepath.Join(cfgDir, "skills", name)
@@ -90,6 +101,7 @@ func RunWith(cfgDir string, lookPath func(string) (string, error), probe func(co
 					if author, foreign := assets.ForeignSkillAuthor(name, data); foreign {
 						st.Foreign = true
 						st.ForeignAuthor = author
+						_, st.RecordedEarlier = claudeAssets[skillMD]
 					}
 				}
 			}
@@ -150,10 +162,18 @@ func (r Report) String() string {
 // identical to the embedded version, or installed and different from it.
 func (r Report) writeSkills(b *strings.Builder) {
 	for _, s := range r.Skills {
-		state := "missing"
 		if s.Foreign {
-			state = fmt.Sprintf("another tool's skill (author %s), left alone", s.ForeignAuthor)
-		} else if s.Installed && s.Matches {
+			hint := ""
+			if s.RecordedEarlier {
+				hint = sync.ForeignSkillRestoreHint
+			}
+			// The foreign line reads exactly like sync's, name and all, so one sentence explains
+			// the same situation in both commands.
+			fmt.Fprintf(b, "  %s: another tool's skill (author %s), left alone%s\n", s.Name, s.ForeignAuthor, hint)
+			continue
+		}
+		state := "missing"
+		if s.Installed && s.Matches {
 			state = "ok"
 		} else if s.Installed {
 			state = "installed, differs from the embedded version"

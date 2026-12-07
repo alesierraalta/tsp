@@ -497,7 +497,11 @@ directory now, so it wins over an older record (another tool replaced tsp's copy
 as `<name>: another tool's skill (author <author>), left alone`, is never replaced (even with
 `--force`), is not counted as `modified since install` in the hosts block, and does not make
 `tsp doctor` unhealthy; to switch to tsp's copy, remove the other tool's directory and run
-`tsp sync`. A `SKILL.md` with no `author` field is not foreign: it stays subject to the normal
+`tsp sync`. When `state.json` records that tsp installed the skill earlier, the line carries a
+suffix explaining the situation: `<name>: another tool's skill (author <author>), left alone; tsp
+installed it earlier: remove the directory and run tsp sync to restore tsp's copy` (the same text
+in `tsp sync`, `tsp sync --force` and `tsp doctor`), so a user who renamed the author learns why
+updates stopped. A `SKILL.md` with no `author` field is not foreign: it stays subject to the normal
 rules, so an unrecorded copy is backed up and replaced by `sync`, and a recorded copy edited on
 disk reads `modified` in `sync` and `installed, differs from the embedded version` in `doctor`
 (replaced only with `--force`, after a backup). Edit skills in `assets/skills` in the repository, never in an installed copy: an edit made on

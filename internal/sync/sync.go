@@ -34,7 +34,14 @@ type Options struct {
 type ForeignSkill struct {
 	Name   string
 	Author string
+	// Recorded is true when state.json records that tsp installed this skill earlier: the
+	// directory is another tool's now, but tsp wrote it once.
+	Recorded bool
 }
+
+// ForeignSkillRestoreHint is appended to a foreign-skill line when tsp installed the skill
+// earlier, so a user who renamed the author learns why updates stopped.
+const ForeignSkillRestoreHint = "; tsp installed it earlier: remove the directory and run tsp sync to restore tsp's copy"
 
 // HostReport says what sync did, or would do, for one host.
 type HostReport struct {
@@ -147,7 +154,11 @@ func (r Report) String() string {
 				fmt.Fprintf(&b, "%sskip-user: %d files not managed by tsp (left untouched)\n", prefix, len(host.Foreign))
 			}
 			for _, fs := range host.ForeignSkills {
-				fmt.Fprintf(&b, "%s%s: another tool's skill (author %s), left alone\n", prefix, fs.Name, fs.Author)
+				hint := ""
+				if fs.Recorded {
+					hint = ForeignSkillRestoreHint
+				}
+				fmt.Fprintf(&b, "%s%s: another tool's skill (author %s), left alone%s\n", prefix, fs.Name, fs.Author, hint)
 			}
 			for _, h := range host.RemovedHooks {
 				fmt.Fprintf(&b, "%sremoved previous gate hook: %s\n", prefix, h)
@@ -342,7 +353,7 @@ func executeAction(action Action, host Host, binPath string, opts Options, setti
 				return nil
 			}
 		}
-		report.ForeignSkills = append(report.ForeignSkills, ForeignSkill{Name: action.Component, Author: action.Reason})
+		report.ForeignSkills = append(report.ForeignSkills, ForeignSkill{Name: action.Component, Author: action.Reason, Recorded: action.Recorded})
 	case ActionHook:
 		if err := applyHook(host, binPath, opts, settings, raw, report); err != nil {
 			return err
