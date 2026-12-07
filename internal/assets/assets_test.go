@@ -58,12 +58,12 @@ func TestTestStrategyDescriptionPreservesDiscoveryTriggers(t *testing.T) {
 // The normal TSP flow rehearses a committed change's integration before calling it ready, and reports each
 // combination, so "it passes on my branch" is never the whole answer.
 func TestTestStrategyRehearsesTheIntegrationBeforeReporting(t *testing.T) {
-	data, err := fs.ReadFile(Skills(), "test-strategy/SKILL.md")
+	data, err := fs.ReadFile(Skills(), "test-strategy/references/plan-and-audit.md")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, after, found := strings.Cut(string(data), "**Rehearse the integration.**")
-	step, _, hasReportHeading := strings.Cut(after, "7. **Finish by writing the plan, then the short list.**")
+	_, after, found := strings.Cut(string(data), "## 6d. Rehearse the Integration")
+	step, _, hasReportHeading := strings.Cut(after, "## 7. Finish by Writing the Plan")
 	if !found || !hasReportHeading {
 		t.Fatal("the installed test-strategy skill must rehearse the integration before reporting")
 	}
@@ -75,17 +75,17 @@ func TestTestStrategyRehearsesTheIntegrationBeforeReporting(t *testing.T) {
 }
 
 func TestTestStrategyRoutesRealRunsBeforeReporting(t *testing.T) {
-	data, err := fs.ReadFile(Skills(), "test-strategy/SKILL.md")
+	data, err := fs.ReadFile(Skills(), "test-strategy/references/plan-and-audit.md")
 	if err != nil {
 		t.Fatal(err)
 	}
-	const heading = "**Run applicable journeys through the real interface.**"
+	const heading = "## 6c. Run Applicable Journeys Through the Real Interface"
 	_, after, found := strings.Cut(string(data), heading)
-	step, report, hasReportHeading := strings.Cut(after, "7. **Finish by writing the plan, then the short list.**")
+	step, report, hasReportHeading := strings.Cut(after, "## 7. Finish by Writing the Plan")
 	if !found || !hasReportHeading {
 		t.Fatal("the installed test-strategy skill must route applicable real runs before reporting")
 	}
-	report, _, _ = strings.Cut(report, "8. **")
+	report, _, _ = strings.Cut(report, "## 8.")
 	if !strings.Contains(report, "each journey step 6c drove or ruled out, with its status") {
 		t.Error("the chat report must list each real-interface journey with its status")
 	}
@@ -165,11 +165,15 @@ func TestNoRunArtifactsAreEmbedded(t *testing.T) {
 // lean skill has no plan to close on: its deliverable is the test itself, one per defect, red on today's code
 // and green once fixed, in the repository's own test files. This pins that deliverable.
 func TestTestStrategySkillRequiresATestFileForEveryReportedFinding(t *testing.T) {
-	data, err := fs.ReadFile(Skills(), "test-strategy/SKILL.md")
+	skillData, err := fs.ReadFile(Skills(), "test-strategy/SKILL.md")
 	if err != nil {
 		t.Fatalf("SKILL.md missing: %v", err)
 	}
-	text := string(data)
+	auditData, err := fs.ReadFile(Skills(), "test-strategy/references/plan-and-audit.md")
+	if err != nil {
+		t.Fatalf("references/plan-and-audit.md missing: %v", err)
+	}
+	text := string(skillData) + "\n" + string(auditData)
 	for _, want := range []struct{ phrase, contract string }{
 		{"leave one test per defect in the", "the deliverable: a test in the suite for every defect"},
 		{"RED on today's code", "the test has to fail on the defective code"},
@@ -186,18 +190,40 @@ func TestTestStrategySkillRequiresATestFileForEveryReportedFinding(t *testing.T)
 			t.Errorf("test-strategy no longer names %q: %s", want.phrase, want.contract)
 		}
 	}
+	if !strings.Contains(string(skillData), "confirm it fails because\n   the contract is violated") {
+		t.Error("SKILL.md must require confirming a red test fails because the contract is violated")
+	}
 	if strings.Contains(text, "the tree is the arbiter") {
 		t.Error("test-strategy still carries the pinning-claim gate written for a gap the measurement did not show")
+	}
+}
+
+func TestTestStrategySkillLinksEveryReferenceFile(t *testing.T) {
+	skillData, err := fs.ReadFile(Skills(), "test-strategy/SKILL.md")
+	if err != nil {
+		t.Fatalf("SKILL.md missing: %v", err)
+	}
+	entries, err := fs.ReadDir(Skills(), "test-strategy/references")
+	if err != nil {
+		t.Fatalf("references dir missing: %v", err)
+	}
+	body := string(skillData)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		trigger := "Read `references/" + entry.Name() + "`"
+		if !strings.Contains(body, trigger) {
+			t.Errorf("SKILL.md is missing trigger %q for reference file %s", trigger, entry.Name())
+		}
 	}
 }
 
 // test-strategy routes a surface it cannot judge alone to the sibling that owns it: a repository with a RAG
 // pipeline, an LLM, infrastructure or a database gets that sibling's probes. Every sibling it names is embedded,
 // so a route never points at a skill sync does not install.
-const routeStep = "**Route special surfaces.**"
-
 func TestTestStrategyRoutesSpecialSurfacesToEmbeddedSiblings(t *testing.T) {
-	data, err := fs.ReadFile(Skills(), "test-strategy/SKILL.md")
+	data, err := fs.ReadFile(Skills(), "test-strategy/references/special-surfaces.md")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,11 +240,7 @@ func TestTestStrategyRoutesSpecialSurfacesToEmbeddedSiblings(t *testing.T) {
 	for _, n := range SkillNames() {
 		embedded[n] = true
 	}
-	step, _, ok := strings.Cut(body[strings.Index(body, routeStep)+1:], "\n\n")
-	if !strings.Contains(body, routeStep) || !ok {
-		t.Fatalf("test-strategy has no %q step", routeStep)
-	}
-	for _, m := range regexp.MustCompile("`([a-z]+(?:-[a-z]+)+)`").FindAllStringSubmatch(step, -1) {
+	for _, m := range regexp.MustCompile("`([a-z]+(?:-[a-z]+)+)`").FindAllStringSubmatch(body, -1) {
 		if !embedded[m[1]] {
 			t.Errorf("the route step names `%s`, which is not an embedded skill", m[1])
 		}
@@ -229,13 +251,13 @@ func TestTestStrategyRoutesSpecialSurfacesToEmbeddedSiblings(t *testing.T) {
 // requirement leaves undefined is asked rather than guessed. This pins the step, the criteria it reads and the
 // plan section it writes: a citation to a file sync does not install sends a run to nothing.
 func TestTestStrategyDecidesTheTechniquePerPromise(t *testing.T) {
-	data, err := fs.ReadFile(Skills(), "test-strategy/SKILL.md")
+	data, err := fs.ReadFile(Skills(), "test-strategy/references/plan-and-audit.md")
 	if err != nil {
-		t.Fatalf("SKILL.md missing: %v", err)
+		t.Fatalf("references/plan-and-audit.md missing: %v", err)
 	}
 	body := string(data)
 	for _, want := range []struct{ phrase, contract string }{
-		{"6a. **Decide, per promise, which technique applies", "the router step"},
+		{"## 6a. Technique Decisions", "the router step"},
 		{"`references/verification-techniques.md`", "the criteria the run reads before choosing a technique"},
 		{"**with its reason**", "a decision without a reason is a label, not a decision"},
 		{"`open-question` with `-` in the", "a promise with no stated expected result chooses no technique"},
