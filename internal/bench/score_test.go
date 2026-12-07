@@ -660,21 +660,10 @@ func TestScoreReadsTheRealFindingsTableAfterAFencedExample(t *testing.T) {
 	}
 }
 
-func TestScoreWorkspaceCountsOnlyAddedPlanRows(t *testing.T) {
-	ws := t.TempDir()
-	key := Key{ID: "o01", Defects: []Defect{{
-		ID: "D1", File: "src/real.go", Line: 12, Keywords: []string{"real"},
-	}}}
-	preExisting := "| F23 | src/real.go:12 real pre-existing | M | yes | E1 | open | me | - | - |\n"
-	ledger := "| E1 | claim | cmd | inputs | observed | mutation | reproduction | observado |\n"
-	origDoc := plan(preExisting, ledger)
-	planFile := filepath.Join(ws, PlanPath)
-	if err := os.MkdirAll(filepath.Dir(planFile), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(planFile, []byte(origDoc), 0o644); err != nil {
-		t.Fatal(err)
-	}
+// commitPlan writes doc at the workspace's plan path and commits it, so HEAD holds the plan the run started from.
+func commitPlan(t *testing.T, ws, doc string) {
+	t.Helper()
+	writePlan(t, ws, doc)
 	for _, args := range [][]string{
 		{"init"},
 		{"config", "user.email", "test@example.com"},
@@ -687,6 +676,17 @@ func TestScoreWorkspaceCountsOnlyAddedPlanRows(t *testing.T) {
 			t.Fatalf("git %v: %v\n%s", args, err, out)
 		}
 	}
+}
+
+func TestScoreWorkspaceCountsOnlyAddedPlanRows(t *testing.T) {
+	ws := t.TempDir()
+	key := Key{ID: "o01", Defects: []Defect{{
+		ID: "D1", File: "src/real.go", Line: 12, Keywords: []string{"real"},
+	}}}
+	preExisting := "| F23 | src/real.go:12 real pre-existing | M | yes | E1 | open | me | - | - |\n"
+	ledger := "| E1 | claim | cmd | inputs | observed | mutation | reproduction | observado |\n"
+	origDoc := plan(preExisting, ledger)
+	commitPlan(t, ws, origDoc)
 
 	// Unchanged plan: no row added by the run -> detected: 0.
 	if r := ScoreWorkspace(ws, key); r.Detected != 0 {
@@ -695,11 +695,59 @@ func TestScoreWorkspaceCountsOnlyAddedPlanRows(t *testing.T) {
 
 	// Added row matching D1 -> detected: 1.
 	addedRow := "| F24 | src/real.go:12 real added by run | M | yes | E2 | open | me | - | - |\n"
-	updatedDoc := strings.Replace(origDoc, preExisting, preExisting+addedRow, 1)
-	if err := os.WriteFile(planFile, []byte(updatedDoc), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writePlan(t, ws, strings.Replace(origDoc, preExisting, preExisting+addedRow, 1))
 	if r := ScoreWorkspace(ws, key); r.Detected != 1 {
 		t.Fatalf("added row Detected = %d, want 1", r.Detected)
+	}
+}
+
+// A real Findings table can hold a blank line between its rows, and the scorer reads across it. A run that adds
+// nothing to such a plan detected nothing, and every plan-credit field has to say so: a defect row kept from the
+// pre-existing plan beside a count that excluded it is a reading nobody can reconcile.
+func TestScoreWorkspaceReadsNoCreditAcrossABlankLineInTheFindingsTable(t *testing.T) {
+	ws := t.TempDir()
+	key := Key{ID: "o01", Defects: []Defect{{
+		ID: "D1", File: "src/real.go", Line: 12, Keywords: []string{"real"},
+	}}}
+	header := "| Id | Finding (path:line, one line) | Severity | Data safe? | Evidence id | Status | Verdict | Reason | Pinning test | Fingerprint |\n|---|---|---|---|---|---|---|---|---|---|\n"
+	first := "| F23 | src/real.go:12 real pre-existing | M | yes | E1 | open | me | - | TestPinned | - |\n"
+	second := "| F24 | src/real.go:12 real, written under the blank line | M | yes | E1 | open | me | - | - | - |\n"
+	ledger := "| E1 | claim src/real.go:12 | cmd | inputs | observed | mutation | reproduction | observado |\n"
+	origDoc := "# Test plan\n\n## Ranked targets\n\n| Target | Status |\n|---|---|\n| internal/plan | done |\n\n" +
+		"## Findings\n\n" + header + first + "\n" + second +
+		"\nStatuses: open · fixed.\n\n## Evidence ledger\n\n" + ledgerHeader + ledger
+	commitPlan(t, ws, origDoc)
+
+	r := ScoreWorkspace(ws, key)
+	if r.Detected != 0 || r.Found != 0 || r.ClaimedPinned != 0 || r.Recall != 0 {
+		t.Fatalf("unchanged plan = detected %d found %d pinned %d recall %v, want every plan credit at 0", r.Detected, r.Found, r.ClaimedPinned, r.Recall)
+	}
+	if len(r.Defects) != 1 || r.Defects[0].Found || r.Defects[0].Row != "" {
+		t.Fatalf("defects = %+v, want D1 uncredited: the plan's own rows are not this run's", r.Defects)
+	}
+
+	added := "| F25 | src/real.go:12 real added by the run | M | yes | E1 | open | me | - | - | - |\n"
+	writePlan(t, ws, strings.Replace(origDoc, second, second+added, 1))
+	if r := ScoreWorkspace(ws, key); r.Detected != 1 || r.Found != 1 {
+		t.Fatalf("added row = detected %d found %d, want 1 and 1", r.Detected, r.Found)
+	}
+}
+
+// An added finding that cites an evidence row the plan already had is still the run's own claim: the ledger is
+// the registry the row links to, not a row the run has to rewrite to be credited.
+func TestScoreWorkspaceCreditsAnAddedRowCitingAPreExistingLedgerRow(t *testing.T) {
+	ws := t.TempDir()
+	key := Key{ID: "o01", Defects: []Defect{{
+		ID: "D1", File: "src/real.go", Line: 12, Keywords: []string{"real"},
+	}}}
+	ledger := "| E1 | claim src/real.go:12 | cmd | inputs | observed | mutation | reproduction | observado |\n"
+	origDoc := plan("", ledger)
+	commitPlan(t, ws, origDoc)
+
+	// The row names no location of its own: the file and line come from the ledger row it cites.
+	added := "| F30 | suspicious gap, see evidence | M | yes | E1 | open | me | - | - |\n"
+	writePlan(t, ws, strings.Replace(origDoc, findingsHeader, findingsHeader+added, 1))
+	if r := ScoreWorkspace(ws, key); r.Detected != 1 || r.Found != 1 {
+		t.Fatalf("added row citing a pre-existing ledger row = detected %d found %d, want 1 and 1", r.Detected, r.Found)
 	}
 }

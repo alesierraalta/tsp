@@ -1351,6 +1351,14 @@ exists in the Evidence ledger; an unlinked row is prose and does not count, and 
 makes every citation dangling. The file and line may come from the linked ledger rows, the
 keyword only from the finding itself. A row matching no planted defect is a **false positive**.
 
+When the case's fixture already ships the plan (the `o*` own-history cases keep the project's own
+`docs/testing/test-plan.md`), only the rows the run added are credited: a row counts as added when the
+same row, whitespace-normalized, is not in the plan committed at `HEAD`. Headers, separator rows and the
+Evidence ledger stay, so an added finding that cites an old evidence id is still an added claim. Every
+plan-credit field (`detected`, `defects`, `found`, `claimed_pinned`, `recall`, pending and adjudicated
+counts) is read from those added rows, not just `detected`; a case whose fixture ships no plan is scored
+on the whole document as before.
+
 **Caught** ignores the plan and asks whether the tests distinguish broken code from correct code.
 Each case ships `fix/all/` (every defect fixed) and, when it has more than one, `fix/keep-<ID>/`
 (every defect but that one fixed). The test files the agent added or changed are carried onto each
@@ -1442,6 +1450,15 @@ the bare arm has no skills. Custom config directories and `bench-all` are refuse
 Antigravity can exit zero on authentication failure, so its streamed result status, not
 just the exit code, determines success. Completed tool steps count as turns. It reports
 no price and has no turn cap: neither `--max-cost-usd` nor `--max-turns` applies; use `--timeout`.
+It also inherits neither a tsp state root nor a Gentle parent session, and the bench binary is first on
+its `PATH`, so the run calls the binary under test rather than the operator's install.
+
+A run's tool steps naming paths outside its workspace are recorded, in every form a command writes
+one (a bare absolute argument, `--flag=/abs`, `KEY=/abs`, or a relative path that escapes the
+workspace): `result.json` carries `outside_workspace` with the `outside_workspace_paths` list, and
+`summary.md` tags the case `[outside-workspace]`, so a reading can exclude it. Paths are judged by
+where they land after symlinks are followed, and the trees the run owns (its throwaway config home,
+`TMPDIR`, and the bench binary directory) are not flagged.
 
 The Gentle AI review runner (`--runner gentle-review`) is Gentle AI's native review (RDD) as an arm: it
 writes no test, it reviews the case as a change. It needs `--as-change`, which presents every case as a

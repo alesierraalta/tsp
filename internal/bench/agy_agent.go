@@ -30,7 +30,7 @@ func agyAgent(ctx context.Context, ws string, key Key, opts Options) (AgentResul
 	started := time.Now()
 	err := runBounded(cmd)
 	ar := ParseAgyStream(bytes.NewReader(out.Bytes()))
-	ar.OutsideWorkspacePaths = outsideWorkspacePaths(ws, ar.OutsideWorkspacePaths)
+	ar.OutsideWorkspacePaths = outsideWorkspacePaths(ws, ar.OutsideWorkspacePaths, agyOwnedRoots(opts)...)
 	if ar.DurationMS == 0 {
 		ar.DurationMS = time.Since(started).Milliseconds()
 	}
@@ -92,7 +92,7 @@ func ParseAgyStream(r io.Reader) AgentResult {
 		case "step_update":
 			if ev.Step.Type == "tool" && ev.Step.State == "DONE" {
 				out.Turns++
-				for _, p := range extractAbsPathsFromJSON(sc.Bytes()) {
+				for _, p := range extractPathCandidatesFromJSON(sc.Bytes()) {
 					if !slices.Contains(out.OutsideWorkspacePaths, p) {
 						out.OutsideWorkspacePaths = append(out.OutsideWorkspacePaths, p)
 					}
@@ -126,12 +126,19 @@ func ParseAgyStream(r io.Reader) AgentResult {
 	return out
 }
 
-func extractAbsPathsFromJSON(raw []byte) []string {
+// extractPathCandidatesFromJSON reads every path a tool event names, in any form a command writes one: a bare
+// absolute argument, --flag=/abs, KEY=/abs, or a relative path (resolved against the workspace by the caller).
+func extractPathCandidatesFromJSON(raw []byte) []string {
 	var v any
 	if json.Unmarshal(raw, &v) != nil {
 		return nil
 	}
 	var paths []string
+	add := func(p string) {
+		if p != "" && !slices.Contains(paths, p) {
+			paths = append(paths, p)
+		}
+	}
 	var walk func(any)
 	walk = func(node any) {
 		switch x := node.(type) {
@@ -149,8 +156,20 @@ func extractAbsPathsFromJSON(raw []byte) []string {
 		case string:
 			for _, tok := range strings.Fields(x) {
 				tok = strings.Trim(tok, `"'(),;`)
+				if i := strings.IndexByte(tok, '='); i >= 0 {
+					if value := tok[i+1:]; strings.HasPrefix(value, "/") {
+						add(value)
+					}
+					continue
+				}
 				if strings.HasPrefix(tok, "/") && len(tok) > 1 {
-					paths = append(paths, tok)
+					add(tok)
+					continue
+				}
+				// A relative token is a path too: it is resolved against the workspace, and only one that
+				// escapes it is reported. Tokens with no separator cannot escape.
+				if strings.Contains(tok, "/") || strings.HasPrefix(tok, ".") {
+					add(tok)
 				}
 			}
 		}
@@ -159,7 +178,24 @@ func extractAbsPathsFromJSON(raw []byte) []string {
 	return paths
 }
 
-func outsideWorkspacePaths(ws string, candidates []string) []string {
+// agyOwnedRoots are the trees a run owns besides its workspace: the throwaway config it was handed (holding its own
+// HOME), the temporary tree it runs under, and the bench binary directory it is told to call. A path under one of
+// them is the run reading itself, not the operator's state.
+func agyOwnedRoots(opts Options) []string {
+	roots := []string{os.TempDir()}
+	if opts.ConfigDir != "" {
+		roots = append(roots, opts.ConfigDir)
+	}
+	if opts.BinDir != "" {
+		roots = append(roots, opts.BinDir)
+	}
+	return roots
+}
+
+// outsideWorkspacePaths names the candidates that resolve outside the workspace and every root the run owns. A
+// relative candidate is resolved against the workspace, and every path is judged by where it lands after its
+// symlinks are followed: a workspace link that points outside is outside, an outside link into the workspace is not.
+func outsideWorkspacePaths(ws string, candidates []string, allowed ...string) []string {
 	if ws == "" || len(candidates) == 0 {
 		return nil
 	}
@@ -167,15 +203,46 @@ func outsideWorkspacePaths(ws string, candidates []string) []string {
 	if err != nil {
 		return nil
 	}
+	roots := []string{resolveExistingPath(wsAbs)}
+	for _, a := range allowed {
+		if a == "" {
+			continue
+		}
+		if abs, err := filepath.Abs(a); err == nil {
+			roots = append(roots, resolveExistingPath(abs))
+		}
+	}
 	var out []string
 	for _, p := range candidates {
-		clean := filepath.Clean(p)
-		rel, err := filepath.Rel(wsAbs, clean)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			if !slices.Contains(out, clean) {
-				out = append(out, clean)
+		abs := p
+		if !filepath.IsAbs(abs) {
+			abs = filepath.Join(wsAbs, p)
+		}
+		abs = filepath.Clean(abs)
+		resolved := resolveExistingPath(abs)
+		inside := false
+		for _, root := range roots {
+			if rel, err := filepath.Rel(root, resolved); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				inside = true
+				break
 			}
+		}
+		if !inside && !slices.Contains(out, abs) {
+			out = append(out, abs)
 		}
 	}
 	return out
+}
+
+// resolveExistingPath follows the symlinks a path has: the whole path when it exists, else its deepest existing ancestor
+// rejoined with the part that does not, so a path inside a link is judged by where the link lands.
+func resolveExistingPath(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	dir, base := filepath.Dir(p), filepath.Base(p)
+	if dir == p {
+		return p
+	}
+	return filepath.Join(resolveExistingPath(dir), base)
 }

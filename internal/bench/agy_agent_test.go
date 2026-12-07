@@ -195,6 +195,96 @@ func TestAgyFlagsOutsideWorkspaceReads(t *testing.T) {
 	}
 }
 
+// agyStepScript writes a fake agy that reports one completed tool step per path and a successful result.
+func agyStepScript(t *testing.T, paths ...string) string {
+	t.Helper()
+	bin := t.TempDir()
+	var script strings.Builder
+	script.WriteString("#!/bin/sh\n")
+	for _, p := range paths {
+		script.WriteString(`printf '{"event":"step_update","conversation_id":"c1","step_update":{"state":"DONE","step_type":"tool","args":{"path":"` + p + `"}}}\n'` + "\n")
+	}
+	script.WriteString(`printf '{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"ok","duration_seconds":0.1}}\n'` + "\n")
+	if err := os.WriteFile(filepath.Join(bin, "agy"), []byte(script.String()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return bin
+}
+
+// A run owns more than its workspace: the throwaway config it was handed (holding its own HOME), the temporary
+// tree it runs under, and the bench binary directory it is told to call. Reading those is the run reading itself,
+// so they are not flagged; anything else outside the workspace is.
+func TestAgyIgnoresThePathsARunOwns(t *testing.T) {
+	ws := t.TempDir()
+	cfg := t.TempDir()
+	bin := t.TempDir()
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	owned := []string{
+		filepath.Join(cfg, IsolatedHomeDir, ".gemini", "antigravity-cli", AgyAuthFile),
+		filepath.Join(tmp, "go-build", "cache"),
+		filepath.Join(bin, "tsp"),
+	}
+	operator := "/etc/passwd"
+	agyStepScript(t, append(owned, operator)...)
+
+	ar, err := agyAgent(context.Background(), ws, Key{ID: "c1"}, Options{ConfigDir: cfg, BinDir: bin})
+	if err != nil {
+		t.Fatalf("agyAgent: %v", err)
+	}
+	if !reflect.DeepEqual(ar.OutsideWorkspacePaths, []string{operator}) {
+		t.Fatalf("OutsideWorkspacePaths = %v, want only [%s]", ar.OutsideWorkspacePaths, operator)
+	}
+}
+
+// A tool call can name a path as a bare argument, as --flag=/abs, or as KEY=/abs, and a relative one can still leave
+// the workspace: every form is a path the run touched, so every form is judged.
+func TestAgyFlagsEveryPathFormThatLeavesTheWorkspace(t *testing.T) {
+	ws := t.TempDir()
+	escape, err := filepath.Rel(ws, "/etc/passwd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agyStepScript(t, "cat --file=/etc/hostname KEY=/etc/hosts "+escape)
+
+	ar, err := agyAgent(context.Background(), ws, Key{ID: "c1"}, Options{})
+	if err != nil {
+		t.Fatalf("agyAgent: %v", err)
+	}
+	want := []string{"/etc/hostname", "/etc/hosts", "/etc/passwd"}
+	if !reflect.DeepEqual(ar.OutsideWorkspacePaths, want) {
+		t.Fatalf("OutsideWorkspacePaths = %v, want %v", ar.OutsideWorkspacePaths, want)
+	}
+}
+
+// A path is judged by where it lands, not by how it is spelled: a workspace link that points outside is outside,
+// and an outside link that points into the workspace is not.
+func TestOutsideWorkspacePathsFollowsSymlinks(t *testing.T) {
+	ws := t.TempDir()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(ws, "link")); err != nil {
+		t.Fatal(err)
+	}
+	inside := filepath.Join(ws, "inside.txt")
+	if err := os.WriteFile(inside, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	into := filepath.Join(outside, "into.txt")
+	if err := os.Symlink(inside, into); err != nil {
+		t.Fatal(err)
+	}
+	throughLink := filepath.Join(ws, "link", "secret.txt")
+
+	got := outsideWorkspacePaths(ws, []string{throughLink, into})
+	if !reflect.DeepEqual(got, []string{throughLink}) {
+		t.Fatalf("outside = %v, want only the workspace link that resolves outside", got)
+	}
+}
+
 // agy runs the agent's commands as its own children. A timeout must end that whole tree: a test the agent started
 // that loops on a planted defect would otherwise keep running for hours after the run was abandoned.
 func TestAgyTimeoutEndsTheProcessesAgyStarted(t *testing.T) {

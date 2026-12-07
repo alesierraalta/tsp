@@ -236,23 +236,49 @@ func ScoreWorkspace(ws string, key Key) Result {
 		return scoreRefusedPlan(key, resolution)
 	}
 	r := ScorePlanFile(filepath.Join(ws, path), key)
+	if r.PlanFound {
+		r.PlanPath = path
+		if orig, ok := readOrigPlanFromGit(ws, path); ok {
+			if cur, err := os.ReadFile(filepath.Join(ws, path)); err == nil {
+				r = mergeAddedPlanCredit(r, Score(addedPlanContent(orig, string(cur)), key))
+			}
+		} else {
+			r.Detected = DetectedDefects(r)
+		}
+	}
 	// A run's open question is answered by asking and by leaving it unasserted: the tests it wrote are what tells
 	// the second apart from a guess, and only the workspace holds them.
 	noteRouterGuesses(r.Router, ws, key.Router)
 	if resolution.refusalNote != "" {
 		r.Notes = append(r.Notes, resolution.refusalNote)
 	}
-	if r.PlanFound {
-		r.PlanPath = path
-		if orig, ok := readOrigPlanFromGit(ws, path); ok {
-			if cur, err := os.ReadFile(filepath.Join(ws, path)); err == nil {
-				r.Detected = DetectedDefects(Score(addedPlanContent(orig, string(cur)), key))
-			}
-		} else {
-			r.Detected = DetectedDefects(r)
-		}
-	}
 	return noteMissingDeclaredPlan(ws, r, resolution)
+}
+
+// mergeAddedPlanCredit takes every field the plan's rows credit from the added-only reading. Crediting Detected
+// alone would leave Defects, Found, ClaimedPinned and Recall describing the whole plan: a reading would print a
+// defect row the run never wrote beside a count that excluded it, and nothing in result.json would say which of
+// the two it counted. Fields that describe the workspace, the run or the whole document (its router reading,
+// ledger size, format, activation) stay as the full plan scored them.
+func mergeAddedPlanCredit(full, added Result) Result {
+	full.Detected = DetectedDefects(added)
+	full.Defects = added.Defects
+	full.Found = added.Found
+	full.Recall = added.Recall
+	full.FalsePositives = added.FalsePositives
+	full.ControlInventions = added.ControlInventions
+	full.UnmatchedFindings = added.UnmatchedFindings
+	full.PendingAdjudication = added.PendingAdjudication
+	full.AdjudicatedTrue = added.AdjudicatedTrue
+	full.AdjudicatedFalse = added.AdjudicatedFalse
+	full.OutOfScope = added.OutOfScope
+	full.Precision = added.Precision
+	full.AdjudicationComplete = added.AdjudicationComplete
+	full.FindingRows = added.FindingRows
+	full.FindingsWithEvidence = added.FindingsWithEvidence
+	full.RowsWithoutPath = added.RowsWithoutPath
+	full.ClaimedPinned = added.ClaimedPinned
+	return full
 }
 
 func readOrigPlanFromGit(ws, relPath string) (string, bool) {
@@ -264,35 +290,101 @@ func readOrigPlanFromGit(ws, relPath string) (string, bool) {
 	return string(out), true
 }
 
+// addedPlanContent keeps the rows a run added to the plan it started from. The workspace's plan is the project's
+// own document plus whatever the run wrote, and a project's plan holds hundreds of rows and can put a blank line
+// inside a table: a row counts as added only when the same row, whitespace-normalized, is not already in the
+// original, read row by row instead of by tracking the table's separator. Headers and separator rows always stay,
+// because the scorer needs them to read a table at all, and the Evidence ledger stays whole: it is the citation
+// registry an added finding links to, so an added row citing an old evidence id is still an added claim.
 func addedPlanContent(orig, cur string) string {
-	origCounts := make(map[string]int)
-	for _, line := range strings.Split(orig, "\n") {
-		k := strings.TrimSpace(line)
-		if strings.HasPrefix(k, "|") && !strings.HasPrefix(k, "|---") && !strings.HasPrefix(k, "| ---") {
-			origCounts[k]++
-		}
-	}
-	var added []string
-	seenSep := false
+	original := tableRowCounts(orig)
+	kept := map[string]int{}
+	var out []string
+	inTable, inLedger, fence := false, false, ""
 	for _, line := range strings.Split(cur, "\n") {
-		k := strings.TrimSpace(line)
-		if strings.HasPrefix(k, "|---") || strings.HasPrefix(k, "| ---") {
-			seenSep = true
-			added = append(added, line)
+		t := strings.TrimSpace(line)
+		if fence != "" {
+			if strings.HasPrefix(t, fence) {
+				fence = ""
+			}
+			out = append(out, line)
 			continue
 		}
-		if !strings.HasPrefix(k, "|") {
-			seenSep = false
-			added = append(added, line)
+		if marker := tableFence(t); marker != "" {
+			fence = marker
+			out = append(out, line)
 			continue
 		}
-		if seenSep && origCounts[k] > 0 {
-			origCounts[k]--
+		if strings.HasPrefix(t, "## ") {
+			inLedger, inTable = strings.EqualFold(strings.TrimSpace(t[3:]), "Evidence ledger"), false
+			out = append(out, line)
 			continue
 		}
-		added = append(added, line)
+		if t == "" {
+			// The scorer's walk skips a blank line instead of ending the table there, so this one does too.
+			out = append(out, line)
+			continue
+		}
+		if !strings.HasPrefix(t, "|") {
+			inTable = false
+			out = append(out, line)
+			continue
+		}
+		if !inTable {
+			inTable = true
+			out = append(out, line) // the header
+			continue
+		}
+		if isTableSeparator(t) || inLedger {
+			out = append(out, line)
+			continue
+		}
+		k := strings.Join(strings.Fields(t), " ")
+		if kept[k] < original[k] {
+			kept[k]++
+			continue
+		}
+		out = append(out, line)
 	}
-	return strings.Join(added, "\n")
+	return strings.Join(out, "\n")
+}
+
+// tableRowCounts counts a plan's table rows by their normalized text, so a row repeated in the document is only
+// withheld as many times as the original held it.
+func tableRowCounts(plan string) map[string]int {
+	counts := map[string]int{}
+	for _, line := range strings.Split(plan, "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "|") {
+			counts[strings.Join(strings.Fields(t), " ")]++
+		}
+	}
+	return counts
+}
+
+// isTableSeparator reports whether a row is a markdown delimiter (`|---|:--|`), which every table keeps.
+func isTableSeparator(t string) bool {
+	if !strings.HasPrefix(t, "|") {
+		return false
+	}
+	dash := false
+	for _, c := range strings.Split(strings.Trim(t, "|"), "|") {
+		if strings.Trim(strings.TrimSpace(c), "-:") != "" {
+			return false
+		}
+		dash = dash || strings.Contains(c, "-")
+	}
+	return dash
+}
+
+// tableFence is the code-fence marker a line opens, or "": a table inside a fence is documentation, not a row.
+func tableFence(t string) string {
+	for _, marker := range []string{"```", "~~~"} {
+		if strings.HasPrefix(t, marker) {
+			return marker
+		}
+	}
+	return ""
 }
 
 // ScorePlanFile scores one plan file, such as the copy a run keeps next to its result.json.
