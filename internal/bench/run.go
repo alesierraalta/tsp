@@ -900,7 +900,6 @@ func runOnce(caseDir string, key Key, run int, opts Options) Result {
 		return finish(res, opts, res.Detected < res.Total)
 	}
 	res = merge(res, ScoreWorkspace(ws, key))
-	res.Detected = DetectedDefects(res)
 	res.Catch = Discriminate(caseDir, ws, key, opts.SuiteTimeout)
 	res.Caught = res.Catch.Count()
 	if opts.PinFrom != "" {
@@ -955,6 +954,14 @@ func runAgentIn(logDir, ws string, key Key, runOpts, opts Options, res *Result, 
 		cancel()
 		res.CostUSD += ar.CostUSD
 		res.Turns += ar.Turns
+		if len(ar.OutsideWorkspacePaths) > 0 {
+			for _, p := range ar.OutsideWorkspacePaths {
+				if !slices.Contains(res.OutsideWorkspacePaths, p) {
+					res.OutsideWorkspacePaths = append(res.OutsideWorkspacePaths, p)
+				}
+			}
+			res.OutsideWorkspace = true
+		}
 		res.Tokens.Add(ar.Tokens)
 		writeAgentLog(logDir, attempt, ar, err)
 		// A timeout is an infrastructure failure like any other: the agent hung or the provider stalled,
@@ -1073,6 +1080,7 @@ func writeTranscript(path string, stream []byte) {
 func merge(res, scored Result) Result {
 	scored.Case, scored.Run, scored.Workspace = res.Case, res.Run, res.Workspace
 	scored.CostUSD, scored.Turns, scored.Seconds, scored.Escalated = res.CostUSD, res.Turns, res.Seconds, res.Escalated
+	scored.OutsideWorkspace, scored.OutsideWorkspacePaths = res.OutsideWorkspace, res.OutsideWorkspacePaths
 	scored.Tokens = res.Tokens
 	scored.Rounds = res.Rounds
 	scored.Sessions = res.Sessions
@@ -1172,8 +1180,15 @@ func noteText(r Result) string {
 			add(note)
 		}
 	}
-	tag := strings.TrimSpace(invalidTag(r) + noPlanTag(r))
+	tag := strings.TrimSpace(invalidTag(r) + noPlanTag(r) + outsideWorkspaceTag(r))
 	return strings.TrimSpace(tag + " " + strings.Join(notes, "; "))
+}
+
+func outsideWorkspaceTag(r Result) string {
+	if !r.OutsideWorkspace {
+		return ""
+	}
+	return " [outside-workspace]"
 }
 
 // statedByTag says whether a tag already names what the note says, so the note is not repeated.

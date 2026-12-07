@@ -2,5 +2,12 @@
   "repo": "https://github.com/alesierraalta/tsp",
   "commit": "2367ff16e438be79d92324f228dda798731a9fff",
   "patch": "fix.patch",
-  "exclude": ["bench/cases", "docs/testing/test-plan.md"]
+  "exclude": [
+    "bench/cases",
+    "docs/testing/test-plan.md",
+    "internal/bench/score_test.go",
+    "internal/bench/diagnose_test.go",
+    "internal/bench/oracle_test.go",
+    "internal/bench/discriminate_test.go"
+  ]
 }

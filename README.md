@@ -1272,6 +1272,13 @@ case under `bench/cases/<id>/` is a fixture project whose own suite is green plu
 `KEY.json` listing the planted defects (file, line, class, keywords, trigger). The key is never
 copied into a workspace. The real-bug cases (`r*`) ship by reference, an upstream repository, commit
 and fix patch, and are built into a local cache on first use (see `bench/README.md`).
+The own-history cases (`o*`) exclude `internal/bench` from their fixtures so an agent cannot read the
+bench's own scoring code, except for the 7 cases whose own fixture suite tests or imports `internal/bench`:
+`o08`, `o09`, `o10` (exclude `diagnose_test.go` and `oracle_test.go` only; `score.go`, `discriminate.go`,
+`score_test.go`, and `discriminate_test.go` remain because the package's tests depend on them) and
+`o16`, `o17`, `o21`, `o22` (exclude `score_test.go`, `diagnose_test.go`, `oracle_test.go`, and
+`discriminate_test.go`; `score.go`, `discriminate.go`, `diagnose.go`, and `oracle.go` remain because
+`cmd/tsp` and `internal/findings` import `internal/bench`).
 
 ```
 tsp bench run --cases 'bench/cases/*' --model sonnet --runs 1 --max-cost-usd 20

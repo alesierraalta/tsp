@@ -564,7 +564,11 @@ func writeAgyConfig(dir, from string, skill bool) error {
 }
 
 func agyEnv(base []string, cfgDir, binDir string) []string {
-	return isolateHome(agentEnvWith(base, "", cfgDir, binDir), cfgDir)
+	env := isolateHome(agentEnvWith(withoutGentleSession(base), "", cfgDir, binDir), cfgDir)
+	if cfgDir != "" {
+		env = withoutTspState(env, filepath.Join(cfgDir, IsolatedHomeDir, ".config", "tsp"))
+	}
+	return env
 }
 
 // DefaultCodexConfigDir is where Codex keeps its login when CODEX_HOME is unset.

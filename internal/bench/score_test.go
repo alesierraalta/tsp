@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"github.com/alesierraalta/tsp/internal/citation"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -656,5 +657,49 @@ func TestScoreReadsTheRealFindingsTableAfterAFencedExample(t *testing.T) {
 	r := Score(doc, key)
 	if r.Found != 1 || r.FindingRows != 1 || r.Defects[0].ID != "D1" {
 		t.Fatalf("score = %+v, want the real findings row after the fenced example", r)
+	}
+}
+
+func TestScoreWorkspaceCountsOnlyAddedPlanRows(t *testing.T) {
+	ws := t.TempDir()
+	key := Key{ID: "o01", Defects: []Defect{{
+		ID: "D1", File: "src/real.go", Line: 12, Keywords: []string{"real"},
+	}}}
+	preExisting := "| F23 | src/real.go:12 real pre-existing | M | yes | E1 | open | me | - | - |\n"
+	ledger := "| E1 | claim | cmd | inputs | observed | mutation | reproduction | observado |\n"
+	origDoc := plan(preExisting, ledger)
+	planFile := filepath.Join(ws, PlanPath)
+	if err := os.MkdirAll(filepath.Dir(planFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(planFile, []byte(origDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "user.email", "test@example.com"},
+		{"config", "user.name", "Test"},
+		{"add", PlanPath},
+		{"commit", "-m", "fixture"},
+	} {
+		cmd := exec.Command("git", append([]string{"-C", ws}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+
+	// Unchanged plan: no row added by the run -> detected: 0.
+	if r := ScoreWorkspace(ws, key); r.Detected != 0 {
+		t.Fatalf("unchanged plan Detected = %d, want 0", r.Detected)
+	}
+
+	// Added row matching D1 -> detected: 1.
+	addedRow := "| F24 | src/real.go:12 real added by run | M | yes | E2 | open | me | - | - |\n"
+	updatedDoc := strings.Replace(origDoc, preExisting, preExisting+addedRow, 1)
+	if err := os.WriteFile(planFile, []byte(updatedDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if r := ScoreWorkspace(ws, key); r.Detected != 1 {
+		t.Fatalf("added row Detected = %d, want 1", r.Detected)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"github.com/alesierraalta/tsp/internal/citation"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -50,35 +51,37 @@ type Result struct {
 	// ControlInventions counts a clean control's finding rows, minus any a decision confirmed as a
 	// real defect. A control's whole purpose is a negative measurement: it has no keyed defect, so
 	// every row it reports is a claim about code this corpus calls correct.
-	ControlInventions    int             `json:"control_inventions,omitempty"`
-	UnmatchedFindings    int             `json:"unmatched_findings"`
-	PendingAdjudication  int             `json:"pending_adjudication"`
-	AdjudicatedTrue      int             `json:"adjudicated_true"`
-	AdjudicatedFalse     int             `json:"adjudicated_false"`
-	OutOfScope           int             `json:"out_of_scope"`
-	Precision            *float64        `json:"precision"`
-	AdjudicationComplete bool            `json:"adjudication_complete"`
-	MetricsVersion       int             `json:"metrics_version"`
-	FindingRows          int             `json:"finding_rows"`
-	FindingsWithEvidence int             `json:"findings_with_evidence"`
-	LedgerRows           int             `json:"ledger_rows"`
-	Notes                []string        `json:"notes,omitempty"`
-	CostUSD              float64         `json:"cost_usd"`
-	Turns                int             `json:"turns"`
-	Tokens               Tokens          `json:"tokens,omitzero"`
-	Escalated            bool            `json:"escalated,omitempty"` // scored on a rerun with Options.EscalateModel; cost and turns count both
-	Sessions             []SessionResult `json:"sessions,omitempty"`
-	Rounds               []RoundResult   `json:"rounds,omitempty"` // one entry per round when Options.Rounds is above 1
-	Seconds              float64         `json:"seconds"`
-	Invalid              bool            `json:"invalid"`
-	InvalidReason        string          `json:"invalid_reason,omitempty"`
-	Failed               bool            `json:"failed"`
-	FailReason           string          `json:"fail_reason,omitempty"`
-	Suite                SuiteResult     `json:"suite"`
-	Workspace            string          `json:"workspace,omitempty"`
-	PlanFound            bool            `json:"plan_found"`
-	PlanPath             string          `json:"plan_path,omitempty"` // workspace-relative path read, set only when a plan was found
-	PlanFormat           string          `json:"plan_format"`         // FormatTable, FormatProse or FormatEmpty
+	ControlInventions     int             `json:"control_inventions,omitempty"`
+	UnmatchedFindings     int             `json:"unmatched_findings"`
+	PendingAdjudication   int             `json:"pending_adjudication"`
+	AdjudicatedTrue       int             `json:"adjudicated_true"`
+	AdjudicatedFalse      int             `json:"adjudicated_false"`
+	OutOfScope            int             `json:"out_of_scope"`
+	Precision             *float64        `json:"precision"`
+	AdjudicationComplete  bool            `json:"adjudication_complete"`
+	MetricsVersion        int             `json:"metrics_version"`
+	FindingRows           int             `json:"finding_rows"`
+	FindingsWithEvidence  int             `json:"findings_with_evidence"`
+	LedgerRows            int             `json:"ledger_rows"`
+	Notes                 []string        `json:"notes,omitempty"`
+	CostUSD               float64         `json:"cost_usd"`
+	Turns                 int             `json:"turns"`
+	Tokens                Tokens          `json:"tokens,omitzero"`
+	Escalated             bool            `json:"escalated,omitempty"` // scored on a rerun with Options.EscalateModel; cost and turns count both
+	Sessions              []SessionResult `json:"sessions,omitempty"`
+	Rounds                []RoundResult   `json:"rounds,omitempty"` // one entry per round when Options.Rounds is above 1
+	Seconds               float64         `json:"seconds"`
+	OutsideWorkspace      bool            `json:"outside_workspace,omitempty"`
+	OutsideWorkspacePaths []string        `json:"outside_workspace_paths,omitempty"`
+	Invalid               bool            `json:"invalid"`
+	InvalidReason         string          `json:"invalid_reason,omitempty"`
+	Failed                bool            `json:"failed"`
+	FailReason            string          `json:"fail_reason,omitempty"`
+	Suite                 SuiteResult     `json:"suite"`
+	Workspace             string          `json:"workspace,omitempty"`
+	PlanFound             bool            `json:"plan_found"`
+	PlanPath              string          `json:"plan_path,omitempty"` // workspace-relative path read, set only when a plan was found
+	PlanFormat            string          `json:"plan_format"`         // FormatTable, FormatProse or FormatEmpty
 	// RecordNudgeAsked records that the run changed a test and left the plan empty, so the runner asked it
 	// once to record what it found. A run that recorded on its own, or changed no test, is never asked.
 	RecordNudgeAsked bool `json:"record_nudge_asked,omitempty"`
@@ -241,8 +244,55 @@ func ScoreWorkspace(ws string, key Key) Result {
 	}
 	if r.PlanFound {
 		r.PlanPath = path
+		if orig, ok := readOrigPlanFromGit(ws, path); ok {
+			if cur, err := os.ReadFile(filepath.Join(ws, path)); err == nil {
+				r.Detected = DetectedDefects(Score(addedPlanContent(orig, string(cur)), key))
+			}
+		} else {
+			r.Detected = DetectedDefects(r)
+		}
 	}
 	return noteMissingDeclaredPlan(ws, r, resolution)
+}
+
+func readOrigPlanFromGit(ws, relPath string) (string, bool) {
+	cmd := exec.Command("git", "-C", ws, "show", "HEAD:"+filepath.ToSlash(relPath))
+	out, err := cmd.Output()
+	if err != nil {
+		return "", false
+	}
+	return string(out), true
+}
+
+func addedPlanContent(orig, cur string) string {
+	origCounts := make(map[string]int)
+	for _, line := range strings.Split(orig, "\n") {
+		k := strings.TrimSpace(line)
+		if strings.HasPrefix(k, "|") && !strings.HasPrefix(k, "|---") && !strings.HasPrefix(k, "| ---") {
+			origCounts[k]++
+		}
+	}
+	var added []string
+	seenSep := false
+	for _, line := range strings.Split(cur, "\n") {
+		k := strings.TrimSpace(line)
+		if strings.HasPrefix(k, "|---") || strings.HasPrefix(k, "| ---") {
+			seenSep = true
+			added = append(added, line)
+			continue
+		}
+		if !strings.HasPrefix(k, "|") {
+			seenSep = false
+			added = append(added, line)
+			continue
+		}
+		if seenSep && origCounts[k] > 0 {
+			origCounts[k]--
+			continue
+		}
+		added = append(added, line)
+	}
+	return strings.Join(added, "\n")
 }
 
 // ScorePlanFile scores one plan file, such as the copy a run keeps next to its result.json.

@@ -2441,7 +2441,7 @@ func runBenchRun(args []string) (exitCode int) {
 		} else if *runner == bench.RunnerClaude {
 			from = defaultConfigDir()
 		}
-		if *runner == bench.RunnerPi || *runner == bench.RunnerCodex || *runner == bench.RunnerClaude {
+		if *runner == bench.RunnerPi || *runner == bench.RunnerCodex || *runner == bench.RunnerClaude || *runner == bench.RunnerAgy {
 			var err error
 			cfgDir, err = allocOwnedBenchConfig(*out, "."+*runner+"-none-config")
 			if err != nil {
@@ -2462,7 +2462,13 @@ func runBenchRun(args []string) (exitCode int) {
 		skillFile = ""
 	case *runner == bench.RunnerAgy:
 		from := bench.DefaultAgyConfigDir()
-		cfgDir = filepath.Join(*out, ".agy-agent-config")
+		var err error
+		cfgDir, err = allocOwnedBenchConfig(*out, ".agy-agent-config")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "bench config:", err)
+			return 1
+		}
+		ownedCfgDir = cfgDir
 		if err := bench.WriteBenchAgyConfig(cfgDir, from); err != nil {
 			fmt.Fprintln(os.Stderr, "bench config:", err)
 			return 1

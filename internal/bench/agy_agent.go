@@ -10,6 +10,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -28,6 +30,7 @@ func agyAgent(ctx context.Context, ws string, key Key, opts Options) (AgentResul
 	started := time.Now()
 	err := runBounded(cmd)
 	ar := ParseAgyStream(bytes.NewReader(out.Bytes()))
+	ar.OutsideWorkspacePaths = outsideWorkspacePaths(ws, ar.OutsideWorkspacePaths)
 	if ar.DurationMS == 0 {
 		ar.DurationMS = time.Since(started).Milliseconds()
 	}
@@ -89,6 +92,11 @@ func ParseAgyStream(r io.Reader) AgentResult {
 		case "step_update":
 			if ev.Step.Type == "tool" && ev.Step.State == "DONE" {
 				out.Turns++
+				for _, p := range extractAbsPathsFromJSON(sc.Bytes()) {
+					if !slices.Contains(out.OutsideWorkspacePaths, p) {
+						out.OutsideWorkspacePaths = append(out.OutsideWorkspacePaths, p)
+					}
+				}
 			}
 		case "result":
 			done = true
@@ -114,6 +122,60 @@ func ParseAgyStream(r io.Reader) AgentResult {
 	if err := sc.Err(); err != nil {
 		out.IsError = true
 		out.ErrorText = "agy stream: " + err.Error()
+	}
+	return out
+}
+
+func extractAbsPathsFromJSON(raw []byte) []string {
+	var v any
+	if json.Unmarshal(raw, &v) != nil {
+		return nil
+	}
+	var paths []string
+	var walk func(any)
+	walk = func(node any) {
+		switch x := node.(type) {
+		case map[string]any:
+			for k, val := range x {
+				if k == "conversation_id" || k == "step_id" {
+					continue
+				}
+				walk(val)
+			}
+		case []any:
+			for _, val := range x {
+				walk(val)
+			}
+		case string:
+			for _, tok := range strings.Fields(x) {
+				tok = strings.Trim(tok, `"'(),;`)
+				if strings.HasPrefix(tok, "/") && len(tok) > 1 {
+					paths = append(paths, tok)
+				}
+			}
+		}
+	}
+	walk(v)
+	return paths
+}
+
+func outsideWorkspacePaths(ws string, candidates []string) []string {
+	if ws == "" || len(candidates) == 0 {
+		return nil
+	}
+	wsAbs, err := filepath.Abs(ws)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, p := range candidates {
+		clean := filepath.Clean(p)
+		rel, err := filepath.Rel(wsAbs, clean)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			if !slices.Contains(out, clean) {
+				out = append(out, clean)
+			}
+		}
 	}
 	return out
 }

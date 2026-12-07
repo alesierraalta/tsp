@@ -2771,18 +2771,13 @@ func TestBenchRunBuildsAnIsolatedAgyConfig(t *testing.T) {
 	if err := os.WriteFile(login, []byte("token"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	copied := filepath.Join(bench.IsolatedHomeDir, ".gemini", "antigravity-cli", bench.AgyAuthFile)
 	for _, tt := range []struct{ agentConfig, dir string }{{"", ".agy-agent-config"}, {"none", ".agy-none-config"}} {
 		out := t.TempDir()
 		if code := runBenchRun([]string{"--runner", "agy", "--agent-config", tt.agentConfig, "--dry-run", "--cases", filepath.Join(t.TempDir(), "none-*"), "--out", out}); code != 1 {
 			t.Errorf("agy %q exit = %d, want 1 (config built, no case matched)", tt.agentConfig, code)
 		}
-		if data, err := os.ReadFile(filepath.Join(out, tt.dir, copied)); err != nil || string(data) != "token" {
-			t.Errorf("agy %q must copy the login into %s: %v %q", tt.agentConfig, tt.dir, err, data)
-		}
-		_, err := os.Stat(bench.AgySkillFile(filepath.Join(out, tt.dir)))
-		if hasSkill := err == nil; hasSkill != (tt.agentConfig == "") {
-			t.Errorf("agy %q carries the skill = %v", tt.agentConfig, hasSkill)
+		if _, err := os.Stat(filepath.Join(out, tt.dir)); !os.IsNotExist(err) {
+			t.Errorf("agy %q must clean up %s on exit, stat err = %v", tt.agentConfig, tt.dir, err)
 		}
 	}
 }

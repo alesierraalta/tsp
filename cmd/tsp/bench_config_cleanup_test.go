@@ -18,10 +18,10 @@ func assertNoLeakedBenchConfig(t *testing.T, out string) {
 			return err
 		}
 		name := d.Name()
-		if d.IsDir() && (strings.HasPrefix(name, ".pi-agent-config") || strings.HasPrefix(name, ".pi-none-config") || strings.HasPrefix(name, ".codex-none-config") || strings.HasPrefix(name, ".claude-none-config")) {
+		if d.IsDir() && (strings.HasPrefix(name, ".pi-agent-config") || strings.HasPrefix(name, ".pi-none-config") || strings.HasPrefix(name, ".codex-none-config") || strings.HasPrefix(name, ".claude-none-config") || strings.HasPrefix(name, ".agy-agent-config") || strings.HasPrefix(name, ".agy-none-config")) {
 			t.Errorf("leaked bench config dir under %s: %s", out, path)
 		}
-		if !d.IsDir() && (name == bench.PiAuthFile || name == bench.PiModelsStoreFile || name == bench.CodexAuthFile || name == bench.CredentialsFile) {
+		if !d.IsDir() && (name == bench.PiAuthFile || name == bench.PiModelsStoreFile || name == bench.CodexAuthFile || name == bench.CredentialsFile || name == bench.AgyAuthFile) {
 			t.Errorf("leaked login file under %s: %s", out, path)
 		}
 		return nil
@@ -100,6 +100,11 @@ func TestBenchRunConfigCleanup_PreFixResidual(t *testing.T) {
 			name:   "claude-none",
 			args:   []string{"--runner", "claude", "--agent-config", "none"},
 			cfgSub: ".claude-none-config",
+		},
+		{
+			name:   "agy",
+			args:   []string{"--runner", "agy"},
+			cfgSub: ".agy-agent-config",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -235,6 +240,11 @@ func TestBenchRunConfigCleanup_AgentTimeout_PiAndCodex(t *testing.T) {
 			name:   "claude-none",
 			args:   []string{"--runner", "claude", "--agent-config", "none"},
 			cfgSub: ".claude-none-config",
+		},
+		{
+			name:   "agy",
+			args:   []string{"--runner", "agy"},
+			cfgSub: ".agy-agent-config",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

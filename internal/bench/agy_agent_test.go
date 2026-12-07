@@ -2,6 +2,7 @@ package bench
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -10,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/alesierraalta/tsp/internal/mode"
 )
 
 // writeAgySource builds a stand-in operator ~/.gemini/antigravity-cli holding the login plus the operator's own
@@ -123,6 +126,72 @@ func TestAgyEnvIsolatesHomeOnly(t *testing.T) {
 		if strings.HasPrefix(e, "=") || strings.HasPrefix(e, "XDG_CONFIG_HOME=") {
 			t.Fatalf("agy env carries %q", e)
 		}
+	}
+}
+
+func TestAgyEnvDropsTspAndGentleState(t *testing.T) {
+	cfg := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cfg, IsolatedHomeDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	base := []string{
+		"HOME=/operator",
+		"PATH=/usr/bin",
+		"TSP_HOME=/operator/.tsp",
+		"TPP_HOME=/operator/.tpp",
+		"RDD_PLUS_HOME=/operator/.rdd-plus",
+		"GENTLE_PI_AGENTS_CHILD=1",
+		"TPP_GENTLE_OBSERVATION=1",
+		mode.GentleObservationEnv + "=1",
+	}
+	env := agyEnv(base, cfg, "/tsp/bin")
+	for _, dropped := range []string{"TPP_HOME", "RDD_PLUS_HOME", "GENTLE_PI_AGENTS_CHILD", "TPP_GENTLE_OBSERVATION", mode.GentleObservationEnv} {
+		if got := envValues(env, dropped); len(got) != 0 {
+			t.Fatalf("agyEnv kept %s=%v, want dropped", dropped, got)
+		}
+	}
+	wantTspHome := filepath.Join(cfg, IsolatedHomeDir, ".config", "tsp")
+	if got := envValues(env, "TSP_HOME"); !reflect.DeepEqual(got, []string{wantTspHome}) {
+		t.Fatalf("TSP_HOME = %v, want [%s]", got, wantTspHome)
+	}
+}
+
+func TestAgyFlagsOutsideWorkspaceReads(t *testing.T) {
+	ws := t.TempDir()
+	bin := t.TempDir()
+	inside := filepath.Join(ws, "inside.txt")
+	outside := "/etc/passwd"
+	script := "#!/bin/sh\n" +
+		`printf '{"event":"step_update","conversation_id":"c1","step_update":{"state":"DONE","step_type":"tool","args":{"path":"` + inside + `"}}}\n'` + "\n" +
+		`printf '{"event":"step_update","conversation_id":"c1","step_update":{"state":"DONE","step_type":"tool","args":{"path":"` + outside + `"}}}\n'` + "\n" +
+		`printf '{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"ok","duration_seconds":0.1}}\n'` + "\n"
+	if err := os.WriteFile(filepath.Join(bin, "agy"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ar, err := agyAgent(context.Background(), ws, Key{ID: "c1"}, Options{})
+	if err != nil {
+		t.Fatalf("agyAgent: %v", err)
+	}
+	if !reflect.DeepEqual(ar.OutsideWorkspacePaths, []string{outside}) {
+		t.Fatalf("OutsideWorkspacePaths = %v, want [%s]", ar.OutsideWorkspacePaths, outside)
+	}
+	res := Result{
+		Case:                  "o19",
+		Run:                   1,
+		OutsideWorkspace:      true,
+		OutsideWorkspacePaths: ar.OutsideWorkspacePaths,
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("marshal result.json: %v", err)
+	}
+	if !strings.Contains(string(raw), `"outside_workspace":true`) || !strings.Contains(string(raw), outside) {
+		t.Fatalf("result.json = %s, want outside_workspace and %s", raw, outside)
+	}
+	summary := Summary(Aggregate{Cases: []Result{res}})
+	if !strings.Contains(summary, "outside-workspace") {
+		t.Fatalf("summary.md = %s, want outside-workspace flag", summary)
 	}
 }
 

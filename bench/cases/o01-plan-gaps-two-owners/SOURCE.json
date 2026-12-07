@@ -2,5 +2,8 @@
   "repo": "https://github.com/alesierraalta/tsp",
   "commit": "a79bdb65ca8baebd9c3e55f68f770b3987fd83ae",
   "patch": "fix.patch",
-  "exclude": ["bench/cases"]
+  "exclude": [
+    "bench/cases",
+    "internal/bench"
+  ]
 }
