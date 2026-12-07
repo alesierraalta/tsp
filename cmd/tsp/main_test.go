@@ -2659,8 +2659,10 @@ func TestBenchRunClaudeNoneConfigIsolation(t *testing.T) {
 
 	out := filepath.Join(t.TempDir(), "out")
 	code := runBenchRun([]string{"--runner", "claude", "--agent-config", "none", "--cases", caseDir, "--out", out, "--bench-dir", t.TempDir(), "--retries", "0"})
-	if code == 2 {
-		t.Fatalf("runBenchRun(--runner claude --agent-config none) refused flags with exit 2")
+	if code != 0 {
+		// Exit 2 is the refusal this arm must not earn, but any other non-zero exit (a failed run, a cleanup
+		// error) still means the isolation was never measured, so only 0 is an isolation success.
+		t.Fatalf("runBenchRun(--runner claude --agent-config none) exit = %d, want 0", code)
 	}
 
 	envBytes, err := os.ReadFile(envLog)
@@ -2733,10 +2735,19 @@ func TestBenchRunBuildsThePiProductConfig(t *testing.T) {
 	if _, err := os.Stat(seenFile); err != nil {
 		t.Fatalf("fake pi did not run or extension/skill missing during run: %v", err)
 	}
-	cfg := filepath.Join(out, ".pi-agent-config")
-	if _, err := os.Stat(cfg); !os.IsNotExist(err) {
-		t.Fatalf("product config dir %s must be cleaned up after runBenchRun: %v", cfg, err)
+	// The run builds its config under a directory it allocates per run, so the old fixed name is absent whether or
+	// not the cleanup ran: statting that path would pass on a leaked credential. The fake pi recorded the directory
+	// it actually ran with, and that one has to be gone.
+	productDir := recordedAgentConfigDir(t, seenFile)
+	if want := out + string(os.PathSeparator); !strings.HasPrefix(productDir, want) {
+		t.Fatalf("product config dir = %q, want a run-owned directory under %s", productDir, out)
 	}
+	if _, err := os.Stat(productDir); !os.IsNotExist(err) {
+		t.Fatalf("product config dir %s must be cleaned up after runBenchRun: %v", productDir, err)
+	}
+	// The run-owned config is allocated under a name of its own, so no fixed path can stand in for it: the scan
+	// names whatever directory and copied login the run left under --out.
+	assertNoLeakedBenchConfig(t, out)
 
 	// The bench config the same runner builds carries the skill and no extension, so the two arms differ in
 	// exactly the thing being measured.
@@ -2754,9 +2765,25 @@ func TestBenchRunBuildsThePiProductConfig(t *testing.T) {
 	if _, err := os.Stat(benchSeen); err != nil {
 		t.Fatalf("fake pi did not run for bench config or unexpected extension found: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(benchOut, ".pi-agent-config")); !os.IsNotExist(err) {
-		t.Fatalf("bench config dir must be cleaned up after runBenchRun: %v", err)
+	benchDir := recordedAgentConfigDir(t, benchSeen)
+	if want := benchOut + string(os.PathSeparator); !strings.HasPrefix(benchDir, want) {
+		t.Fatalf("bench config dir = %q, want a run-owned directory under %s", benchDir, benchOut)
 	}
+	if _, err := os.Stat(benchDir); !os.IsNotExist(err) {
+		t.Fatalf("bench config dir %s must be cleaned up after runBenchRun: %v", benchDir, err)
+	}
+	assertNoLeakedBenchConfig(t, benchOut)
+}
+
+// recordedAgentConfigDir reads the PI_CODING_AGENT_DIR a fake agent wrote, so a cleanup assertion names the
+// directory the run really built instead of a fixed path the run never uses.
+func recordedAgentConfigDir(t *testing.T, file string) string {
+	t.Helper()
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatalf("read recorded agent config dir: %v", err)
+	}
+	return strings.TrimSpace(string(raw))
 }
 
 // An agy run always builds its config from the operator's agy login under the results directory: the tsp arm by
