@@ -59,7 +59,7 @@ Paired reading comparing the `test-strategy` skill with screen-flow recipes (Arm
 
 This is a **lean** given 6 runs per arm:
 - On screen defects, the skill catches what the native agent misses (**4/6 vs 0/6**).
-- The recipe guidance adds no catches over the skill alone (**4/6 vs 4/6**) and costs **~33% more** ($0.027 vs $0.022, 299 s vs 245 s).
+- The recipe guidance adds no catches over the skill alone (**4/6 vs 4/6**) while costing **+22.7% more** ($0.027 vs $0.022) and taking **+22.0% longer** (299 s vs 245 s).
 - Therefore, the screen recipes stay **only as a reference read on an explicit screen-change trigger**, never loaded by default (matching the lean-core skill direction measured in the full-corpus readings).
 
 ## How to reproduce
@@ -68,9 +68,12 @@ This is a **lean** given 6 runs per arm:
    ```bash
    ./docs/measurements/screen-flows/prepare-env.sh
    ```
-2. Build Arm B (skill without screen-flow recipes) into `~/.cache/tsp-590/arm-b` (and build `~/.cache/tsp-590/tsp-armb` from `~/.cache/tsp-590/armb-src`):
+2. Build Arm B (`~/.cache/tsp-590/tsp-armb`), a `tsp` binary built from a copy of the repository (`~/.cache/tsp-590/armb-src`) in which `docs/measurements/screen-flows/build-arm-b.sh` stripped `references/screen-flows.md`, `assets/screen-flow-run.mjs`, `assets/save-button.json`, and the `references/screen-flows.md` line in `SKILL.md` from `assets/skills/test-strategy`, so both arms use `--agent-config bench` and the bench handles auth identically:
    ```bash
-   ./docs/measurements/screen-flows/build-arm-b.sh
+   rm -rf ~/.cache/tsp-590/armb-src
+   cp -a . ~/.cache/tsp-590/armb-src
+   ./docs/measurements/screen-flows/build-arm-b.sh ~/.cache/tsp-590/armb-src/assets
+   go build -C ~/.cache/tsp-590/armb-src -o ~/.cache/tsp-590/tsp-armb ./cmd/tsp
    ```
 3. Run the three arms sequentially on `bench/cases/x2[12]-*`:
    ```bash
