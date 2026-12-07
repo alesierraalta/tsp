@@ -52,6 +52,10 @@ FAKE_TSP = textwrap.dedent(
     \tdir_name="$name-$(sha256sum "$cases/SOURCE.json" | cut -c1-12)"
     fi
     printf '%s %s %s %s %s\\n' "$runner" "$name" "$dir_name" "${pin:-none}" "$out" >>"$log"
+    if [ -d "$out" ] && [ -n "$(ls -A "$out" 2>/dev/null)" ]; then
+    \tprintf 'bench run: results directory %q is not empty; refusing to overwrite or share an existing run\\n' "$out" >&2
+    \texit 2
+    fi
     if [ -n "$pin" ] && [ ! -s "$pin" ]; then
     \tprintf 'fake tsp: nothing to pin from %s\\n' "$pin" >&2
     \texit 3

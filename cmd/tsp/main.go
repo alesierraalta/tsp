@@ -207,7 +207,9 @@ bench run [--cases <glob>] [--runner pi|claude|codex|agy] [--model <m>] [--runs 
            bench reading; none is the bare baseline for pi, agy and codex, and codex's only mode; agy accepts
            only bench or none)
           (--model is a name for claude and <provider>/<model>[:<thinking>] for pi; --runner pi
-           builds a throwaway agent dir under --out unless --agent-config names one)
+           builds a throwaway agent dir under --out unless --agent-config names one; default --out
+           is unique per run with a -N suffix on a same-second collision, and explicit --out must
+           be empty or absent)
 bench score --case <dir> --workspace <ws>
 bench score --case <dir> --plan <file> [--adjudication <path>|none]
 bench history [--bench-dir <dir>]

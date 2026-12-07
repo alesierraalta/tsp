@@ -1312,7 +1312,7 @@ and the line says `precision not measured` instead of crediting a measurement th
 Cost is deliberately outside the index: folding dollars in needs a reference price, which is a
 product decision, so cost stays the separate number beside it.
 
-`bench run` scaffolds `<out>/<case>/<run>/ws` (default `bench/results/<timestamp>/`), commits the
+`bench run` scaffolds `<out>/<case>/<run>/ws` (default: a unique directory under `bench/results/<timestamp>/`, with a `-N` suffix on a same-second collision; an explicit `--out` must be empty or absent), commits the
 fixture, checks its suite is green (otherwise the case is invalid and skipped), spawns
 `claude -p "haz el testing"` in it, then scores `docs/testing/test-plan.md`:
 
