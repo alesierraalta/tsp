@@ -105,6 +105,19 @@ func buildHostPlan(in PlanInput, deps PlanDeps, host Host) ([]Action, error) {
 	actions := make([]Action, 0, len(claims)+len(hostState.Assets)+1)
 
 	foreignSkills := detectForeignSkills(in.Components, host, hostState, deps)
+
+	orphanPaths := make([]string, 0, len(hostState.Assets))
+	for path := range hostState.Assets {
+		if _, shipped := claims[path]; !shipped {
+			orphanPaths = append(orphanPaths, path)
+		}
+	}
+	sort.Strings(orphanPaths)
+	for name, author := range foreignOrphanSkills(host, orphanPaths, deps) {
+		if _, known := foreignSkills[name]; !known {
+			foreignSkills[name] = foreignSkill{author: author, recorded: true}
+		}
+	}
 	for component, foreign := range foreignSkills {
 		actions = append(actions, Action{
 			Class:     ActionForeignSkill,
@@ -134,18 +147,14 @@ func buildHostPlan(in PlanInput, deps PlanDeps, host Host) ([]Action, error) {
 		actions = append(actions, action)
 	}
 
-	orphanPaths := make([]string, 0, len(hostState.Assets))
-	for path := range hostState.Assets {
-		if _, shipped := claims[path]; !shipped {
-			orphanPaths = append(orphanPaths, path)
-		}
-	}
-	sort.Strings(orphanPaths)
 	kinds := make(map[string]manifest.Kind, len(in.Components))
 	for _, component := range in.Components {
 		kinds[component.ID] = component.Kind
 	}
 	for _, path := range orphanPaths {
+		if underForeignSkill(host, foreignSkills, path) {
+			continue
+		}
 		actions = append(actions, Action{
 			Class:     ActionOrphan,
 			Host:      host.Name,
@@ -234,6 +243,35 @@ func componentRecorded(host Host, hostState state.HostState, component string) b
 		}
 	}
 	return false
+}
+
+// foreignOrphanSkills names an orphaned skill directory whose SKILL.md carries an author this
+// build does not ship. State still records the path, but the content belongs to another tool, so
+// the skill is foreign rather than an orphan of ours.
+func foreignOrphanSkills(host Host, orphanPaths []string, deps PlanDeps) map[string]string {
+	foreign := map[string]string{}
+	skillsRoot := host.componentDir(manifest.KindSkill)
+	for _, path := range orphanPaths {
+		rel, err := filepath.Rel(skillsRoot, path)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		name := strings.Split(rel, string(filepath.Separator))[0]
+		if name == "" || name == "." {
+			continue
+		}
+		if _, seen := foreign[name]; seen {
+			continue
+		}
+		data, err := deps.ReadFile(filepath.Join(skillsRoot, name, "SKILL.md"))
+		if err != nil {
+			continue
+		}
+		if author := assets.FrontmatterAuthor(data); assets.ForeignAuthor(author) {
+			foreign[name] = author
+		}
+	}
+	return foreign
 }
 
 func underForeignSkill(host Host, foreignSkills map[string]foreignSkill, path string) bool {

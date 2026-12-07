@@ -118,8 +118,9 @@ func (r Report) String() string {
 			if r.DryRun {
 				for _, action := range host.Actions {
 					// Files that stay as they are only count: the plan line carries them, and a
-					// skills directory full of the user's own files would bury the changes.
-					if action.Class == ActionOK || action.Class == ActionForeign {
+					// skills directory full of the user's own files would bury the changes. A
+					// foreign skill has one human line below; its raw action would repeat it.
+					if action.Class == ActionOK || action.Class == ActionForeign || action.Class == ActionForeignSkill {
 						continue
 					}
 					path := action.Path

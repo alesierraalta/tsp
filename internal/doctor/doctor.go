@@ -84,11 +84,9 @@ func RunWith(cfgDir string, lookPath func(string) (string, error), probe func(co
 	r := Report{ConfigDir: cfgDir, Problems: []string{}}
 	skills := assets.Skills()
 	// State is read only to explain a foreign skill it once held; ownership is decided by the
-	// SKILL.md author, never by the record.
-	var claudeAssets map[string]state.AssetRecord
-	if installState, err := state.Load(); err == nil && installState != nil && installState.Hosts != nil {
-		claudeAssets = installState.Hosts["claude"].Assets
-	}
+	// SKILL.md author, never by the record. It is the record of the host whose config directory
+	// this is, so --config-dir aimed at another host answers for that host.
+	recorded := recordedAssets(cfgDir)
 	for _, name := range assets.SkillNames() {
 		st := SkillStatus{Name: name}
 		target := filepath.Join(cfgDir, "skills", name)
@@ -101,7 +99,7 @@ func RunWith(cfgDir string, lookPath func(string) (string, error), probe func(co
 					if author, foreign := assets.ForeignSkillAuthor(name, data); foreign {
 						st.Foreign = true
 						st.ForeignAuthor = author
-						_, st.RecordedEarlier = claudeAssets[skillMD]
+						_, st.RecordedEarlier = recorded[skillMD]
 					}
 				}
 			}
@@ -136,6 +134,29 @@ func RunWith(cfgDir string, lookPath func(string) (string, error), probe func(co
 	}
 	r.Healthy = len(r.Problems) == 0
 	return r
+}
+
+// recordedAssets answers the install records for the host whose config dir is being inspected. It
+// reads the state that is there, without the legacy migration a plain load performs: a report
+// command must not move the user's state root or create a new one. A directory no host records
+// has no records.
+func recordedAssets(cfgDir string) map[string]state.AssetRecord {
+	installState, err := state.LoadReadOnly()
+	if err != nil || installState == nil || installState.Hosts == nil {
+		return nil
+	}
+	clean := filepath.Clean(cfgDir)
+	for name, hostState := range installState.Hosts {
+		if name == "claude" && filepath.Clean(hostState.ConfigDir) == clean {
+			return hostState.Assets
+		}
+	}
+	for _, hostState := range installState.Hosts {
+		if filepath.Clean(hostState.ConfigDir) == clean {
+			return hostState.Assets
+		}
+	}
+	return nil
 }
 
 // String renders the report for a terminal: what this build shipped against what the host has, in the four

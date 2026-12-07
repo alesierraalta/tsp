@@ -65,8 +65,11 @@ type HostStatus struct {
 	// the copy a sync would refuse to overwrite, and the one a --force would silently replace.
 	SkillsDrifted int      `json:"skills_drifted"`
 	DriftedPaths  []string `json:"drifted_paths,omitempty"`
-	Transport     string   `json:"transport"`
-	TransportNote string   `json:"transport_note,omitempty"`
+	// SkillsForeign counts same-named skills another tool owns. They are not drift, but a reader
+	// still needs to know they are there.
+	SkillsForeign int    `json:"skills_foreign,omitempty"`
+	Transport     string `json:"transport"`
+	TransportNote string `json:"transport_note,omitempty"`
 	// ExtensionPath, ExtensionState and ExtensionNote describe the file an extension host loads.
 	// They stay empty for hosts whose transport is a hook or nothing at all.
 	ExtensionPath  string `json:"extension_path,omitempty"`
@@ -117,6 +120,7 @@ func HostInventory(home, claudeConfigDir string) []HostStatus {
 		}
 		status.Transport, status.TransportNote = transportFor(host)
 		status.SkillsDrifted, status.DriftedPaths = skillsDrifted(host.SkillsDir)
+		status.SkillsForeign = skillsForeign(host.SkillsDir)
 		statuses = append(statuses, status)
 	}
 	if home != "" {
@@ -182,6 +186,7 @@ func piHostStatus(home string) (HostStatus, bool) {
 		status.Transport = TransportAbsent
 	}
 	status.SkillsDrifted, status.DriftedPaths = skillsDrifted(host.SkillRoot)
+	status.SkillsForeign = skillsForeign(host.SkillRoot)
 	return status, true
 }
 
@@ -330,6 +335,21 @@ func skillsPresent(skillsDir string) int {
 	return present
 }
 
+// skillsForeign counts this build's skills whose SKILL.md names another tool's author.
+func skillsForeign(skillsDir string) int {
+	count := 0
+	for _, name := range assets.SkillNames() {
+		data, err := os.ReadFile(filepath.Join(skillsDir, name, "SKILL.md"))
+		if err != nil {
+			continue
+		}
+		if _, foreign := assets.ForeignSkillAuthor(name, data); foreign {
+			count++
+		}
+	}
+	return count
+}
+
 // writeHosts is the block a reader with more than one agent needs: which hosts this machine has,
 // how much of TSP each one holds, and what carries the answer when the agent stops.
 func (r Report) writeHosts(b *strings.Builder) {
@@ -344,6 +364,9 @@ func (r Report) writeHosts(b *strings.Builder) {
 			if h.SkillRoot != "" {
 				fmt.Fprintf(b, " · %d/%d skills", h.SkillsPresent, total)
 			}
+			if h.SkillsForeign > 0 {
+				fmt.Fprintf(b, " · %d another tool's skill", h.SkillsForeign)
+			}
 			b.WriteString("\n")
 			continue
 		}
@@ -353,6 +376,9 @@ func (r Report) writeHosts(b *strings.Builder) {
 		}
 		if h.SkillsDrifted > 0 {
 			fmt.Fprintf(b, " · %d modified since install: run tsp sync --dry-run to list them", h.SkillsDrifted)
+		}
+		if h.SkillsForeign > 0 {
+			fmt.Fprintf(b, " · %d another tool's skill", h.SkillsForeign)
 		}
 		b.WriteString("\n")
 	}

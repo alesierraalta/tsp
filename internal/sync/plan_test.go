@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alesierraalta/tsp/internal/assets"
 	"github.com/alesierraalta/tsp/internal/manifest"
 	"github.com/alesierraalta/tsp/internal/state"
 )
@@ -366,4 +367,56 @@ func mustBuildPlan(t *testing.T, input PlanInput, deps PlanDeps) []Action {
 		t.Fatal(err)
 	}
 	return actions
+}
+
+// A skill another tool replaced stays foreign even when the manifest no longer ships that skill:
+// its recorded paths are not tsp's to call orphans.
+func TestPlanReportsAForeignSkillThatIsNoLongerShipped(t *testing.T) {
+	host := planHost()
+	skillMD := filepath.Join(host.SkillsDir, "old-skill", "SKILL.md")
+	body := []byte("---\nname: old-skill\nmetadata:\n  author: \"jane-user\"\n---\n")
+	deps := planDepsStub{
+		dirs: map[string][]string{
+			host.SkillsDir: {"old-skill"},
+			filepath.Join(host.SkillsDir, "old-skill"): {"SKILL.md"},
+		},
+		files: map[string][]byte{skillMD: body},
+	}.deps()
+	input := planInput(host, []manifest.Component{planSkill()}, map[string][]manifest.File{"alpha": nil},
+		planState(host, map[string]state.AssetRecord{skillMD: {SHA256: planDigest(body)}}))
+	input.State.Hosts[host.Name] = state.HostState{
+		ConfigDir:  host.ConfigDir,
+		Components: []string{"old-skill"},
+		Assets:     input.State.Hosts[host.Name].Assets,
+	}
+
+	action := onlyAction(t, mustBuildPlan(t, input, deps))
+	if action.Class != ActionForeignSkill || action.Component != "old-skill" || action.Reason != "jane-user" || !action.Recorded {
+		t.Fatalf("orphaned foreign skill action = %+v, want a recorded foreign-skill action", action)
+	}
+}
+
+// A shipped skill whose SKILL.md names another tool's author is one foreign action, even though
+// state records the file: the plan must not offer to update or modify it.
+func TestPlanNamesASameNamedSkillAnotherToolOwns(t *testing.T) {
+	host := planHost()
+	name := assets.SkillNames()[0]
+	skillMD := filepath.Join(host.SkillsDir, name, "SKILL.md")
+	body := []byte("---\nname: " + name + "\nmetadata:\n  author: \"jane-user\"\n---\n")
+	component := manifest.Component{ID: name, Kind: manifest.KindSkill, Source: "skills/" + name, Hosts: []string{"*"}}
+	shipped := []manifest.File{{Component: name, Source: "skills/" + name + "/SKILL.md", Rel: "SKILL.md", SHA256: planDigest([]byte("ours")), Size: 4}}
+	deps := planDepsStub{
+		dirs: map[string][]string{
+			host.SkillsDir:                      {name},
+			filepath.Join(host.SkillsDir, name): {"SKILL.md"},
+		},
+		files: map[string][]byte{skillMD: body},
+	}.deps()
+	input := planInput(host, []manifest.Component{component}, map[string][]manifest.File{name: shipped},
+		planState(host, map[string]state.AssetRecord{skillMD: {SHA256: "the-digest-we-wrote"}}))
+
+	action := onlyAction(t, mustBuildPlan(t, input, deps))
+	if action.Class != ActionForeignSkill || action.Component != name || action.Reason != "jane-user" || !action.Recorded {
+		t.Fatalf("foreign skill action = %+v, want one recorded foreign-skill action", action)
+	}
 }

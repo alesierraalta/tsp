@@ -183,9 +183,10 @@ func TestForeignSkillOverwrittenAfterInitialSync(t *testing.T) {
 	claudeDir := filepath.Join(home, ".claude")
 	opencodeDir := filepath.Join(home, ".config", "opencode")
 	geminiDir := filepath.Join(home, ".gemini")
+	tspHome := filepath.Join(home, ".tsp")
 	run := func(args ...string) (string, int) {
 		t.Helper()
-		return runCLIEnv(t, bin, []string{"HOME=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, ".config")}, args...)
+		return runCLIEnv(t, bin, []string{"HOME=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, ".config"), "TPP_HOME=" + tspHome}, args...)
 	}
 
 	// The user installed tsp first, so state.json records go-testing on every host.
@@ -218,12 +219,7 @@ func TestForeignSkillOverwrittenAfterInitialSync(t *testing.T) {
 	}
 	assertNoBackup := func(t *testing.T, step string) {
 		t.Helper()
-		backups := filepath.Join(home, ".config", "tsp", "backups")
-		entries, err := os.ReadDir(backups)
-		if err != nil && !os.IsNotExist(err) {
-			t.Fatalf("%s: read backup store: %v", step, err)
-		}
-		if len(entries) > 0 {
+		if entries := backupEntries(t, tspHome); len(entries) > 0 {
 			t.Fatalf("%s: a backup snapshot was written for a foreign skill: %v", step, entries)
 		}
 	}
@@ -295,9 +291,10 @@ func TestForeignSkillOverwrittenAfterInitialSync(t *testing.T) {
 func TestForeignSkillRecordedEarlierExplainsWhyUpdatesStopped(t *testing.T) {
 	home := syncTestHome(t)
 	bin := buildCLI(t)
+	tspHome := filepath.Join(home, ".tsp")
 	run := func(args ...string) (string, int) {
 		t.Helper()
-		return runCLIEnv(t, bin, []string{"HOME=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, ".config")}, args...)
+		return runCLIEnv(t, bin, []string{"HOME=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, ".config"), "TPP_HOME=" + tspHome}, args...)
 	}
 	if out, code := run("sync"); code != 0 {
 		t.Fatalf("initial sync exited %d:\n%s", code, out)
@@ -325,12 +322,7 @@ func TestForeignSkillRecordedEarlierExplainsWhyUpdatesStopped(t *testing.T) {
 		}
 	}
 
-	backups := filepath.Join(home, ".config", "tsp", "backups")
-	entries, err := os.ReadDir(backups)
-	if err != nil && !os.IsNotExist(err) {
-		t.Fatalf("read backup store: %v", err)
-	}
-	if len(entries) > 0 {
+	if entries := backupEntries(t, tspHome); len(entries) > 0 {
 		t.Fatalf("a backup snapshot was written for a foreign skill: %v", entries)
 	}
 }
@@ -358,5 +350,50 @@ func TestForeignSkillNeverRecordedKeepsThePlainLine(t *testing.T) {
 	}
 	if strings.Contains(out, "tsp installed it earlier") {
 		t.Fatalf("sync explained an earlier install it has no record of:\n%s", out)
+	}
+}
+
+// backupEntries lists the snapshot directories in a state root's backup store. The store lives
+// beside state.json ($TPP_HOME/backups), not under the config directory passed to --config-dir.
+func backupEntries(t *testing.T, stateRoot string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(stateRoot, "backups"))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatalf("read backup store under %s: %v", stateRoot, err)
+	}
+	var dirs []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			dirs = append(dirs, entry.Name())
+		}
+	}
+	return dirs
+}
+
+// A dry run prints the plan's action for changes, but a foreign skill already gets one human line:
+// the raw action would say the same thing twice, once in digests and once in words.
+func TestForeignSkillDryRunPrintsOneLine(t *testing.T) {
+	home := syncTestHome(t)
+	bin := buildCLI(t)
+	claudeDir := filepath.Join(home, ".claude")
+	writeForeignGoTestingSkill(t, claudeDir)
+
+	out, code := runCLIEnv(t, bin, []string{
+		"HOME=" + home,
+		"XDG_CONFIG_HOME=" + filepath.Join(home, ".config"),
+		"TPP_HOME=" + filepath.Join(home, ".tsp"),
+	}, "sync", "--dry-run", "--config-dir", claudeDir)
+	if code != 0 {
+		t.Fatalf("sync --dry-run exited %d:\n%s", code, out)
+	}
+	wantLine := "go-testing: another tool's skill (author gentleman-programming), left alone"
+	if got := strings.Count(out, wantLine); got != 1 {
+		t.Fatalf("dry run printed the foreign line %d times, want once:\n%s", got, out)
+	}
+	if strings.Contains(out, "[foreign-skill]") {
+		t.Fatalf("dry run printed the raw foreign-skill action beside the human line:\n%s", out)
 	}
 }
