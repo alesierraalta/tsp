@@ -30,6 +30,19 @@ type Options struct {
 	Force  bool
 }
 
+// ForeignSkill names a same-named skill directory installed by another tool.
+type ForeignSkill struct {
+	Name   string
+	Author string
+	// Recorded is true when state.json records that tsp installed this skill earlier: the
+	// directory is another tool's now, but tsp wrote it once.
+	Recorded bool
+}
+
+// ForeignSkillRestoreHint is appended to a foreign-skill line when tsp installed the skill
+// earlier, so a user who renamed the author learns why updates stopped.
+const ForeignSkillRestoreHint = "; tsp installed it earlier: remove the directory and run tsp sync to restore tsp's copy"
+
 // HostReport says what sync did, or would do, for one host.
 type HostReport struct {
 	Host            Host
@@ -45,6 +58,7 @@ type HostReport struct {
 	Modified        []string
 	Orphans         []string
 	Foreign         []string
+	ForeignSkills   []ForeignSkill
 	Warnings        []string
 
 	stateChanged bool
@@ -104,8 +118,9 @@ func (r Report) String() string {
 			if r.DryRun {
 				for _, action := range host.Actions {
 					// Files that stay as they are only count: the plan line carries them, and a
-					// skills directory full of the user's own files would bury the changes.
-					if action.Class == ActionOK || action.Class == ActionForeign {
+					// skills directory full of the user's own files would bury the changes. A
+					// foreign skill has one human line below; its raw action would repeat it.
+					if action.Class == ActionOK || action.Class == ActionForeign || action.Class == ActionForeignSkill {
 						continue
 					}
 					path := action.Path
@@ -138,6 +153,13 @@ func (r Report) String() string {
 			}
 			if len(host.Foreign) > 0 {
 				fmt.Fprintf(&b, "%sskip-user: %d files not managed by tsp (left untouched)\n", prefix, len(host.Foreign))
+			}
+			for _, fs := range host.ForeignSkills {
+				hint := ""
+				if fs.Recorded {
+					hint = ForeignSkillRestoreHint
+				}
+				fmt.Fprintf(&b, "%s%s: another tool's skill (author %s), left alone%s\n", prefix, fs.Name, fs.Author, hint)
 			}
 			for _, h := range host.RemovedHooks {
 				fmt.Fprintf(&b, "%sremoved previous gate hook: %s\n", prefix, h)
@@ -326,6 +348,13 @@ func executeAction(action Action, host Host, binPath string, opts Options, setti
 		appendUniqueString(&report.Orphans, action.Path)
 	case ActionForeign:
 		appendUniqueString(&report.Foreign, action.Path)
+	case ActionForeignSkill:
+		for _, existing := range report.ForeignSkills {
+			if existing.Name == action.Component {
+				return nil
+			}
+		}
+		report.ForeignSkills = append(report.ForeignSkills, ForeignSkill{Name: action.Component, Author: action.Reason, Recorded: action.Recorded})
 	case ActionHook:
 		if err := applyHook(host, binPath, opts, settings, raw, report); err != nil {
 			return err
@@ -483,7 +512,7 @@ func sameStrings(left, right []string) bool {
 }
 
 func formatCounts(counts map[ActionClass]int) string {
-	ordered := []ActionClass{ActionCreate, ActionUpdate, ActionModified, ActionOK, ActionOrphan, ActionForeign, ActionHook}
+	ordered := []ActionClass{ActionCreate, ActionUpdate, ActionModified, ActionOK, ActionOrphan, ActionForeign, ActionForeignSkill, ActionHook}
 	parts := make([]string, 0, len(ordered))
 	for _, class := range ordered {
 		if count := counts[class]; count > 0 {

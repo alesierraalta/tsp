@@ -23,6 +23,7 @@ const (
 	UninstallRemove   UninstallClass = "remove"   // ours to delete: managed intact, forced modified, or orphan under Orphans
 	UninstallModified UninstallClass = "modified" // disk differs from the state record; refuses without Force
 	UninstallOrphan   UninstallClass = "orphan"   // recorded but no longer shipped; kept unless Orphans
+	UninstallForeign  UninstallClass = "foreign"  // a same-named skill another tool owns; never touched
 	UninstallHook     UninstallClass = "hook"     // the Stop gate state records as wired
 )
 
@@ -124,13 +125,17 @@ func planUninstall(st *state.State, components []manifest.Component, files map[s
 		hostState := st.Hosts[name]
 		host := hostForConfig(name, hostState.ConfigDir)
 		claims, _ := manifestClaims(host, components, files)
+		// A same-named skill another tool owns is not tsp's to delete, even when state still
+		// records files on its paths.
+		foreignSkills := foreignSkillDirs(host)
+		skillsDir := host.componentDir(manifest.KindSkill)
 		paths := make([]string, 0, len(hostState.Assets))
 		for path := range hostState.Assets {
 			paths = append(paths, path)
 		}
 		sort.Strings(paths)
 		for _, path := range paths {
-			action, blocked, err := classifyUninstallAsset(path, hostState.Assets[path], claims, opts)
+			action, blocked, err := classifyUninstallAsset(path, hostState.Assets[path], claims, skillsDir, foreignSkills, opts)
 			if err != nil {
 				return plan, err
 			}
@@ -205,10 +210,55 @@ func classifyUnrecordedExtension(home string, opts UninstallOptions) (*Uninstall
 	return action, false, nil
 }
 
+// foreignSkillDirs names the skill directories under a host's skill root whose SKILL.md carries an
+// author this build does not ship. The whole directory is another tool's, including any paths state
+// still records from an earlier tsp install.
+func foreignSkillDirs(host Host) map[string]string {
+	root := host.componentDir(manifest.KindSkill)
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	foreign := map[string]string{}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(root, entry.Name(), "SKILL.md"))
+		if err != nil {
+			continue
+		}
+		if author := assets.FrontmatterAuthor(data); assets.ForeignAuthor(author) {
+			foreign[entry.Name()] = author
+		}
+	}
+	return foreign
+}
+
+// foreignSkillOf answers which foreign skill directory holds path, if any.
+func foreignSkillOf(skillsDir string, foreignSkills map[string]string, path string) (string, string, bool) {
+	for name, author := range foreignSkills {
+		dir := filepath.Join(skillsDir, name)
+		rel, err := filepath.Rel(dir, path)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return name, author, true
+		}
+	}
+	return "", "", false
+}
+
 // classifyUninstallAsset decides one recorded path: managed content that still matches state is
 // removed; modified content refuses without Force; orphans (no longer shipped) are removed only
-// when Orphans asked for them. It reports whether the refusal blocks the whole run.
-func classifyUninstallAsset(path string, record state.AssetRecord, claims map[string]assetClaim, opts UninstallOptions) (UninstallAction, bool, error) {
+// when Orphans asked for them. It reports whether the refusal blocks the whole run. A path inside
+// a skill directory another tool owns is never removed, with or without Force or Orphans.
+func classifyUninstallAsset(path string, record state.AssetRecord, claims map[string]assetClaim, skillsDir string, foreignSkills map[string]string, opts UninstallOptions) (UninstallAction, bool, error) {
+	if name, author, foreign := foreignSkillOf(skillsDir, foreignSkills, path); foreign {
+		return UninstallAction{
+			Class:  UninstallForeign,
+			Path:   path,
+			Reason: fmt.Sprintf("%s: another tool's skill (author %s), left alone", name, author),
+		}, false, nil
+	}
 	data, err := os.ReadFile(path)
 	absent := errors.Is(err, os.ErrNotExist)
 	if err != nil && !absent {
@@ -364,12 +414,21 @@ func (r UninstallReport) String() string {
 	if len(r.Actions) == 0 {
 		return prefix + "nothing to uninstall\n"
 	}
+	foreignReported := map[string]bool{}
 	for _, action := range r.Actions {
 		switch action.Class {
 		case UninstallModified:
 			fmt.Fprintf(&b, "%smodified: %s (refusing without --force)\n", prefix, action.Path)
 		case UninstallOrphan:
 			fmt.Fprintf(&b, "%sorphan: %s (kept without --orphans)\n", prefix, action.Path)
+		case UninstallForeign:
+			// One sentence per skill: the action is planned once per recorded path, and the
+			// line names the skill rather than the path.
+			if foreignReported[action.Reason] {
+				continue
+			}
+			foreignReported[action.Reason] = true
+			fmt.Fprintf(&b, "%s%s\n", prefix, action.Reason)
 		case UninstallRemove:
 			if containsString(r.Removed, action.Path) {
 				if dir, ok := r.BackedUp[action.Path]; ok {

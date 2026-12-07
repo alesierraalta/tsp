@@ -15,13 +15,20 @@ import (
 	"github.com/alesierraalta/tsp/internal/assets"
 	"github.com/alesierraalta/tsp/internal/hookcmd"
 	"github.com/alesierraalta/tsp/internal/skilltree"
+	"github.com/alesierraalta/tsp/internal/state"
+	"github.com/alesierraalta/tsp/internal/sync"
 )
 
 // SkillStatus is one embedded skill's presence and freshness in the config dir.
 type SkillStatus struct {
-	Name      string `json:"name"`
-	Installed bool   `json:"installed"`
-	Matches   bool   `json:"matches"`
+	Name          string `json:"name"`
+	Installed     bool   `json:"installed"`
+	Matches       bool   `json:"matches"`
+	Foreign       bool   `json:"foreign,omitempty"`
+	ForeignAuthor string `json:"foreign_author,omitempty"`
+	// RecordedEarlier is true when state.json records that tsp installed this skill before
+	// another tool's author appeared in its SKILL.md.
+	RecordedEarlier bool `json:"recorded_earlier,omitempty"`
 }
 
 // Capability is one external tool and what the flow loses without it.
@@ -76,12 +83,26 @@ func Run(cfgDir string, lookPath func(string) (string, error)) Report {
 func RunWith(cfgDir string, lookPath func(string) (string, error), probe func(command string) error) Report {
 	r := Report{ConfigDir: cfgDir, Problems: []string{}}
 	skills := assets.Skills()
+	// State is read only to explain a foreign skill it once held; ownership is decided by the
+	// SKILL.md author, never by the record. It is the record of the host whose config directory
+	// this is, so --config-dir aimed at another host answers for that host.
+	recorded := recordedAssets(cfgDir)
 	for _, name := range assets.SkillNames() {
 		st := SkillStatus{Name: name}
 		target := filepath.Join(cfgDir, "skills", name)
-		if _, err := os.Stat(filepath.Join(target, "SKILL.md")); err == nil {
+		skillMD := filepath.Join(target, "SKILL.md")
+		if _, err := os.Stat(skillMD); err == nil {
 			st.Installed = true
 			st.Matches = matches(skills, name, target)
+			if !st.Matches {
+				if data, err := os.ReadFile(skillMD); err == nil {
+					if author, foreign := assets.ForeignSkillAuthor(name, data); foreign {
+						st.Foreign = true
+						st.ForeignAuthor = author
+						_, st.RecordedEarlier = recorded[skillMD]
+					}
+				}
+			}
 		}
 		r.Skills = append(r.Skills, st)
 		if !st.Installed {
@@ -115,6 +136,29 @@ func RunWith(cfgDir string, lookPath func(string) (string, error), probe func(co
 	return r
 }
 
+// recordedAssets answers the install records for the host whose config dir is being inspected. It
+// reads the state that is there, without the legacy migration a plain load performs: a report
+// command must not move the user's state root or create a new one. A directory no host records
+// has no records.
+func recordedAssets(cfgDir string) map[string]state.AssetRecord {
+	installState, err := state.LoadReadOnly()
+	if err != nil || installState == nil || installState.Hosts == nil {
+		return nil
+	}
+	clean := filepath.Clean(cfgDir)
+	for name, hostState := range installState.Hosts {
+		if name == "claude" && filepath.Clean(hostState.ConfigDir) == clean {
+			return hostState.Assets
+		}
+	}
+	for _, hostState := range installState.Hosts {
+		if filepath.Clean(hostState.ConfigDir) == clean {
+			return hostState.Assets
+		}
+	}
+	return nil
+}
+
 // String renders the report for a terminal: what this build shipped against what the host has, in the four
 // blocks a reader scans — skills, hook, capabilities and the verdict. When the command resolved a
 // mode, the header names it, so text and JSON report the same contract. The header is composed here and each block
@@ -139,6 +183,16 @@ func (r Report) String() string {
 // identical to the embedded version, or installed and different from it.
 func (r Report) writeSkills(b *strings.Builder) {
 	for _, s := range r.Skills {
+		if s.Foreign {
+			hint := ""
+			if s.RecordedEarlier {
+				hint = sync.ForeignSkillRestoreHint
+			}
+			// The foreign line reads exactly like sync's, name and all, so one sentence explains
+			// the same situation in both commands.
+			fmt.Fprintf(b, "  %s: another tool's skill (author %s), left alone%s\n", s.Name, s.ForeignAuthor, hint)
+			continue
+		}
 		state := "missing"
 		if s.Installed && s.Matches {
 			state = "ok"

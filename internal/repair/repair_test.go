@@ -461,3 +461,34 @@ func TestRepairRestoresAnUnreadablePiExtension(t *testing.T) {
 		t.Fatalf("problems = %v, want the unreadable extension named", report.Problems)
 	}
 }
+
+// Repair answers for the problems it can fix. A skill another tool owns is not one of them: the
+// install is healthy, and the foreign directory is not resynced, replaced, or snapshotted.
+func TestRepairLeavesAForeignSkillAlone(t *testing.T) {
+	root, cfg := seed(t)
+	name := assets.SkillNames()[0]
+	skillMD := filepath.Join(cfg, "skills", name, "SKILL.md")
+	foreign := []byte("---\nname: " + name + "\nmetadata:\n  author: \"jane-user\"\n---\n\n# Another tool's copy\n")
+	if err := os.WriteFile(skillMD, foreign, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := repair.Run(repair.Options{ConfigDir: cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.AlreadyHealthy {
+		t.Fatalf("repair did not see a foreign skill as healthy:\n%s", report.String())
+	}
+	got, err := os.ReadFile(skillMD)
+	if err != nil || !bytes.Equal(got, foreign) {
+		t.Fatalf("repair changed the foreign SKILL.md (err=%v)", err)
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "backups"))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("read backup store: %v", err)
+	}
+	if len(entries) > 0 {
+		t.Fatalf("repair snapshotted a foreign skill: %v", entries)
+	}
+}

@@ -202,6 +202,8 @@ func classify(r doctor.Report, desired string) []string {
 	var out []string
 	for _, s := range r.Skills {
 		switch {
+		case s.Foreign:
+			// another tool's skill; leave it alone
 		case !s.Installed:
 			out = append(out, "skill not installed: "+s.Name)
 		case !s.Matches:

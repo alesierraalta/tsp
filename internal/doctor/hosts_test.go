@@ -345,3 +345,28 @@ func TestPiVersionBoundsAChildThatHoldsThePipe(t *testing.T) {
 		t.Fatalf("suffix = %q, want it to say pi did not answer instead of blaming PATH", suffix)
 	}
 }
+
+// A foreign skill is not drift, but the hosts block still says it is there: a Pi-only reader would
+// otherwise see a full skill count and no hint that one directory belongs to another tool.
+func TestReportNamesAForeignSkillInTheHostsBlock(t *testing.T) {
+	home := t.TempDir()
+	installExtension(t, home, shippedExtension(t))
+	name := assets.SkillNames()[0]
+	skillDir := filepath.Join(home, ".pi", "agent", "skills", name)
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("---\nname: " + name + "\nmetadata:\n  author: \"jane-user\"\n---\n")
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pi := piOf(t, home)
+	if pi.SkillsForeign != 1 {
+		t.Fatalf("pi foreign skills = %d, want 1", pi.SkillsForeign)
+	}
+	text := Report{Hosts: []HostStatus{pi}}.String()
+	if !strings.Contains(text, "· 1 another tool's skill") {
+		t.Fatalf("hosts block does not name the foreign skill:\n%s", text)
+	}
+}

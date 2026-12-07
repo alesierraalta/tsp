@@ -490,8 +490,27 @@ receive skills but their transports are documented rather than wired. Claude's s
 `~/.claude/settings.json`: every existing hook and setting is preserved, the gate is added once,
 and running it again changes nothing. A file modified after tsp installed it is not replaced
 by default; pass `--force` to replace it after tsp snapshots the edited file in the central
-backup store described below. Edit skills in `assets/skills` in the repository, never in an installed copy: an edit made on
-disk is skipped by sync and replaced by `--force`, so nothing else holds it. `tsp doctor` counts
+backup store described below. tsp reads the author from `SKILL.md` frontmatter `metadata.author`,
+falling back to a top-level `author`; a UTF-8 BOM, leading blank lines, delimiters with trailing
+spaces, inline `#` comments and quoted values are all accepted, and a folded or literal block
+scalar counts as no author. A same-named skill whose author is non-empty and differs from tsp's
+embedded skill (compared trimmed and case-insensitively) is treated as another tool's skill, even when
+`state.json` records that tsp installed it earlier: the author is evidence about who owns the
+directory now, so it wins over an older record (another tool replaced tsp's copy). It is reported
+as `<name>: another tool's skill (author <author>), left alone`, is never replaced (even with
+`--force`), is not counted as `modified since install` in the hosts block (the block counts it as
+`N another tool's skill` instead), and does not make `tsp doctor` unhealthy; `tsp uninstall` leaves
+the whole directory alone too, with or without `--force` or `--orphans`. To switch to tsp's copy,
+remove the other tool's directory and run `tsp sync`. When `state.json` records that tsp installed
+the skill earlier, the line carries a suffix explaining the situation: `<name>: another tool's skill
+(author <author>), left alone; tsp installed it earlier: remove the directory and run tsp sync to
+restore tsp's copy` (the same text in `tsp sync`, `tsp sync --force` and `tsp doctor`), so a user
+who renamed the author learns why updates stopped. A `SKILL.md` with no `author` field is not
+foreign: it stays subject to the normal rules, so an unrecorded copy is backed up and replaced by
+`sync`, and a recorded copy edited on disk reads `modified` in `sync` and
+`installed, differs from the embedded version` in `doctor` (replaced only with `--force`, after a
+backup). Edit skills in `assets/skills` in the repository, never in an installed copy: an edit made
+on disk is skipped by sync and replaced by `--force`, so nothing else holds it. `tsp doctor` counts
 the skills that no longer match the build and names the remedy. It also reports the Pi host's
 extension state by content and `pi --version` against the tested 1.5.0, so an extension that is
 present but older reads as `stale`, not healthy. A path under the skills directory that sync cannot read, or a symlink

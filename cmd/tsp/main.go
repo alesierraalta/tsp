@@ -65,7 +65,8 @@ commands:
            that fires one (Claude Stop, Gemini AfterAgent, Codex Stop)
   uninstall remove the installed skills and unwire the Stop hook (--dry-run writes nothing,
            --orphans also removes recorded paths the manifest no longer ships, --force
-           snapshots modified files to the central backup store, then removes them)
+           snapshots modified files to the central backup store, then removes them; a skill
+           another tool owns is never removed)
   restore  copy a backup store entry back onto its original paths (--dry-run writes nothing,
             --id <backup-id> selects one; default is the latest backup)
   repair   bring a broken install back to what doctor reports healthy: re-sync drifted or
