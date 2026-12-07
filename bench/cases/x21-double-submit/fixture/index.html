@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Expense Form</title>
+</head>
+<body>
+  <h1>Add Expense</h1>
+  <form id="expense-form">
+    <label for="title">Title</label>
+    <input id="title" name="title" type="text" required />
+    <label for="amount">Amount</label>
+    <input id="amount" name="amount" type="number" step="0.01" required />
+    <button id="save-btn" type="submit">Save</button>
+  </form>
+  <p id="status" role="status"></p>
+  <ul id="expense-list"></ul>
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>

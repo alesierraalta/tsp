@@ -1,0 +1,30 @@
+{
+  "id": "x22-pending-submit",
+  "family": "state-logic",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "web",
+  "request": "Disable the Submit button while the profile update request is pending",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "src/app.js",
+      "line": 22,
+      "class": "submit-button-enabled-while-pending",
+      "keywords": [
+        "disabled",
+        "pending",
+        "submit",
+        "button",
+        "in-flight"
+      ],
+      "description": "The profile form submit handler awaits the async save without disabling #submit-btn while the request is in flight.",
+      "trigger": {
+        "input": "Fill display name, click #submit-btn, and inspect #submit-btn.disabled while Status is Saving...",
+        "expected": "submitBtn.disabled === true while pending",
+        "actual": "submitBtn.disabled === false while pending"
+      },
+      "why_missed": "The unit tests only exercise validateName() in isolation and never drive the DOM submit handler during the pending window."
+    }
+  ]
+}
