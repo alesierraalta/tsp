@@ -2340,7 +2340,7 @@ func runBenchRun(args []string) (exitCode int) {
 	retries := fs.Int("retries", 1, "retries per case on infrastructure failures (exit status, error result)")
 	retryDelay := fs.Duration("retry-delay", 60*time.Second, "pause before a retry")
 	workers := fs.Int("concurrency", 1, "cases to run side by side; the wall clock shortens, the cost does not")
-	agentConfig := fs.String("agent-config", "", "agent config directory; \"bench\" builds a throwaway one holding only the skill under test (test-strategy) (the default for --runner pi or agy); \"bench-all\" builds the same with every embedded skill, so the skill under test can load the siblings it routes to (pi only); \"product\" builds the bench config plus the tsp Pi extension installed as tsp sync --hosts pi installs it, so the arm runs the product a user runs (pi only); \"none\" builds one with no skill at all, the bare-agent baseline (pi, agy and codex; the only mode for codex)")
+	agentConfig := fs.String("agent-config", "", "agent config directory; \"bench\" builds a throwaway one holding only the skill under test (test-strategy) (the default for --runner pi or agy); \"bench-all\" builds the same with every embedded skill, so the skill under test can load the siblings it routes to (pi only); \"product\" builds the bench config plus the tsp Pi extension installed as tsp sync --hosts pi installs it, so the arm runs the product a user runs (pi only); \"none\" builds one with no skill at all, the bare-agent baseline (pi, agy, claude and codex; the only mode for codex)")
 	if code, ok := parseFlags(fs, args); !ok {
 		return code
 	}
@@ -2350,10 +2350,6 @@ func runBenchRun(args []string) (exitCode int) {
 	}
 	if *runner == bench.RunnerCodex && *agentConfig != "" && *agentConfig != "none" {
 		fmt.Fprintf(os.Stderr, "bench run: --runner codex runs only bare; use --agent-config none or omit it\n")
-		return 2
-	}
-	if *runner == bench.RunnerClaude && *agentConfig == "none" {
-		fmt.Fprintf(os.Stderr, "bench run: --agent-config none needs --runner pi or codex\n")
 		return 2
 	}
 	if *agentConfig == bench.ConfigBenchAll && *runner != bench.RunnerPi {
@@ -2440,8 +2436,10 @@ func runBenchRun(args []string) (exitCode int) {
 			from = bench.DefaultCodexConfigDir()
 		} else if *runner == bench.RunnerAgy {
 			from = bench.DefaultAgyConfigDir()
+		} else if *runner == bench.RunnerClaude {
+			from = defaultConfigDir()
 		}
-		if *runner == bench.RunnerPi || *runner == bench.RunnerCodex {
+		if *runner == bench.RunnerPi || *runner == bench.RunnerCodex || *runner == bench.RunnerClaude {
 			var err error
 			cfgDir, err = allocOwnedBenchConfig(*out, "."+*runner+"-none-config")
 			if err != nil {

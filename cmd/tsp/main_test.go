@@ -2573,6 +2573,7 @@ func TestConfigModeForTheAgentConfigFlag(t *testing.T) {
 		{"pi", "bench-all", bench.ConfigBenchAll},
 		{"pi", "product", bench.ConfigProduct},
 		{"claude", "bench", bench.ConfigBench},
+		{"claude", "none", bench.ConfigNone},
 		{"claude", "/tmp/op-config", bench.ConfigCustom},
 		{"claude", "", bench.ConfigInherited},
 		{"pi", "none", bench.ConfigNone},
@@ -2594,7 +2595,6 @@ func TestConfigModeForTheAgentConfigFlag(t *testing.T) {
 func TestBenchRunRefusesAConfigTheRunnerCannotHonor(t *testing.T) {
 	for _, args := range [][]string{
 		{"--runner", "codex", "--agent-config", "bench"},
-		{"--runner", "claude", "--agent-config", "none"},
 		{"--runner", "claude", "--agent-config", "bench-all"},
 		{"--runner", "codex", "--agent-config", "bench-all"},
 		{"--runner", "agy", "--agent-config", "bench-all"},
@@ -2610,6 +2610,84 @@ func TestBenchRunRefusesAConfigTheRunnerCannotHonor(t *testing.T) {
 		if entries, _ := os.ReadDir(out); len(entries) != 0 {
 			t.Errorf("bench run %v must refuse before building any config, wrote %d entries", args, len(entries))
 		}
+	}
+}
+
+func TestBenchRunClaudeNoneConfigIsolation(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	opClaude := filepath.Join(home, ".claude")
+	for _, rel := range []string{"CLAUDE.md", filepath.Join("skills", "op-skill", "SKILL.md"), filepath.Join("memory", "m.md")} {
+		p := filepath.Join(opClaude, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("operator"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(opClaude, bench.CredentialsFile), []byte(`{"token":"op"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	binDir := t.TempDir()
+	envLog := filepath.Join(t.TempDir(), "claude-env.txt")
+	argsLog := filepath.Join(t.TempDir(), "claude-args.txt")
+	fakeClaude := filepath.Join(binDir, "claude")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$@\" > " + argsLog + "\n" +
+		"printf 'CLAUDE_CONFIG_DIR=%s\\nHOME=%s\\nHAS_SKILLS=%s\\n' \"$CLAUDE_CONFIG_DIR\" \"$HOME\" \"$(test -d \"$CLAUDE_CONFIG_DIR/skills\" && echo yes || echo no)\" > " + envLog + "\n" +
+		"printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":1,\"total_cost_usd\":0.0}\\n'\n"
+	if err := os.WriteFile(fakeClaude, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	caseDir := filepath.Join(t.TempDir(), "case-claude-none")
+	if err := os.MkdirAll(filepath.Join(caseDir, "fixture"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(caseDir, "fixture", "go.mod"), []byte("module example.com/c\ngo 1.21\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(caseDir, "fixture", "x_test.go"), []byte("package c\nimport \"testing\"\nfunc TestOK(t *testing.T) {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(caseDir, "KEY.json"), []byte(`{"id":"case-claude-none","language":"go","suite":"go test ./...","defects":[{"id":"d1","file":"x_test.go","line":1,"class":"logic","keywords":["x"]}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out := filepath.Join(t.TempDir(), "out")
+	code := runBenchRun([]string{"--runner", "claude", "--agent-config", "none", "--cases", caseDir, "--out", out, "--bench-dir", t.TempDir(), "--retries", "0"})
+	if code == 2 {
+		t.Fatalf("runBenchRun(--runner claude --agent-config none) refused flags with exit 2")
+	}
+
+	envBytes, err := os.ReadFile(envLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envStr := string(envBytes)
+	if strings.Contains(envStr, opClaude) || !strings.Contains(envStr, "CLAUDE_CONFIG_DIR="+out) {
+		t.Fatalf("expected isolated CLAUDE_CONFIG_DIR under %s, got:\n%s", out, envStr)
+	}
+	if strings.Contains(envStr, "HOME="+home+"\n") || !strings.Contains(envStr, "/home\n") {
+		t.Fatalf("expected isolated HOME, got:\n%s", envStr)
+	}
+	if !strings.Contains(envStr, "HAS_SKILLS=no\n") {
+		t.Fatalf("bare claude config must not have skills dir, got:\n%s", envStr)
+	}
+
+	argsBytes, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(argsBytes), "--setting-sources\nuser\n") {
+		t.Fatalf("expected --setting-sources user in claude args, got:\n%s", string(argsBytes))
+	}
+
+	if _, err := os.Stat(filepath.Join(out, ".claude-none-config")); !os.IsNotExist(err) {
+		t.Fatalf("owned .claude-none-config must be cleaned up after runBenchRun, stat err = %v", err)
 	}
 }
 

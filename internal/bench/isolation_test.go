@@ -85,8 +85,19 @@ func TestNoneConfigHoldsCredentialsAndNoSkills(t *testing.T) {
 	if got, want := dirNames(t, codex), CodexAuthFile+", "+IsolatedHomeDir; got != want {
 		t.Fatalf("codex bare config holds %q, want %q", got, want)
 	}
-	if err := WriteNoneConfig(filepath.Join(t.TempDir(), "x"), RunnerClaude, t.TempDir()); err == nil {
-		t.Fatal("the claude runner has no bare mode; asking for one must be refused")
+	claude := filepath.Join(t.TempDir(), "claude")
+	claudeSrc := t.TempDir()
+	if err := os.WriteFile(filepath.Join(claudeSrc, CredentialsFile), []byte(`{"token":"claude"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteNoneConfig(claude, RunnerClaude, claudeSrc); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := dirNames(t, claude), CredentialsFile+", "+IsolatedHomeDir+", settings.json"; got != want {
+		t.Fatalf("claude bare config holds %q, want %q", got, want)
+	}
+	if got := dirNames(t, filepath.Join(claude, IsolatedHomeDir)); got != "" {
+		t.Fatalf("the isolated home must start empty, holds %q", got)
 	}
 }
 

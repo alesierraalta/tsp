@@ -1439,6 +1439,7 @@ Comparing arms:
 ```
 tsp bench run --runner agy --agent-config none --cases 'bench/cases/*'     # agy, nothing
 tsp bench run --runner agy --agent-config bench --cases 'bench/cases/*'    # agy with test-strategy
+tsp bench run --runner claude --agent-config none --cases 'bench/cases/*'  # claude, nothing
 tsp bench run --runner codex --cases 'bench/cases/*'                       # codex, nothing
 tsp bench run --runner pi --agent-config none --cases 'bench/cases/*'      # pi, nothing
 tsp bench run --runner pi --agent-config bench --cases 'bench/cases/*'     # pi with the tsp skills
