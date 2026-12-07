@@ -204,7 +204,7 @@ bench run [--cases <glob>] [--runner pi|claude|codex|agy] [--model <m>] [--runs 
            the run's pin_chain beside detection, never folded into it; excludes --sessions above 1)
           (--agent-config bench-all loads every embedded skill, pi only; product loads the bench config plus the
            tsp Pi extension as tsp sync --hosts pi installs it, pi only, and compare/gate refuse it against a
-           bench reading; none is the bare baseline for pi, agy and codex, and codex's only mode; agy accepts
+           bench reading; none is the bare baseline for pi, agy, claude and codex, and codex's only mode; agy accepts
            only bench or none)
           (--model is a name for claude and <provider>/<model>[:<thinking>] for pi; --runner pi
            builds a throwaway agent dir under --out unless --agent-config names one; default --out

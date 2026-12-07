@@ -45,6 +45,7 @@ func TestBenchRunSignalCleanup(t *testing.T) {
 		}{
 			{name: "pi", args: []string{"--runner", "pi"}},
 			{name: "codex-none", args: []string{"--runner", "codex", "--agent-config", "none"}},
+			{name: "claude-none", args: []string{"--runner", "claude", "--agent-config", "none"}},
 		} {
 			t.Run(sig.String()+"/"+tc.name, func(t *testing.T) {
 				home := t.TempDir()
@@ -64,6 +65,9 @@ func TestBenchRunSignalCleanup(t *testing.T) {
 					t.Fatal(err)
 				}
 				if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte(script), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(script), 0o755); err != nil {
 					t.Fatal(err)
 				}
 				t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
