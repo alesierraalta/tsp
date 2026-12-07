@@ -32,7 +32,10 @@ def write_run(root, case, run, caught=0, defects=None, total=1, cost=0.01, works
     if transcript is not None:
         with gzip.open(os.path.join(d, "transcript-1.jsonl.gz"), "wt") as f:
             f.write(json.dumps({"type": "system", "model": MODEL}) + "\n")
-            f.write(json.dumps({"type": "assistant", "text": transcript}) + "\n")
+            if isinstance(transcript, dict):
+                f.write(json.dumps(transcript) + "\n")
+            else:
+                f.write(json.dumps({"type": "assistant", "text": transcript}) + "\n")
     return d
 
 
@@ -146,7 +149,7 @@ class ContaminationGate(unittest.TestCase):
             write_run(b, case, 1, caught=1, pin_chain=False)
             write_run(c, case, 1, defects=["d"])
         write_run(c, "c00", 1, defects=["d"],
-                  transcript="loaded " + os.path.join(HOME, ".claude", "skills", "branch-isolation", "SKILL.md"))
+                  transcript={"type": "tool_execution_start", "toolName": "read", "args": {"path": os.path.join(HOME, ".claude", "skills", "branch-isolation", "SKILL.md")}})
         code, _, text = verdict(b, c)
         self.assertEqual(code, 0)
         self.assertIn("contamination: 1 excluded", text)
@@ -193,7 +196,8 @@ class ContaminationGate(unittest.TestCase):
             case = f"c{i:02d}"
             write_run(b, case, 1, caught=1, pin_chain=False)
             write_run(c, case, 1, defects=["d"])
-        write_run(c, "c00", 1, defects=["d"], transcript="read " + os.path.join(HOME, ".claude", "skills", "x", "SKILL.md"))
+        write_run(c, "c00", 1, defects=["d"],
+                  transcript={"type": "tool_execution_start", "toolName": "read", "args": {"path": os.path.join(HOME, ".claude", "skills", "x", "SKILL.md")}})
         code, _, text = verdict(b, c)
         self.assertEqual(code, 0)
         self.assertIn("contamination: 1 excluded", text)
@@ -204,7 +208,7 @@ class ContaminationGate(unittest.TestCase):
             case = f"c{i:02d}"
             write_run(b, case, 1, caught=1, pin_chain=False)
             write_run(c, case, 1, defects=["d"],
-                      transcript="the protocol lives in " + os.path.join(HOME, ".agents", "engram", "protocol.md"))
+                      transcript={"type": "tool_execution_start", "toolName": "read", "args": {"path": os.path.join(HOME, ".agents", "engram", "protocol.md")}})
         code, _, text = verdict(b, c)
         self.assertEqual(code, 2)
         self.assertIn("invalidates the reading", text)

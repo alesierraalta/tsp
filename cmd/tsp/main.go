@@ -2413,6 +2413,7 @@ func runBenchRun(args []string) (exitCode int) {
 		fmt.Fprintln(os.Stderr, "bench run: --pin-from cannot be combined with --sessions above 1: the chain answers one review's findings in the plan of one run")
 		return 2
 	}
+	explicitOut := *out != ""
 	resolvedOut, err := resolveBenchOutDir(*benchDir, *out, time.Now())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "bench run: %v\n", err)
@@ -2540,7 +2541,7 @@ func runBenchRun(args []string) (exitCode int) {
 	}
 	binDir, unstage := selfDir()
 	defer unstage()
-	_, code := bench.Run(bench.Options{
+	agg, code := bench.Run(bench.Options{
 		Context:   ctx,
 		CasesGlob: *cases, Model: *model, EscalateModel: *escalateModel, Rounds: *rounds, Sessions: *sessions, FixLoop: *fixLoop, AsChange: *asChange, EmptyBase: *emptyBase, RecordNudge: *recordNudge, PinFrom: *pinFrom, Runner: *runner, Runs: *runs, Prompt: *prompt, MaxTurns: *maxTurns,
 		Families:     commaList(*families),
@@ -2551,6 +2552,12 @@ func runBenchRun(args []string) (exitCode int) {
 		ConfigDir: cfgDir, BinDir: binDir, Workers: *workers, ConfigMode: configModeFor(*runner, *agentConfig),
 		DryRun: *dryRun, Keep: *keep, Retries: *retries, RetryDelay: *retryDelay, Log: os.Stdout,
 	})
+	if len(agg.Cases) == 0 && !explicitOut {
+		if ownedCfgDir != "" {
+			_ = os.RemoveAll(ownedCfgDir)
+		}
+		_ = os.RemoveAll(*out)
+	}
 	// The results line is a promise about a file: a run that matched no case, or one whose record could not be
 	// written, has no summary to point at, and the operator is sent to a path that does not exist.
 	summaryPath := filepath.Join(*out, "summary.md")
