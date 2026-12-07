@@ -9,15 +9,15 @@ import (
 
 // AgentResult is what one agent run produced, as read from Claude Code's stream-json output.
 type AgentResult struct {
-	Result     string  `json:"result"`
-	CostUSD    float64 `json:"cost_usd"`
-	Turns      int     `json:"turns"`
-	DurationMS int64   `json:"duration_ms"`
-	SessionID  string  `json:"session_id"`
-	ExitCode   int     `json:"exit_code"`
-	TimedOut   bool    `json:"timed_out"`
-	IsError    bool    `json:"is_error"`
-	ErrorText  string  `json:"error_text,omitempty"`
+	Result                string   `json:"result"`
+	CostUSD               float64  `json:"cost_usd"`
+	Turns                 int      `json:"turns"`
+	DurationMS            int64    `json:"duration_ms"`
+	SessionID             string   `json:"session_id"`
+	ExitCode              int      `json:"exit_code"`
+	TimedOut              bool     `json:"timed_out"`
+	IsError               bool     `json:"is_error"`
+	ErrorText             string   `json:"error_text,omitempty"`
 	Tokens                Tokens   `json:"tokens,omitzero"`
 	OutsideWorkspacePaths []string `json:"outside_workspace_paths,omitempty"`
 	Raw                   string   `json:"-"` // tail of the raw stream, written to agent.log for diagnosis

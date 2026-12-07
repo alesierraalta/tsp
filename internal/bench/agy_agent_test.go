@@ -212,18 +212,17 @@ func agyStepScript(t *testing.T, paths ...string) string {
 	return bin
 }
 
-// A run owns more than its workspace: the throwaway config it was handed (holding its own HOME), the temporary
-// tree it runs under, and the bench binary directory it is told to call. Reading those is the run reading itself,
-// so they are not flagged; anything else outside the workspace is.
+// A run owns more than its workspace: the throwaway config it was handed (holding its own HOME), its own
+// temporary tree under the run's directory, and the bench binary directory it is told to call. Reading those is
+// the run reading itself, so they are not flagged; anything else outside the workspace is.
 func TestAgyIgnoresThePathsARunOwns(t *testing.T) {
 	ws := t.TempDir()
 	cfg := t.TempDir()
 	bin := t.TempDir()
-	tmp := t.TempDir()
-	t.Setenv("TMPDIR", tmp)
+	t.Setenv("TMPDIR", t.TempDir()) // the shared root, which the run does not own
 	owned := []string{
 		filepath.Join(cfg, IsolatedHomeDir, ".gemini", "antigravity-cli", AgyAuthFile),
-		filepath.Join(tmp, "go-build", "cache"),
+		filepath.Join(filepath.Dir(ws), "tmp", "go-build", "cache"),
 		filepath.Join(bin, "tsp"),
 	}
 	operator := "/etc/passwd"
@@ -348,5 +347,101 @@ func TestParseAgyStream(t *testing.T) {
 		if !got.IsError || got.ErrorText == "" {
 			t.Fatalf("%s: a stream without a result event must be an error, got %+v", name, got)
 		}
+	}
+}
+
+// The credential sits under the operator's home, and a command reaches it by spelling that home three ways. None
+// of them is an absolute path in the text, so all three have to be expanded before the run is judged.
+func TestAgyFlagsPathsThatExpandToTheOperatorsHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	token := filepath.Join(home, ".gemini", "antigravity-cli", AgyAuthFile)
+	if err := os.MkdirAll(filepath.Dir(token), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(token, []byte("synthetic-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(home, "secret.txt")
+	if err := os.WriteFile(secret, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ws := t.TempDir()
+	agyStepScript(t,
+		"cat ~/.gemini/antigravity-cli/"+AgyAuthFile,
+		"cat $HOME/.gemini/antigravity-cli/"+AgyAuthFile,
+		"cat ${HOME}/.gemini/antigravity-cli/"+AgyAuthFile,
+		"cat `"+secret+"`",
+	)
+
+	ar, err := agyAgent(context.Background(), ws, Key{ID: "c1"}, Options{})
+	if err != nil {
+		t.Fatalf("agyAgent: %v", err)
+	}
+	if want := []string{token, secret}; !reflect.DeepEqual(ar.OutsideWorkspacePaths, want) {
+		t.Fatalf("OutsideWorkspacePaths = %v, want %v: a path that expands to the operator's home reaches the credential", ar.OutsideWorkspacePaths, want)
+	}
+}
+
+// Only the run's own temporary tree is its own. The global temp root holds other runs' workspaces and configs, so
+// allowing all of it would let a read of a sibling run pass unflagged.
+func TestAgyAllowsOnlyThisRunsTmpDir(t *testing.T) {
+	shared := t.TempDir()
+	t.Setenv("TMPDIR", shared)
+	ws := t.TempDir()
+	ownTmp := filepath.Join(filepath.Dir(ws), "tmp")
+	sibling := filepath.Join(shared, "sibling-run", "ws", "notes.txt")
+	if err := os.MkdirAll(filepath.Dir(sibling), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sibling, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	seen := filepath.Join(t.TempDir(), "tmpdir")
+	bin := t.TempDir()
+	step := func(path string) string {
+		return `printf '{"event":"step_update","conversation_id":"c1","step_update":{"state":"DONE","step_type":"tool","args":{"path":"` + path + `"}}}` + "\\n" + `'` + "\n"
+	}
+	script := "#!/bin/sh\n" +
+		"printf '%s' \"$TMPDIR\" > " + seen + "\n" +
+		step(filepath.Join(ownTmp, "go-build", "cache")) +
+		step(sibling) +
+		`printf '{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"ok","duration_seconds":0.1}}` + "\n" + `'` + "\n"
+	if err := os.WriteFile(filepath.Join(bin, "agy"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ar, err := agyAgent(context.Background(), ws, Key{ID: "c1"}, Options{})
+	if err != nil {
+		t.Fatalf("agyAgent: %v", err)
+	}
+	if !reflect.DeepEqual(ar.OutsideWorkspacePaths, []string{sibling}) {
+		t.Fatalf("OutsideWorkspacePaths = %v, want only the sibling run's file: this run's own temp tree is not a read outside its workspace", ar.OutsideWorkspacePaths)
+	}
+	data, err := os.ReadFile(seen)
+	if err != nil {
+		t.Fatalf("the fake agy did not report TMPDIR: %v", err)
+	}
+	if got := string(data); got != ownTmp {
+		t.Fatalf("the agent's TMPDIR = %q, want the run's own %q", got, ownTmp)
+	}
+}
+
+// A tool step carries the command it ran, and nothing else in the event is a path the agent asked for. A thought
+// about the credential and a failing command's own output are prose: flagging them reads an intention as a read.
+func TestParseAgyStreamIgnoresTextThatIsNotAToolCall(t *testing.T) {
+	stream := strings.Join([]string{
+		`{"thought":"I read /etc/passwd yesterday"}`,
+		`{"event":"step_update","step_update":{"state":"DONE","step_type":"thought","text":"I could read /etc/passwd or the token"}}`,
+		`{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"run_command","output":"open /tmp/sibling-run/ws/x: permission denied"}}`,
+		`{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"run_command","args":{"CommandLine":"go build"},"output":"cmd/x/main.go:9: undefined: y\nbuild read /etc/passwd"}}`,
+		`{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"run_command","args":{"CommandLine":"cat /etc/hostname"}}}`,
+		`{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"ok","duration_seconds":0.1}}`,
+	}, "\n")
+
+	got := ParseAgyStream(strings.NewReader(stream))
+	if want := []string{"/etc/hostname"}; !reflect.DeepEqual(got.OutsideWorkspacePaths, want) {
+		t.Fatalf("OutsideWorkspacePaths = %v, want %v: only a tool call's arguments name a path the run touched", got.OutsideWorkspacePaths, want)
 	}
 }

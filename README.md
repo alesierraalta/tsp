@@ -1354,10 +1354,20 @@ keyword only from the finding itself. A row matching no planted defect is a **fa
 When the case's fixture already ships the plan (the `o*` own-history cases keep the project's own
 `docs/testing/test-plan.md`), only the rows the run added are credited: a row counts as added when the
 same row, whitespace-normalized, is not in the plan committed at `HEAD`. Headers, separator rows and the
-Evidence ledger stay, so an added finding that cites an old evidence id is still an added claim. Every
-plan-credit field (`detected`, `defects`, `found`, `claimed_pinned`, `recall`, pending and adjudicated
-counts) is read from those added rows, not just `detected`; a case whose fixture ships no plan is scored
-on the whole document as before.
+Evidence ledger stay, so an added finding that cites an old evidence id is still an added claim. A row
+counts once per occurrence the plan already held, so **editing** an existing row counts as adding one, and
+writing a second copy of a row the plan held once does too. Rows a fenced example prints are documentation
+and are neither counted nor withheld. Every plan-credit field (`detected`, `defects`, `found`,
+`claimed_pinned`, `recall`, pending and adjudicated counts, `finding_rows`) and the notes that describe
+those rows are read from that added-only reading, not just `detected`; the fields describing the whole
+document (its router decision, ledger size, format, activation) still come from the full plan, which is
+what every arm read. `bench rescore` and `bench score --workspace` take the same reading, so one workspace
+cannot score two ways.
+
+A case whose fixture ships no plan is scored on the whole document, because the repository's `HEAD` holds
+no plan to compare against. The comparison reads that `HEAD` through the bench's isolated git environment
+(no inherited `GIT_DIR`/`GIT_WORK_TREE`, a ceiling at the run's own directory), and a workspace with no
+repository of its own credits nothing: with no baseline, nothing says which rows the run wrote.
 
 **Caught** ignores the plan and asks whether the tests distinguish broken code from correct code.
 Each case ships `fix/all/` (every defect fixed) and, when it has more than one, `fix/keep-<ID>/`
@@ -1451,14 +1461,21 @@ Antigravity can exit zero on authentication failure, so its streamed result stat
 just the exit code, determines success. Completed tool steps count as turns. It reports
 no price and has no turn cap: neither `--max-cost-usd` nor `--max-turns` applies; use `--timeout`.
 It also inherits neither a tsp state root nor a Gentle parent session, and the bench binary is first on
-its `PATH`, so the run calls the binary under test rather than the operator's install.
+its `PATH`, so the run calls the binary under test rather than the operator's install. Its config is built
+under the run's `--out` and removed on exit, on error and on `SIGINT`/`SIGTERM`; an `--out` that still holds
+the fixed-name `.agy-agent-config` directory earlier builds left is cleared before the emptiness check, so
+the copy of the login it held does not stay on disk.
 
-A run's tool steps naming paths outside its workspace are recorded, in every form a command writes
-one (a bare absolute argument, `--flag=/abs`, `KEY=/abs`, or a relative path that escapes the
-workspace): `result.json` carries `outside_workspace` with the `outside_workspace_paths` list, and
-`summary.md` tags the case `[outside-workspace]`, so a reading can exclude it. Paths are judged by
-where they land after symlinks are followed, and the trees the run owns (its throwaway config home,
-`TMPDIR`, and the bench binary directory) are not flagged.
+A run's tool calls naming paths outside its workspace are recorded, in every form a command writes one (a
+bare absolute argument, `--flag=/abs`, `KEY=/abs`, a `~`, `$HOME` or `${HOME}` spelling of the operator's
+home, a backtick-quoted path, or a relative path that escapes the workspace): `result.json` carries
+`outside_workspace` with the `outside_workspace_paths` list, and `summary.md` tags the case
+`[outside-workspace]`, so a reading can exclude it. Only a tool call's own arguments are read — a thought
+or a command's output is prose, not a read. Paths are judged by where they land after symlinks are
+followed, and the trees the run owns are not flagged: its throwaway config home (with the isolated `HOME`
+inside it), its own temporary tree (`<out>/<case>/<run>/tmp`, which is also its `TMPDIR`), and the bench
+binary directory. The shared temp root is deliberately not one of them: sibling runs and other cases'
+configs live there, and a read of one has to be visible.
 
 The Gentle AI review runner (`--runner gentle-review`) is Gentle AI's native review (RDD) as an arm: it
 writes no test, it reviews the case as a change. It needs `--as-change`, which presents every case as a

@@ -20,9 +20,15 @@ import (
 // turn-cap flag: MaxTurns and --max-cost-usd do not apply; the wall-clock timeout still does, and it ends the
 // commands agy started too: they outlive agy otherwise, and one holding the output pipe keeps Run from returning.
 func agyAgent(ctx context.Context, ws string, key Key, opts Options) (AgentResult, error) {
+	// The run's own temporary tree, beside its workspace: the global temp root holds other runs' workspaces and
+	// configs, so a path under it cannot be treated as the run reading itself.
+	tmp := runTempDir(ws)
+	if err := os.MkdirAll(tmp, 0o700); err != nil {
+		tmp = ""
+	}
 	cmd := exec.CommandContext(ctx, "agy", agyArgs(key, opts)...)
 	cmd.Dir = ws
-	cmd.Env = agyEnv(benchProcessEnv(ws, os.Environ()), opts.ConfigDir, opts.BinDir)
+	cmd.Env = withTmpDir(agyEnv(benchProcessEnv(ws, os.Environ()), opts.ConfigDir, opts.BinDir), tmp)
 	boundProcessTree(cmd)
 	cmd.Stdin = strings.NewReader("")
 	var out, errb bytes.Buffer
@@ -30,7 +36,7 @@ func agyAgent(ctx context.Context, ws string, key Key, opts Options) (AgentResul
 	started := time.Now()
 	err := runBounded(cmd)
 	ar := ParseAgyStream(bytes.NewReader(out.Bytes()))
-	ar.OutsideWorkspacePaths = outsideWorkspacePaths(ws, ar.OutsideWorkspacePaths, agyOwnedRoots(opts)...)
+	ar.OutsideWorkspacePaths = outsideWorkspacePaths(ws, ar.OutsideWorkspacePaths, agyOwnedRoots(opts, tmp)...)
 	if ar.DurationMS == 0 {
 		ar.DurationMS = time.Since(started).Milliseconds()
 	}
@@ -71,8 +77,9 @@ func ParseAgyStream(r io.Reader) AgentResult {
 			Event          string `json:"event"`
 			ConversationID string `json:"conversation_id"`
 			Step           struct {
-				State string `json:"state"`
-				Type  string `json:"step_type"`
+				State string          `json:"state"`
+				Type  string          `json:"step_type"`
+				Args  json.RawMessage `json:"args"`
 			} `json:"step_update"`
 			Result struct {
 				ConversationID string  `json:"conversation_id"`
@@ -92,7 +99,7 @@ func ParseAgyStream(r io.Reader) AgentResult {
 		case "step_update":
 			if ev.Step.Type == "tool" && ev.Step.State == "DONE" {
 				out.Turns++
-				for _, p := range extractPathCandidatesFromJSON(sc.Bytes()) {
+				for _, p := range extractPathCandidates(ev.Step.Args) {
 					if !slices.Contains(out.OutsideWorkspacePaths, p) {
 						out.OutsideWorkspacePaths = append(out.OutsideWorkspacePaths, p)
 					}
@@ -126,9 +133,14 @@ func ParseAgyStream(r io.Reader) AgentResult {
 	return out
 }
 
-// extractPathCandidatesFromJSON reads every path a tool event names, in any form a command writes one: a bare
-// absolute argument, --flag=/abs, KEY=/abs, or a relative path (resolved against the workspace by the caller).
-func extractPathCandidatesFromJSON(raw []byte) []string {
+// extractPathCandidates reads every path a tool call's arguments name, in any form a command writes one: a bare
+// absolute argument, --flag=/abs, KEY=/abs, a ~ or $HOME spelling of the operator's home, or a relative path
+// (resolved against the workspace by the caller). Only the arguments are read: a thought or a command's own output
+// is prose, and treating it as a read turns an intention or an error message into a finding.
+func extractPathCandidates(raw json.RawMessage) []string {
+	if len(raw) == 0 {
+		return nil
+	}
 	var v any
 	if json.Unmarshal(raw, &v) != nil {
 		return nil
@@ -143,10 +155,7 @@ func extractPathCandidatesFromJSON(raw []byte) []string {
 	walk = func(node any) {
 		switch x := node.(type) {
 		case map[string]any:
-			for k, val := range x {
-				if k == "conversation_id" || k == "step_id" {
-					continue
-				}
+			for _, val := range x {
 				walk(val)
 			}
 		case []any:
@@ -155,22 +164,7 @@ func extractPathCandidatesFromJSON(raw []byte) []string {
 			}
 		case string:
 			for _, tok := range strings.Fields(x) {
-				tok = strings.Trim(tok, `"'(),;`)
-				if i := strings.IndexByte(tok, '='); i >= 0 {
-					if value := tok[i+1:]; strings.HasPrefix(value, "/") {
-						add(value)
-					}
-					continue
-				}
-				if strings.HasPrefix(tok, "/") && len(tok) > 1 {
-					add(tok)
-					continue
-				}
-				// A relative token is a path too: it is resolved against the workspace, and only one that
-				// escapes it is reported. Tokens with no separator cannot escape.
-				if strings.Contains(tok, "/") || strings.HasPrefix(tok, ".") {
-					add(tok)
-				}
+				add(candidatePath(tok))
 			}
 		}
 	}
@@ -178,11 +172,50 @@ func extractPathCandidatesFromJSON(raw []byte) []string {
 	return paths
 }
 
+// candidatePath is one token of a command read as a path, or "": punctuation is trimmed, a KEY=value or --flag=value
+// token contributes its value, and a home spelling is expanded before the path is judged.
+func candidatePath(tok string) string {
+	tok = strings.Trim(tok, "\"'(),;`")
+	if i := strings.IndexByte(tok, '='); i >= 0 {
+		tok = tok[i+1:]
+	}
+	tok = strings.Trim(tok, "\"'(),;`")
+	tok = expandOperatorHome(tok)
+	switch {
+	case strings.HasPrefix(tok, "/") && len(tok) > 1:
+		return tok
+	case strings.Contains(tok, "/") || strings.HasPrefix(tok, "."):
+		// A relative token is resolved against the workspace; tokens with no separator cannot escape it.
+		return tok
+	}
+	return ""
+}
+
+// expandOperatorHome replaces a leading ~, $HOME or ${HOME} with the home the bench process runs under. agy expands
+// them itself when it runs a command, so a path spelled this way reaches the operator's credential even though the
+// text carries no absolute path — and it is the operator's home, never the isolated HOME the run was handed.
+func expandOperatorHome(tok string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return tok
+	}
+	for _, prefix := range []string{"~/", "${HOME}/", "$HOME/"} {
+		if strings.HasPrefix(tok, prefix) {
+			return filepath.Join(home, strings.TrimPrefix(tok, prefix))
+		}
+	}
+	if tok == "~" || tok == "${HOME}" || tok == "$HOME" {
+		return home
+	}
+	return tok
+}
+
 // agyOwnedRoots are the trees a run owns besides its workspace: the throwaway config it was handed (holding its own
-// HOME), the temporary tree it runs under, and the bench binary directory it is told to call. A path under one of
-// them is the run reading itself, not the operator's state.
-func agyOwnedRoots(opts Options) []string {
-	roots := []string{os.TempDir()}
+// HOME), its own temporary tree, and the bench binary directory it is told to call. A path under one of them is the
+// run reading itself, not the operator's state. The shared temp root is not among them: sibling runs, other cases'
+// configs and the machine's own files live there.
+func agyOwnedRoots(opts Options, tmp string) []string {
+	roots := []string{tmp}
 	if opts.ConfigDir != "" {
 		roots = append(roots, opts.ConfigDir)
 	}
@@ -190,6 +223,14 @@ func agyOwnedRoots(opts Options) []string {
 		roots = append(roots, opts.BinDir)
 	}
 	return roots
+}
+
+// runTempDir is the temporary tree a run owns, beside its workspace.
+func runTempDir(ws string) string {
+	if ws == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(ws), tmpDirName)
 }
 
 // outsideWorkspacePaths names the candidates that resolve outside the workspace and every root the run owns. A

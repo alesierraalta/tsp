@@ -9,6 +9,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/alesierraalta/tsp/internal/bench"
 )
 
 func buildTestTSPBinary(t *testing.T) string {
@@ -53,6 +55,7 @@ func TestBenchRunSignalCleanup(t *testing.T) {
 				t.Setenv("HOME", home)
 				piDir, piAuth, piModels := setupFakePiConfig(t)
 				codexDir, codexAuth := setupFakeCodexConfig(t)
+				agyDir, agyToken := setupFakeAgyConfig(t, home)
 				caseDir := setupMinimalBenchCase(t, "case-signal")
 
 				readyFile := filepath.Join(t.TempDir(), "ready.pid")
@@ -71,7 +74,15 @@ func TestBenchRunSignalCleanup(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(script), 0o755); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte(script), 0o755); err != nil {
+				// The agy login is in the run's own HOME before the agent starts, so "no leaked login" is a
+				// statement about a credential that really existed when the signal arrived.
+				agyScript := "#!/bin/sh\n" +
+					"test -f \"$HOME/.gemini/antigravity-cli/" + bench.AgyAuthFile + "\" || exit 31\n" +
+					"sleep 30 &\n" +
+					"CHILD=$!\n" +
+					"echo \"$CHILD\" > " + readyFile + "\n" +
+					"wait $CHILD\n"
+				if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte(agyScript), 0o755); err != nil {
 					t.Fatal(err)
 				}
 				t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -125,6 +136,9 @@ func TestBenchRunSignalCleanup(t *testing.T) {
 				}
 				if got, err := os.ReadFile(filepath.Join(codexDir, "auth.json")); err != nil || string(got) != string(codexAuth) {
 					t.Fatalf("codex auth modified: err=%v", err)
+				}
+				if got, err := os.ReadFile(filepath.Join(agyDir, bench.AgyAuthFile)); err != nil || string(got) != string(agyToken) {
+					t.Fatalf("agy auth modified: err=%v got=%q", err, got)
 				}
 			})
 		}

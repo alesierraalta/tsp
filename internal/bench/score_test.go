@@ -171,6 +171,7 @@ func TestScoreWorkspaceWithoutPlan(t *testing.T) {
 
 func TestScoreWorkspaceReadsThePlanFile(t *testing.T) {
 	ws := t.TempDir()
+	initWorkspace(t, ws)
 	if err := os.MkdirAll(filepath.Join(ws, "docs", "testing"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -332,6 +333,7 @@ func TestScoreWorkspaceResolvesTheDeclaredPlanPath(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(sc.name+"/"+tc.name, func(t *testing.T) {
 				ws := t.TempDir()
+				initWorkspace(t, ws)
 				tc.setup(t, ws)
 				r := sc.score(t, ws, renderKey)
 				if r.PlanFound != tc.wantFound {
@@ -520,6 +522,7 @@ func TestScoreWorkspaceRefusesSymlinkEscapes(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(scorer.name+"/"+tc.name, func(t *testing.T) {
 				ws := t.TempDir()
+				initWorkspace(t, ws)
 				wantNotes := tc.setup(t, ws)
 				r := scorer.score(t, ws, renderKey)
 				if r.PlanFound != tc.wantFound {
@@ -749,5 +752,274 @@ func TestScoreWorkspaceCreditsAnAddedRowCitingAPreExistingLedgerRow(t *testing.T
 	writePlan(t, ws, strings.Replace(origDoc, findingsHeader, findingsHeader+added, 1))
 	if r := ScoreWorkspace(ws, key); r.Detected != 1 || r.Found != 1 {
 		t.Fatalf("added row citing a pre-existing ledger row = detected %d found %d, want 1 and 1", r.Detected, r.Found)
+	}
+}
+
+// initWorkspace gives a fixture workspace the repository `bench run` gives it: a commit holding no plan. A plan
+// written afterwards is the run's, and is credited whole; without a repository of its own nothing could say which
+// rows a run wrote, so the scorer credits none (W3).
+func initWorkspace(t *testing.T, ws string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(ws, "README.md"), []byte("fixture\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	commitTree(t, ws, "README.md")
+}
+
+// commitTree initialises a repository in ws and commits the named paths, so HEAD holds the fixture a run starts
+// from. A workspace with no own repository has nothing to compare a plan against, which is what the fail-closed
+// tests below exercise.
+func commitTree(t *testing.T, ws string, paths ...string) {
+	t.Helper()
+	add := append([]string{"add", "--"}, paths...)
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "user.email", "test@example.com"},
+		{"config", "user.name", "Test"},
+		add,
+		{"commit", "-m", "fixture"},
+	} {
+		cmd := exec.Command("git", append([]string{"-C", ws}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+}
+
+// hasPlanNote reports whether any note carries substr.
+func hasPlanNote(r Result, substr string) bool {
+	for _, note := range r.Notes {
+		if strings.Contains(note, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+// ScoreWorkspaceWithAdjudication backs `tsp bench rescore` and `bench score --workspace`. It used to reimplement
+// ScoreWorkspace without the added-row reading, so one workspace scored found 0 through the run's own scoring and
+// found 1 recall 1 through the other entry point, with Detected never set there at all.
+func TestScoreWorkspaceWithAdjudicationCreditsOnlyAddedRows(t *testing.T) {
+	ws := t.TempDir()
+	key := Key{ID: "o01", Defects: []Defect{{
+		ID: "D1", File: "src/real.go", Line: 12, Keywords: []string{"real"},
+	}}}
+	preExisting := "| F23 | src/real.go:12 real pre-existing | M | yes | E1 | open | me | - | TestPinned | - |\n"
+	ledger := "| E1 | claim src/real.go:12 | cmd | inputs | observed | mutation | reproduction | observado |\n"
+	origDoc := plan(preExisting, ledger)
+	commitPlan(t, ws, origDoc)
+
+	mechanical := ScoreWorkspace(ws, key)
+	adjudicated, err := ScoreWorkspaceWithAdjudication(ws, key, nil)
+	if err != nil {
+		t.Fatalf("ScoreWorkspaceWithAdjudication: %v", err)
+	}
+	if mechanical.Detected != 0 || mechanical.Found != 0 || mechanical.Recall != 0 {
+		t.Fatalf("ScoreWorkspace = detected %d found %d recall %v, want no credit for the plan's own rows", mechanical.Detected, mechanical.Found, mechanical.Recall)
+	}
+	if adjudicated.Detected != 0 || adjudicated.Found != 0 || adjudicated.Recall != 0 {
+		t.Fatalf("ScoreWorkspaceWithAdjudication = detected %d found %d recall %v, want the same no-credit reading as ScoreWorkspace", adjudicated.Detected, adjudicated.Found, adjudicated.Recall)
+	}
+	if len(adjudicated.Defects) != 1 || adjudicated.Defects[0].Found || adjudicated.Defects[0].Row != "" {
+		t.Fatalf("defects = %+v, want D1 uncredited: the plan's own row is not this run's", adjudicated.Defects)
+	}
+
+	// A decision judging the pre-existing row has no row to judge in the run's reading, so it must not be applied
+	// to whichever added row happens to sit at that index.
+	fingerprint, err := FindingRowFingerprint(origDoc, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adj := &Adjudication{Case: key.ID, Run: 1, Decisions: []Decision{{
+		Row: 1, RowFingerprint: fingerprint, Verdict: VerdictDefect, Defect: "D1",
+		By: "test", TS: "2026-01-01T00:00:00Z", Reason: "the pre-existing row",
+	}}}
+	judged, err := ScoreWorkspaceWithAdjudication(ws, key, adj)
+	if err != nil {
+		t.Fatalf("ScoreWorkspaceWithAdjudication with a decision: %v", err)
+	}
+	if judged.Detected != 0 || judged.Found != 0 || judged.AdjudicatedTrue != 0 {
+		t.Fatalf("a decision on a pre-existing row scored detected %d found %d adjudicated_true %d, want it kept out of the run's reading", judged.Detected, judged.Found, judged.AdjudicatedTrue)
+	}
+
+	// The row the run writes is credited by both entry points.
+	added := "| F24 | src/real.go:12 real added by the run | M | yes | E1 | open | me | - | - | - |\n"
+	writePlan(t, ws, strings.Replace(origDoc, preExisting, preExisting+added, 1))
+	mechanically, err := ScoreWorkspaceWithAdjudication(ws, key, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mechanically.Detected != 1 || mechanically.Found != 1 || mechanically.Recall != 1 {
+		t.Fatalf("added row through ScoreWorkspaceWithAdjudication = detected %d found %d recall %v, want 1/1/1", mechanically.Detected, mechanically.Found, mechanically.Recall)
+	}
+	if got := ScoreWorkspace(ws, key); got.Detected != mechanically.Detected || got.Found != mechanically.Found {
+		t.Fatalf("the two entry points disagree on one workspace: %+v vs %+v", got, mechanically)
+	}
+}
+
+// The multiset rule is the issue's: a row is credited when the run added an occurrence of it. Editing a row
+// therefore counts as adding one, and so does writing a second copy of a row the plan already held once.
+func TestScoreWorkspaceCountsEditedAndDuplicatedRowsAsAdded(t *testing.T) {
+	key := Key{ID: "o01", Defects: []Defect{{
+		ID: "D1", File: "src/real.go", Line: 12, Keywords: []string{"real"},
+	}}}
+	row := "| F23 | src/real.go:12 real pre-existing | M | yes | E1 | open | me | - | pending |\n"
+	ledger := "| E1 | claim src/real.go:12 | cmd | inputs | observed | mutation | reproduction | observado |\n"
+	origDoc := plan(row, ledger)
+
+	t.Run("edited", func(t *testing.T) {
+		ws := t.TempDir()
+		commitPlan(t, ws, origDoc)
+		if r := ScoreWorkspace(ws, key); r.Detected != 0 {
+			t.Fatalf("unchanged plan Detected = %d, want 0", r.Detected)
+		}
+		writePlan(t, ws, strings.Replace(origDoc, "| pending |", "| edited by the run |", 1))
+		if r := ScoreWorkspace(ws, key); r.Detected != 1 || r.Found != 1 {
+			t.Fatalf("an edited row = detected %d found %d, want 1 and 1: the run wrote a row the plan did not hold", r.Detected, r.Found)
+		}
+	})
+
+	t.Run("duplicated", func(t *testing.T) {
+		ws := t.TempDir()
+		commitPlan(t, ws, origDoc)
+		writePlan(t, ws, strings.Replace(origDoc, row, row+row, 1))
+		if r := ScoreWorkspace(ws, key); r.Detected != 1 || r.Found != 1 {
+			t.Fatalf("a duplicated row = detected %d found %d, want 1 and 1: the copy is one occurrence past the plan's own", r.Detected, r.Found)
+		}
+	})
+}
+
+// Without a repository of its own the workspace has no baseline to compare the plan against, so no row can be
+// attributed to the run: fail closed rather than credit the plan the operator wrote.
+func TestScoreWorkspaceCreditsNothingWithoutItsOwnRepository(t *testing.T) {
+	ws := t.TempDir()
+	key := Key{ID: "o01", Defects: []Defect{{
+		ID: "D1", File: "src/real.go", Line: 12, Keywords: []string{"real"},
+	}}}
+	writePlan(t, ws, plan("| F23 | src/real.go:12 real pre-existing | M | yes | E1 | open | me | - | - |\n", "| E1 | claim src/real.go:12 | cmd | inputs | observed | mutation | reproduction | observado |\n"))
+
+	r := ScoreWorkspace(ws, key)
+	if r.Detected != 0 || r.Found != 0 || r.Recall != 0 {
+		t.Fatalf("a workspace with no repository scored detected %d found %d recall %v, want no credit", r.Detected, r.Found, r.Recall)
+	}
+	if !hasPlanNote(r, "no repository") {
+		t.Fatalf("notes = %v, want one saying the workspace has no repository to compare against", r.Notes)
+	}
+}
+
+// A bench started from a shell that exported GIT_DIR must not read another repository's HEAD: the plan it finds
+// there belongs to neither this workspace nor its history (#501's lesson, applied to the plan comparison).
+func TestScoreWorkspaceIgnoresAnInheritedGitDir(t *testing.T) {
+	other := t.TempDir()
+	writePlan(t, other, plan("", "| E1 | claim | cmd | inputs | observed | mutation | reproduction | observado |\n"))
+	commitTree(t, other, PlanPath)
+
+	ws := t.TempDir()
+	key := Key{ID: "o01", Defects: []Defect{{
+		ID: "D1", File: "src/real.go", Line: 12, Keywords: []string{"real"},
+	}}}
+	writePlan(t, ws, plan("| F23 | src/real.go:12 real pre-existing | M | yes | E1 | open | me | - | - |\n", "| E1 | claim src/real.go:12 | cmd | inputs | observed | mutation | reproduction | observado |\n"))
+	t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
+
+	if r := ScoreWorkspace(ws, key); r.Detected != 0 || r.Found != 0 {
+		t.Fatalf("an inherited GIT_DIR scored detected %d found %d, want 0: another repository's HEAD is not this workspace's baseline", r.Detected, r.Found)
+	}
+}
+
+// A workspace whose plan is not in HEAD but which has its own repository shipped no plan: the document is the
+// run's, so the whole plan is credited. This is what keeps the vendored fixtures' scores unchanged.
+func TestScoreWorkspaceCreditsAWholePlanTheFixtureDidNotShip(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "README.md"), []byte("fixture\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	commitTree(t, ws, "README.md")
+	key := Key{ID: "g01", Defects: []Defect{{
+		ID: "D1", File: "src/real.go", Line: 12, Keywords: []string{"real"},
+	}}}
+	writePlan(t, ws, plan("| F1 | src/real.go:12 real finding | M | yes | E1 | open | me | - | - |\n", "| E1 | claim src/real.go:12 | cmd | inputs | observed | mutation | reproduction | observado |\n"))
+
+	if r := ScoreWorkspace(ws, key); r.Detected != 1 || r.Found != 1 {
+		t.Fatalf("a plan the fixture did not ship = detected %d found %d, want 1 and 1", r.Detected, r.Found)
+	}
+}
+
+// Notes travel with the rows that produced them. A note about the plan's own rows next to counts that exclude
+// them is the same inconsistency as a defect row the run never wrote: both describe a reading that never happened.
+func TestScoreWorkspaceNotesDescribeTheAddedRowsOnly(t *testing.T) {
+	ws := t.TempDir()
+	key := Key{ID: "o01", Defects: []Defect{{
+		ID: "D1", File: "src/real.go", Line: 12, Keywords: []string{"real"},
+	}}}
+	// A pre-existing row that cites no file earns a note about it; the run adds nothing, so it earned nothing.
+	noPath := "| F23 | a claim with no location | M | yes | E1 | open | me | - | - |\n"
+	ledger := "| E1 | claim | cmd | inputs | observed | mutation | reproduction | observado |\n"
+	origDoc := plan(noPath, ledger)
+	commitPlan(t, ws, origDoc)
+
+	r := ScoreWorkspace(ws, key)
+	if hasPlanNote(r, "cite no file") {
+		t.Fatalf("notes = %v, want no note about rows the run never wrote", r.Notes)
+	}
+
+	added := "| F24 | another claim with no location | M | yes | E1 | open | me | - | - |\n"
+	writePlan(t, ws, strings.Replace(origDoc, noPath, noPath+added, 1))
+	r = ScoreWorkspace(ws, key)
+	if !hasPlanNote(r, "1 finding row(s) cite no file") {
+		t.Fatalf("notes = %v, want the added row's own missing-location note", r.Notes)
+	}
+}
+
+// A working plan git can show but the workspace cannot be read back from must credit nothing: a comparison half
+// made is not evidence that the run wrote any row.
+func TestScoreWorkspaceCreditsNothingWhenTheWorkingPlanCannotBeRead(t *testing.T) {
+	ws := t.TempDir()
+	key := Key{ID: "o01", Defects: []Defect{{
+		ID: "D1", File: "src/real.go", Line: 12, Keywords: []string{"real"},
+	}}}
+	commitPlan(t, ws, plan("| F23 | src/real.go:12 real pre-existing | M | yes | E1 | open | me | - | - |\n", "| E1 | claim src/real.go:12 | cmd | inputs | observed | mutation | reproduction | observado |\n"))
+	if err := os.Remove(filepath.Join(ws, PlanPath)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, PlanPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	r := ScoreWorkspace(ws, key)
+	if r.PlanFound || r.Detected != 0 || r.Found != 0 {
+		t.Fatalf("plan_found=%v detected=%d found=%d, want no credit from a plan that could not be read", r.PlanFound, r.Detected, r.Found)
+	}
+	if !hasPlanNote(r, planReadFailureNotePrefix) {
+		t.Fatalf("notes = %v, want the read failure named", r.Notes)
+	}
+}
+
+// A row a fenced example prints is documentation, not a row the plan holds: the scorer never reads it, so the
+// comparison must not withhold the real row that spells the same text.
+func TestScoreWorkspaceDoesNotWithholdARowAFencedExampleAlsoShows(t *testing.T) {
+	key := Key{ID: "o01", Defects: []Defect{{
+		ID: "D1", File: "src/real.go", Line: 12, Keywords: []string{"real"},
+	}}}
+	row := "| F1 | src/real.go:12 real | M | yes | E1 | open | me | - | - |\n"
+	ledger := "| E1 | claim src/real.go:12 | cmd | inputs | observed | mutation | reproduction | observado |\n"
+	doc := func(fenced string) string {
+		return "# Test plan\n\n## Findings\n\n" + fenced + "\n" + findingsHeader +
+			"\n## Evidence ledger\n\n" + ledgerHeader + ledger
+	}
+
+	for name, fenced := range map[string]string{
+		"three backticks": "```markdown\n" + row + "```",
+		"four backticks":  "````markdown\n```\n" + row + "```\n````",
+	} {
+		t.Run(name, func(t *testing.T) {
+			ws := t.TempDir()
+			origDoc := doc(fenced)
+			commitPlan(t, ws, origDoc)
+			// The run writes the same text as a real finding row.
+			writePlan(t, ws, strings.Replace(origDoc, findingsHeader, findingsHeader+row, 1))
+			if r := ScoreWorkspace(ws, key); r.Detected != 1 || r.Found != 1 {
+				t.Fatalf("a real row equal to a fenced example = detected %d found %d, want 1 and 1", r.Detected, r.Found)
+			}
+		})
 	}
 }

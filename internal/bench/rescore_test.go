@@ -177,6 +177,7 @@ func TestRescore(t *testing.T) {
 	if err := copyTree(filepath.Join(caseDir, FixtureDir), ws); err != nil {
 		t.Fatal(err)
 	}
+	initWorkspace(t, ws)
 	_ = os.MkdirAll(filepath.Join(ws, "tests"), 0o755)
 	_ = os.WriteFile(filepath.Join(ws, "tests", "d1.sh"), []byte("grep -q D1=ok src.txt\n"), 0o644)
 	writePlan(t, ws, plan("| F1 | src.txt:1 x | M | yes | E1 | open | me | - | - |\n", "| E1 | c | cmd | i | o | m | r | observado |\n"))
@@ -376,5 +377,55 @@ func TestRescoreAppliesTheAdjudicationOfASourceCase(t *testing.T) {
 	}
 	if got.FalsePositives != 1 || got.PendingAdjudication != 0 || !got.AdjudicationComplete {
 		t.Fatalf("rescored aggregate = %+v, want the recorded false positive and nothing pending", got)
+	}
+}
+
+// Rescore re-reads a finished run with today's rules, so it credits the same rows the run's own scoring did: a
+// plan committed before the run and left untouched detects nothing, and the row the run adds is credited.
+func TestRescoreCreditsOnlyAddedRows(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs the fixture suite")
+	}
+	caseDir, key := shellCase(t)
+	key.Language = "node"
+	for i := range key.Defects {
+		key.Defects[i].Keywords = []string{key.Defects[i].ID}
+	}
+	if err := writeJSON(filepath.Join(caseDir, KeyFile), key); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Base(caseDir)
+	preExisting := "| F1 | src.txt:1 D1 pre-existing | M | yes | E1 | open | me | - | - |\n"
+	added := "| F2 | src.txt:1 D1 added by the run | M | yes | E1 | open | me | - | - |\n"
+	ledger := "| E1 | c | cmd | i | o | m | r | observado |\n"
+	doc := plan(preExisting, ledger)
+
+	results := t.TempDir()
+	ws := filepath.Join(results, name, "1", "ws")
+	if err := copyTree(filepath.Join(caseDir, FixtureDir), ws); err != nil {
+		t.Fatal(err)
+	}
+	writePlan(t, ws, doc)
+	commitTree(t, ws, PlanPath)
+	if err := writeJSON(filepath.Join(results, "aggregate.json"), Aggregate{TS: "t0", Model: "m", Runs: 1, Cases: []Result{{Case: name, Run: 1, Total: len(key.Defects)}}}); err != nil {
+		t.Fatal(err)
+	}
+	lookup := func(string) (string, error) { return caseDir, nil }
+
+	agg, err := Rescore(results, lookup, time.Minute)
+	if err != nil {
+		t.Fatalf("Rescore: %v", err)
+	}
+	if got := agg.Cases[0]; got.Detected != 0 || got.Found != 0 || got.Recall != 0 {
+		t.Fatalf("rescored unchanged plan = detected %d found %d recall %v, want no credit for the plan's own row", got.Detected, got.Found, got.Recall)
+	}
+
+	writePlan(t, ws, strings.Replace(doc, preExisting, preExisting+added, 1))
+	agg, err = Rescore(results, lookup, time.Minute)
+	if err != nil {
+		t.Fatalf("Rescore after the added row: %v", err)
+	}
+	if got := agg.Cases[0]; got.Detected != 1 || got.Found != 1 {
+		t.Fatalf("rescored added row = detected %d found %d, want 1 and 1", got.Detected, got.Found)
 	}
 }

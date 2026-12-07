@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1037,6 +1038,19 @@ func cloneAgentConfig(from, to, mode string) error {
 	if err := copyTree(from, to); err != nil {
 		return err
 	}
+	// The copy carries the login. copyTree follows the source's permissions, and a fixture's directories can be
+	// 0755, so the tree holding the credential is made owner-only again before the agent is pointed at it.
+	if err := filepath.WalkDir(to, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return os.Chmod(path, 0o700)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
 	if mode == ConfigProduct {
 		if err := EnableProductLoop(to); err != nil {
 			return fmt.Errorf("enable the headless loop for the product arm: %w", err)
@@ -1112,6 +1126,11 @@ func finish(res Result, opts Options, keepWS bool) Result {
 	// plain RemoveAll would fail and leave the whole cache on disk.
 	if err := removeTree(filepath.Join(dir, agentConfigDir)); err != nil {
 		res.Notes = append(res.Notes, "the per-run agent config could not be removed: "+err.Error())
+	}
+	// The run's own temporary tree goes with it for the same reason: whatever the agent left there is not a
+	// record, and nothing else removes it.
+	if err := removeTree(filepath.Join(dir, tmpDirName)); err != nil {
+		res.Notes = append(res.Notes, "the run's temporary tree could not be removed: "+err.Error())
 	}
 	// The plan is the run's deliverable: keep it beside result.json so a later scorer can re-read it. A copy
 	// that fails is a note on the case, not a failure — the case was scored, what is lost is rescoring it

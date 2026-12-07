@@ -2415,6 +2415,12 @@ func runBenchRun(args []string) (exitCode int) {
 		return 2
 	}
 	explicitOut := *out != ""
+	// A config directory an earlier agy run built under a fixed name holds a copy of the login and nothing removed
+	// it. Clearing it before the emptiness check is what lets a rerun into that directory proceed.
+	if err := removeLegacyBenchConfig(*out); err != nil {
+		fmt.Fprintln(os.Stderr, "bench config:", err)
+		return 1
+	}
 	resolvedOut, err := resolveBenchOutDir(*benchDir, *out, time.Now())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "bench run: %v\n", err)
