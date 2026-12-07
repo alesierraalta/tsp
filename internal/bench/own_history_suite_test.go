@@ -5,7 +5,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -40,51 +39,6 @@ func triggerShell() string {
 		return shell
 	}
 	return "sh"
-}
-
-// jsRunnerNeverStarted is what a fixture's lifecycle test prints when bench.PerTest could not start its per-test
-// runner: the fallback entry for the whole suite with exit -1. A pin bump that reformats it falls back to a red
-// fixture, which is the safe direction.
-var jsRunnerNeverStarted = regexp.MustCompile(`outcomes: map\[suite:false\] -1`)
-
-// npmInstallRootOutside returns the directory npm would install a temp project into, when that is not the project
-// itself. npm resolves the project root by walking up from the working directory to the nearest package.json or
-// node_modules, so a temp tree under a directory that already holds one installs there and leaves the fixture
-// without node_modules/.bin: the local runner failure of #610. It answers "" when npm gives a fresh directory its
-// own root, and when npm cannot answer at all, so an unexplained failure stays a red fixture.
-func npmInstallRootOutside(t *testing.T) string {
-	t.Helper()
-	if _, err := exec.LookPath("npm"); err != nil {
-		return ""
-	}
-	probe := filepath.Join(t.TempDir(), "probe")
-	if err := os.MkdirAll(probe, 0o755); err != nil {
-		return ""
-	}
-	cmd := exec.Command("npm", "prefix")
-	cmd.Dir = probe
-	out, err := cmd.Output()
-	if err != nil {
-		return ""
-	}
-	got := strings.TrimSpace(string(out))
-	if got == "" || samePath(got, probe) {
-		return ""
-	}
-	return got
-}
-
-// samePath reports whether two paths name the same directory, reading symlinks as npm does.
-func samePath(a, b string) bool {
-	sa, err := os.Stat(a)
-	if err != nil {
-		return false
-	}
-	sb, err := os.Stat(b)
-	if err != nil {
-		return false
-	}
-	return os.SameFile(sa, sb)
 }
 
 // Every o* case must survive the path a reading takes: SOURCE.json to a materialized case, scaffold to a
@@ -123,12 +77,6 @@ func TestCorpusOwnHistoryFixtureSuitesUnderAnEnclosingRepository(t *testing.T) {
 			res, err := Scaffold(built, ws, key, 10*time.Minute)
 			if err != nil || !res.Green {
 				msg := fmt.Sprintf("fixture suite not green: err=%v exit=%d\n%s", err, res.ExitCode, tail(res.Output, 2000))
-				// A suite that installs its own runner with npm cannot start it when npm hands the temp tree to an npm
-				// project above it (#610). Saying why keeps a machine fact from reading as a red fixture, and leaves
-				// every other failure red.
-				if root := npmInstallRootOutside(t); root != "" && jsRunnerNeverStarted.MatchString(res.Output) {
-					t.Skipf("jest or vitest cannot start here, so this fixture is not red: npm resolves a temp project to %s, because its project root walks up to the nearest package.json or node_modules; point TMPDIR at a directory outside any npm project to run this case\n%s", root, msg)
-				}
 				if strings.Contains(res.Output, "docs/testing/test-plan.md") {
 					msg += "\nThe suite reads the shipped plan: drop docs/testing/test-plan.md from this case's SOURCE.json exclude (its plan rows stay visible)."
 				}
