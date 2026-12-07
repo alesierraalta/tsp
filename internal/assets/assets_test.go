@@ -171,10 +171,10 @@ func TestTestStrategySkillRequiresATestFileForEveryReportedFinding(t *testing.T)
 	}
 	text := string(data)
 	for _, want := range []struct{ phrase, contract string }{
-		{"one failing test per defect", "the deliverable: a test in the suite for every defect"},
-		{"new tests red, existing green", "the test has to fail on the defective code"},
-		{"fix it if it would also fail on a correct fix", "and pass once it is fixed, so it pins the defect and not today's output"},
-		{"Pin every defect** in repo test files", "where the tests go: the suite, not a scratch file"},
+		{"leave one test per defect in the", "the deliverable: a test in the suite for every defect"},
+		{"RED on today's code", "the test has to fail on the defective code"},
+		{"GREEN once the defect is fixed", "and pass once it is fixed, so it pins the defect and not today's output"},
+		{"Pin every defect** in the repository's own test files", "where the tests go: the suite, not a scratch file"},
 	} {
 		if !strings.Contains(text, want.phrase) {
 			t.Errorf("test-strategy no longer names %q: %s", want.phrase, want.contract)
