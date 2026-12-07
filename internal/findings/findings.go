@@ -258,8 +258,11 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 			return failure(fmt.Errorf("--since %s is not a commit: %v", since, e))
 		}
 		base = commit
-		if count, e := git(top, "rev-list", "--count", base+".."+start); e == nil && count != "0" && count != "1" {
-			return failure(fmt.Errorf("--since %s covers %s commits: judge one round at a time", since, count))
+		if _, e := git(top, "merge-base", "--is-ancestor", base, start); e != nil {
+			return failure(fmt.Errorf("--since %s is not an ancestor of HEAD", since))
+		}
+		if count, e := git(top, "rev-list", "--count", base+".."+start); e == nil && count == "0" {
+			return failure(fmt.Errorf("--since %s has no commits before HEAD", since))
 		}
 	} else if r.Loop == nil || len(r.Loop.Rounds) == 0 {
 		// The round is the change its commit made: a new loop judges that commit against its parent, and a later

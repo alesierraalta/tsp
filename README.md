@@ -923,7 +923,7 @@ on the model's judgement. Run it after `tsp findings record`:
 - exit 2: no round is recorded, the working tree has uncommitted changes (commit them, then record
   or ask `next` again), the commit changed while `next` judged it (ask again), the commits a round
   recorded are gone (amended, rebased or pruned; the next record starts a new loop), a `--since`
-  revision is not a commit or covers several, or a registry cannot be read.
+  revision is not a commit, is not an ancestor of `HEAD`, or has no commits before `HEAD`, or a registry cannot be read.
 
 `--json` prints the same answer as one object (`next`, `round`, `max_rounds`, `reason`, `review`,
 `items`, `scope`, `rounds`, `message`, `notes`, `tree`, `lines`, and `classes` when a record declared
@@ -935,7 +935,7 @@ refuses a dirty tree with exit `3` (`commit required`, no round recorded), disti
 an unanswered request stops the loop. `next` refuses to judge a tree that changed or a commit that
 moved while it ran. Round one records `HEAD` against its parent;
 `tsp findings record --since <rev>` names another base when a round starts elsewhere: that commit
-itself, stored as its id. Every later round is judged against the commit it was asked to attack, so a
+itself, stored as its id, recording `<rev>..HEAD` as one round. Every later round is judged against the commit it was asked to attack, so a
 fix that was committed is the round, and a source change committed after that round owes another
 focused round. Recording again never moves a round: a fix recorded before `next` was asked still owes
 its focused round, and source committed together with a later round's own tests is source that round

@@ -1441,7 +1441,7 @@ func runFindings(args []string) int {
 	}
 	if args[0] == "record" {
 		fs.StringVar(&suite, "suite", "", "test command: go test, pytest, node --test, jest, vitest run (also npx), cargo test (tests/ witnesses, not inline unit tests); default: inferred")
-		fs.StringVar(&since, "since", "", "commit the round starts from; default: the parent of HEAD for a new loop")
+		fs.StringVar(&since, "since", "", "commit the round starts from (records <rev>..HEAD as one round); default: the parent of HEAD for a new loop")
 		fs.StringVar(&class, "class", "", "defect class of the witnesses this round pins: boundary, concurrency, contract, input-domain, numeric, performance, resilience-io, security, state-logic, time")
 	}
 	if code, ok := parseFlags(fs, flags); !ok {
