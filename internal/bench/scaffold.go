@@ -89,7 +89,7 @@ func RunSuite(ws, suite string, timeout time.Duration) (SuiteResult, error) {
 	argv := suiteArgv(ws, fields)
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = ws
-	cmd.Env = benchProcessEnv(ws, os.Environ())
+	cmd.Env = benchGitEnv(ws)
 	boundProcessTree(cmd)
 	var buf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &buf, &buf
@@ -135,13 +135,14 @@ func gitRun(dir string, args ...string) (string, error) {
 	return gitCommand(dir, nil, args...)
 }
 
-// scaffoldGit runs the git commands that build a workspace. Only they drop the inherited GIT_* variables that
-// name a repository and get the ceiling, so a bench started from a shell that exported GIT_DIR — or from under
-// the operator's own checkout — still writes into this workspace alone (#501). gitRun keeps the inherited
-// environment, because the bench's later questions about a workspace ask what git itself resolves there: the
-// enclosing-root refusal in commitWorkspace needs to see the repository around the workspace, not a ceiling.
+// scaffoldGit runs the git commands that build a workspace. Only they, and the fixture suite RunSuite starts, drop
+// the inherited GIT_* variables that name a repository and get the ceiling, so a bench started from a shell that
+// exported GIT_DIR — or from under the operator's own checkout — still writes into this workspace alone (#501,
+// #610). gitRun keeps the inherited environment, because the bench's later questions about a workspace ask what
+// git itself resolves there: the enclosing-root refusal in commitWorkspace needs to see the repository around the
+// workspace, not a ceiling.
 func scaffoldGit(dir string, args ...string) (string, error) {
-	return gitCommand(dir, benchProcessEnv(dir, withoutGitRepoVars(os.Environ())), args...)
+	return gitCommand(dir, benchGitEnv(dir), args...)
 }
 
 // gitCommand runs git in dir with env, or with the inherited environment when env is nil.
