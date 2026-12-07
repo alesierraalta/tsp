@@ -3698,3 +3698,65 @@ func TestPinProblemsAcceptsAFixedRowsPassingWitness(t *testing.T) {
 		}
 	}
 }
+
+func TestBenchRunDefaultOutIsUniqueAtSameInstant(t *testing.T) {
+	benchDir := t.TempDir()
+	now := time.Date(2026, 12, 6, 0, 4, 37, 0, time.UTC)
+
+	out1, err := resolveBenchOutDir(benchDir, "", now)
+	if err != nil {
+		t.Fatalf("first resolveBenchOutDir: %v", err)
+	}
+	out2, err := resolveBenchOutDir(benchDir, "", now)
+	if err != nil {
+		t.Fatalf("second resolveBenchOutDir: %v", err)
+	}
+	if out1 == out2 {
+		t.Fatalf("two runs at the same instant got the same directory %q", out1)
+	}
+	if _, err := os.Stat(out1); err != nil {
+		t.Fatalf("first directory %q not created: %v", out1, err)
+	}
+	if _, err := os.Stat(out2); err != nil {
+		t.Fatalf("second directory %q not created: %v", out2, err)
+	}
+}
+
+func TestBenchRunExplicitOutRefusesNonEmptyDirAndAllowsEmptyOrAbsent(t *testing.T) {
+	bin := buildCLI(t)
+	benchDir := t.TempDir()
+
+	// Non-existent --out is accepted (reaches case matching, not refused by --out validation).
+	absentOut := filepath.Join(t.TempDir(), "new-run")
+	if out, _ := runCLI(t, bin, "bench", "run", "--cases", "nope*", "--dry-run", "--out", absentOut, "--bench-dir", benchDir); !strings.Contains(out, `no cases match "nope*"`) {
+		t.Fatalf("absent --out: expected case-match stage, got:\n%s", out)
+	}
+
+	// Empty --out is accepted (reaches case matching, not refused by --out validation).
+	emptyOut := t.TempDir()
+	if out, _ := runCLI(t, bin, "bench", "run", "--cases", "nope*", "--dry-run", "--out", emptyOut, "--bench-dir", benchDir); !strings.Contains(out, `no cases match "nope*"`) {
+		t.Fatalf("empty --out: expected case-match stage, got:\n%s", out)
+	}
+
+	// Non-empty --out holding a previous run is refused with nonzero exit and clear stderr, leaving contents unchanged.
+	existingOut := t.TempDir()
+	summaryPath := filepath.Join(existingOut, "summary.md")
+	const wantSummary = "# previous run\n"
+	if err := os.WriteFile(summaryPath, []byte(wantSummary), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, code := runCLI(t, bin, "bench", "run", "--cases", "nope*", "--dry-run", "--out", existingOut, "--bench-dir", benchDir)
+	if code == 0 {
+		t.Fatalf("non-empty --out: exit 0, want nonzero:\n%s", out)
+	}
+	if !strings.Contains(out, "not empty") && !strings.Contains(out, "already") {
+		t.Fatalf("non-empty --out: expected clear refusal message, got:\n%s", out)
+	}
+	gotSummary, err := os.ReadFile(summaryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotSummary) != wantSummary {
+		t.Fatalf("existing summary.md was modified: got %q, want %q", gotSummary, wantSummary)
+	}
+}

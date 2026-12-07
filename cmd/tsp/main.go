@@ -207,7 +207,9 @@ bench run [--cases <glob>] [--runner pi|claude|codex|agy] [--model <m>] [--runs 
            bench reading; none is the bare baseline for pi, agy and codex, and codex's only mode; agy accepts
            only bench or none)
           (--model is a name for claude and <provider>/<model>[:<thinking>] for pi; --runner pi
-           builds a throwaway agent dir under --out unless --agent-config names one)
+           builds a throwaway agent dir under --out unless --agent-config names one; default --out
+           is unique per run with a -N suffix on a same-second collision, and explicit --out must
+           be empty or absent)
 bench score --case <dir> --workspace <ws>
 bench score --case <dir> --plan <file> [--adjudication <path>|none]
 bench history [--bench-dir <dir>]
@@ -2331,7 +2333,7 @@ func runBenchRun(args []string) (exitCode int) {
 	timeout := fs.Duration("timeout", 30*time.Minute, "agent wall-clock cap per run")
 	suiteTimeout := fs.Duration("suite-timeout", 10*time.Minute, "fixture suite cap")
 	maxCost := fs.Float64("max-cost-usd", 0, "stop when the cumulative cost reaches this (0 = no ceiling)")
-	out := fs.String("out", "", "results directory (default: <bench-dir>/results/<timestamp>)")
+	out := fs.String("out", "", "results directory (default: unique directory under <bench-dir>/results/<timestamp>; must be empty or non-existent if given)")
 	benchDir := fs.String("bench-dir", "bench", "benchmark directory holding history.jsonl and history.md")
 	dryRun := fs.Bool("dry-run", false, "scaffold and check fixtures, spawn no agent, write no history")
 	keep := fs.Bool("keep", false, "keep workspaces after scoring")
@@ -2415,9 +2417,12 @@ func runBenchRun(args []string) (exitCode int) {
 		fmt.Fprintln(os.Stderr, "bench run: --pin-from cannot be combined with --sessions above 1: the chain answers one review's findings in the plan of one run")
 		return 2
 	}
-	if *out == "" {
-		*out = filepath.Join(*benchDir, "results", bench.Stamp(time.Now()))
+	resolvedOut, err := resolveBenchOutDir(*benchDir, *out, time.Now())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "bench run: %v\n", err)
+		return 2
 	}
+	*out = resolvedOut
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	cfgDir, skillFile := *agentConfig, filepath.Join(defaultConfigDir(), "skills", "test-strategy", "SKILL.md")
@@ -3441,4 +3446,44 @@ func causalityProblems(planPath, base string) []string {
 		}
 	}
 	return problems
+}
+
+// resolveBenchOutDir returns a unique results directory for a bench run. When
+// explicitOut is empty, it atomically claims <benchDir>/results/<stamp> (or
+// <stamp>-N on collision). When explicitOut is given, it refuses any
+// non-empty directory so an existing run is never overwritten or shared.
+func resolveBenchOutDir(benchDir, explicitOut string, now time.Time) (string, error) {
+	if explicitOut != "" {
+		entries, err := os.ReadDir(explicitOut)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return explicitOut, nil
+			}
+			return "", fmt.Errorf("read results directory %q: %w", explicitOut, err)
+		}
+		if len(entries) > 0 {
+			return "", fmt.Errorf("results directory %q is not empty; refusing to overwrite or share an existing run", explicitOut)
+		}
+		return explicitOut, nil
+	}
+
+	resultsRoot := filepath.Join(benchDir, "results")
+	if err := os.MkdirAll(resultsRoot, 0o755); err != nil {
+		return "", fmt.Errorf("create results root %q: %w", resultsRoot, err)
+	}
+	base := bench.Stamp(now)
+	for i := 0; ; i++ {
+		name := base
+		if i > 0 {
+			name = fmt.Sprintf("%s-%d", base, i)
+		}
+		candidate := filepath.Join(resultsRoot, name)
+		err := os.Mkdir(candidate, 0o755)
+		if err == nil {
+			return candidate, nil
+		}
+		if !os.IsExist(err) {
+			return "", fmt.Errorf("create results directory %q: %w", candidate, err)
+		}
+	}
 }

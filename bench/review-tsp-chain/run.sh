@@ -250,31 +250,58 @@ arm_cases() {
 # artifact — A writes <root>/A, B writes <root>/B — so they are pooled together; the unit is the same invocation
 # the sequential loop made, flags and all.
 run_ab() {
-	local arm=$1 case_name=$2 dir=$3 arm_root bench_exit=0
+	local arm=$1 case_name=$2 dir=$3 arm_root tmp bench_exit=0 tmp_case=0 dest
+	arm_root="$root/$arm"
+	tmp=$(mktemp -d) || {
+		printf 'arm %s: %s: no temporary output dir could be created\n' "$arm" "$case_name"
+		return 0
+	}
 	case "$arm" in
 	A)
-		arm_root="$root/A"
 		printf 'arm A: %s: tsp bench run --runner review --as-change --model %s --runs %d --cases %s --out %s --bench-dir %s\n' \
-			"$case_name" "$model" "$runs_per_arm" "$dir" "$arm_root" "$root/bench"
+			"$case_name" "$model" "$runs_per_arm" "$dir" "$tmp" "$root/bench"
 		tsp bench run --runner review --as-change --model "$model" --runs "$runs_per_arm" \
-			--cases "$dir" --out "$arm_root" --bench-dir "$root/bench"
+			--cases "$dir" --out "$tmp" --bench-dir "$root/bench"
 		bench_exit=$?
 		;;
 	B)
-		arm_root="$root/B"
 		printf 'arm B: %s: tsp bench run --runner pi --agent-config bench --as-change --model %s --runs %d --cases %s --out %s --bench-dir %s\n' \
-			"$case_name" "$model" "$runs_per_arm" "$dir" "$arm_root" "$root/bench"
+			"$case_name" "$model" "$runs_per_arm" "$dir" "$tmp" "$root/bench"
 		tsp bench run --runner pi --agent-config bench --as-change --model "$model" --runs "$runs_per_arm" \
-			--cases "$dir" --out "$arm_root" --bench-dir "$root/bench"
+			--cases "$dir" --out "$tmp" --bench-dir "$root/bench"
 		bench_exit=$?
 		;;
 	esac
 	# Recorded, not fatal, and never `set -e`: a case the bench fails still leaves the earlier cases' runs on
 	# disk, and the counts come from what exists rather than from one exit status.
 	if [ "$bench_exit" -ne 0 ]; then
-		printf 'arm %s: %s: bench exited %d; the pool continues with the other units\n' \
-			"$arm" "$case_name" "$bench_exit"
+		printf 'arm %s: %s: bench exited %d; its output is kept in %s and the pool continues with the other units\n' \
+			"$arm" "$case_name" "$bench_exit" "$tmp"
+		return 0
 	fi
+	mkdir -p "$arm_root" || {
+		printf 'arm %s: %s: %s could not be created; its output is kept in %s\n' \
+			"$arm" "$case_name" "$arm_root" "$tmp"
+		return 0
+	}
+	arm_case_dir "$tmp" "$case_name" || tmp_case=$?
+	if [ "$tmp_case" -eq 0 ]; then
+		dest="$arm_root/$(basename "$arm_case_path")"
+		if [ -d "$dest" ]; then
+			if ! mv "$dest" "$tmp/stale-$(basename "$arm_case_path")"; then
+				printf 'arm %s: %s: the stale record at %s could not be moved aside; its output is kept in %s\n' \
+					"$arm" "$case_name" "$dest" "$tmp"
+				return 0
+			fi
+			printf 'arm %s: %s: stale record from an earlier launch moved to %s\n' \
+				"$arm" "$case_name" "$tmp/stale-$(basename "$arm_case_path")"
+		fi
+		if mv "$arm_case_path" "$dest"; then
+			return 0
+		fi
+	fi
+	printf 'arm %s: %s: %s could not be moved to %s; its output is kept in %s\n' \
+		"$arm" "$case_name" "${arm_case_path:-$tmp/$case_name}" "$arm_root" "$tmp"
 	return 0
 }
 
