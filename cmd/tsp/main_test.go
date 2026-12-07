@@ -3838,3 +3838,20 @@ func TestBenchRunExplicitOutRefusesNonEmptyDirAndAllowsEmptyOrAbsent(t *testing.
 		t.Fatalf("existing summary.md was modified: got %q, want %q", gotSummary, wantSummary)
 	}
 }
+
+func TestBenchRunNoMatchingCasesLeavesNoResultsDir(t *testing.T) {
+	bin := buildCLI(t)
+	benchDir := t.TempDir()
+
+	out, _ := runCLI(t, bin, "bench", "run", "--cases", "nope*", "--bench-dir", benchDir)
+	if !strings.Contains(out, `no cases match "nope*"`) {
+		t.Fatalf("expected no cases match message, got:\n%s", out)
+	}
+	entries, err := os.ReadDir(filepath.Join(benchDir, "results"))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("read results dir: %v", err)
+	}
+	if len(entries) > 0 {
+		t.Fatalf("expected no results directory when no cases matched, found %v", entries)
+	}
+}

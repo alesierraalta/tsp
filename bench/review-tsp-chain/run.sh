@@ -256,6 +256,7 @@ run_ab() {
 		printf 'arm %s: %s: no temporary output dir could be created\n' "$arm" "$case_name"
 		return 0
 	}
+	trap 'rm -rf -- "$tmp"' RETURN EXIT
 	case "$arm" in
 	A)
 		printf 'arm A: %s: tsp bench run --runner review --as-change --model %s --runs %d --cases %s --out %s --bench-dir %s\n' \
@@ -313,6 +314,7 @@ run_chain() {
 		printf 'arm C: %s run %d: no temporary output dir could be created\n' "$case_name" "$run"
 		return 0
 	}
+	trap 'rm -rf -- "$tmp"' RETURN EXIT
 	printf 'arm C: %s run %d: tsp bench run --runner pi --agent-config bench --as-change --model %s --cases %s --runs 1 --pin-from %s --out %s --bench-dir %s\n' \
 		"$case_name" "$run" "$model" "$dir" "$findings" "$tmp" "$root/bench"
 	tsp bench run --runner pi --agent-config bench --as-change --model "$model" --cases "$dir" --runs 1 \
