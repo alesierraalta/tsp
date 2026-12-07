@@ -217,8 +217,23 @@ func WriteNoneConfig(dir, runner, configFrom string) error {
 			return err
 		}
 		return writeIsolatedHome(dir)
+	case RunnerClaude:
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+		if err := writeIsolatedHome(dir); err != nil {
+			return err
+		}
+		settings, err := json.MarshalIndent(map[string]any{"includeCoAuthoredBy": false}, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(dir, "settings.json"), append(settings, '\n'), 0o644); err != nil {
+			return err
+		}
+		return copyFile(filepath.Join(configFrom, CredentialsFile), filepath.Join(dir, CredentialsFile))
 	default:
-		return fmt.Errorf("runner %q has no bare configuration; use %s, %s, %s or %s", runner, RunnerPi, RunnerCodex, RunnerAgy, RunnerReview)
+		return fmt.Errorf("runner %q has no bare configuration; use %s, %s, %s, %s or %s", runner, RunnerPi, RunnerCodex, RunnerAgy, RunnerClaude, RunnerReview)
 	}
 }
 
