@@ -83,6 +83,11 @@ func TestNewRunnerFindingsLifecycle(t *testing.T) {
 				if runner == "vitest" {
 					version = "2.1.9"
 				}
+				// npm resolves the project root by walking up from the working directory to the nearest package.json
+				// or node_modules, so a temp tree under a directory that already holds one installs there and leaves
+				// this fixture without node_modules/.bin at all (#610). A package.json of its own ends the walk here,
+				// which is also the root jest and vitest then read.
+				put(t, d, "package.json", `{"private":true}`)
 				// Install only exact, canonical runner packages into this disposable project.
 				cache := t.TempDir()
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -103,6 +108,11 @@ func TestNewRunnerFindingsLifecycle(t *testing.T) {
 					t.Fatalf("install %s: %v %s", runner, err, out)
 				}
 				t.Setenv("PATH", filepath.Join(d, "node_modules", ".bin")+string(os.PathListSeparator)+os.Getenv("PATH"))
+				// npm can exit 0 and leave nothing to run, so the runner is looked for instead of assumed: one that
+				// genuinely cannot start is skipped by name, not reported as a lifecycle failure (#610).
+				if _, err := exec.LookPath(runner); err != nil {
+					t.Skipf("%s is not runnable here after installing it: %v", runner, err)
+				}
 				put(t, d, ".gitignore", "node_modules/\n")
 				suite = "jest --runInBand"
 				if runner == "vitest" {

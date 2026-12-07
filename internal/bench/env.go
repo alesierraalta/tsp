@@ -345,6 +345,14 @@ func benchProcessEnv(dir string, base []string) []string {
 	return out
 }
 
+// benchGitEnv is benchProcessEnv with the inherited git variables that name a repository dropped: the environment
+// of every bench process that runs git — the scaffold's own commands and the fixture suite (#610). A bench started
+// from a shell that exported GIT_DIR would otherwise write into that shell's repository, and a suite started from
+// it would read and write there instead of in its own workspace (#501).
+func benchGitEnv(dir string) []string {
+	return benchProcessEnv(dir, withoutGitRepoVars(os.Environ()))
+}
+
 // agentEnv returns the environment for the agent process: CLAUDE_CONFIG_DIR set to cfgDir,
 // replacing any inherited value, and binDir first on PATH so the flow finds the binary under
 // test. Empty cfgDir and binDir mean "inherit unchanged".

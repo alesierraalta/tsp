@@ -97,6 +97,65 @@ func TestScaffoldWithGITDirSetLeavesTheOuterRepositoryAlone(t *testing.T) {
 	}
 }
 
+// S4 (#610): the suite the scaffold starts runs with the same stripped git environment as the scaffold's own git
+// commands. A bench started from a shell that exported GIT_DIR would otherwise hand the fixture suite another
+// repository to read and write, exactly as it would have handed it to `git init`.
+func TestRunSuiteDropsInheritedGitRepoVars(t *testing.T) {
+	outer := enclosingRepo(t)
+	ws := filepath.Join(t.TempDir(), "ws")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_DIR", filepath.Join(outer, ".git"))
+	t.Setenv("GIT_WORK_TREE", outer)
+	res, err := RunSuite(ws, `sh -c 'printf "%s|%s\n" "${GIT_DIR-unset}" "${GIT_WORK_TREE-unset}"'`, time.Minute)
+	if err != nil {
+		t.Fatalf("RunSuite: %v", err)
+	}
+	if got := strings.TrimSpace(res.Output); got != "unset|unset" {
+		t.Fatalf("the suite saw %q, want the caller's GIT_DIR and GIT_WORK_TREE stripped", got)
+	}
+}
+
+// S5 (#610): one row per variable the strip list names, so a list entry that stops stripping fails here by name,
+// and the kept rows keep a helper that strips the whole environment from passing. The scaffold's git commands and
+// the fixture suite read the same helper, so this table covers both callers.
+func TestBenchGitEnvStripsEveryNamedRepoVar(t *testing.T) {
+	for _, tc := range []struct {
+		variable string
+		stripped bool
+	}{
+		{"GIT_DIR", true},
+		{"GIT_WORK_TREE", true},
+		{"GIT_INDEX_FILE", true},
+		{"GIT_OBJECT_DIRECTORY", true},
+		{"GIT_ALTERNATE_OBJECT_DIRECTORIES", true},
+		{"GIT_COMMON_DIR", true},
+		{"GIT_CONFIG", true},
+		{"GIT_CONFIG_COUNT", true},
+		{"GIT_NAMESPACE", true},
+		{"GIT_CONFIG_KEY_0", true},
+		{"GIT_CONFIG_VALUE_0", true},
+		{"PATH", false},
+		{"GIT_CONFIG_GLOBAL", false}, // kept on purpose: it carries no repository identity
+		{"GIT_TRACE", false},         // not in the list: an inherited trace still reaches the suite
+	} {
+		t.Run(tc.variable, func(t *testing.T) {
+			t.Setenv(tc.variable, "/inherited")
+			got := envValues(benchGitEnv(t.TempDir()), tc.variable)
+			if tc.stripped {
+				if len(got) != 0 {
+					t.Fatalf("%s survived the strip as %q", tc.variable, got)
+				}
+				return
+			}
+			if len(got) != 1 || got[0] != "/inherited" {
+				t.Fatalf("%s = %q, want the inherited value kept", tc.variable, got)
+			}
+		})
+	}
+}
+
 // S2 before the first write: a workspace whose .git is already a pointer at another repository is refused, and
 // the repository it points at keeps its config, HEAD, refs and commits unchanged. `git init` in such a workspace
 // re-initialises the repository the pointer names, so a check made after the scaffold would report the leak only
