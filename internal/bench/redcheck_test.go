@@ -545,6 +545,23 @@ func TestRedCheckTimeoutFailsClosed(t *testing.T) {
 	}
 }
 
+// The cap is not the only timer that can end the base run: go test's own -timeout panics the binary and leaves
+// the tests that finished, which read as a green base run (#610). Judging the change against that report compares
+// it with a run the base commit never gave, so the check fails closed exactly as it does for the cap.
+func TestRedCheckFailsClosedOnAGoOwnTimeoutInTheBaseRun(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real git and go runner")
+	}
+	dir := redCheckRepo(t)
+	writeFile(t, dir, "slow_test.go", "package rc\n\nimport (\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestSlow(t *testing.T) {\n\ttime.Sleep(30 * time.Second)\n}\n")
+	commitAll(t, dir, "add a test that hangs")
+	writeFile(t, dir, "new_test.go", "package rc\n\nimport \"testing\"\n\nfunc TestOrder(t *testing.T) {\n\tif Order() != \"abc\" {\n\t\tt.Fatal(Order())\n\t}\n}\n")
+	rep, err := RedCheck(dir, "go test -count=1 -timeout 1s .", time.Minute)
+	if !errors.Is(err, errSuiteTimedOut) {
+		t.Fatalf("err = %v, want errSuiteTimedOut (red=%v pinsNothing=%v)", err, rep.Red, rep.PinsNothing)
+	}
+}
+
 func TestRedCheckInferredGoSuiteScopesToChangedTests(t *testing.T) {
 	dir := redCheckRepo(t)
 	writeFile(t, dir, "slow_test.go", "package rc\n\nimport (\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestSlow(t *testing.T) {\n\ttime.Sleep(3 * time.Second)\n}\n")

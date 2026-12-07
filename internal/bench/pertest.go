@@ -312,9 +312,52 @@ func PerTest(dir, suite string, timeout time.Duration) (map[string]bool, int, st
 	return perTest(dir, suite, timeout)
 }
 
-// errSuiteTimedOut marks a run the cap cut: the outcomes returned with it are the ones that completed
-// before the kill, and every test it does not name never ran.
+// errSuiteTimedOut marks a run that was cut short: by the cap, or by the runner's own timeout. The outcomes
+// returned with it are the ones that completed before the kill, and every test it does not name never ran.
 var errSuiteTimedOut = errors.New("timed out")
+
+// runnerTimeout is each runner's own statement that a timeout ended a run, in the words that runner prints:
+//   - go test panics the test binary with "panic: test timed out after 10m0s" (src/testing/test.go's timeout()),
+//   - jest's default circus runner reports "Exceeded timeout of 5000 ms for a test." (or "for a hook"),
+//     packages/jest-circus/src/utils.ts,
+//   - vitest reports "Test timed out in 5000ms." (or "Hook timed out in ..."), @vitest/runner's makeTimeoutMsg,
+//   - mocha reports `Timeout of 2000ms exceeded.` (lib/runnable.js),
+//   - node --test records a testTimeoutFailure whose error is "test timed out after 300ms",
+//   - pytest-timeout fails a test with "Timeout (>10.0s) from pytest-timeout." and ends a session with
+//     "session-timeout: 30.0 sec exceeded", printing a "Timeout" separator before its thread method exits.
+//
+// cargo test has no timeout of its own (cargo test --help names no such flag): there the cap is the only timer.
+var runnerTimeout = regexp.MustCompile(strings.Join([]string{
+	`panic: test timed out after \S+`,
+	`Exceeded timeout of \S+ for a (?:test|hook)`,
+	`(?:Test|Hook) timed out in \d+ms`,
+	`Timeout of \S+ exceeded`,
+	`test timed out after \d+ms`,
+	`Timeout \(>\S+\) from pytest-timeout`,
+	`session-timeout: \S+ sec exceeded`,
+	`\+{3,} Timeout \+{3,}`,
+}, "|"))
+
+// runnerTimedOut names the runner's own statement that a timeout ended the run before the rest of the suite
+// reported, and reports whether it did. A timeout the runner recorded as one failed test is that test's verdict,
+// not a cut: the report already says the run is not green, and a test that hangs on the code under judgement is
+// a witness rather than a run nobody can read.
+func runnerTimedOut(tests map[string]bool, out string) (said string, cut bool) {
+	for _, line := range strings.Split(out, "\n") {
+		if said = runnerTimeout.FindString(strings.TrimSpace(line)); said != "" {
+			break
+		}
+	}
+	if said == "" {
+		return "", false
+	}
+	for _, passed := range tests {
+		if !passed {
+			return "", false
+		}
+	}
+	return said, true
+}
 
 // perTest runs the suite and returns each test's outcome by name. A runner without a per-test
 // format yields the single entry "suite". A suite the splitter cannot read is refused before it runs.
@@ -345,6 +388,11 @@ func perTest(dir, suite string, timeout time.Duration, testFiles ...string) (map
 	if timedOut {
 		// A cut run keeps the outcomes that completed and carries the error, so no caller reads it as complete.
 		return tests, code, out, fmt.Errorf("%w after %s", errSuiteTimedOut, timeout)
+	}
+	if said, cut := runnerTimedOut(tests, out); cut {
+		// The runner's own timer ends a run the same way the cap does, and the report it leaves is just as
+		// incomplete: the tests it did not name never ran.
+		return tests, code, out, fmt.Errorf("%w: the runner ended the run on its own timeout: %s", errSuiteTimedOut, said)
 	}
 	return tests, code, out, nil
 }

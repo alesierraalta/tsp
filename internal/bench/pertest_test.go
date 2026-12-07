@@ -1,6 +1,7 @@
 package bench
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -121,6 +122,128 @@ func TestPerTestCommand(t *testing.T) {
 				t.Fatalf("%q: %v, want %v", suite, got, want)
 			}
 		}
+	}
+}
+
+// go test ends a run on its own -timeout by panicking the test binary, and `go test -json` records that panic
+// without any event for the test that hung: the report keeps the tests that finished, which read as a full pass
+// (#610). A run the runner ended on its own timer stopped exactly where the cap would have stopped it, so the
+// tests it never reported never ran.
+func TestPerTestReadsAGoOwnTimeoutAsNotGreen(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "go.mod", "module example.com/hang\n\ngo 1.21\n")
+	writeFile(t, dir, "hang_test.go", "package hang\n\nimport (\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestPass(t *testing.T) {}\n\nfunc TestHangs(t *testing.T) { time.Sleep(30 * time.Second) }\n")
+	tests, code, out, err := perTest(dir, "go test -timeout 1s .", time.Minute)
+	if !errors.Is(err, errSuiteTimedOut) {
+		t.Fatalf("err = %v, want errSuiteTimedOut: the run reported %v, which is only the tests that finished\n%s", err, tests, tail(out, 600))
+	}
+	if !strings.Contains(err.Error(), "test timed out after 1s") {
+		t.Fatalf("err = %v, want the runner's own statement of its timeout", err)
+	}
+	if code == 0 {
+		t.Fatalf("code = %d, want the runner's failing exit status", code)
+	}
+	if !tests["example.com/hang.TestPass"] {
+		t.Fatalf("tests = %v, want the outcome that did complete kept beside the error", tests)
+	}
+}
+
+// Every runner the bench reads per test ends a run on its own timer and says so in its own words. Two of those
+// statements leave a report that names only the tests that finished, all passing, and must be read as a cut run;
+// the rest record the timeout as one failed test, which is a verdict the run keeps. Each shape is verbatim from
+// its runner (cited per row), not a paraphrase, so the detector is pinned to what the tools really print.
+func TestRunnerOwnTimeoutsAreReadAsNotGreen(t *testing.T) {
+	goReport := `{"Action":"run","Package":"example.com/hang","Test":"TestPass"}
+{"Action":"pass","Package":"example.com/hang","Test":"TestPass","Elapsed":0}
+{"Action":"output","Package":"example.com/hang","Test":"TestHangs","Output":"panic: test timed out after 10m0s\n"}
+{"Action":"fail","Package":"example.com/hang","Elapsed":600.04}`
+	nodeReport := `TAP version 13
+# Subtest: passes
+ok 1 - passes
+# Subtest: hangs
+not ok 2 - hangs
+  ---
+  failureType: 'testTimeoutFailure'
+  error: 'test timed out after 300ms'
+  code: 'ERR_TEST_FAILURE'
+  ...`
+	pytestReport := `PASSED test_a.py::test_a
+FAILED test_slow.py::test_slow - Failed: Timeout (>10.0s) from pytest-timeout.`
+	for _, tc := range []struct {
+		runner    string
+		out       string
+		tests     map[string]bool // the outcomes the run leaves for the parsers the bench reads it with
+		cut       bool            // the timeout stopped the run before the rest of the suite reported
+		noTimeout bool            // the runner has no timeout of its own: the cap is the only timer
+	}{
+		// go test panics the test binary (src/testing/test.go, timeout()), and `go test -json` emits no event for
+		// the test that hung: TestPass is all the report holds.
+		{runner: "go test", out: goReport, tests: parseGoJSON(goReport), cut: true},
+		// jest's default circus runner (packages/jest-circus/src/utils.ts) fails the test with this message.
+		{runner: "jest", out: "Exceeded timeout of 5000 ms for a test.\nAdd a timeout value to this test to increase the timeout, if this is a long-running test. See https://jestjs.io/docs/api#testname-fn-timeout.",
+			tests: map[string]bool{"outer passes": true, "outer hangs": false}},
+		// @vitest/runner's makeTimeoutMsg, shipped in @vitest/runner 2.1.9's dist/index.js.
+		{runner: "vitest", out: "Test timed out in 5000ms.\nIf this is a long-running test, pass a timeout value as the last argument or configure it globally with \"testTimeout\".",
+			tests: map[string]bool{"outer passes": true, "outer hangs": false}},
+		// mocha's lib/runnable.js builds this message, and the bench reads mocha as one whole-suite result.
+		{runner: "mocha", out: "Timeout of 2000ms exceeded. For async tests and hooks, ensure \"done()\" is called; if returning a Promise, ensure it resolves.",
+			tests: map[string]bool{"suite": false}},
+		{runner: "node --test", out: nodeReport, tests: parseTAP(nodeReport)},
+		// pytest-timeout fails the test itself (PYTEST_FAILURE_MESSAGE), so the -rA summary names it failed.
+		{runner: "pytest", out: pytestReport, tests: parsePytest(pytestReport)},
+		// pytest-timeout's session limit stops the run between tests ("session-timeout: ... sec exceeded" is the
+		// shouldfail message pytest_timeout.py sets): the tests that ran passed and the rest never ran.
+		{runner: "pytest (session timeout)", out: "PASSED test_a.py::test_a\n!!!! Interrupted: session-timeout: 30.0 sec exceeded !!!!",
+			tests: map[string]bool{"test_a.py::test_a": true}, cut: true},
+		// Its thread method dumps a "Timeout" separator and exits, which is the only statement it leaves.
+		{runner: "pytest (thread timeout)", out: "+++++++++++++++++++++++++++ Timeout +++++++++++++++++++++++++++\nPASSED test_a.py::test_a",
+			tests: map[string]bool{"test_a.py::test_a": true}, cut: true},
+		// cargo test --help names no timeout flag, so a passing cargo report is the suite's own verdict.
+		{runner: "cargo test", out: "test tests::passes ... ok\n\ntest result: ok. 1 passed; 0 failed\n",
+			tests: parseCargo("test tests::passes ... ok\n"), noTimeout: true},
+	} {
+		t.Run(tc.runner, func(t *testing.T) {
+			said, cut := runnerTimedOut(tc.tests, tc.out)
+			if tc.noTimeout {
+				if said != "" || cut {
+					t.Fatalf("%s has no timeout of its own, yet %q cut the run", tc.runner, said)
+				}
+				return
+			}
+			if cut != tc.cut {
+				t.Fatalf("cut = %v, want %v (said %q, outcomes %v)", cut, tc.cut, said, tc.tests)
+			}
+			named := false
+			for _, passed := range tc.tests {
+				named = named || !passed
+			}
+			if !cut && !named {
+				t.Fatalf("%s: its own timeout left a report that reads as a complete pass (%v)", tc.runner, tc.tests)
+			}
+			if cut && !strings.Contains(tc.out, said) {
+				t.Fatalf("%s: cut on %q, which the run never printed", tc.runner, said)
+			}
+		})
+	}
+}
+
+// node --test records its own timeout as a failed test, so the run is red rather than cut: a test that hangs on
+// the code under judgement is a witness, and reading the timeout as a cut would throw that verdict away.
+func TestPerTestKeepsTheVerdictOfANodeOwnTimeout(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs node")
+	}
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	dir := t.TempDir()
+	writeFile(t, dir, "a.test.js", "const test = require('node:test');\ntest('passes', () => {});\ntest('hangs', () => new Promise(() => {}));\n")
+	tests, _, out, err := perTest(dir, "node --test --test-timeout=300 a.test.js", time.Minute)
+	if err != nil {
+		t.Fatalf("err = %v, want the verdict node reported\n%s", err, tail(out, 400))
+	}
+	if passed, ok := tests["hangs"]; !ok || passed {
+		t.Fatalf("tests = %v, want hangs reported failed", tests)
 	}
 }
 
