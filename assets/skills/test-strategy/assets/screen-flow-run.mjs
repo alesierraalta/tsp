@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto';
-import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createRequire } from 'node:module';
+import { resolvePlaywright } from './playwright-helper.mjs';
 
 function parseArgs(argv) {
   const args = {};
@@ -23,34 +22,6 @@ function fail(code, message) {
 
 function loadJSON(filePath) {
   return JSON.parse(fs.readFileSync(filePath, 'utf8'));
-}
-
-function resolvePlaywright() {
-  const require = createRequire(import.meta.url);
-  const candidates = [];
-  if (process.env.SCREEN_FLOW_PLAYWRIGHT_DIR) {
-    candidates.push(path.join(process.env.SCREEN_FLOW_PLAYWRIGHT_DIR, 'playwright'));
-  } else {
-    candidates.push(path.join(process.cwd(), 'node_modules', 'playwright'));
-  }
-  if (process.env.SCREEN_FLOW_NO_GLOBAL_PLAYWRIGHT !== '1') {
-    try {
-      const globalRoot = execSync('npm root -g', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-      if (globalRoot) {
-        candidates.push(path.join(globalRoot, 'playwright'));
-      }
-    } catch {
-      // ignore if npm is unavailable
-    }
-  }
-  for (const candidate of candidates) {
-    try {
-      return require(candidate);
-    } catch {
-      // try next
-    }
-  }
-  return null;
 }
 
 function getLocator(page, step) {
