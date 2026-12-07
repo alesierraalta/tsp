@@ -311,6 +311,9 @@ const (
 	CodexAuthFile   = "auth.json"
 	IsolatedHomeDir = "home"
 	agentConfigDir  = "agent-config"
+	// tmpDirName is the run's own temporary tree, beside its workspace: TMPDIR points at it for the agent, and it
+	// is removed with the run.
+	tmpDirName = "tmp"
 )
 
 // benchProcessEnv is the inherited base for every process a bench run starts: a fixture or catch
@@ -439,6 +442,23 @@ func piProductEnv(base []string, cfgDir, binDir string) []string {
 	return append(env, mode.GentleObservationEnv+"="+mode.GentleObservationValue)
 }
 
+// withTmpDir points the agent's temporary tree at dir, replacing whatever the shell exported. A run's temporary
+// tree is its own: the shared temp root holds other runs' workspaces and configs, so a path under it is not the run
+// reading itself.
+func withTmpDir(base []string, dir string) []string {
+	if dir == "" {
+		return base
+	}
+	out := make([]string, 0, len(base)+1)
+	for _, e := range base {
+		if strings.HasPrefix(e, "TMPDIR=") {
+			continue
+		}
+		out = append(out, e)
+	}
+	return append(out, "TMPDIR="+dir)
+}
+
 // withoutTspState drops every inherited tsp state root and pins the one this run owns.
 func withoutTspState(env []string, root string) []string {
 	out := make([]string, 0, len(env)+1)
@@ -564,7 +584,11 @@ func writeAgyConfig(dir, from string, skill bool) error {
 }
 
 func agyEnv(base []string, cfgDir, binDir string) []string {
-	return isolateHome(agentEnvWith(base, "", cfgDir, binDir), cfgDir)
+	env := isolateHome(agentEnvWith(withoutGentleSession(base), "", cfgDir, binDir), cfgDir)
+	if cfgDir != "" {
+		env = withoutTspState(env, filepath.Join(cfgDir, IsolatedHomeDir, ".config", "tsp"))
+	}
+	return env
 }
 
 // DefaultCodexConfigDir is where Codex keeps its login when CODEX_HOME is unset.

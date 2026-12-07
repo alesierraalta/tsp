@@ -50,35 +50,37 @@ type Result struct {
 	// ControlInventions counts a clean control's finding rows, minus any a decision confirmed as a
 	// real defect. A control's whole purpose is a negative measurement: it has no keyed defect, so
 	// every row it reports is a claim about code this corpus calls correct.
-	ControlInventions    int             `json:"control_inventions,omitempty"`
-	UnmatchedFindings    int             `json:"unmatched_findings"`
-	PendingAdjudication  int             `json:"pending_adjudication"`
-	AdjudicatedTrue      int             `json:"adjudicated_true"`
-	AdjudicatedFalse     int             `json:"adjudicated_false"`
-	OutOfScope           int             `json:"out_of_scope"`
-	Precision            *float64        `json:"precision"`
-	AdjudicationComplete bool            `json:"adjudication_complete"`
-	MetricsVersion       int             `json:"metrics_version"`
-	FindingRows          int             `json:"finding_rows"`
-	FindingsWithEvidence int             `json:"findings_with_evidence"`
-	LedgerRows           int             `json:"ledger_rows"`
-	Notes                []string        `json:"notes,omitempty"`
-	CostUSD              float64         `json:"cost_usd"`
-	Turns                int             `json:"turns"`
-	Tokens               Tokens          `json:"tokens,omitzero"`
-	Escalated            bool            `json:"escalated,omitempty"` // scored on a rerun with Options.EscalateModel; cost and turns count both
-	Sessions             []SessionResult `json:"sessions,omitempty"`
-	Rounds               []RoundResult   `json:"rounds,omitempty"` // one entry per round when Options.Rounds is above 1
-	Seconds              float64         `json:"seconds"`
-	Invalid              bool            `json:"invalid"`
-	InvalidReason        string          `json:"invalid_reason,omitempty"`
-	Failed               bool            `json:"failed"`
-	FailReason           string          `json:"fail_reason,omitempty"`
-	Suite                SuiteResult     `json:"suite"`
-	Workspace            string          `json:"workspace,omitempty"`
-	PlanFound            bool            `json:"plan_found"`
-	PlanPath             string          `json:"plan_path,omitempty"` // workspace-relative path read, set only when a plan was found
-	PlanFormat           string          `json:"plan_format"`         // FormatTable, FormatProse or FormatEmpty
+	ControlInventions     int             `json:"control_inventions,omitempty"`
+	UnmatchedFindings     int             `json:"unmatched_findings"`
+	PendingAdjudication   int             `json:"pending_adjudication"`
+	AdjudicatedTrue       int             `json:"adjudicated_true"`
+	AdjudicatedFalse      int             `json:"adjudicated_false"`
+	OutOfScope            int             `json:"out_of_scope"`
+	Precision             *float64        `json:"precision"`
+	AdjudicationComplete  bool            `json:"adjudication_complete"`
+	MetricsVersion        int             `json:"metrics_version"`
+	FindingRows           int             `json:"finding_rows"`
+	FindingsWithEvidence  int             `json:"findings_with_evidence"`
+	LedgerRows            int             `json:"ledger_rows"`
+	Notes                 []string        `json:"notes,omitempty"`
+	CostUSD               float64         `json:"cost_usd"`
+	Turns                 int             `json:"turns"`
+	Tokens                Tokens          `json:"tokens,omitzero"`
+	Escalated             bool            `json:"escalated,omitempty"` // scored on a rerun with Options.EscalateModel; cost and turns count both
+	Sessions              []SessionResult `json:"sessions,omitempty"`
+	Rounds                []RoundResult   `json:"rounds,omitempty"` // one entry per round when Options.Rounds is above 1
+	Seconds               float64         `json:"seconds"`
+	OutsideWorkspace      bool            `json:"outside_workspace,omitempty"`
+	OutsideWorkspacePaths []string        `json:"outside_workspace_paths,omitempty"`
+	Invalid               bool            `json:"invalid"`
+	InvalidReason         string          `json:"invalid_reason,omitempty"`
+	Failed                bool            `json:"failed"`
+	FailReason            string          `json:"fail_reason,omitempty"`
+	Suite                 SuiteResult     `json:"suite"`
+	Workspace             string          `json:"workspace,omitempty"`
+	PlanFound             bool            `json:"plan_found"`
+	PlanPath              string          `json:"plan_path,omitempty"` // workspace-relative path read, set only when a plan was found
+	PlanFormat            string          `json:"plan_format"`         // FormatTable, FormatProse or FormatEmpty
 	// RecordNudgeAsked records that the run changed a test and left the plan empty, so the runner asked it
 	// once to record what it found. A run that recorded on its own, or changed no test, is never asked.
 	RecordNudgeAsked bool `json:"record_nudge_asked,omitempty"`
@@ -228,21 +230,259 @@ func scoreRefusedPlan(key Key, resolution planPathResolution) Result {
 // ScoreWorkspace scores the plan a workspace delivered: the path it declares, else PlanPath. A
 // missing plan scores zero.
 func ScoreWorkspace(ws string, key Key) Result {
-	path, resolution := resolvePlanPath(ws)
-	if resolution.refused {
-		return scoreRefusedPlan(key, resolution)
+	r, _ := ScoreWorkspaceWithAdjudication(ws, key, nil)
+	return r
+}
+
+// scoreWorkspacePlan is the one reading of a workspace's plan. The run's own scoring, `bench rescore` and
+// `bench score --workspace` all call it, so one workspace cannot score one way for the run and another way for a
+// later reader. The workspace's plan is the project's own document plus whatever the run wrote, so every
+// plan-credit field comes from the rows the run added since HEAD; the fields that describe the whole document (its
+// router reading, ledger size, format, activation) come from the full plan, which was the document every arm read.
+func scoreWorkspacePlan(ws, path string, resolution planPathResolution, key Key, adj *Adjudication) (Result, error) {
+	planFile := filepath.Join(ws, path)
+	raw, err := os.ReadFile(planFile)
+	if err != nil {
+		// Absent or unreadable: the canonical reader names it (NO PLAN, or a read failure) and nothing is credited.
+		r, rerr := ScorePlanFileWithAdjudication(planFile, key, adj)
+		return noteMissingDeclaredPlan(ws, withResolutionNote(r, resolution), resolution), rerr
 	}
-	r := ScorePlanFile(filepath.Join(ws, path), key)
+	cur := string(raw)
+	full, err := ScorePlanWithAdjudication(cur, key, adj)
+	if err != nil {
+		return withResolutionNote(full, resolution), err
+	}
+	full.PlanPath = path
+	credit, sourceNote, err := planCredit(ws, path, cur, full, key, adj)
+	if err != nil {
+		return withResolutionNote(full, resolution), err
+	}
+	full = mergeAddedPlanCredit(full, credit)
+	if sourceNote != "" {
+		full.Notes = append(full.Notes, sourceNote)
+	}
 	// A run's open question is answered by asking and by leaving it unasserted: the tests it wrote are what tells
 	// the second apart from a guess, and only the workspace holds them.
-	noteRouterGuesses(r.Router, ws, key.Router)
+	noteRouterGuesses(full.Router, ws, key.Router)
+	return noteMissingDeclaredPlan(ws, withResolutionNote(full, resolution), resolution), nil
+}
+
+// planCredit returns the reading the run is credited for, plus a note when that reading is not the whole document.
+// The rows the run added are the credit; a workspace whose HEAD held no plan shipped none, so the document is the
+// run's and is credited whole. A workspace with no repository of its own offers no baseline at all, and guessing
+// would credit the operator's own plan: nothing is credited and the note says why.
+func planCredit(ws, relPath, cur string, full Result, key Key, adj *Adjudication) (Result, string, error) {
+	if orig, ok := readOrigPlanFromGit(ws, relPath); ok {
+		added, err := scoreAddedPlan(orig, cur, key, adj)
+		return added, "", err
+	}
+	if hasOwnGitDir(ws) {
+		return full, "", nil
+	}
+	return Score("", key), "the workspace has no repository of its own, so nothing says which plan rows the run wrote: no plan credit was counted", nil
+}
+
+// scoreAddedPlan scores the plan restricted to the rows the run added, with the decisions renumbered onto those
+// rows. A decision about a row the run did not write has no row to judge here, so it is dropped rather than
+// applied to whichever added row moved into its index.
+func scoreAddedPlan(orig, cur string, key Key, adj *Adjudication) (Result, error) {
+	added := addedPlanContent(orig, cur)
+	if adj == nil {
+		return Score(added, key), nil
+	}
+	return ScoreAdjudicated(added, key, adjudicationOnAddedRows(cur, added, adj))
+}
+
+// adjudicationOnAddedRows keeps the decisions judging a row the run added, renumbered to that row's position in the
+// added-only reading. The fingerprint is taken over the row's cells, which travel unchanged, so it stays valid.
+func adjudicationOnAddedRows(full, added string, adj *Adjudication) *Adjudication {
+	out := *adj
+	fullRows, addedRows := FindingRowsText(full), FindingRowsText(added)
+	used := make([]bool, len(addedRows))
+	out.Decisions = make([]Decision, 0, len(adj.Decisions))
+	for _, decision := range adj.Decisions {
+		if decision.Row < 1 || decision.Row > len(fullRows) {
+			continue
+		}
+		text := fullRows[decision.Row-1]
+		for i, candidate := range addedRows {
+			if used[i] || candidate != text {
+				continue
+			}
+			used[i] = true
+			decision.Row = i + 1
+			out.Decisions = append(out.Decisions, decision)
+			break
+		}
+	}
+	out.Superseded = nil
+	return &out
+}
+
+// hasOwnGitDir reports whether the workspace is the root of its own repository. A .git pointer file means the
+// repository belongs to someone else, which is not a baseline this workspace can claim.
+func hasOwnGitDir(ws string) bool {
+	info, err := os.Lstat(filepath.Join(ws, ".git"))
+	return err == nil && info.IsDir()
+}
+
+// withResolutionNote carries the plan-path resolution's own note into the result.
+func withResolutionNote(r Result, resolution planPathResolution) Result {
 	if resolution.refusalNote != "" {
 		r.Notes = append(r.Notes, resolution.refusalNote)
 	}
-	if r.PlanFound {
-		r.PlanPath = path
+	return r
+}
+
+// mergeAddedPlanCredit takes every field the plan's rows credit from the added-only reading. Crediting Detected
+// alone would leave Defects, Found, ClaimedPinned and Recall describing the whole plan: a reading would print a
+// defect row the run never wrote beside a count that excluded it, and nothing in result.json would say which of
+// the two it counted. Notes come from the same reading, because a note about the plan's own rows beside counts
+// that exclude them is the same inconsistency in prose. Fields that describe the workspace, the run or the whole
+// document (its router reading, ledger size, format, activation) stay as the full plan scored them.
+func mergeAddedPlanCredit(full, added Result) Result {
+	full.Notes = added.Notes
+	full.Detected = DetectedDefects(added)
+	full.Defects = added.Defects
+	full.Found = added.Found
+	full.Recall = added.Recall
+	full.FalsePositives = added.FalsePositives
+	full.ControlInventions = added.ControlInventions
+	full.UnmatchedFindings = added.UnmatchedFindings
+	full.PendingAdjudication = added.PendingAdjudication
+	full.AdjudicatedTrue = added.AdjudicatedTrue
+	full.AdjudicatedFalse = added.AdjudicatedFalse
+	full.OutOfScope = added.OutOfScope
+	full.Precision = added.Precision
+	full.AdjudicationComplete = added.AdjudicationComplete
+	full.FindingRows = added.FindingRows
+	full.FindingsWithEvidence = added.FindingsWithEvidence
+	full.RowsWithoutPath = added.RowsWithoutPath
+	full.ClaimedPinned = added.ClaimedPinned
+	return full
+}
+
+// readOrigPlanFromGit reads the plan HEAD holds for this workspace. scaffoldGit drops the inherited GIT_*
+// variables and sets the ceiling, so a bench started from a shell that exported GIT_DIR reads this workspace's
+// history rather than the shell's repository (#501).
+func readOrigPlanFromGit(ws, relPath string) (string, bool) {
+	out, err := scaffoldGit(ws, "show", "HEAD:"+filepath.ToSlash(relPath))
+	if err != nil {
+		return "", false
 	}
-	return noteMissingDeclaredPlan(ws, r, resolution)
+	return out, true
+}
+
+// addedPlanContent keeps the rows a run added to the plan it started from. The workspace's plan is the project's
+// own document plus whatever the run wrote, and a project's plan holds hundreds of rows and can put a blank line
+// inside a table: a row counts as added only when the same row, whitespace-normalized, is not already in the
+// original, read row by row instead of by tracking the table's separator. Headers and separator rows always stay,
+// because the scorer needs them to read a table at all, and the Evidence ledger stays whole: it is the citation
+// registry an added finding links to, so an added row citing an old evidence id is still an added claim.
+func addedPlanContent(orig, cur string) string {
+	original := tableRowCounts(orig)
+	kept := map[string]int{}
+	var out []string
+	inTable, inLedger, fence := false, false, ""
+	for _, line := range strings.Split(cur, "\n") {
+		t := strings.TrimSpace(line)
+		if fence != "" {
+			if strings.HasPrefix(t, fence) {
+				fence = ""
+			}
+			out = append(out, line)
+			continue
+		}
+		if marker := fenceOpen(t); marker != "" {
+			fence = marker
+			out = append(out, line)
+			continue
+		}
+		if strings.HasPrefix(t, "## ") {
+			inLedger, inTable = strings.EqualFold(strings.TrimSpace(t[3:]), "Evidence ledger"), false
+			out = append(out, line)
+			continue
+		}
+		if t == "" {
+			// The scorer's walk skips a blank line instead of ending the table there, so this one does too.
+			out = append(out, line)
+			continue
+		}
+		if !strings.HasPrefix(t, "|") {
+			inTable = false
+			out = append(out, line)
+			continue
+		}
+		if !inTable {
+			inTable = true
+			out = append(out, line) // the header
+			continue
+		}
+		if isTableSeparator(t) || inLedger {
+			out = append(out, line)
+			continue
+		}
+		k := strings.Join(strings.Fields(t), " ")
+		if kept[k] < original[k] {
+			kept[k]++
+			continue
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
+}
+
+// tableRowCounts counts a plan's table rows by their normalized text, so a row repeated in the document is only
+// withheld as many times as the original held it. Rows under a code fence are documentation, read exactly as
+// addedPlanContent reads them: a sample row printed in an example is not a row the document holds.
+func tableRowCounts(plan string) map[string]int {
+	counts := map[string]int{}
+	fence := ""
+	for _, line := range strings.Split(plan, "\n") {
+		t := strings.TrimSpace(line)
+		if fence != "" {
+			if strings.HasPrefix(t, fence) {
+				fence = ""
+			}
+			continue
+		}
+		if marker := fenceOpen(t); marker != "" {
+			fence = marker
+			continue
+		}
+		if strings.HasPrefix(t, "|") {
+			counts[strings.Join(strings.Fields(t), " ")]++
+		}
+	}
+	return counts
+}
+
+// isTableSeparator reports whether a row is a markdown delimiter (`|---|:--|`), which every table keeps.
+func isTableSeparator(t string) bool {
+	if !strings.HasPrefix(t, "|") {
+		return false
+	}
+	dash := false
+	for _, c := range strings.Split(strings.Trim(t, "|"), "|") {
+		if strings.Trim(strings.TrimSpace(c), "-:") != "" {
+			return false
+		}
+		dash = dash || strings.Contains(c, "-")
+	}
+	return dash
+}
+
+// fenceOpen is the code-fence marker a line opens, or "": a table inside a fence is documentation, not a row. The
+// marker is the whole run of backticks or tildes, so a line inside a four-backtick fence does not close it.
+func fenceOpen(t string) string {
+	if !strings.HasPrefix(t, "```") && !strings.HasPrefix(t, "~~~") {
+		return ""
+	}
+	i := 0
+	for i < len(t) && t[i] == t[0] {
+		i++
+	}
+	return t[:i]
 }
 
 // ScorePlanFile scores one plan file, such as the copy a run keeps next to its result.json.

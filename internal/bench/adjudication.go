@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	plancheck "github.com/alesierraalta/tsp/internal/plan"
@@ -199,26 +198,27 @@ func ScorePlanFileWithAdjudication(path string, key Key, adj *Adjudication) (Res
 		}
 		return r, nil
 	}
-	r, err := ScoreAdjudicated(string(raw), key, adj)
+	return ScorePlanWithAdjudication(string(raw), key, adj)
+}
+
+// ScorePlanWithAdjudication scores plan text a caller has already read and reports it as a found plan. The workspace
+// reading takes this path so it reads the file once: a second read is a second answer, and a scorer that credited
+// rows from one read and compared them against another could certify a row nobody wrote.
+func ScorePlanWithAdjudication(plan string, key Key, adj *Adjudication) (Result, error) {
+	r, err := ScoreAdjudicated(plan, key, adj)
 	r.PlanFound = true
 	return r, err
 }
 
 // ScoreWorkspaceWithAdjudication scores the plan a workspace delivered — the path it declares, else
-// PlanPath — and applies a record to it.
+// PlanPath — and applies a record to it. It is the workspace reading ScoreWorkspace uses, so a rescore or a
+// `bench score --workspace` credits exactly the rows the run's own scoring did.
 func ScoreWorkspaceWithAdjudication(ws string, key Key, adj *Adjudication) (Result, error) {
 	path, resolution := resolvePlanPath(ws)
 	if resolution.refused {
 		return scoreRefusedPlan(key, resolution), nil
 	}
-	r, err := ScorePlanFileWithAdjudication(filepath.Join(ws, path), key, adj)
-	if resolution.refusalNote != "" {
-		r.Notes = append(r.Notes, resolution.refusalNote)
-	}
-	if r.PlanFound {
-		r.PlanPath = path
-	}
-	return noteMissingDeclaredPlan(ws, r, resolution), err
+	return scoreWorkspacePlan(ws, path, resolution, key, adj)
 }
 
 // ApplyAdjudication applies decisions only after their case, row text, and keyed defect references are verified.

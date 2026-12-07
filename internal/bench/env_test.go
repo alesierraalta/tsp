@@ -502,3 +502,41 @@ func TestAProductReadingRecordsTheHeadlessLoop(t *testing.T) {
 		}
 	}
 }
+
+// The per-run copy carries the operator's copied login, so every directory under it stays owner-only: a 0755
+// directory inside the agent config tree lets another local user read the credential path even when the file
+// itself is 0600.
+func TestCloneAgentConfigKeepsTheTokenTreePrivate(t *testing.T) {
+	from := t.TempDir()
+	login := filepath.Join(from, IsolatedHomeDir, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(login, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	token := filepath.Join(login, AgyAuthFile)
+	if err := os.WriteFile(token, []byte("synthetic-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	to := filepath.Join(t.TempDir(), "agent-config")
+	if err := cloneAgentConfig(from, to, ConfigBench); err != nil {
+		t.Fatalf("cloneAgentConfig: %v", err)
+	}
+
+	if err := filepath.WalkDir(to, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && info.Mode().Perm() != 0o700 {
+			t.Errorf("directory %s = %04o, want 0700: it holds the copied login", path, info.Mode().Perm())
+		}
+		if d.Name() == AgyAuthFile && info.Mode().Perm() != 0o600 {
+			t.Errorf("%s = %04o, want 0600", path, info.Mode().Perm())
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

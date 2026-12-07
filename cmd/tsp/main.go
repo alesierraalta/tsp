@@ -2415,6 +2415,12 @@ func runBenchRun(args []string) (exitCode int) {
 		return 2
 	}
 	explicitOut := *out != ""
+	// A config directory an earlier agy run built under a fixed name holds a copy of the login and nothing removed
+	// it. Clearing it before the emptiness check is what lets a rerun into that directory proceed.
+	if err := removeLegacyBenchConfig(*out); err != nil {
+		fmt.Fprintln(os.Stderr, "bench config:", err)
+		return 1
+	}
 	resolvedOut, err := resolveBenchOutDir(*benchDir, *out, time.Now())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "bench run: %v\n", err)
@@ -2441,7 +2447,7 @@ func runBenchRun(args []string) (exitCode int) {
 		} else if *runner == bench.RunnerClaude {
 			from = defaultConfigDir()
 		}
-		if *runner == bench.RunnerPi || *runner == bench.RunnerCodex || *runner == bench.RunnerClaude {
+		if *runner == bench.RunnerPi || *runner == bench.RunnerCodex || *runner == bench.RunnerClaude || *runner == bench.RunnerAgy {
 			var err error
 			cfgDir, err = allocOwnedBenchConfig(*out, "."+*runner+"-none-config")
 			if err != nil {
@@ -2462,7 +2468,13 @@ func runBenchRun(args []string) (exitCode int) {
 		skillFile = ""
 	case *runner == bench.RunnerAgy:
 		from := bench.DefaultAgyConfigDir()
-		cfgDir = filepath.Join(*out, ".agy-agent-config")
+		var err error
+		cfgDir, err = allocOwnedBenchConfig(*out, ".agy-agent-config")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "bench config:", err)
+			return 1
+		}
+		ownedCfgDir = cfgDir
 		if err := bench.WriteBenchAgyConfig(cfgDir, from); err != nil {
 			fmt.Fprintln(os.Stderr, "bench config:", err)
 			return 1
