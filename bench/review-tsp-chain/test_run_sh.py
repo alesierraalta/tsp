@@ -201,6 +201,23 @@ class Launcher(unittest.TestCase):
         self.assertIn(exact, proc.stderr)
         self.assertIn("refusing to guess", proc.stderr)
 
+    def test_run_ab_removes_temp_dir_after_moving_results(self):
+        tmpdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
+        env = os.environ.copy()
+        env["TMPDIR"] = tmpdir
+        env["PATH"] = f"{self.bin}:{env['PATH']}"
+        env["FAKE_TSP_LOG"] = self.log
+        proc = subprocess.run(
+            ["bash", RUN, self.root, MODEL, os.path.join(self.cases, "*")],
+            env=env,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(os.path.exists(os.path.join(self.arm_dir("A", self.hashed), "1", "result.json")))
+        self.assertEqual(os.listdir(tmpdir), [], f"leaked temp directories: {os.listdir(tmpdir)}")
+
 
 if __name__ == "__main__":
     unittest.main()
