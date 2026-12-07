@@ -282,10 +282,17 @@ func piVersion() (string, bool) {
 // a host with none is visible as a host with none instead of as a host that merely exists.
 // skillsDrifted names the skills whose files on disk differ from the manifest this build embeds.
 // A file missing on disk is not drift: skillsPresent already reports that, and a sync installs it.
+// A skill another tool owns is not drift either: tsp never wrote it, so it is reported as foreign
+// and left alone instead of being counted as modified since install.
 func skillsDrifted(skillsDir string) (int, []string) {
 	count := 0
 	paths := make([]string, 0, 2)
 	for _, name := range assets.SkillNames() {
+		if data, err := os.ReadFile(filepath.Join(skillsDir, name, "SKILL.md")); err == nil {
+			if _, foreign := assets.ForeignSkillAuthor(name, data); foreign {
+				continue
+			}
+		}
 		drifted := false
 		err := fs.WalkDir(assets.Skills(), name, func(path string, entry fs.DirEntry, err error) error {
 			if err != nil || entry.IsDir() {

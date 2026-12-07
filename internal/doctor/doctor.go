@@ -15,7 +15,6 @@ import (
 	"github.com/alesierraalta/tsp/internal/assets"
 	"github.com/alesierraalta/tsp/internal/hookcmd"
 	"github.com/alesierraalta/tsp/internal/skilltree"
-	"github.com/alesierraalta/tsp/internal/state"
 )
 
 // SkillStatus is one embedded skill's presence and freshness in the config dir.
@@ -79,11 +78,6 @@ func Run(cfgDir string, lookPath func(string) (string, error)) Report {
 func RunWith(cfgDir string, lookPath func(string) (string, error), probe func(command string) error) Report {
 	r := Report{ConfigDir: cfgDir, Problems: []string{}}
 	skills := assets.Skills()
-	installState, _ := state.Load()
-	var claudeAssets map[string]state.AssetRecord
-	if installState != nil && installState.Hosts != nil {
-		claudeAssets = installState.Hosts["claude"].Assets
-	}
 	for _, name := range assets.SkillNames() {
 		st := SkillStatus{Name: name}
 		target := filepath.Join(cfgDir, "skills", name)
@@ -92,12 +86,10 @@ func RunWith(cfgDir string, lookPath func(string) (string, error), probe func(co
 			st.Installed = true
 			st.Matches = matches(skills, name, target)
 			if !st.Matches {
-				if _, recorded := claudeAssets[skillMD]; !recorded {
-					if data, err := os.ReadFile(skillMD); err == nil {
-						if author, foreign := assets.ForeignSkillAuthor(name, data); foreign {
-							st.Foreign = true
-							st.ForeignAuthor = author
-						}
+				if data, err := os.ReadFile(skillMD); err == nil {
+					if author, foreign := assets.ForeignSkillAuthor(name, data); foreign {
+						st.Foreign = true
+						st.ForeignAuthor = author
 					}
 				}
 			}

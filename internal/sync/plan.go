@@ -101,7 +101,7 @@ func buildHostPlan(in PlanInput, deps PlanDeps, host Host) ([]Action, error) {
 	hostState := hostState(in.State, host.Name)
 	actions := make([]Action, 0, len(claims)+len(hostState.Assets)+1)
 
-	foreignSkills := detectForeignSkills(in.Components, claims, host, hostState, deps)
+	foreignSkills := detectForeignSkills(in.Components, host, deps)
 	for component, author := range foreignSkills {
 		actions = append(actions, Action{
 			Class:     ActionForeignSkill,
@@ -190,19 +190,15 @@ func buildHostPlan(in PlanInput, deps PlanDeps, host Host) ([]Action, error) {
 	return actions, nil
 }
 
-func detectForeignSkills(components []manifest.Component, claims map[string]assetClaim, host Host, hostState state.HostState, deps PlanDeps) map[string]string {
-	recordedComponents := make(map[string]bool)
-	for path, claim := range claims {
-		if _, ok := hostState.Assets[path]; ok {
-			recordedComponents[claim.component] = true
-		}
-	}
+// detectForeignSkills names the same-named skills another tool owns. A non-empty SKILL.md author
+// that differs from the embedded skill's author is direct evidence about who owns the directory now,
+// so it wins over a state record: tsp may have installed the skill earlier and another tool later
+// replaced it. A copy with no author, or with tsp's own author, stays tsp's, so a user edit still
+// reads as modified.
+func detectForeignSkills(components []manifest.Component, host Host, deps PlanDeps) map[string]string {
 	foreign := make(map[string]string)
 	for _, component := range components {
 		if component.Kind != manifest.KindSkill || !manifest.AppliesTo(host.Name, component) {
-			continue
-		}
-		if recordedComponents[component.ID] {
 			continue
 		}
 		skillMD := filepath.Join(host.componentDir(manifest.KindSkill), component.ID, "SKILL.md")

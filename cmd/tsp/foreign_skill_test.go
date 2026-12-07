@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -173,4 +175,117 @@ func TestForeignSkillWithoutAuthorTreatedAsUntracked(t *testing.T) {
 	if strings.Contains(out, "another tool's skill") {
 		t.Fatalf("sync unexpectedly treated authorless skill as foreign:\n%s", out)
 	}
+}
+
+func TestForeignSkillOverwrittenAfterInitialSync(t *testing.T) {
+	home := syncTestHome(t)
+	bin := buildCLI(t)
+	claudeDir := filepath.Join(home, ".claude")
+	opencodeDir := filepath.Join(home, ".config", "opencode")
+	geminiDir := filepath.Join(home, ".gemini")
+	run := func(args ...string) (string, int) {
+		t.Helper()
+		return runCLIEnv(t, bin, []string{"HOME=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, ".config")}, args...)
+	}
+
+	// The user installed tsp first, so state.json records go-testing on every host.
+	if out, code := run("sync"); code != 0 {
+		t.Fatalf("initial sync exited %d:\n%s", code, out)
+	}
+
+	foreignBody := []byte("---\nname: go-testing\ndescription: \"Gentle AI go-testing\"\nmetadata:\n  author: \"gentleman-programming\"\n  version: \"1.0\"\n---\n\n# Gentle AI Go Testing\n")
+	var foreignPaths []string
+	for _, dir := range []string{claudeDir, opencodeDir, geminiDir} {
+		p := filepath.Join(dir, "skills", "go-testing", "SKILL.md")
+		// Another tool later replaced the copy tsp had installed.
+		if err := os.WriteFile(p, foreignBody, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		foreignPaths = append(foreignPaths, p)
+	}
+	wantDigest := sha256.Sum256(foreignBody)
+	assertForeignUntouched := func(t *testing.T, step string) {
+		t.Helper()
+		for _, p := range foreignPaths {
+			got, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatalf("%s: read %s: %v", step, p, err)
+			}
+			if sha256.Sum256(got) != wantDigest {
+				t.Fatalf("%s: %s changed (sha256 %x, want %x)", step, p, sha256.Sum256(got), wantDigest)
+			}
+		}
+	}
+	assertNoBackup := func(t *testing.T, step string) {
+		t.Helper()
+		backups := filepath.Join(home, ".config", "tsp", "backups")
+		entries, err := os.ReadDir(backups)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatalf("%s: read backup store: %v", step, err)
+		}
+		if len(entries) > 0 {
+			t.Fatalf("%s: a backup snapshot was written for a foreign skill: %v", step, entries)
+		}
+	}
+
+	wantLine := "go-testing: another tool's skill (author gentleman-programming), left alone"
+
+	out, code := run("sync")
+	if code != 0 {
+		t.Fatalf("sync exited %d:\n%s", code, out)
+	}
+	if !strings.Contains(out, wantLine) {
+		t.Fatalf("sync output missing %q:\n%s", wantLine, out)
+	}
+	if !strings.Contains(out, "foreign-skill=1") {
+		t.Fatalf("sync output missing foreign-skill=1 in plan:\n%s", out)
+	}
+	if strings.Contains(out, "modified:") {
+		t.Fatalf("sync output unexpectedly reported modified:\n%s", out)
+	}
+	assertForeignUntouched(t, "sync")
+	assertNoBackup(t, "sync")
+
+	out, code = run("sync", "--force")
+	if code != 0 {
+		t.Fatalf("sync --force exited %d:\n%s", code, out)
+	}
+	if !strings.Contains(out, wantLine) {
+		t.Fatalf("sync --force output missing %q:\n%s", wantLine, out)
+	}
+	if strings.Contains(out, "replaced (snapshot at ") {
+		t.Fatalf("sync --force unexpectedly backed up/replaced foreign skill:\n%s", out)
+	}
+	assertForeignUntouched(t, "sync --force")
+	assertNoBackup(t, "sync --force")
+
+	out, code = run("doctor")
+	if code != 0 {
+		t.Fatalf("doctor exited %d:\n%s", code, out)
+	}
+	if !strings.Contains(out, "another tool's skill (author gentleman-programming), left alone") {
+		t.Fatalf("doctor output missing foreign skill line:\n%s", out)
+	}
+	if strings.Contains(out, "modified since install") {
+		t.Fatalf("doctor hosts block unexpectedly reported modified since install:\n%s", out)
+	}
+	if !strings.Contains(out, "healthy") {
+		t.Fatalf("doctor did not report a healthy install:\n%s", out)
+	}
+	assertForeignUntouched(t, "doctor")
+
+	for _, args := range [][]string{
+		{"repair", "--dry-run"},
+		{"repair"},
+	} {
+		out, code = run(args...)
+		if code != 0 {
+			t.Fatalf("%v exited %d:\n%s", args, code, out)
+		}
+		if !strings.Contains(out, "already healthy") {
+			t.Fatalf("%v output missing 'already healthy':\n%s", args, out)
+		}
+		assertForeignUntouched(t, fmt.Sprint(args))
+	}
+	assertNoBackup(t, "repair")
 }

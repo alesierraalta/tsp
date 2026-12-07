@@ -500,7 +500,7 @@ func sameStrings(left, right []string) bool {
 }
 
 func formatCounts(counts map[ActionClass]int) string {
-	ordered := []ActionClass{ActionCreate, ActionUpdate, ActionModified, ActionOK, ActionOrphan, ActionForeign, ActionHook}
+	ordered := []ActionClass{ActionCreate, ActionUpdate, ActionModified, ActionOK, ActionOrphan, ActionForeign, ActionForeignSkill, ActionHook}
 	parts := make([]string, 0, len(ordered))
 	for _, class := range ordered {
 		if count := counts[class]; count > 0 {
