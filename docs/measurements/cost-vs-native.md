@@ -1,0 +1,58 @@
+# TSP vs the native agent: cost per defect caught
+
+## Decision (owner, 2026-12-07)
+
+TSP is judged against the native agent (same model, `--agent-config none`) by **defects caught and cost per defect caught**, not by total cost.
+Matching the native agent's total cost is not a target, and neither is a balance between cost and catches. The aim is the most complete search for defects.
+
+- A change that adds cost has to pay for itself in catches. For example, 10% more cost for 2% more catches is not worth it, because cost per catch rises.
+- Catches should come first from deterministic tools (fuzzers, mutation, race detectors, property and metamorphic drivers) that the `tsp` binary runs. They find defects without spending model turns.
+
+## Reading
+
+Both arms used `openai-codex/gpt-6-luna` through `--runner pi`, 3 runs per case and concurrency 3 (672 case-runs per arm). The readings are in `~/.cache/tsp-full/results-<arm>`.
+
+| Arm | Caught (defect-runs) | Total cost | Turns | Cost per catch |
+| --- | --- | --- | --- | --- |
+| `leancore2b` (`0.8.0-core.2`) | 799/958 | $1.7183 | 5,433 | $0.00215 |
+| `native3` | 491/959 | $1.5519 | 4,933 | $0.00316 |
+
+The lean core catches 1.63x as many defects as the native agent at about 32% lower cost per catch. Its total cost is 10.7% higher.
+
+## Why the total is higher
+
+The figures in this section and the next come from the transcripts of the two arms above, without new model calls.
+Both arms are billed at the same rates: $0.10/M input tokens, $0.01/M cache-read tokens and $0.50/M output tokens.
+
+- Each turn costs the same in both arms ($0.000316 for the lean core vs $0.000315 for native), so the gap comes from the number of turns.
+- In 666 of 667 runs, the lean core's first action is reading `SKILL.md`, whose body is 1,330 tokens.
+- Without that turn, the lean core uses 7.25 turns per run vs 7.34 for native. It also runs its first test just as early (turn 4.97 vs 4.92).
+- So the extra cost is the cost of the skill itself: the turn that reads it, plus its text carried on every later turn.
+
+## Ways to cut cost, and what each saves
+
+Each saving is measured against the lean core's $1.7183. None of these changes was tried with a real model run.
+
+| Change | Saving | Lean core total after | Note |
+| --- | --- | --- | --- |
+| Stop at the last new failing test | $0.098 | $1.6205 | Removes the final report turn in 250 of 274 shortened runs |
+| Skill cut to 500 tokens | $0.105 | $1.6128 | Effect on catches unknown; the rule cuts in core.3 and core.4 lost catches |
+| Both of the above | $0.200 | $1.518 | Below native, with both risks above |
+| No re-reading of unchanged files | $0.019 | $1.699 | |
+| Reference guides read only on their trigger | $0.004 | $1.714 | Only 28 runs read a `references/*.md` file |
+| Skill placed in the first prompt instead of read with a tool call | $0.081 | $1.6371 | The merged first call gets no cache discount |
+| Compression that keeps every rule (1,330 → 1,235 tokens) | $0.017 | ~$1.70 | Lower limit is about 600 words of body |
+| Opening of the prompt reused from the cache in every run, skill included | $0.157 | $1.5616 | Upper bound; still above native |
+
+The provider reuses the opening of the prompt (the system prompt and tools) at exactly 1,280 tokens for the lean core and 1,024 for native.
+It does so in only about 0.5% of first calls, although runs start within seconds of each other.
+
+## Corrections to earlier notes
+
+- The figure "4–14 turns after the first red", from the lean-core cost-driver notes, counted Go build errors as failing tests. The lean core actually takes 1.3 turns on average after the last failing test, and that turn is mostly the final report.
+- The reference file that every run read was `SKILL.md` itself, not a `references/*.md` guide.
+
+## What could change this verdict
+
+A change to the skill has to be measured in paired runs. Both arms run at the same time, with the same model, cases and number of runs.
+It is reported as cost per catch, together with the number of catches.
