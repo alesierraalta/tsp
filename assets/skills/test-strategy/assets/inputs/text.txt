@@ -1,0 +1,51 @@
+# One input per line. A line starting with " is a JSON string: it is decoded, so \t \n \r \0 \" \\ \uXXXX and lone surrogate escapes survive.
+# Genuine empty or whitespace-only inputs are quoted ("" and "  "): a blank line in this file is skipped, never an input.
+# Lines starting with # are notes for whoever edits the pack; the reader skips them. Unquoted lines are taken literally.
+#
+# empty and whitespace-only
+""
+"  "
+"\t"
+"\n"
+" \n "
+#
+# leading and trailing spaces and hyphens
+" a"
+"a "
+"  a  "
+-a
+a-
+-
+--
+#
+# embedded separators
+a,b
+a|b
+a;b
+"a\tb"
+"a\nb"
+"a\r\nb"
+#
+# quotes and backslashes
+"say \"hi\""
+'say "hi"'
+"c:\\temp\\x"
+a\\b
+#
+# control characters
+"\u0000"
+"a\u0000b"
+"\u0007"
+#
+# blank lines inside multi-line text
+"first\n\nsecond"
+"line1\n\nline2\n"
+"\n\n\n"
+#
+# markdown table rows with a blank line between them
+"| a | b |\n\n| 1 | 2 |"
+"| a | b |\n|---|---|\n| 1 | 2 |"
+"| a | b |\n\n|---|---|\n| 1 | 2 |"
+#
+# very long single line: 100000 x's, build with 'x'.repeat(100000) / strings.Repeat("x", 100000)
+# very long single token: 1000000 a's, build with 'a'.repeat(1_000_000) / strings.Repeat("a", 1_000_000)

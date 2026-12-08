@@ -1,0 +1,53 @@
+# One input per line. A line starting with " is a JSON string: it is decoded, so \t \n \r \0 \" \\ \uXXXX and lone surrogate escapes survive.
+# Genuine empty or whitespace-only inputs are quoted ("" and "  "): a blank line in this file is skipped, never an input.
+# Lines starting with # are notes for whoever edits the pack; the reader skips them. Unquoted lines are taken literally.
+#
+# prototype and builtin keys
+__proto__
+constructor
+prototype
+toString
+hasOwnProperty
+valueOf
+length
+#
+# empty, spaced and punctuated keys
+""
+" "
+"  "
+"a.b"
+"a[0]"
+"a/b"
+"dotted.path.deep"
+"a b"
+#
+# duplicate keys in one document: the reader keeps the last one
+{"a":1,"a":2}
+{"a":{"b":1},"a":{"b":2}}
+{"a":null,"a":1}
+#
+# explicit null versus absent
+null
+{"a":null}
+{"a":null,"b":1}
+{"b":1}
+{"a":null,"b":null}
+#
+# values and keys a merge or patch may carry
+{"a":"__proto__"}
+{"constructor":1}
+{"items":[null]}
+{"":1}
+{"a":{"__proto__":{"x":1}}}
+#
+# nesting and magnitude
+{"a":{"b":{"c":{"d":{"e":1}}}}}
+# key of 10000 characters: 'k'.repeat(10000) / strings.Repeat("k", 10000)
+# 10000 sibling keys: build with Object.fromEntries([...Array(10000)].map((_, i) => ['k' + i, i]))
+#
+# shapes that are not an object
+[]
+"[]"
+"a"
+1
+true

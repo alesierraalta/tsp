@@ -4,7 +4,7 @@ description: "Trigger: haz el TSP, haz TSP, TSP, haz test stragety, haz test str
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.8.1"
+  version: "0.8.2-core.6"
   requires_tsp: "0.9.10"
   requires_tpp: "0.5.1"
   scope: [common]
@@ -27,6 +27,12 @@ source code. Spend turns on probes and tests, not on documents or plan files.
    Batch many probes into one bounded command (`timeout 20 node --input-type=module -e '...'`,
    a scratch `go test -timeout 30s`, `node --test --test-timeout=5000`) so one turn checks many
    inputs and a hang fails fast.
+   Feed every pack in `assets/inputs/` that matches the input type through each public entry point in one
+   bounded probe (the probe reads the file; do not read packs yourself): `import {inputs} from
+   '<skill>/assets/inputs/read.mjs'` or paste `assets/inputs/inputs.go.txt`.
+   Send each probe input through every operation that shares the same guard, parser or normaliser, and
+   compare verdicts: two paths that disagree is a defect.
+   Go code with shared state or goroutines: run `go test -race -count=20 -timeout 60s` on the package once.
    Code under test usually hides more than one defect: after you pin one, keep probing every
    remaining promise and every public operation (each exported function, each command path).
    An invariant ("never", "always", "at most") must hold after every operation that changes

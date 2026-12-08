@@ -1,0 +1,60 @@
+# One input per line. A line starting with " is a JSON string: it is decoded, so \t \n \r \0 \" \\ \uXXXX and lone surrogate escapes survive.
+# Genuine empty or whitespace-only inputs are quoted ("" and "  "): a blank line in this file is skipped, never an input.
+# Lines starting with # are notes for whoever edits the pack; the reader skips them. Unquoted lines are taken literally.
+#
+# relative traversal
+../
+../etc/passwd
+../../../../etc/passwd
+a/../../b
+a/./b
+./
+#
+# absolute
+/etc/passwd
+/tmp/x
+C:\Windows\System32
+C:/Windows/System32
+\\server\share\x
+#
+# home and variable spelling
+~
+~/x
+~root/x
+$HOME/x
+${HOME}/x
+#
+# hidden files and extensionless names
+.gitignore
+.config/settings.json
+Makefile
+Dockerfile
+LICENSE
+#
+# separator and wildcard edges
+/
+.
+..
+a/b
+a/b/
+a//b
+//etc/passwd
+*
+/*
+**/*
+a\b
+#
+# spaces, case and unicode
+"a b/c d.txt"
+" leading.txt"
+"trailing.txt "
+ünïcode/dïr
+Ünïcode
+#
+# very deep: 200 segments d/d/…/file.txt, build with 'd/'.repeat(200) + 'file.txt' / strings.Repeat("d/", 200) + "file.txt"
+# very long name: 255 characters, build with 'n'.repeat(255) / strings.Repeat("n", 255)
+#
+# names a symlink or a NUL byte would resolve differently
+"a\u0000b"
+link/
+a/../a

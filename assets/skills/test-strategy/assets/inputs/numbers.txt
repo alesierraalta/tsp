@@ -1,0 +1,68 @@
+# One input per line. A line starting with " is a JSON string: it is decoded, so \t \n \r \0 \" \\ \uXXXX and lone surrogate escapes survive.
+# Genuine empty or whitespace-only inputs are quoted ("" and "  "): a blank line in this file is skipped, never an input.
+# Lines starting with # are notes for whoever edits the pack; the reader skips them. Unquoted lines are taken literally.
+#
+# integers and their neighbours
+0
+-0
+1
+-1
+255
+256
+2147483647
+-2147483648
+2147483648
+-2147483649
+4294967295
+9223372036854775807
+-9223372036854775808
+9223372036854775808
+18446744073709551615
+18446744073709551616
+#
+# the 2^53 boundary, where doubles stop counting one by one
+9007199254740990
+9007199254740991
+9007199254740992
+9007199254740993
+-9007199254740993
+#
+# binary float neighbours
+0.1
+0.2
+0.30000000000000004
+# 0.1 + 0.2 written out is 0.30000000000000004
+1e308
+1.7976931348623157e308
+5e-324
+2.675
+#
+# amounts that do not split evenly
+33.333333333333336
+0.3333333333333333
+3.3333333333333335
+1.005
+#
+# not a decimal number
+NaN
+Infinity
+-Infinity
+1e3
+.5
+5.
+0x1f
+0b101
+1_000
+1,000
+#
+# spelling the parser has to tolerate or reject
+" 42"
+"42 "
+"1 000"
+"1e"
+"+1"
+"00042"
+007
+00.5
+-0.0
+1.10

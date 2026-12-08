@@ -1,0 +1,56 @@
+# One input per line. A line starting with " is a JSON string: it is decoded, so \t \n \r \0 \" \\ \uXXXX and lone surrogate escapes survive.
+# Genuine empty or whitespace-only inputs are quoted ("" and "  "): a blank line in this file is skipped, never an input.
+# Lines starting with # are notes for whoever edits the pack; the reader skips them. Unquoted lines are taken literally.
+#
+# composed versus decomposed, the same text in two spellings
+"é"
+"e\u0301"
+"café"
+"cafe\u0301"
+"한"
+"\u1112\u1161\u11ab"
+#
+# case folding that is not ASCII
+"\u212a"
+K
+k
+"\u0130"
+"i\u0307"
+"\u0131"
+I
+i
+"ß"
+"SS"
+"ẞ"
+"ﬁ"
+"fi"
+#
+# width and compatibility forms
+"ＡＢＣ１２３"
+ABC123
+"ｱｲｳ"
+#
+# invisible characters
+"a\u200bb"
+"a\u200db"
+"a\u200cb"
+"\ufeffbom"
+"a\u00a0b"
+"a\u180eb"
+#
+# direction overrides
+"\u202eabc"
+"abc\u202e"
+"a\u202eb\u202cc"
+#
+# emoji, including joined and modifier sequences
+"\ud83d\udc69\u200d\ud83d\udcbb"
+"\ud83d\udc4d\ud83c\udffd"
+"\u2764\ufe0f"
+#
+# lone surrogate escapes: JavaScript keeps the code unit, Go's JSON decoder yields U+FFFD
+"\ud800"
+"a\udc00b"
+#
+# one value carrying several classes at once
+"\u0130stanbul \u212a \u200b café"

@@ -1,0 +1,62 @@
+# One input per line. A line starting with " is a JSON string: it is decoded, so \t \n \r \0 \" \\ \uXXXX and lone surrogate escapes survive.
+# Genuine empty or whitespace-only inputs are quoted ("" and "  "): a blank line in this file is skipped, never an input.
+# Lines starting with # are notes for whoever edits the pack; the reader skips them. Unquoted lines are taken literally.
+#
+# command separators
+;
+;;
+&&
+||
+|
+"a;b"
+"a && b"
+"a || b"
+"a | b"
+"a & b"
+#
+# substitution
+$(id)
+`id`
+${HOME}
+$HOME
+"$(printf %s x)"
+"`printf %s x`"
+#
+# quotes and backslashes
+"it's"
+'say "hi"'
+"a\"b"
+'a\b'
+\\
+#
+# newline and control characters
+"a\nb"
+"a\r\nb"
+"\u0000"
+"a\tb"
+#
+# option-looking values and leading dashes
+-r
+--verbose
+-
+--
+-x=1
+#
+# globs and expansion
+*
+/*
+**/*.js
+?.txt
+[a-z]
+{a,b}
+!x
+#
+# redirection taken as data
+"> out.txt"
+"2>&1"
+"< in.txt"
+#
+# empty and blank
+""
+"  "
+=a
