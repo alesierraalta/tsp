@@ -23,7 +23,7 @@ func items() []statement.Item {
 }
 
 func TestBuildTotalsAddUp(t *testing.T) {
-	built, err := statement.Build(partner(), clock.Period{Year: 2024, Month: 5}, items(), 1900,
+	built, err := statement.Build(partner(), clock.Period{Year: 2024, Month: 5}, items(), 1900, 100,
 		time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC))
 	if err != nil {
 		t.Fatalf("build: %v", err)
@@ -55,7 +55,7 @@ func TestBuildTotalsAddUp(t *testing.T) {
 }
 
 func TestBuildRefusesAnEmptyStatement(t *testing.T) {
-	if _, err := statement.Build(partner(), clock.Period{Year: 2024, Month: 5}, nil, 1900, time.Now()); err == nil {
+	if _, err := statement.Build(partner(), clock.Period{Year: 2024, Month: 5}, nil, 1900, 100, time.Now()); err == nil {
 		t.Fatal("an empty statement was built")
 	}
 }
@@ -74,7 +74,7 @@ func TestCloseableNeedsAFinishedPeriodInsideTheWindow(t *testing.T) {
 }
 
 func TestLineCountAndSummary(t *testing.T) {
-	built, err := statement.Build(partner(), clock.Period{Year: 2024, Month: 5}, items(), 1900,
+	built, err := statement.Build(partner(), clock.Period{Year: 2024, Month: 5}, items(), 1900, 100,
 		time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC))
 	if err != nil {
 		t.Fatalf("build: %v", err)

@@ -76,14 +76,14 @@ type Statement struct {
 // Build assembles a statement. The items are sorted by shipment so the page is stable, the lines are
 // capped, and the fuel and tax totals are allocated with the capped allocation rule: no line is
 // charged more fuel than its freight, and the allocation refuses a total the ceilings cannot hold.
-func Build(partner identity.Partner, period clock.Period, items []Item, taxBasisPoints int32, built time.Time) (Statement, error) {
+func Build(partner identity.Partner, period clock.Period, items []Item, taxBasisPoints int32, maxLines int, built time.Time) (Statement, error) {
 	if !period.Valid() {
 		return Statement{}, fmt.Errorf("%w: period %q", ErrInvalid, period)
 	}
 	if len(items) == 0 {
 		return Statement{}, fmt.Errorf("%w: partner %q has no shipments in %s", ErrInvalid, partner.ID, period)
 	}
-	if len(items) > maxLines {
+	if maxLines > 0 && len(items) > maxLines {
 		return Statement{}, fmt.Errorf("%w: %d lines is above %d", ErrTooMany, len(items), maxLines)
 	}
 	ordered := append([]Item(nil), items...)
@@ -133,7 +133,7 @@ func Build(partner identity.Partner, period clock.Period, items []Item, taxBasis
 		weights = append(weights, item.Grams)
 		// A line can never be charged more tax than the freight it rides on: the ceiling is the line's own
 		// freight, so a statement's tax is spread over the lines and never lands on one of them twice.
-		ceilings = append(ceilings, lineTotal)
+		ceilings = append(ceilings, item.Base)
 	}
 	tax, err := money.ApplyBasisPoints(net, taxBasisPoints)
 	if err != nil {

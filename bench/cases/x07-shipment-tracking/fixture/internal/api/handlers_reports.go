@@ -72,7 +72,7 @@ func (a *API) runReport(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, err)
 		return
 	}
-	result, err := definition.Run(a.deps.Store, values)
+	result, err := definition.RunExport(a.deps.Store, values)
 	if err != nil {
 		httpx.Error(w, err)
 		return
@@ -138,7 +138,7 @@ func (a *API) exportReport(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, err)
 		return
 	}
-	result, err := definition.Run(a.deps.Store, values)
+	result, err := definition.RunExport(a.deps.Store, values)
 	if err != nil {
 		httpx.Error(w, err)
 		return

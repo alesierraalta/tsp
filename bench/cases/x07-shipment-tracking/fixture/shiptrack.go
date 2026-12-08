@@ -248,7 +248,14 @@ func (s *Service) ClosePeriod(ctx context.Context, partner identity.Partner, per
 	if len(items) == 0 {
 		return statement.Statement{}, fmt.Errorf("%w: partner %q has no shipments in %s", statement.ErrInvalid, partner.ID, period)
 	}
-	return statement.Build(partner, period, items, s.book.TaxBasisPoints(), now)
+	built, err := statement.Build(partner, period, items, s.book.TaxBasisPoints(), s.cfg.Caps.MaxLines, now)
+	if err != nil {
+		return statement.Statement{}, err
+	}
+	if _, err := s.trail.Append("statement.close", partner.Describe(), fmt.Sprintf("period %s (%d lines)", period, len(built.Lines)), now); err != nil {
+		return statement.Statement{}, err
+	}
+	return built, nil
 }
 
 // Priced reports what the rate book charges for a weight on a service, which is what a partner's console

@@ -5,7 +5,7 @@
 // check the rules have for arbitrary input.
 
 export function normalizeName(name) {
-  return name.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
+  return name.toLowerCase().normalize('NFC').trim().replace(/\s+/g, ' ');
 }
 
 export function cacheKey(scope, name) {

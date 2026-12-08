@@ -75,7 +75,7 @@ func (a *API) closeStatement(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("partner %q has no shipments in %s", p.partner.ID, period))
 		return
 	}
-	built, err := statement.Build(p.partner, period, items, a.deps.Book.TaxBasisPoints(), now)
+	built, err := statement.Build(p.partner, period, items, a.deps.Book.TaxBasisPoints(), a.deps.Config.Caps.MaxLines, now)
 	if err != nil {
 		httpx.Error(w, err)
 		return

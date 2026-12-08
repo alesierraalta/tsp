@@ -42,12 +42,14 @@ func (s *Store) Select(query binder.Query) ([]binder.Row, error) {
 		selected = append(selected, projected)
 	}
 	orderRows(table, selected, query.Order)
-	limit := query.Limit
-	if limit <= 0 || limit > table.MaxRows {
-		limit = table.MaxRows
-	}
-	if len(selected) > limit {
-		selected = selected[:limit]
+	if query.Limit > 0 {
+		limit := query.Limit
+		if limit > table.MaxRows {
+			limit = table.MaxRows
+		}
+		if len(selected) > limit {
+			selected = selected[:limit]
+		}
 	}
 	return selected, nil
 }

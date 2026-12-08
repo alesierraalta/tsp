@@ -212,7 +212,7 @@ func (c Config) WindowAllows(period calendar.Period, now time.Time) error {
 	if age < 1 {
 		return fmt.Errorf("%w: period %s is not over yet", ErrInvalid, period)
 	}
-	if age >= c.CloseWindow {
+	if age > c.CloseWindow {
 		return fmt.Errorf("%w: period %s is older than %d months", ErrInvalid, period, c.CloseWindow)
 	}
 	return nil

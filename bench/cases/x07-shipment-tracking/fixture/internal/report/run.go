@@ -28,9 +28,22 @@ type Result struct {
 // the request is read into a selection, the selection is validated, and only then does the store see a
 // row. A refused parameter therefore costs no read.
 func (d Definition) Run(st *store.Store, values url.Values) (Result, error) {
+	return d.run(st, values, true)
+}
+
+// RunExport runs the report for CSV export: when no explicit limit is given, all matching rows are
+// returned so the caller can enforce the export cell budget instead of silently truncating.
+func (d Definition) RunExport(st *store.Store, values url.Values) (Result, error) {
+	return d.run(st, values, false)
+}
+
+func (d Definition) run(st *store.Store, values url.Values, paginated bool) (Result, error) {
 	query, err := d.Declaration.Query(values)
 	if err != nil {
 		return Result{}, err
+	}
+	if !paginated && !values.Has("limit") {
+		query.Limit = 0
 	}
 	text, args, err := query.Render()
 	if err != nil {
