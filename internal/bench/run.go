@@ -834,6 +834,15 @@ func runOnce(caseDir string, key Key, run int, opts Options) Result {
 		res.Notes = append(res.Notes, res.FailReason)
 		return finish(res, opts, true)
 	}
+	if (opts.Runner == "" || opts.Runner == RunnerClaude) && !res.Failed {
+		if skill := unexpectedClaudeSkill(ar.Transcript, opts.ConfigMode); skill != "" {
+			res.Invalid = true
+			res.InvalidReason = fmt.Sprintf("loaded skill not given to this arm: %s", skill)
+			res.Notes = append(res.Notes, res.InvalidReason)
+			res.Seconds = time.Since(started).Seconds()
+			return finish(res, opts, true)
+		}
+	}
 	if opts.RecordNudge && !res.Failed && needsRecordNudge(ws) {
 		// One follow-up, in the same workspace, tells the run what the plan is missing and nothing else: the same
 		// instruction the host gives at settle, moved into the runner so a measurement can see its effect.
@@ -1369,6 +1378,9 @@ func claudeArgs(prompt string, opts Options) []string {
 		"--max-turns", fmt.Sprint(opts.MaxTurns), "--permission-mode", "bypassPermissions"}
 	if opts.ConfigDir != "" {
 		args = append(args, "--setting-sources", "user")
+	}
+	if opts.ConfigMode == ConfigNone {
+		args = append(args, "--disable-slash-commands")
 	}
 	if opts.Model != "" {
 		args = append(args, "--model", opts.Model)
