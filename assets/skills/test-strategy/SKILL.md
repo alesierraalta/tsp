@@ -4,7 +4,7 @@ description: "Trigger: haz el TSP, haz TSP, TSP, haz test stragety, haz test str
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.8.2-core.7"
+  version: "0.8.2-core.8"
   requires_tsp: "0.9.10"
   requires_tpp: "0.5.1"
   scope: [common]
@@ -15,7 +15,7 @@ Goal: find the defects the existing green suite misses, and leave one test per d
 suite that is RED on today's code and would be GREEN once the defect is fixed. Do not change
 source code. Spend turns on probes and tests, not on documents or plan files.
 
-1. **Read the contract once.** Read the README/spec, the target source files, and their
+1. **Read the contract once.** Read the README/spec, the target source files (only the lines you need, never whole-file dumps), and their
    existing tests—no repo-wide listings or unrelated files. Write down (in your head, not a file)
    every promise the contract makes.
 2. **Probe each promise across its input classes**, not just the documented examples: empty and
@@ -27,9 +27,9 @@ source code. Spend turns on probes and tests, not on documents or plan files.
    Batch many probes into one bounded command (`timeout 20 node --input-type=module -e '...'`,
    a scratch `go test -timeout 30s`, `node --test --test-timeout=5000`) so one turn checks many
    inputs and a hang fails fast.
-   Feed every pack in `assets/inputs/` that matches the input type through each public entry point in one
-   bounded probe (the probe reads the file; do not read packs yourself): `import {inputs} from
-   '<skill>/assets/inputs/read.mjs'` or paste `assets/inputs/inputs.go.txt`.
+   Feed every matching pack from this skill's `assets/inputs/` directory in one bounded probe (do not read packs yourself—never Read, cat or ls a pack or the reader). Packs: `keys` (object/JSON keys), `numbers` (ints/floats/NaN/bounds), `paths` (traversal/separators/dots), `shell` (metacharacters/quotes), `text` (empty/whitespace/newlines), `unicode` (NFC/NFD/case-folding/RTL), `urls` (schemes/ports/IPv6/userinfo).
+   Node: `const {inputs} = await import('<skill base dir>/assets/inputs/read.mjs'); for (const s of inputs('urls')) ...` | Go: paste `assets/inputs/inputs.go.txt` (or `os.ReadFile("<skill base dir>/assets/inputs/urls.txt")`).
+   Keep tool output small: pipe suites/probes through `tail -n 40`, print only failures and counts, never print whole files or whole suite logs.
    Send each probe input through every operation that shares the same guard, parser or normaliser, and
    compare verdicts: two paths that disagree is a defect.
    Go code with shared state or goroutines: run `go test -race -count=20 -timeout 60s` on the package once.
@@ -58,8 +58,7 @@ source code. Spend turns on probes and tests, not on documents or plan files.
    the contract is violated—not from a build/import error, its own setup/mock, a typo, or an
    assertion stricter than the contract (exact wording, capacity, unpromised ordering). A test
    that would also fail on a correct fix is wrong and must be fixed before stopping.
-5. **Finish** with a short list: each defect as `path:line` plus the test that pins it, and any
-   class left unprobed with its reason.
+5. **Finish** once the suite has been run with the new tests (planned red/green): write a short list—each defect as `path:line` plus the test that pins it, and any class left unprobed with its reason—and stop. No cleanup, re-greps, or re-runs after that unless a new test failed for the wrong reason.
 
 ## References (read only when explicitly triggered; never for plain single-module library/CLI logic)
 
