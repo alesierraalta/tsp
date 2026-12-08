@@ -163,6 +163,11 @@ func runFixLoop(caseDir, ws string, key Key, runOpts, opts Options) *FixLoop {
 	var fixWork Result
 	runAgentIn(fixDir, ws, key, fixOpts, opts, &fixWork, 0)
 	loop.Fix = FixStep{Turns: fixWork.Turns, CostUSD: fixWork.CostUSD, Seconds: time.Since(started).Seconds()}
+	if fixWork.Invalid {
+		loop.Fix.Reason = fixWork.InvalidReason
+		loop.Reason = joinReason(loop.Reason, fixWork.InvalidReason)
+		return loop
+	}
 	if fixWork.Failed {
 		// The fixed workspace this loop is built on does not exist, so there is nothing to fork: the arms would
 		// measure a workspace the fix never touched.
@@ -245,7 +250,9 @@ func runFixArms(caseDir, ws string, key Key, runOpts, opts Options, loop *FixLoo
 		var armWork Result
 		runAgentIn(logDir, armWS, key, armOpts, opts, &armWork, 0)
 		got.Turns, got.CostUSD, got.Seconds = armWork.Turns, armWork.CostUSD, time.Since(started).Seconds()
-		if armWork.Failed {
+		if armWork.Invalid {
+			got.Reason = joinReason(got.Reason, armWork.InvalidReason)
+		} else if armWork.Failed {
 			got.Reason = joinReason(got.Reason, "the arm failed: "+armWork.FailReason)
 		} else {
 			newReal, newFalse, stillRed, notes, err := classifyArm(caseDir, armWS, key, opts, loop.Witnesses)
