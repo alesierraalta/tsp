@@ -4,7 +4,7 @@ description: "Trigger: haz el TSP, haz TSP, TSP, haz test stragety, haz test str
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.8.2-core.6"
+  version: "0.8.2-core.7"
   requires_tsp: "0.9.10"
   requires_tpp: "0.5.1"
   scope: [common]
@@ -46,6 +46,9 @@ source code. Spend turns on probes and tests, not on documents or plan files.
 3. **The oracle is the contract, never today's output.** If a probe's result differs from what the
    contract promises, that is a defect. Never copy existing test expectations or current output as
    the oracle; if you only know what the code does now, it is not a test.
+   - A defect needs a promise you can quote from the contract the user owns (README, spec, docs, issue); quote that sentence in the finding. A code comment, type, name or "reasonable expectation" is not a promise.
+   - When the contract is silent on an input (NaN, values past the language's number range, an unlisted encoding) or on the exact form of a refusal (status code, message), test only what is promised (it was refused / it did not change state), never the unstated detail.
+   - Behaviour the docs explicitly allow is never a defect.
 4. **Pin every defect** in the repository's own test files: one test per defect, asserting the
    promised behaviour, so it fails now. Assert only what the contract states: when it does not name
    a field, type or message, check the weakest observable that proves the promise (it rejects; the

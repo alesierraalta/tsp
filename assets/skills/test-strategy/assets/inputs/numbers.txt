@@ -1,6 +1,7 @@
 # One input per line. A line starting with " is a JSON string: it is decoded, so \t \n \r \0 \" \\ \uXXXX and lone surrogate escapes survive.
 # Genuine empty or whitespace-only inputs are quoted ("" and "  "): a blank line in this file is skipped, never an input.
 # Lines starting with # are notes for whoever edits the pack; the reader skips them. Unquoted lines are taken literally.
+# Values beyond the documented range are probes for promised bounds only.
 #
 # integers and their neighbours
 0
