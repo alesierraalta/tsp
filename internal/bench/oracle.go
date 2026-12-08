@@ -699,6 +699,9 @@ func oracleJudge(ws, file, contract string, names []string, opts Options, realAg
 			return AgentResult{}, res, err
 		}
 	}
+	if opts.Runner == RunnerClaude && opts.ConfigMode == "" {
+		opts.ConfigMode = ConfigInherited
+	}
 	opts.Prompt = OraclePrompt + "\n\nTest file: " + filepath.Base(file) + "\nNamed tests (JSON): "
 	encoded, _ := json.Marshal(names)
 	opts.Prompt += string(encoded)
@@ -706,6 +709,9 @@ func oracleJudge(ws, file, contract string, names []string, opts Options, realAg
 	ar, _ := runAgent(blind, Key{}, opts, opts, &res, 0)
 	if res.Failed {
 		return ar, res, errors.New(res.FailReason)
+	}
+	if res.Invalid {
+		return ar, res, errors.New(res.InvalidReason)
 	}
 	return ar, res, nil
 }

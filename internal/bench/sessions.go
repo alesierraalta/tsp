@@ -35,7 +35,7 @@ func runSessions(caseDir, ws string, key Key, runOpts, opts Options, res Result)
 		tick := time.Now()
 		ar, attempts = runAgent(ws, key, runOpts, opts, &res, attempts)
 		r := SessionResult{Session: session, Caught: []string{}, Remaining: []string{}, Turns: res.Turns - beforeTurns, CostUSD: res.CostUSD - beforeCost, Seconds: time.Since(tick).Seconds()}
-		if !res.Failed {
+		if !res.Failed && !res.Invalid {
 			catch = Discriminate(caseDir, ws, key, opts.SuiteTimeout)
 			r.BrokenTests = catch.BrokenTests
 			for _, d := range key.Defects {
@@ -53,11 +53,13 @@ func runSessions(caseDir, ws string, key Key, runOpts, opts Options, res Result)
 				r.Remaining = append(r.Remaining, d.ID)
 			}
 		}
-		if res.Failed {
+		if res.Invalid {
+			r.StopReason = res.InvalidReason
+		} else if res.Failed {
 			r.StopReason = "the session failed: " + res.FailReason
 		}
 		res.Sessions = append(res.Sessions, r)
-		if res.Failed {
+		if res.Failed || res.Invalid {
 			break
 		}
 		// Nothing caught means no user fix; leave even the agent's source edits untouched.
@@ -75,6 +77,9 @@ func runSessions(caseDir, ws string, key Key, runOpts, opts Options, res Result)
 	res.Seconds = time.Since(started).Seconds()
 	if res.Failed {
 		res.Notes = append(res.Notes, res.FailReason)
+		return finish(res, opts, true)
+	}
+	if res.Invalid {
 		return finish(res, opts, true)
 	}
 	res.FinalMessage = clipFinalMessage(ar.Result)

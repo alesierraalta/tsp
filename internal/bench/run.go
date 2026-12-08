@@ -834,14 +834,9 @@ func runOnce(caseDir string, key Key, run int, opts Options) Result {
 		res.Notes = append(res.Notes, res.FailReason)
 		return finish(res, opts, true)
 	}
-	if (opts.Runner == "" || opts.Runner == RunnerClaude) && !res.Failed {
-		if skill := unexpectedClaudeSkill(ar.Transcript, opts.ConfigMode); skill != "" {
-			res.Invalid = true
-			res.InvalidReason = fmt.Sprintf("loaded skill not given to this arm: %s", skill)
-			res.Notes = append(res.Notes, res.InvalidReason)
-			res.Seconds = time.Since(started).Seconds()
-			return finish(res, opts, true)
-		}
+	if res.Invalid {
+		res.Seconds = time.Since(started).Seconds()
+		return finish(res, opts, true)
 	}
 	if opts.RecordNudge && !res.Failed && needsRecordNudge(ws) {
 		// One follow-up, in the same workspace, tells the run what the plan is missing and nothing else: the same
@@ -851,6 +846,10 @@ func runOnce(caseDir string, key Key, run int, opts Options) Result {
 		before := res.Turns
 		res.RecordNudgeAsked = true
 		if ar2, more := runAgent(ws, key, notes, opts, &res, attempts); !res.Failed {
+			if res.Invalid {
+				res.Seconds = time.Since(started).Seconds()
+				return finish(res, opts, true)
+			}
 			ar, attempts = ar2, more
 			res.RecordedAfterNudge = recordedAfterNudge(ws)
 			res.Notes = append(res.Notes, fmt.Sprintf("record nudge: the plan held no finding after %d turn(s), so the run was asked once to record what it found", before))
@@ -869,9 +868,11 @@ func runOnce(caseDir string, key Key, run int, opts Options) Result {
 		escOpts := runOpts
 		escOpts.Model = opts.EscalateModel
 		res.Escalated = true
-		if ar, _ = runAgent(ws, key, escOpts, opts, &res, attempts); res.Failed {
+		if ar, _ = runAgent(ws, key, escOpts, opts, &res, attempts); res.Failed || res.Invalid {
 			res.Seconds = time.Since(started).Seconds()
-			res.Notes = append(res.Notes, res.FailReason)
+			if res.Failed {
+				res.Notes = append(res.Notes, res.FailReason)
+			}
 			return finish(res, opts, true)
 		}
 	}
@@ -882,8 +883,11 @@ func runOnce(caseDir string, key Key, run int, opts Options) Result {
 		roundOpts := runOpts
 		roundOpts.Followup = roundFollowup(witnesses)
 		roundStarted := time.Now()
-		if ar, attempts = runAgent(ws, key, roundOpts, opts, &res, attempts); res.Failed {
+		if ar, attempts = runAgent(ws, key, roundOpts, opts, &res, attempts); res.Failed || res.Invalid {
 			res.Seconds = time.Since(started).Seconds()
+			if res.Invalid {
+				return finish(res, opts, true)
+			}
 			recordFailedRound(&res, time.Since(roundStarted).Seconds())
 			res.Notes = append(res.Notes, fmt.Sprintf("round %d: %s", round, res.FailReason))
 			return finish(res, opts, true)
@@ -974,6 +978,14 @@ func runAgentIn(logDir, ws string, key Key, runOpts, opts Options, res *Result, 
 		}
 		res.Tokens.Add(ar.Tokens)
 		writeAgentLog(logDir, attempt, ar, err)
+		if (opts.Runner == "" || opts.Runner == RunnerClaude) && len(ar.Transcript) > 0 {
+			if skill := unexpectedClaudeSkill(ar.Transcript, opts.ConfigMode); skill != "" {
+				res.Invalid = true
+				res.InvalidReason = fmt.Sprintf("loaded skill not given to this arm: %s", skill)
+				res.Notes = append(res.Notes, res.InvalidReason)
+				break
+			}
+		}
 		// A timeout is an infrastructure failure like any other: the agent hung or the provider stalled,
 		// so the run has no verdict for the case at all. Retrying it is bounded by --retries, and losing
 		// a case to a stall costs more than the second attempt.
@@ -994,15 +1006,17 @@ func runAgentIn(logDir, ws string, key Key, runOpts, opts Options, res *Result, 
 			time.Sleep(opts.RetryDelay)
 		}
 	}
-	switch {
-	case ar.TimedOut:
-		res.Failed, res.FailReason = true, "agent timed out"
-	case err != nil:
-		res.Failed, res.FailReason = true, "agent error: "+err.Error()
-	case ar.IsError:
-		res.Failed, res.FailReason = true, "agent result is an error: "+tail(ar.ErrorText, 200)
-	case opts.Context != nil && opts.Context.Err() != nil:
-		res.Failed, res.FailReason = true, "run canceled: "+opts.Context.Err().Error()
+	if !res.Invalid {
+		switch {
+		case ar.TimedOut:
+			res.Failed, res.FailReason = true, "agent timed out"
+		case err != nil:
+			res.Failed, res.FailReason = true, "agent error: "+err.Error()
+		case ar.IsError:
+			res.Failed, res.FailReason = true, "agent result is an error: "+tail(ar.ErrorText, 200)
+		case opts.Context != nil && opts.Context.Err() != nil:
+			res.Failed, res.FailReason = true, "run canceled: "+opts.Context.Err().Error()
+		}
 	}
 	if !ran {
 		return ar, first
