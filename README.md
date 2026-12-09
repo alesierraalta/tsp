@@ -1004,17 +1004,25 @@ benchmark's JavaScript cases run instead of skipping, and it runs
 `make test` run locally, except that CI runs the module's tests in parallel cells rather than as one
 `go test ./...`.
 
-`.github/workflows/ci.yml` spreads the suite over six cells because it is nearly all of a round:
-three shards of packages and three slices of `internal/bench`'s tests, since that one package measured
-96% of a round's critical path on its own and a package is not a fine enough unit to shard. One of its
-tests, `TestCorpusOwnHistoryFixtureSuitesUnderAnEnclosingRepository`, measured 286 s while the other 116
-in its cell summed to 17 s, so it now runs alone and the round is floored by its own time; the rest go by
-a hash of their names, so adding a test moves only that test. The job named `test` that branch protection
-requires is the one that passes only when every cell and every other check passed. `scripts/ci-shard.sh`
-owns the split: `scripts/ci-shard.sh packages <index> 3` and `scripts/ci-shard.sh bench-run <index> 3`
-print what one cell runs, and `scripts/ci-shard.sh verify 3 3` proves the cells are a partition of
-`go list ./...` and of `go test -list ./internal/bench` — run it after adding a package, adding a bench
-test, or changing a weight or the table of measured heavy bench tests.
+`.github/workflows/ci.yml` spreads the suite over thirteen cells because testing is nearly all of a
+round: three shards of the 43 small packages, three slices of `cmd/tsp`'s tests, six cells of
+`internal/bench`, and the `checks` job for gofmt, vet, the build and the non-Go suites. Two packages
+measured too heavy to be one cell — `cmd/tsp` took 265.5 s of its shard's 267.2 s, and `internal/bench`
+was 96% of a whole round — so their test names are the unit. One bench test,
+`TestCorpusOwnHistoryFixtureSuitesUnderAnEnclosingRepository`, was 272.8 s of a 5m15s round by itself and
+runs one subtest per corpus case, so those cases are spread over four cells with
+`-run '^Parent$/^(case|case)$'`, longest measured case first onto the least loaded cell, so the four
+cells sit at 116 s each of the 464 s it took locally. Every other test of both packages goes by a hash of
+its name, so adding or deleting one moves only that test; adding a case re-runs the longest-first pass and
+can move other cases, and its seconds go into `CASE_SECONDS`.
+
+The job named `test` that branch protection requires is the one that passes only when every cell and
+every other check passed. `scripts/ci-shard.sh` owns the split: `scripts/ci-shard.sh packages <index> 3`,
+`scripts/ci-shard.sh slice-run github.com/alesierraalta/tsp/cmd/tsp <index> 3` and
+`scripts/ci-shard.sh bench-run <index> 6` print what one cell runs, and `scripts/ci-shard.sh verify 3 6 3`
+proves the cells are a partition of `go list ./...`, of `go test -list ./internal/bench` down to the
+own-history cases, and of `go test -list ./cmd/tsp` — run it after adding a package, adding a test,
+adding a `bench/cases/o*` case, or changing a weight or a measured case's seconds.
 
 ## Pending
 

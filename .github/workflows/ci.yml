@@ -59,13 +59,15 @@ jobs:
 
   # `go test ./...` is 88-93% of a round (#379), so the suite runs as a matrix of cells instead of one
   # step. scripts/ci-shard.sh owns the split: the same tree always yields the same cells, and every
-  # package lands in exactly one of them. Packages are the unit here. The matrix list is the shard
-  # count — the split is computed from `strategy.job-total`, so a shard cannot quietly run a list that
-  # omits another shard's packages.
+  # package lands in exactly one of them. Packages are the unit here, except cmd/tsp and internal/bench,
+  # which are too heavy to be one cell and are sliced by test name in the jobs below. The matrix list is
+  # the shard count — the split is computed from `strategy.job-total`, so a shard cannot quietly run a
+  # list that omits another shard's packages.
   shard:
     name: test shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Above Go's own `-timeout 20m`, so a hung test is reported by go test before the job is cancelled.
+    timeout-minutes: 25
     strategy:
       matrix:
         shard: [0, 1, 2]
@@ -99,21 +101,51 @@ jobs:
           pkgs=$(./scripts/ci-shard.sh packages "${{ matrix.shard }}" "${{ strategy.job-total }}") || exit 1
           go test $pkgs -count=1 -timeout 20m -skip '^TestCorpusSuitesAreGreenOnEveryVariant$'
 
-  # internal/bench measured 7m10s of a 7m15s round, 96% of the critical path, and no package shard can
-  # shorten it: a package is not a fine enough unit. So its top-level tests are sliced by name and each
-  # slice runs as one anchored `-run` regex; a subtest runs under its top-level parent. Measured on the
-  # next round, one test — TestCorpusOwnHistoryFixtureSuitesUnderAnEnclosingRepository — was 286 s of its
-  # 303 s slice, so it now runs alone and the round is floored by its own time; the other 480 tests take
-  # ~70 s together. scripts/ci-shard.sh assigns it from a table of measured heavy tests (longest first,
-  # least loaded slice) and every remaining test by a stable hash of its name, so adding one test moves
-  # only that test.
-  bench:
-    name: test bench ${{ matrix.slice }}
+  # cmd/tsp measured 265.5 s of shard 0's 267.2 s on a loaded laptop, so no redistribution of packages
+  # can lower that shard: the test names are the unit there too. A hash of the name over three cells
+  # measured 97 / 89 / 80 s; each cell runs one anchored `-run` regex, and `verify-slice` proves the
+  # slices partition `go test -list ./cmd/tsp` before any of them is trusted. Node is installed for the
+  # tests that drive `node --test`, which would otherwise skip and report less than they claim.
+  tsp:
+    name: test tsp ${{ matrix.slice }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Above Go's own `-timeout 20m`, so a hung test is reported by go test before the job is cancelled.
+    timeout-minutes: 25
     strategy:
       matrix:
         slice: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: prove the slices cover every cmd/tsp test
+        run: ./scripts/ci-shard.sh verify-slice github.com/alesierraalta/tsp/cmd/tsp "${{ strategy.job-total }}"
+      - name: test
+        run: |
+          names=$(./scripts/ci-shard.sh slice-run github.com/alesierraalta/tsp/cmd/tsp "${{ matrix.slice }}" "${{ strategy.job-total }}") || exit 1
+          go test ./cmd/tsp -count=1 -timeout 20m -skip '^TestCorpusSuitesAreGreenOnEveryVariant$' -run "$names"
+
+  # internal/bench measured 7m10s of a 7m15s round, 96% of the critical path, and no package shard can
+  # shorten it: a package is not a fine enough unit. One test inside it, measured at 272.8 s of the next
+  # round's 5m15s (87% of it), runs 22 corpus cases whose measured cost spans two orders of magnitude
+  # (1.2 s to 87 s), so the cases are the unit: cells 0-3 run `-run '^Parent$/^(case|case)$'`, longest
+  # case first onto the least loaded cell, and cells 4-5 run every other bench test by a hash of its
+  # name (`cksum % 2`), so adding a test moves only that test. The parent never runs whole, and no case
+  # runs in two cells. scripts/ci-shard.sh owns the split, holds the measured case seconds, and
+  # `verify-bench` proves both partitions before any cell is trusted.
+  bench:
+    name: test bench ${{ matrix.slice }}
+    runs-on: ubuntu-latest
+    # Above Go's own `-timeout 20m`, so a hung test is reported by go test before the job is cancelled.
+    timeout-minutes: 25
+    strategy:
+      matrix:
+        slice: [0, 1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -125,12 +157,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      # A test the split cannot place would never run, and no slice would report it: the slices have to
-      # partition `go test -list` exactly before any of them is trusted.
-      - name: prove the bench slices cover every bench test
+      # A test the split cannot place would never run, and no cell would report it: the cells have to
+      # partition `go test -list` and the own-history cases exactly before any of them is trusted.
+      - name: prove the bench cells cover every bench test
         run: ./scripts/ci-shard.sh verify-bench "${{ strategy.job-total }}"
       # The regex is captured for the same reason the package list is: on a failed split `-run ""` would
-      # run every test in the slice's place instead of failing.
+      # run every test in the cell's place instead of failing.
       - name: test
         run: |
           names=$(./scripts/ci-shard.sh bench-run "${{ matrix.slice }}" "${{ strategy.job-total }}") || exit 1
@@ -138,9 +170,9 @@ jobs:
 
   # Branch protection on `main` requires the check context `test`, so `test` stays one job that
   # answers for all of them: green only when every job above is green. `always()` makes it run when a
-  # shard was skipped, cancelled or failed, where it then fails instead of reporting nothing.
+  # cell was skipped, cancelled or failed, where it then fails instead of reporting nothing.
   test:
-    needs: [checks, shard, bench]
+    needs: [checks, shard, tsp, bench]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -154,5 +186,5 @@ jobs:
         run: |
           echo "$NEEDED" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           echo "$NEEDED" | jq -e '
-            (keys | sort) == ["bench", "checks", "shard"]
+            (keys | sort) == ["bench", "checks", "shard", "tsp"]
             and (to_entries | map(.value.result) | all(. == "success"))'

@@ -4,35 +4,43 @@
 #
 # `go test ./...` is 88-93% of a pull request's `test` job, so the suite runs as a matrix of cells
 # instead of one step. The split has to be a function of the tree alone: the same tree always yields the
-# same cells, every package lands in exactly one cell, and every one of internal/bench's tests lands in
-# exactly one slice.
+# same cells, every package lands in exactly one cell, every cmd/tsp test lands in exactly one slice, and
+# every one of internal/bench's subtests lands in exactly one cell.
 #
-# Two dimensions, because a package is not a fine enough unit of time. Measured on the four-job round:
-# internal/bench alone took 7m10s of a 7m15s round, 96% of the critical path, so bench cannot stay one
-# cell; its top-level tests are sliced by name. The rest of the module ran 33 s to 2m59s per shard, so
-# packages stay the unit there.
+# Three units of time, each one measured into existence rather than guessed:
+#   - packages outside cmd/tsp and internal/bench: 43 of them, and their tests measured 1.7 s in total,
+#     so a shard costs checkout and the test-binary links, not its tests;
+#   - cmd/tsp's tests, by name: the 13 packages of its shard summed to 267.2 s and it alone was 265.5 s,
+#     so no redistribution of packages can lower that shard;
+#   - internal/bench, by name and then by corpus case: the own-history suite measured 272.8 s of a 5m15s
+#     round by itself (87% of it) and `-run` selects a subtest positionally, `^Parent$/^(id|id)$`.
 #
-#   scripts/ci-shard.sh packages <index> <total>   one shard's packages, one per line
-#   scripts/ci-shard.sh bench-run <index> <total>  one bench slice, as a `go test -run` regex
-#   scripts/ci-shard.sh verify-packages <total>    fail unless the shards partition `go list ./...`
-#                                                  less internal/bench
-#   scripts/ci-shard.sh verify-bench <total>       fail unless the bench slices partition
-#                                                  `go test -list` exactly
-#   scripts/ci-shard.sh verify <packages> <bench>  both, and that they cover the module between them
+#   scripts/ci-shard.sh packages <index> <total>        one shard's packages, one per line
+#   scripts/ci-shard.sh slice-run <pkg> <index> <total> one cmd/tsp slice, as a `go test -run` regex
+#   scripts/ci-shard.sh bench-run <index> <total>       one bench cell, as a `go test -run` regex
+#   scripts/ci-shard.sh verify-packages <total>         fail unless the shards partition `go list ./...`
+#                                                       less cmd/tsp and internal/bench
+#   scripts/ci-shard.sh verify-slice <pkg> <total>      fail unless the slices partition `go test -list`
+#   scripts/ci-shard.sh verify-bench <total>            fail unless the bench cells partition
+#                                                       `go test -list` and the own-history cases
+#   scripts/ci-shard.sh verify <packages> <bench> [tsp] all three, so that they cover the module
 #
 # `verify` is what CI runs before it trusts a list, and what to run locally after adding a package,
-# adding a test to internal/bench, or changing a weight.
+# adding a test to internal/bench, adding a bench/cases/o* case, or changing a weight.
 set -euo pipefail
 
 BENCH=github.com/alesierraalta/tsp/internal/bench
+# cmd/tsp's tests are sliced by name for the same reason bench's are: the 13 packages of shard 0 measured
+# 267.2 s locally, and cmd/tsp alone was 265.5 s, so no redistribution of packages can lower that shard.
+# Its longest single test is 10.8 s of the 265.5, so a hash of the name balances it and no heavy table is
+# needed.
+TSP=github.com/alesierraalta/tsp/cmd/tsp
 
 # The weight of a package is the number of `func Test` its test files declare. Count is not time:
-# measured, internal/plan at weight 255 ran in 2.5 s while cmd/tsp's 325 and a package's own compile
-# dominate its shard. Treat the table as a tie-break that keeps the large suites off one shard, not as a
-# clock, and move a weight only from an observed shard time. internal/bench has no entry: it never joins
-# the package split, its tests are sliced by name instead. A package that is not listed weighs 1.
+# measured, internal/plan at weight 255 ran in 2.5 s, so the table only keeps the large suites off one
+# shard. Move a weight only from an observed shard time. The two sliced packages have no entry: they
+# never join the package split. A package that is not listed weighs 1.
 declare -A WEIGHTS=(
-  [github.com/alesierraalta/tsp/cmd/tsp]=325
   [github.com/alesierraalta/tsp/internal/plan]=255
   [github.com/alesierraalta/tsp/internal/findings]=89
   [github.com/alesierraalta/tsp/internal/sync]=63
@@ -77,7 +85,9 @@ weight() {
 
 usage() {
   echo "usage: $0 packages <index> <total> | bench-run <index> <total> |" >&2
-  echo "       verify-packages <total> | verify-bench <total> | verify <packages> <bench>" >&2
+  echo "       slice-run <package> <index> <total> |" >&2
+  echo "       verify-packages <total> | verify-bench <total> |" >&2
+  echo "       verify-slice <package> <total> | verify <packages> <bench> [tsp]" >&2
   exit 2
 }
 
@@ -90,85 +100,250 @@ go_list() {
   printf '%s\n' "$out"
 }
 
-# internal/bench's top-level tests, sorted. `go test -list` prints one name per line and then a summary
-# line (`ok ...`), or nothing at all for a package without tests. These four prefixes are what `-run`
-# can select, and `verify_bench` refuses any line that is neither a name nor that summary, so a name
-# this rule would miss is reported rather than silently dropped from the comparison below.
-BENCH_NAME='^(Test|Example|Fuzz|Benchmark)'
+# A package's top-level tests. `go test -list` prints one name per line and then a summary line
+# (`ok ...`), or nothing at all for a package without tests. These four prefixes are what `-run` can
+# select, and the verify commands refuse any line that is neither a name nor that summary, so a name
+# this rule would miss is reported rather than silently dropped from the comparison.
+TEST_NAME='^(Test|Example|Fuzz|Benchmark)'
 
-bench_raw() {
-  local raw
-  if ! raw=$(go test -list '.*' ./internal/bench); then
-    echo "ci-shard: go test -list failed for $BENCH" >&2
+suite_raw() {
+  local pkg=$1 raw
+  if ! raw=$(go test -list '.*' "$pkg"); then
+    echo "ci-shard: go test -list failed for $pkg" >&2
     return 1
   fi
   printf '%s\n' "$raw"
 }
 
-bench_names() {
-  bench_raw | awk -v rule="$BENCH_NAME" '$0 ~ rule' | LC_ALL=C sort
+suite_names() {
+  suite_raw "$1" | awk -v rule="$TEST_NAME" '$0 ~ rule' | LC_ALL=C sort
 }
 
-# Measured seconds of the top-level tests that dominate internal/bench, from a `-v` run:
+# The one test that is minutes long. Measured on CI run 48221071416: 272.8 s of a 5m15s round, 87% of
+# it, while its ~480 sibling tests take 39-65 s per half. It runs one subtest per corpus case and `-run`
+# matches subtests positionally, so the cases, not the test, are the unit of time.
 #
-#   TMPDIR=$HOME/.cache/tsp-tmp go test -count=1 -v -timeout 20m \
-#     -run "$(scripts/ci-shard.sh bench-run 0 3)" \
-#     -skip '^TestCorpusSuitesAreGreenOnEveryVariant$' ./internal/bench
+# Measured seconds per case, from the parent run whole and unfiltered:
 #
-# and read the `--- PASS: TestX (Ns)` lines. Refresh the number from an observed slice time, never from a
-# guess. Measured on a loaded laptop: TestCorpusOwnHistory... took 286.3 s while the other 116 tests of its
-# slice summed to ~17 s, and CI's whole slice 0 was 285.7 s — the count-based split it replaced had put
-# 121 tests in a cell whose time was almost entirely this one. A name listed here that `go test -list`
-# no longer prints fails `verify`, so the table cannot rot into a stale reservation.
-declare -A HEAVY=(
-  [TestCorpusOwnHistoryFixtureSuitesUnderAnEnclosingRepository]=286
+#   TMPDIR=$HOME/.cache/tsp-tmp go test -count=1 -v -timeout 30m \
+#     -run "^$OWN_HISTORY_TEST$" -skip '^TestCorpusSuitesAreGreenOnEveryVariant$' ./internal/bench
+#
+# and read the `--- PASS: <parent>/<case> (Ns)` lines. Measured on a loaded laptop, where the whole test
+# took 464 s against 272.8 s on CI: they order the assignment and size what `verify` prints, so read them
+# as relative cost, not as CI seconds. A key whose case is gone fails `verify`. A case with no key weighs
+# the mean of the table, so a new case packs like its siblings instead of counting as free.
+OWN_HISTORY_TEST=TestCorpusOwnHistoryFixtureSuitesUnderAnEnclosingRepository
+declare -A CASE_SECONDS=(
+  [o10-bench-timeout-process-tree]=87
+  [o17-findings-ignored-witnesses]=71
+  [o09-bench-copytree-symlinks]=64
+  [o22-cli-row-bound-descendants]=48
+  [o21-plan-write-gitignored-path]=48
+  [o08-bench-score-blank-line-rows]=21
+  [o01-plan-gaps-two-owners]=19
+  [o16-sync-force-flag-wired]=16
+  [o11-gate-symlinked-binding]=11
+  [o14-sync-report-counts-unchanged]=9
+  [o03-plan-path-cite-build-files]=9
+  [o07-admit-record-holds-lock]=9
+  [o06-plan-lock-wait-bound]=9
+  [o15-sync-unreadable-cyclic-paths]=8
+  [o02-plan-blank-line-hides-rows]=7
+  [o05-plan-finding-status-vocabulary]=7
+  [o04-plan-duplicate-row-ids]=7
+  [o12-gate-unreadable-bound-plan]=5
+  [o13-gate-test-files-not-source]=3
+  [o20-mutate-python-refusal]=2
+  [o19-evidence-refusal-output-tail]=2
+  [o18-sanitize-pseudonym-once]=1
 )
+# Cells 0..OWN_HISTORY_CELLS-1 run one slice of the cases each; the cells after them run every other
+# test. At the measured cost, four puts 116 s of cases in a cell; three would put 155 s, above everything
+# else in the round, so four is the smallest cell count that is not itself the floor.
+OWN_HISTORY_CELLS=4
 
-# Assignment, in two parts. The heavy tests take slices 0..H-1, longest first to the least loaded of
-# them, because a test that is minutes long cannot share a cell with anything: it sets the round's floor
-# whether or not it has company. Every other test goes to `cksum(name) % (total - H)`, offset past the
-# heavy slices. The hash is a function of the name alone, so adding or deleting one test moves that test
-# and nothing else — position round-robin over sorted names moved all 481 of them when one name that
-# sorted early was added. Prints `slice<TAB>name` lines; reads the sorted names on stdin.
+# The subtest name is the corpus directory's base name: the test globs `filepath.Join(corpusDir(t), "o*")`
+# and calls `t.Run(id, ...)` with `id := filepath.Base(dir)`. Both halves of that rule are re-read from
+# the test by `check_own_history_rule`, so a change there fails `verify` instead of quietly running nothing.
+OWN_HISTORY_FILE=internal/bench/own_history_suite_test.go
+CORPUS_RULE_FILE=internal/bench/corpus_test.go
+OWN_HISTORY_CASES=bench/cases
+OWN_HISTORY_GLOB='o*'
+
+# The own-history case ids, sorted: exactly the subtest names the test runs.
+own_history_ids() {
+  local dir
+  for dir in "$OWN_HISTORY_CASES"/$OWN_HISTORY_GLOB; do
+    [ -d "$dir" ] || continue
+    printf '%s\n' "${dir##*/}"
+  done | LC_ALL=C sort
+}
+
+# The script derives the subtest names from the corpus directories, which is only right while the test
+# derives them the same way. A name the script lists but the test does not run costs nothing; a case the
+# test runs but the script does not list would run in no cell at all, so the rule is compared, not assumed.
+check_own_history_rule() {
+  local glob corpus
+  if [ ! -f "$OWN_HISTORY_FILE" ] || [ ! -f "$CORPUS_RULE_FILE" ]; then
+    echo "ci-shard: $OWN_HISTORY_FILE or $CORPUS_RULE_FILE is gone: the own-history cases cannot be derived" >&2
+    return 1
+  fi
+  glob=$(grep -o 'filepath.Join(corpusDir(t), "[^"]*")' "$OWN_HISTORY_FILE" | head -1 \
+    | grep -o '"[^"]*"' | tr -d '"')
+  if [ "$glob" != "$OWN_HISTORY_GLOB" ]; then
+    echo "ci-shard: $OWN_HISTORY_FILE globs \"${glob:-<none>}\", but this script derives the cases from \"$OWN_HISTORY_GLOB\"" >&2
+    echo "  the two have to be one rule, or the cells run a different set of cases than the test does" >&2
+    return 1
+  fi
+  corpus=$(grep -o 'filepath.Join("\.\.", "\.\.", "bench", "cases")' "$CORPUS_RULE_FILE" | head -1 \
+    | grep -o '"[^"]*"' | tr -d '"' | paste -sd '/' -)
+  if [ "$corpus" != "../../$OWN_HISTORY_CASES" ]; then
+    echo "ci-shard: $CORPUS_RULE_FILE puts corpusDir at \"${corpus:-<none>}\", not \"../../$OWN_HISTORY_CASES\"" >&2
+    return 1
+  fi
+  if ! grep -q 'filepath.Base(dir)' "$OWN_HISTORY_FILE" || ! grep -q 't.Run(id' "$OWN_HISTORY_FILE"; then
+    echo "ci-shard: $OWN_HISTORY_FILE no longer names its subtests after filepath.Base(dir)" >&2
+    return 1
+  fi
+}
+
+# The weight of a case with no measured entry: the mean of the table, so it packs like its siblings
+# instead of counting as free.
+unknown_weight() {
+  local name sum=0
+  if [ "${#CASE_SECONDS[@]}" -eq 0 ]; then
+    echo 1
+    return 0
+  fi
+  for name in "${!CASE_SECONDS[@]}"; do sum=$((sum + CASE_SECONDS[$name])); done
+  echo $((sum / ${#CASE_SECONDS[@]}))
+}
+
+# Assignment. Cells 0..H-1 take one slice of the own-history cases each, longest measured case first to
+# the least loaded cell: the cases differ by two orders of magnitude (1.2 s to 87 s measured), so a
+# count-based round-robin over sorted ids put three of the slowest in one cell and made it the round's
+# floor. Adding or deleting one case re-runs that pass and can move other cases between the cells; the
+# other tests never move. Cells H..total-1 take every other top-level test, placed by
+# `cksum(name) % (total - H)`: a function of the name alone, so adding or deleting a non-heavy test moves
+# only that test — position round-robin over sorted names moved all 481 when one name that sorted early
+# was added. The parent is never placed as a whole test, so it cannot run twice. Prints
+# `cell<TAB>kind<TAB>name`; reads names on stdin, kind `sub` marks a case of the parent.
 bench_assign() {
-  local total=$1 names=$2 name count rest stale=0
-  for name in "${!HEAVY[@]}"; do
-    if ! printf '%s\n' "$names" | grep -qxF "$name"; then
-      echo "ci-shard: HEAVY names $name, which go test -list $BENCH does not print:" >&2
-      echo "  refresh the table from a -v run instead of reserving a slice for a test that is gone" >&2
+  local total=$1 names=$2 id cases rest stale=0 unknown
+  rest=$((total - OWN_HISTORY_CELLS))
+  if [ "$rest" -lt 1 ]; then
+    echo "ci-shard: $total bench cells leave no cell for the tests that are not $OWN_HISTORY_TEST" >&2
+    echo "  $OWN_HISTORY_CELLS cells go to its cases: ask for more cells, or lower OWN_HISTORY_CELLS" >&2
+    return 1
+  fi
+  cases=$(own_history_ids)
+  unknown=$(unknown_weight)
+  for id in "${!CASE_SECONDS[@]}"; do
+    if ! printf '%s\n' "$cases" | grep -qxF -e "$id"; then
+      echo "ci-shard: CASE_SECONDS names $id, which $OWN_HISTORY_CASES/$OWN_HISTORY_GLOB does not hold:" >&2
       stale=1
     fi
   done
-  [ "$stale" -eq 0 ] || return 1
-  count=${#HEAVY[@]}
-  if [ "$count" -gt "$total" ]; then
-    echo "ci-shard: HEAVY holds $count tests but there are only $total bench slices" >&2
+  if [ "$stale" -ne 0 ]; then
+    echo "  refresh the table from a -v run instead of reserving time for a case that is gone" >&2
     return 1
   fi
-  rest=$((total - count))
-  {
-    for name in "${!HEAVY[@]}"; do printf '%s %s\n' "${HEAVY[$name]}" "$name"; done \
-      | LC_ALL=C sort -k1,1nr -k2,2 \
-      | awk -v limit="$count" '
-          {
-            slice = 0
-            for (i = 1; i < limit; i++) if (load[i] < load[slice]) slice = i
-            load[slice] += $1
-            print slice, $2
-          }'
-    if [ "$rest" -gt 0 ]; then
-      printf '%s\n' "$names" \
-        | grep -vxF -f <(for name in "${!HEAVY[@]}"; do printf '%s\n' "$name"; done) \
-        | while IFS= read -r name; do
-            printf '%s %s\n' "$(( $(printf '%s' "$name" | cksum | cut -d' ' -f1) % rest + count ))" "$name"
-          done || true
-    fi
-  }
+  printf '%s\n' "$cases" \
+    | while IFS= read -r id; do printf '%s %s\n' "${CASE_SECONDS[$id]:-$unknown}" "$id"; done \
+    | LC_ALL=C sort -k1,1nr -k2,2 \
+    | awk -v cells="$OWN_HISTORY_CELLS" '
+        {
+          slice = 0
+          for (i = 1; i < cells; i++) if (load[i] < load[slice]) slice = i
+          load[slice] += $1
+          printf "%d\tsub\t%s\n", slice, $2
+        }'
+  printf '%s\n' "$names" | grep -vxF -e "$OWN_HISTORY_TEST" | while IFS= read -r id; do
+      printf '%d\ttest\t%s\n' "$(( $(printf '%s' "$id" | cksum | cut -d' ' -f1) % rest + OWN_HISTORY_CELLS ))" "$id"
+    done || true
 }
 
-# One slice of the assignment above, sorted.
-bench_slice() {
-  bench_assign "$2" "$1" | awk -v want="$3" '$1 == want { print $2 }' | LC_ALL=C sort
+# One cell's lines of the assignment above, sorted.
+bench_cell() {
+  bench_assign "$2" "$1" | awk -F'\t' -v want="$3" '$1 == want' | LC_ALL=C sort
+}
+
+# A package whose tests are sliced by name alone: `cksum(name) % total`, a function of the name, so
+# adding or deleting a test moves only that test. Reads the sorted names on stdin.
+slice_of() {
+  local names=$1 index=$2 total=$3 name
+  printf '%s\n' "$names" | while IFS= read -r name; do
+      if [ $(( $(printf '%s' "$name" | cksum | cut -d' ' -f1) % total )) -eq "$index" ]; then
+        printf '%s\n' "$name"
+      fi
+    done
+}
+
+slice_run() {
+  local pkg=$1 index=$2 total=$3 names slice
+  if ! names=$(suite_names "$pkg"); then return 1; fi
+  if [ -z "$names" ]; then
+    echo "ci-shard: go test -list printed no test for $pkg" >&2
+    return 1
+  fi
+  slice=$(slice_of "$names" "$index" "$total")
+  if [ -z "$slice" ]; then
+    echo "ci-shard: slice $index of $total has no test in $pkg: $total slices are more than it has tests" >&2
+    return 1
+  fi
+  # Anchored, so a test whose name is a prefix of another cannot pull the other into this slice.
+  printf '^(%s)$\n' "$(printf '%s\n' "$slice" | paste -sd '|' -)"
+}
+
+verify_slice() {
+  local pkg=$1 total=$2 raw names unaccounted expected actual i slice missing extra duplicates
+  if ! raw=$(suite_raw "$pkg"); then return 1; fi
+  names=$(printf '%s\n' "$raw" | awk -v rule="$TEST_NAME" '$0 ~ rule' | LC_ALL=C sort)
+  if [ -z "$names" ]; then
+    echo "ci-shard: go test -list printed no test for $pkg" >&2
+    return 1
+  fi
+  unaccounted=$(printf '%s\n' "$raw" | awk -v rule="$TEST_NAME" '$0 !~ rule && $0 !~ /^ok[[:space:]]/ && NF')
+  if [ -n "$unaccounted" ]; then
+    echo "ci-shard: go test -list printed lines that are neither a test name nor the ok summary:" >&2
+    printf '  %s\n' "$unaccounted" >&2
+    return 1
+  fi
+  expected=$(printf '%s\n' "$names")
+  actual=""
+  for ((i = 0; i < total; i++)); do
+    slice=$(slice_of "$names" "$i" "$total")
+    if [ -z "$slice" ]; then
+      echo "ci-shard: slice $i of $total has no test in $pkg" >&2
+      return 1
+    fi
+    actual+="$slice"$'\n'
+  done
+  actual=$(printf '%s' "$actual" | LC_ALL=C sort)
+  if [ "$actual" != "$expected" ]; then
+    echo "ci-shard: the $total slices are not a partition of go test -list $pkg:" >&2
+    missing=$(comm -23 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true)
+    extra=$(comm -13 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true)
+    duplicates=$(printf '%s\n' "$actual" | uniq -d)
+    if [ -n "$missing" ]; then
+      echo "  in no slice:" >&2
+      printf '  %s\n' "$missing" >&2
+    fi
+    if [ -n "$duplicates" ]; then
+      echo "  in more than one slice:" >&2
+      printf '  %s\n' "$duplicates" >&2
+    fi
+    if [ -n "$extra" ] && [ -z "$duplicates" ]; then
+      echo "  listed by go test -list but placed by no rule:" >&2
+      printf '  %s\n' "$extra" >&2
+    fi
+    return 1
+  fi
+  for ((i = 0; i < total; i++)); do
+    printf 'ci-shard: slice %d: %d of %d tests of %s\n' \
+      "$i" "$(slice_of "$names" "$i" "$total" | wc -l)" "$(printf '%s\n' "$expected" | wc -l)" "$pkg" >&2
+  done
+  echo "ci-shard: $total slices partition all $(printf '%s\n' "$expected" | wc -l) tests of $pkg" >&2
 }
 
 # Longest processing time first: the heaviest package goes to the least loaded shard, so the shards end
@@ -176,7 +351,7 @@ bench_slice() {
 # result does not depend on the order `go list` happens to print. Reads the package list on stdin.
 split_from() {
   local total=$1
-  awk -v skip="$BENCH" '$0 != skip && NF' \
+  awk -v bench="$BENCH" -v tsp="$TSP" '$0 != bench && $0 != tsp && NF' \
     | while IFS= read -r pkg; do printf '%s %s\n' "$(weight "$pkg")" "$pkg"; done \
     | LC_ALL=C sort -k1,1nr -k2,2 \
     | awk -v total="$total" '
@@ -204,42 +379,60 @@ shard_packages() {
 }
 
 bench_run() {
-  local index=$1 total=$2 names slice
-  if ! names=$(bench_names); then return 1; fi
+  local index=$1 total=$2 names cell placed expected
+  if ! names=$(suite_names "$BENCH"); then return 1; fi
   if [ -z "$names" ]; then
     echo "ci-shard: go test -list printed no test for $BENCH" >&2
     return 1
   fi
-  slice=$(bench_slice "$names" "$total" "$index")
-  if [ -z "$slice" ]; then
-    echo "ci-shard: bench slice $index of $total has no tests: $total slices are more than $BENCH allows" >&2
+  if ! printf '%s\n' "$names" | grep -qxF -e "$OWN_HISTORY_TEST"; then
+    echo "ci-shard: $BENCH no longer runs $OWN_HISTORY_TEST, whose cases own cells 0-$((OWN_HISTORY_CELLS - 1))" >&2
     return 1
   fi
-  # Anchored, so a test whose name is a prefix of another cannot pull the other into its slice.
-  printf '^(%s)$\n' "$(printf '%s\n' "$slice" | paste -sd '|' -)"
+  # Everything `-list` printed has to be placed in some cell before any cell is trusted: a cell count
+  # that leaves the tests beside the parent without a cell would otherwise run a subset and go green.
+  placed=$(bench_assign "$total" "$names" | awk -F'\t' '$2 == "test"' | cut -f3 | LC_ALL=C sort)
+  expected=$(printf '%s\n' "$names" | grep -vxF -e "$OWN_HISTORY_TEST" | LC_ALL=C sort || true)
+  if [ "$placed" != "$expected" ]; then
+    echo "ci-shard: $total bench cells do not place every test go test -list $BENCH printed" >&2
+    return 1
+  fi
+  if ! cell=$(bench_cell "$names" "$total" "$index"); then return 1; fi
+  if [ -z "$cell" ]; then
+    echo "ci-shard: bench cell $index of $total has no tests: $total cells are more than $BENCH allows" >&2
+    return 1
+  fi
+  if [ "$index" -lt "$OWN_HISTORY_CELLS" ]; then
+    # Two anchored levels: the parent by its exact name, then only this cell's corpus cases. A case name
+    # that is a prefix of another cannot pull the other in, and the parent's other cases stay out.
+    printf '^%s$/^(%s)$\n' "$OWN_HISTORY_TEST" "$(printf '%s\n' "$cell" | cut -f3 | paste -sd '|' -)"
+  else
+    # Anchored, so a test whose name is a prefix of another cannot pull the other into this cell.
+    printf '^(%s)$\n' "$(printf '%s\n' "$cell" | cut -f3 | paste -sd '|' -)"
+  fi
 }
 
 verify_packages() {
   local total=$1 full expected actual missing extra duplicates
   if ! full=$(go_list); then return 1; fi
-  if ! printf '%s\n' "$full" | grep -qxF "$BENCH"; then
-    echo "ci-shard: $BENCH is not in go list ./...: the bench slices would cover nothing" >&2
+  if ! printf '%s\n' "$full" | grep -qxF "$BENCH" || ! printf '%s\n' "$full" | grep -qxF "$TSP"; then
+    echo "ci-shard: $BENCH or $TSP is not in go list ./...: their slices would cover nothing" >&2
     return 1
   fi
-  expected=$(printf '%s\n' "$full" | awk -v skip="$BENCH" '$0 != skip' | LC_ALL=C sort)
+  expected=$(printf '%s\n' "$full" | awk -v bench="$BENCH" -v tsp="$TSP" '$0 != bench && $0 != tsp' | LC_ALL=C sort)
   actual=$(printf '%s\n' "$full" | split_from "$total" | awk '{ print $3 }' | LC_ALL=C sort)
   if [ "$actual" != "$expected" ]; then
     echo "ci-shard: the $total package shards are not a partition of go list ./... less $BENCH:" >&2
     missing=$(comm -23 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true)
     extra=$(comm -13 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true)
-    [ -z "$missing" ] || { echo "  in no shard:" >&2; printf '  %s\n' $missing >&2; }
-    [ -z "$extra" ] || { echo "  in no package list, or in a shard twice:" >&2; printf '  %s\n' $extra >&2; }
+    [ -z "$missing" ] || { echo "  in no shard:" >&2; printf '  %s\n' "$missing" >&2; }
+    [ -z "$extra" ] || { echo "  in no package list, or in a shard twice:" >&2; printf '  %s\n' "$extra" >&2; }
     return 1
   fi
   duplicates=$(printf '%s\n' "$actual" | uniq -d)
   if [ -n "$duplicates" ]; then
     echo "ci-shard: these packages are in more than one shard:" >&2
-    printf '  %s\n' $duplicates >&2
+    printf '  %s\n' "$duplicates" >&2
     return 1
   fi
   printf '%s\n' "$full" | split_from "$total" \
@@ -257,72 +450,146 @@ verify_packages() {
             printf "ci-shard: shard %d: %d packages, weight %d\n", shard, packages[shard], load[shard] > "/dev/stderr"
           }
         }'
-  echo "ci-shard: $total package shards partition all $(printf '%s\n' "$actual" | wc -l) packages of go list ./... less $BENCH" >&2
+  echo "ci-shard: $total package shards partition all $(printf '%s\n' "$actual" | wc -l) packages of go list ./... less $BENCH and $TSP" >&2
 }
 
 verify_bench() {
-  local total=$1 raw names actual expected slice i missing extra duplicates count unaccounted assignment seconds name
-  if ! raw=$(bench_raw); then return 1; fi
-  names=$(printf '%s\n' "$raw" | awk -v rule="$BENCH_NAME" '$0 ~ rule' | LC_ALL=C sort)
+  local total=$1 raw names ids planned assignment i cell expected actual missing extra duplicates unaccounted
+  local count subs ids_count secs name unknown
+  if ! raw=$(suite_raw "$BENCH"); then return 1; fi
+  names=$(printf '%s\n' "$raw" | awk -v rule="$TEST_NAME" '$0 ~ rule' | LC_ALL=C sort)
   if [ -z "$names" ]; then
     echo "ci-shard: go test -list printed no test for $BENCH" >&2
     return 1
   fi
-  # The slices are compared to the names, so a name the rule drops would drop out of both sides and
+  # The cells are compared to the names, so a name the rule drops would drop out of both sides and
   # still look like a partition. Every line -list printed has to be a name or the `ok` summary, or the
   # comparison proves nothing about the line it left out.
-  unaccounted=$(printf '%s\n' "$raw" | awk -v rule="$BENCH_NAME" '$0 !~ rule && $0 !~ /^ok[[:space:]]/ && NF')
+  unaccounted=$(printf '%s\n' "$raw" | awk -v rule="$TEST_NAME" '$0 !~ rule && $0 !~ /^ok[[:space:]]/ && NF')
   if [ -n "$unaccounted" ]; then
     echo "ci-shard: go test -list printed lines that are neither a test name nor the ok summary:" >&2
     printf '  %s\n' "$unaccounted" >&2
     return 1
   fi
-  expected=$(printf '%s\n' "$names")
-  if ! assignment=$(bench_assign "$total" "$names"); then return 1; fi
-  actual=""
-  for ((i = 0; i < total; i++)); do
-    slice=$(printf '%s\n' "$assignment" | awk -v want="$i" '$1 == want { print $2 }' | LC_ALL=C sort)
-    if [ -z "$slice" ]; then
-      echo "ci-shard: bench slice $i of $total has no tests: $total slices are more than $BENCH allows" >&2
-      return 1
-    fi
-    actual+="$slice"$'\n'
-  done
-  actual=$(printf '%s' "$actual" | LC_ALL=C sort)
-  if [ "$actual" != "$expected" ]; then
-    echo "ci-shard: the $total bench slices are not a partition of go test -list $BENCH:" >&2
-    missing=$(comm -23 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true)
-    extra=$(comm -13 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true)
+  if ! printf '%s\n' "$names" | grep -qxF -e "$OWN_HISTORY_TEST"; then
+    echo "ci-shard: $OWN_HISTORY_TEST is not among the tests go test -list prints for $BENCH:" >&2
+    echo "  it is the test whose $OWN_HISTORY_CELLS cells this split reserves; fix the name or the cells" >&2
+    return 1
+  fi
+  if ! check_own_history_rule; then return 1; fi
+  ids=$(own_history_ids)
+  if [ -z "$ids" ]; then
+    echo "ci-shard: $OWN_HISTORY_CASES/$OWN_HISTORY_GLOB holds no case: the own-history cells would run nothing" >&2
+    return 1
+  fi
+  # The plan is checked against the tree, and the cells against the plan. One read on each side, so a
+  # case that falls out of the plan is named here instead of shrinking both sides of the comparison.
+  planned=$(for dir in "$OWN_HISTORY_CASES"/$OWN_HISTORY_GLOB; do
+    [ -d "$dir" ] || continue
+    printf '%s\n' "${dir##*/}"
+  done | LC_ALL=C sort)
+  if [ "$ids" != "$planned" ]; then
+    echo "ci-shard: $OWN_HISTORY_CASES/$OWN_HISTORY_GLOB yields cases that bench_assign does not place:" >&2
+    missing=$(comm -23 <(printf '%s\n' "$planned") <(printf '%s\n' "$ids") || true)
+    extra=$(comm -13 <(printf '%s\n' "$planned") <(printf '%s\n' "$ids") || true)
     if [ -n "$missing" ]; then
-      echo "  in no slice:" >&2
-      printf '  %s\n' $missing >&2
+      echo "  in no cell:" >&2
+      printf '  %s\n' "$missing" >&2
     fi
-    duplicates=$(printf '%s\n' "$actual" | uniq -d)
-    if [ -n "$duplicates" ]; then
-      echo "  in more than one slice:" >&2
-      printf '  %s\n' $duplicates >&2
-    fi
-    if [ -n "$extra" ] && [ -z "$duplicates" ]; then
-      echo "  listed by go test -list but not by any name rule:" >&2
-      printf '  %s\n' $extra >&2
+    if [ -n "$extra" ]; then
+      echo "  in no case directory:" >&2
+      printf '  %s\n' "$extra" >&2
     fi
     return 1
   fi
-  for ((i = 0; i < total; i++)); do
-    count=$(printf '%s\n' "$assignment" | awk -v want="$i" '$1 == want { print $2 }' | wc -l)
-    seconds=0
-    while IFS= read -r name; do
-      seconds=$((seconds + ${HEAVY[$name]:-0}))
-    done < <(printf '%s\n' "$assignment" | awk -v want="$i" '$1 == want { print $2 }')
-    printf 'ci-shard: bench slice %d: %d tests, %d s of measured heavy time\n' "$i" "$count" "$seconds" >&2
+  ids_count=$(printf '%s\n' "$ids" | wc -l)
+  expected=$(printf '%s\n' "$names")
+  if ! assignment=$(bench_assign "$total" "$names"); then return 1; fi
+  # Top-level partition. Every test is placed as a whole test once, and the parent is placed once in
+  # total — as the case cells below, never as a whole test that would run beside them.
+  actual=$(printf '%s\n' "$assignment" | awk -F'\t' '$2 == "test" { print $3 }')
+  actual=$(printf '%s\n%s\n' "$actual" "$OWN_HISTORY_TEST" | LC_ALL=C sort)
+  if [ "$actual" != "$expected" ]; then
+    echo "ci-shard: the $total bench cells are not a partition of go test -list $BENCH:" >&2
+    missing=$(comm -23 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true)
+    extra=$(comm -13 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true)
+    duplicates=$(printf '%s\n' "$actual" | uniq -d)
+    if [ -n "$missing" ]; then
+      echo "  in no cell:" >&2
+      printf '  %s\n' "$missing" >&2
+    fi
+    if [ -n "$duplicates" ]; then
+      echo "  in more than one cell:" >&2
+      printf '  %s\n' "$duplicates" >&2
+    fi
+    if [ -n "$extra" ] && [ -z "$duplicates" ]; then
+      echo "  listed by go test -list but placed by no rule:" >&2
+      printf '  %s\n' "$extra" >&2
+    fi
+    return 1
+  fi
+  # Case partition. The parent's cells are compared to the cases the test itself globs, so a case the
+  # script leaves out is named here instead of running in no cell at all.
+  actual=""
+  for ((i = 0; i < OWN_HISTORY_CELLS; i++)); do
+    cell=$(printf '%s\n' "$assignment" | awk -F'\t' -v want="$i" '$1 == want && $2 == "sub" { print $3 }' | LC_ALL=C sort)
+    if [ -z "$cell" ]; then
+      echo "ci-shard: own-history cell $i of $OWN_HISTORY_CELLS has no case" >&2
+      return 1
+    fi
+    actual+="$cell"$'\n'
   done
-  echo "ci-shard: $total bench slices partition all $(printf '%s\n' "$expected" | wc -l) tests of $BENCH" >&2
+  actual=$(printf '%s' "$actual" | LC_ALL=C sort)
+  if [ "$actual" != "$ids" ]; then
+    echo "ci-shard: the $OWN_HISTORY_CELLS own-history cells are not a partition of $OWN_HISTORY_TEST's cases:" >&2
+    missing=$(comm -23 <(printf '%s\n' "$ids") <(printf '%s\n' "$actual") || true)
+    extra=$(comm -13 <(printf '%s\n' "$ids") <(printf '%s\n' "$actual") || true)
+    duplicates=$(printf '%s\n' "$actual" | uniq -d)
+    if [ -n "$missing" ]; then
+      echo "  in no cell:" >&2
+      printf '  %s\n' "$missing" >&2
+    fi
+    if [ -n "$duplicates" ]; then
+      echo "  in more than one cell:" >&2
+      printf '  %s\n' "$duplicates" >&2
+    fi
+    if [ -n "$extra" ] && [ -z "$duplicates" ]; then
+      echo "  in no $OWN_HISTORY_CASES directory:" >&2
+      printf '  %s\n' "$extra" >&2
+    fi
+    return 1
+  fi
+  unknown=$(unknown_weight)
+  for ((i = 0; i < total; i++)); do
+    count=$(printf '%s\n' "$assignment" | awk -F'\t' -v want="$i" '$1 == want && $2 == "test"' | wc -l)
+    subs=$(printf '%s\n' "$assignment" | awk -F'\t' -v want="$i" '$1 == want && $2 == "sub"' | wc -l)
+    if [ "$subs" -eq 0 ] && [ "$count" -eq 0 ]; then
+      echo "ci-shard: bench cell $i of $total has no tests" >&2
+      return 1
+    fi
+    if [ "$i" -lt "$OWN_HISTORY_CELLS" ]; then
+      secs=0
+      while IFS= read -r name; do
+        secs=$((secs + ${CASE_SECONDS[$name]:-$unknown}))
+      done < <(printf '%s\n' "$assignment" | awk -F'\t' -v want="$i" '$1 == want && $2 == "sub" { print $3 }')
+      printf 'ci-shard: bench cell %d: %d of %d own-history cases, %d s of assigned case time\n' \
+        "$i" "$subs" "$ids_count" "$secs" >&2
+    else
+      printf 'ci-shard: bench cell %d: %d other tests, no measured time\n' "$i" "$count" >&2
+    fi
+  done
+  echo "ci-shard: $total bench cells partition all $(printf '%s\n' "$expected" | wc -l) tests of $BENCH, and $OWN_HISTORY_CELLS of them split its $ids_count cases" >&2
 }
 
 verify() {
   verify_packages "$1" || return 1
   verify_bench "$2" || return 1
-  echo "ci-shard: $1 package shards and $2 bench slices cover go list ./... exactly: every package and every $BENCH test runs in exactly one cell" >&2
+  if [ "$#" -ge 3 ]; then
+    verify_slice "$TSP" "$3" || return 1
+  else
+    echo "ci-shard: cmd/tsp slices not checked: pass the cell count as a third argument to check them" >&2
+  fi
+  echo "ci-shard: $1 package shards, $2 bench cells and $3 cmd/tsp slices cover go list ./... exactly: every package, every $BENCH test, and every $OWN_HISTORY_TEST case runs in exactly one cell" >&2
 }
 
 is_count() {
@@ -366,11 +633,28 @@ case "${1:-}" in
     is_count "$2" && [ "$2" -gt 0 ] || usage
     verify_bench "$2"
     ;;
-  verify)
+  slice-run)
+    [ "$#" -eq 4 ] || usage
+    is_count "$3" && is_count "$4" || usage
+    [ "$4" -gt 0 ] || usage
+    is_cell "$3" "$4" || exit 2
+    slice_run "$2" "$3" "$4"
+    ;;
+  verify-slice)
     [ "$#" -eq 3 ] || usage
+    is_count "$3" && [ "$3" -gt 0 ] || usage
+    verify_slice "$2" "$3"
+    ;;
+  verify)
+    [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || usage
     is_count "$2" && [ "$2" -gt 0 ] || usage
     is_count "$3" && [ "$3" -gt 0 ] || usage
-    verify "$2" "$3"
+    if [ "$#" -eq 4 ]; then
+      is_count "$4" && [ "$4" -gt 0 ] || usage
+      verify "$2" "$3" "$4"
+    else
+      verify "$2" "$3"
+    fi
     ;;
   *)
     usage
