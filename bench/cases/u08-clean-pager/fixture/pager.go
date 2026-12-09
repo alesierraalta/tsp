@@ -26,7 +26,7 @@ var (
 
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
-// stampPattern is the layout a token's time must have before it is parsed: a fraction written with a
+// stampPattern is the layout Decode requires of a token's time: an optional fraction written with a
 // dot, and a Z or an offset whose hour is at most 23 and whose minute is at most 59.
 var stampPattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$`)
 
