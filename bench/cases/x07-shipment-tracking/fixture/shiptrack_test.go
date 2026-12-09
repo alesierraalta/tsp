@@ -129,6 +129,19 @@ func (d *deployment) callAs(t *testing.T, token, method, path string, body any, 
 	return response.StatusCode, payload
 }
 
+// refusalCode is the error field of a response the service refused, so a test pins the answer and not only
+// its status.
+func refusalCode(t *testing.T, body []byte) string {
+	t.Helper()
+	var answered struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(body, &answered); err != nil {
+		t.Fatalf("decode refusal: %v", err)
+	}
+	return answered.Error
+}
+
 // statedShipmentID is a well-formed identifier a body can carry, so a test names the shipment it books.
 const statedShipmentID = "shp_0123456789abcdef0123456789abcdef"
 
@@ -236,6 +249,9 @@ func TestRepeatedScanIsRefused(t *testing.T) {
 	if status != http.StatusConflict {
 		t.Fatalf("re-sent scan: status %d, want %d: %s", status, http.StatusConflict, body)
 	}
+	if code := refusalCode(t, body); code != "conflict" {
+		t.Fatalf("re-sent scan: error %q, want %q", code, "conflict")
+	}
 
 	// The scan the service already holds stays the shipment's one scan.
 	status, body = d.call(t, http.MethodGet, "/api/shipments/"+shipment, nil, "application/json")
@@ -265,6 +281,9 @@ func TestScanAboveTheRecordCeilingIsRefused(t *testing.T) {
 	status, body := d.call(t, http.MethodPost, "/api/events", batch, "application/json")
 	if status != http.StatusInsufficientStorage {
 		t.Fatalf("scan above the record cap: status %d, want %d: %s", status, http.StatusInsufficientStorage, body)
+	}
+	if code := refusalCode(t, body); code != "capacity reached" {
+		t.Fatalf("scan above the record cap: error %q, want %q", code, "capacity reached")
 	}
 
 	// The scan already stored is kept: the ceiling refuses a new record and never evicts one.
@@ -327,6 +346,9 @@ func TestRepeatedShipmentIsRefused(t *testing.T) {
 	if status != http.StatusConflict {
 		t.Fatalf("re-booked shipment: status %d, want %d: %s", status, http.StatusConflict, body)
 	}
+	if code := refusalCode(t, body); code != "conflict" {
+		t.Fatalf("re-booked shipment: error %q, want %q", code, "conflict")
+	}
 }
 
 // TestShipmentAboveTheRecordCeilingIsRefused pins the shipment cap: at SHIPTRACK_MAX_SHIPMENTS the service
@@ -338,6 +360,9 @@ func TestShipmentAboveTheRecordCeilingIsRefused(t *testing.T) {
 	status, body := d.call(t, http.MethodPost, "/api/shipments", booking(statedShipmentID), "application/json")
 	if status != http.StatusInsufficientStorage {
 		t.Fatalf("shipment above the record cap: status %d, want %d: %s", status, http.StatusInsufficientStorage, body)
+	}
+	if code := refusalCode(t, body); code != "capacity reached" {
+		t.Fatalf("shipment above the record cap: error %q, want %q", code, "capacity reached")
 	}
 }
 

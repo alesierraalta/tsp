@@ -249,9 +249,9 @@ func (a *API) renderLabel(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// missingShipment answers as a shipment this service never minted. Every route that cannot name the
-// shipment a request carries answers through it, so a shipment of another partner and one that does not
-// exist are one answer: a guessed id tells a caller nothing.
+// missingShipment answers as a shipment this service never minted. The shipment routes that read or book
+// one by id answer through it, so a shipment of another partner and one that does not exist are one
+// answer: a guessed id tells a caller nothing.
 func missingShipment(w http.ResponseWriter) {
 	httpx.JSONError(w, http.StatusNotFound, "not found", "no such shipment")
 }
