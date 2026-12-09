@@ -51,9 +51,10 @@ type Invoice struct {
 }
 
 // ID is the statement id of an account and period. Every part is a validated segment, so the id is a key
-// and not a path.
+// and not a path. The parts are joined with a colon, which no segment can carry, so two accounts never
+// build the same id even when one account id continues the tenant id.
 func ID(tenant string, period calendar.Period, account string) string {
-	return "inv-" + tenant + "-" + account + "-" + period.String()
+	return "inv-" + tenant + ":" + account + ":" + period.String()
 }
 
 // LineCount is the number of lines the statement carries.

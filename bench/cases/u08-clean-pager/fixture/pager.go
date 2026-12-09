@@ -55,6 +55,19 @@ func validID(id string) bool {
 	return len(id) <= MaxID && idPattern.MatchString(id)
 }
 
+// validToken reports whether token is written in the base64url alphabet. The decoder reads around
+// carriage returns and newlines wherever they appear, so the alphabet is checked before it runs.
+func validToken(token string) bool {
+	for i := 0; i < len(token); i++ {
+		switch c := token[i]; {
+		case 'A' <= c && c <= 'Z', 'a' <= c && c <= 'z', '0' <= c && c <= '9', c == '-', c == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // Encode writes a cursor as a token.
 func Encode(cursor Cursor) (string, error) {
 	if cursor.CreatedAt.IsZero() {
@@ -74,6 +87,9 @@ func Encode(cursor Cursor) (string, error) {
 // Decode reads a token back into a cursor.
 func Decode(token string) (Cursor, error) {
 	if token == "" || len(token) > MaxToken {
+		return Cursor{}, ErrToken
+	}
+	if !validToken(token) {
 		return Cursor{}, ErrToken
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(token)

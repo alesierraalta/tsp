@@ -14,7 +14,7 @@ func statement() invoice.Invoice {
 	period, _ := calendar.Parse("2024-05")
 	unit, _ := money.Parse("1.00")
 	return invoice.Invoice{
-		ID:          "inv-acme-team-api-2024-05",
+		ID:          "inv-acme:team-api:2024-05",
 		Tenant:      "acme",
 		Account:     "team-api",
 		AccountName: `Team API <b>live</b>`,

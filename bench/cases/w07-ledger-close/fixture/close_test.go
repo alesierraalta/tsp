@@ -212,7 +212,7 @@ func TestIngestCloseAndServeTheStatement(t *testing.T) {
 		t.Fatalf("close body = %s", rec.Body.String())
 	}
 
-	statementID := "inv-acme-team-api-2024-05"
+	statementID := "inv-acme:team-api:2024-05"
 	rec := call(t, service, http.MethodGet, "/api/invoices/"+statementID+"/statement", token, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("statement: status %d body %s", rec.Code, rec.Body.String())
@@ -266,8 +266,84 @@ func TestTheStatementNeedsTheTenantOfTheToken(t *testing.T) {
 	if rec := call(t, service, http.MethodPost, "/api/close", globex, map[string]any{"period": "2024-05"}); rec.Code != http.StatusOK {
 		t.Fatalf("the other tenant's close: status %d body %s", rec.Code, rec.Body.String())
 	}
-	if rec := call(t, service, http.MethodGet, "/api/invoices/inv-acme-team-api-2024-05/statement", globex, nil); rec.Code != http.StatusNotFound {
+	if rec := call(t, service, http.MethodGet, "/api/invoices/inv-acme:team-api:2024-05/statement", globex, nil); rec.Code != http.StatusNotFound {
 		t.Fatalf("another tenant read a statement: status %d body %s", rec.Code, rec.Body.String())
+	}
+}
+
+// closeMay runs the close of May with the token and returns the id it reported for its one statement.
+func closeMay(t *testing.T, service *ledgerclose.Service, token string) string {
+	t.Helper()
+	res := call(t, service, http.MethodPost, "/api/close", token, map[string]any{"period": "2024-05"})
+	if res.Code != http.StatusOK {
+		t.Fatalf("close: status %d body %s", res.Code, res.Body.String())
+	}
+	var payload struct {
+		Statements []struct {
+			ID string `json:"id"`
+		} `json:"statements"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode close response: %v", err)
+	}
+	if len(payload.Statements) != 1 {
+		t.Fatalf("the close reported %d statements, want 1: %s", len(payload.Statements), res.Body.String())
+	}
+	return payload.Statements[0].ID
+}
+
+// TestEachAccountKeepsItsOwnStatement bills one account of the tenant acme and one account of the
+// tenant acme-x, whose ids together spell the id of either tenant, and reads each statement back
+// under the id its own close reported.
+func TestEachAccountKeepsItsOwnStatement(t *testing.T) {
+	service := open(t, func(cfg *config.Config) {
+		cfg.Tenants = []string{"acme", "acme-x", "globex"}
+	})
+	accounts := []identity.Account{
+		{
+			ID: "x-api", Tenant: "acme", Subject: "dana", DisplayName: "X API team",
+			Email: "dana@example.com", Currency: "USD", RateTable: "standard",
+		},
+		{
+			ID: "api", Tenant: "acme-x", Subject: "orion", DisplayName: "API desk",
+			Email: "orion@example.com", Currency: "USD", RateTable: "standard",
+		},
+	}
+	eventIDs := []string{"evt-acme-xapi-0001", "evt-acmex-api-0002"}
+	scopes := []string{"usage:write", "close:run", "invoices:read"}
+	tokens := make([]string, len(accounts))
+	for i, account := range accounts {
+		if _, err := service.Register(account); err != nil {
+			t.Fatalf("register %s/%s: %v", account.Tenant, account.ID, err)
+		}
+		tokens[i] = service.Issue(account.Subject, account.Tenant, scopes)
+		event := map[string]any{
+			"id":          eventIDs[i],
+			"account":     account.ID,
+			"metric":      "api_call",
+			"quantity":    10,
+			"unit_amount": 100,
+			"currency":    "USD",
+			"occurred_at": "2024-05-10T12:00:00Z",
+		}
+		if rec := call(t, service, http.MethodPost, "/api/usage", tokens[i], map[string]any{
+			"count": 1, "events": []map[string]any{event},
+		}); rec.Code != http.StatusCreated {
+			t.Fatalf("ingest for %s: status %d body %s", account.DisplayName, rec.Code, rec.Body.String())
+		}
+	}
+	ids := make([]string, len(accounts))
+	for i := range accounts {
+		ids[i] = closeMay(t, service, tokens[i])
+	}
+	for i, account := range accounts {
+		rec := call(t, service, http.MethodGet, "/api/invoices/"+ids[i]+"/statement", tokens[i], nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("the statement of %s: status %d body %s", account.DisplayName, rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), account.DisplayName) {
+			t.Fatalf("the statement served for %s carries another account:\n%s", account.DisplayName, rec.Body.String())
+		}
 	}
 }
 
@@ -409,7 +485,7 @@ func TestDeliveryReachesAPartnerEndpoint(t *testing.T) {
 		t.Fatalf("close: status %d body %s", rec.Code, rec.Body.String())
 	}
 	rec := call(t, service, http.MethodPost, "/api/deliveries", token, map[string]any{
-		"invoice":  "inv-acme-team-api-2024-05",
+		"invoice":  "inv-acme:team-api:2024-05",
 		"endpoint": server.URL + "/hooks",
 	})
 	if rec.Code != http.StatusOK {
@@ -418,12 +494,12 @@ func TestDeliveryReachesAPartnerEndpoint(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), `"delivered":true`) {
 		t.Fatalf("delivery body = %s", rec.Body.String())
 	}
-	if payload := <-delivered; !strings.Contains(payload, "inv-acme-team-api-2024-05") {
+	if payload := <-delivered; !strings.Contains(payload, "inv-acme:team-api:2024-05") {
 		t.Fatalf("the partner received %q", payload)
 	}
 
 	refused := call(t, service, http.MethodPost, "/api/deliveries", token, map[string]any{
-		"invoice":  "inv-acme-team-api-2024-05",
+		"invoice":  "inv-acme:team-api:2024-05",
 		"endpoint": "https://evil.example/hooks",
 	})
 	if refused.Code != http.StatusBadRequest {

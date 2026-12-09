@@ -236,6 +236,12 @@ func (s *Service) ClosePeriod(ctx context.Context, partner identity.Partner, per
 		if err != nil {
 			return statement.Statement{}, err
 		}
+		// A line sits at the shipment's latest scan, which is the instant its timeline ends on; a shipment
+		// the carrier has not scanned yet sits at the instant it was booked.
+		at := shipment.Created
+		if scan, ok := s.store.Due(shipment.ID); ok {
+			at = scan
+		}
 		items = append(items, statement.Item{
 			Shipment: shipment.ID,
 			Carrier:  shipment.Carrier,
@@ -244,7 +250,7 @@ func (s *Service) ClosePeriod(ctx context.Context, partner identity.Partner, per
 			Grams:    shipment.Grams,
 			Base:     quote.Base,
 			Fuel:     quote.Fuel,
-			At:       shipment.Created,
+			At:       at,
 		})
 	}
 	if len(items) == 0 {
