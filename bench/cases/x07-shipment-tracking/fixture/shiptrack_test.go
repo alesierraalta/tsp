@@ -148,23 +148,29 @@ func (d *deployment) createShipment(t *testing.T) string {
 	return created.Shipment.ID
 }
 
+// scanBatch is one scan in the wire form a carrier posts. Its shipment, kind, instant and facility are
+// what make a scan the scan it is, so a second batch carrying the same four is the same scan again.
+func scanBatch(shipment, kind string) map[string]any {
+	return map[string]any{
+		"shipment":    shipment,
+		"carrier":     "fastco",
+		"origin":      "mad",
+		"destination": "bcn",
+		"service":     "ground",
+		"kind":        kind,
+		"at":          time.Date(2024, 5, 20, 8, 30, 0, 0, time.UTC).Format(time.RFC3339),
+		"facility":    "bcn-hub",
+		"grams":       1500,
+		"note":        "left at the desk",
+	}
+}
+
 // ingestScan posts one delivered scan for a shipment.
 func (d *deployment) ingestScan(t *testing.T, shipment string) {
 	t.Helper()
 	batch := map[string]any{
-		"count": 1,
-		"events": []map[string]any{{
-			"shipment":    shipment,
-			"carrier":     "fastco",
-			"origin":      "mad",
-			"destination": "bcn",
-			"service":     "ground",
-			"kind":        "delivered",
-			"at":          time.Date(2024, 5, 20, 8, 30, 0, 0, time.UTC).Format(time.RFC3339),
-			"facility":    "bcn-hub",
-			"grams":       1500,
-			"note":        "left at the desk",
-		}},
+		"count":  1,
+		"events": []map[string]any{scanBatch(shipment, "delivered")},
 	}
 	status, body := d.call(t, http.MethodPost, "/api/events", batch, "application/json")
 	if status != http.StatusAccepted {
@@ -196,6 +202,66 @@ func TestShipmentIngestAndTimeline(t *testing.T) {
 	}
 	if shown.Timeline[0].Note != "left at the desk" {
 		t.Fatalf("note = %q", shown.Timeline[0].Note)
+	}
+}
+
+// TestRepeatedScanIsRefused pins the duplicate rule: two scans with the same shipment, kind, instant and
+// facility are one scan, and the second is refused as a conflict rather than reported as a failure of
+// the service.
+func TestRepeatedScanIsRefused(t *testing.T) {
+	d := openDeployment(t, "")
+	shipment := d.createShipment(t)
+	d.ingestScan(t, shipment)
+
+	batch := map[string]any{"count": 1, "events": []map[string]any{scanBatch(shipment, "delivered")}}
+	status, body := d.call(t, http.MethodPost, "/api/events", batch, "application/json")
+	if status != http.StatusConflict {
+		t.Fatalf("re-sent scan: status %d, want %d: %s", status, http.StatusConflict, body)
+	}
+
+	// The scan the service already holds stays the shipment's one scan.
+	status, body = d.call(t, http.MethodGet, "/api/shipments/"+shipment, nil, "application/json")
+	if status != http.StatusOK {
+		t.Fatalf("show shipment: status %d: %s", status, body)
+	}
+	var shown struct {
+		Events int `json:"events"`
+	}
+	if err := json.Unmarshal(body, &shown); err != nil {
+		t.Fatalf("decode shipment: %v", err)
+	}
+	if shown.Events != 1 {
+		t.Fatalf("scans on the shipment = %d, want 1", shown.Events)
+	}
+}
+
+// TestScanAboveTheRecordCeilingIsRefused pins the record cap: at SHIPTRACK_MAX_EVENTS the service
+// refuses the next scan rather than evicting a stored one, and it answers that the deployment cannot
+// hold the record instead of reporting an internal failure.
+func TestScanAboveTheRecordCeilingIsRefused(t *testing.T) {
+	d := openDeployment(t, "", func(env config.Env) { env.Set(config.KeyMaxEvents, "1") })
+	shipment := d.createShipment(t)
+	d.ingestScan(t, shipment)
+
+	batch := map[string]any{"count": 1, "events": []map[string]any{scanBatch(shipment, "arrived")}}
+	status, body := d.call(t, http.MethodPost, "/api/events", batch, "application/json")
+	if status != http.StatusInsufficientStorage {
+		t.Fatalf("scan above the record cap: status %d, want %d: %s", status, http.StatusInsufficientStorage, body)
+	}
+
+	// The scan already stored is kept: the ceiling refuses a new record and never evicts one.
+	status, body = d.call(t, http.MethodGet, "/api/shipments/"+shipment, nil, "application/json")
+	if status != http.StatusOK {
+		t.Fatalf("show shipment: status %d: %s", status, body)
+	}
+	var shown struct {
+		Events int `json:"events"`
+	}
+	if err := json.Unmarshal(body, &shown); err != nil {
+		t.Fatalf("decode shipment: %v", err)
+	}
+	if shown.Events != 1 {
+		t.Fatalf("scans on the shipment = %d, want 1", shown.Events)
 	}
 }
 

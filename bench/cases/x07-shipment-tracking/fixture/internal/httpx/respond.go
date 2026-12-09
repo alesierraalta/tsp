@@ -109,6 +109,13 @@ func Error(w http.ResponseWriter, err error) {
 		JSONError(w, http.StatusRequestEntityTooLarge, "too large", "the export cannot be returned whole")
 	case errors.Is(err, workspace.ErrNoObject), errors.Is(err, store.ErrNotFound):
 		JSONError(w, http.StatusNotFound, "not found", "no such object")
+	case errors.Is(err, store.ErrDuplicate):
+		// The record the request carries is already stored, so the request is refused as a conflict with
+		// what the service holds rather than reported as a failure of the service.
+		JSONError(w, http.StatusConflict, "conflict", "the record is already stored")
+	case errors.Is(err, store.ErrFull):
+		// The store is at its configured cap: it refuses a new record instead of evicting one.
+		JSONError(w, http.StatusInsufficientStorage, "capacity reached", "the store holds its maximum number of records")
 	case errors.Is(err, workspace.ErrBadName), errors.Is(err, workspace.ErrOutside):
 		JSONError(w, http.StatusBadRequest, "invalid name", "the name is not accepted")
 	case errors.Is(err, statement.ErrPeriod), errors.Is(err, statement.ErrWindow):
