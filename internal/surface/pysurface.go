@@ -8,7 +8,7 @@ import (
 )
 
 // notePythonIndentation names what the indentation scan cannot see.
-const notePythonIndentation = "python rows come from an indentation scan of def bodies: comments, docstrings and string literals are dropped while f-string expressions are read, but generated code, decorators that replace a body, attribute aliasing across objects and taint crossing a function boundary are not tracked (heuristic)"
+const notePythonIndentation = "python rows come from an indentation scan of def bodies: comments, docstrings and string literals are dropped while f-string expressions are read, but statements at module level, outside any def, are not measured, and generated code, decorators that replace a body, attribute aliasing across objects and taint crossing a function boundary are not tracked (heuristic)"
 
 // pyLexer reads Python tokens, dropping comments and the text of strings.
 type pyLexer struct {
@@ -16,16 +16,17 @@ type pyLexer struct {
 	pos       int
 	line      int
 	lineStart int
+	fail      string
 	toks      []srcTok
 }
 
-// lexPy tokenizes a file; false means a string never closes.
-func lexPy(src []byte) ([]srcTok, bool) {
+// lexPy tokenizes a file; a non-empty reason names the construct that never closes.
+func lexPy(src []byte) ([]srcTok, string) {
 	l := &pyLexer{src: string(src), line: 1}
 	if !l.lex() {
-		return nil, false
+		return nil, l.fail
 	}
-	return l.toks, true
+	return l.toks, ""
 }
 
 func (l *pyLexer) at(offset int) byte {
@@ -145,6 +146,7 @@ func (l *pyLexer) lexString(prefix string) bool {
 			}
 		case c == '\n':
 			if !triple {
+				l.fail = "unterminated string"
 				return false
 			}
 			l.pos++
@@ -154,6 +156,7 @@ func (l *pyLexer) lexString(prefix string) bool {
 			l.pos++
 		}
 	}
+	l.fail = "unterminated string"
 	return false
 }
 
@@ -257,13 +260,15 @@ type pyFunc struct {
 	method bool
 }
 
-// pyFuncs finds every def, naming a method after the class that holds it.
-func pyFuncs(lines []pyLine) []pyFunc {
+// pyFuncs finds every def, naming a method after the class that holds it. A def whose body starts on
+// its own header line comes back with that body as an extra line, after every line it was read from.
+func pyFuncs(lines []pyLine) ([]pyFunc, []pyLine) {
 	type scope struct {
 		indent int
 		name   string
 	}
 	var out []pyFunc
+	var inline []pyLine
 	var scopes []scope
 	for i, line := range lines {
 		for len(scopes) > 0 && line.indent <= scopes[len(scopes)-1].indent {
@@ -273,7 +278,7 @@ func pyFuncs(lines []pyLine) []pyFunc {
 			scopes = append(scopes, scope{indent: line.indent, name: name})
 			continue
 		}
-		name, params, ok := pyDefHeader(line)
+		name, params, colon, ok := pyDefHeader(line)
 		if !ok {
 			continue
 		}
@@ -285,15 +290,21 @@ func pyFuncs(lines []pyLine) []pyFunc {
 		if len(scopes) > 0 {
 			full = scopes[len(scopes)-1].name + "." + name
 		}
-		out = append(out, pyFunc{
+		f := pyFunc{
 			name:   full,
 			params: params,
 			first:  i + 1,
 			last:   end,
 			method: len(scopes) > 0,
-		})
+		}
+		if body := line.toks[colon+1:]; len(body) > 0 {
+			f.first = len(lines) + len(inline)
+			f.last = f.first + 1
+			inline = append(inline, pyLine{num: line.num, indent: line.indent + 1, toks: body})
+		}
+		out = append(out, f)
 	}
-	return out
+	return out, inline
 }
 
 func pyClassHeader(line pyLine) (string, bool) {
@@ -303,25 +314,58 @@ func pyClassHeader(line pyLine) (string, bool) {
 	return line.toks[1].text, true
 }
 
-func pyDefHeader(line pyLine) (string, []string, bool) {
+// pyDefHeader reads a def header: its name, its bound parameters and the colon that closes it, so an
+// annotation after the parameter list is not read as the signature.
+func pyDefHeader(line pyLine) (string, []string, int, bool) {
 	toks := line.toks
 	i := 0
 	if i < len(toks) && toks[i].word("async") {
 		i++
 	}
 	if i+1 >= len(toks) || !toks[i].word("def") || toks[i+1].kind != tokIdent {
-		return "", nil, false
+		return "", nil, 0, false
 	}
 	name := toks[i+1].text
 	i += 2
 	if i >= len(toks) || !toks[i].is("(") {
-		return "", nil, false
+		return "", nil, 0, false
 	}
 	closeIdx := matchingClose(toks, i)
-	if closeIdx < 0 || closeIdx+1 >= len(toks) || !toks[closeIdx+1].is(":") {
-		return "", nil, false
+	if closeIdx < 0 {
+		return "", nil, 0, false
 	}
-	return name, pyParamNames(toks, i, closeIdx), true
+	colon := pyHeaderColon(toks, closeIdx+1)
+	if colon < 0 {
+		return "", nil, 0, false
+	}
+	return name, pyParamNames(toks, i, closeIdx), colon, true
+}
+
+// pyHeaderColon finds the colon that ends a def header, stepping over a `-> annotation`.
+func pyHeaderColon(toks []srcTok, from int) int {
+	if from < len(toks) && toks[from].is(":") {
+		return from
+	}
+	if from >= len(toks) || !toks[from].is("->") {
+		return -1
+	}
+	depth := 0
+	for i := from + 1; i < len(toks); i++ {
+		if toks[i].kind != tokPunct {
+			continue
+		}
+		switch toks[i].text {
+		case "(", "[", "{":
+			depth++
+		case ")", "]", "}":
+			depth--
+		case ":":
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 // pyParamNames reads the bound names of a parameter list, skipping defaults and annotations.
@@ -360,16 +404,19 @@ func pyParamName(toks []srcTok, from, to int) string {
 	return toks[from].text
 }
 
-// analyzePyFile lists the input-to-sink rows of the Python functions a change touches.
-func analyzePyFile(rel string, src []byte, changed []gitdiff.Range) ([]Row, bool) {
-	toks, ok := lexPy(src)
-	if !ok {
-		return nil, false
+// analyzePyFile lists the input-to-sink rows of the Python functions a change touches; a non-empty
+// reason names why the file could not be read.
+func analyzePyFile(rel string, src []byte, changed []gitdiff.Range) ([]Row, string) {
+	toks, reason := lexPy(src)
+	if reason != "" {
+		return nil, reason
 	}
 	lines := pyLogicalLines(toks)
+	funcs, inline := pyFuncs(lines)
+	lines = append(lines, inline...)
 	whole := gitdiff.WholeFile(changed)
 	var rows []Row
-	for _, f := range pyFuncs(lines) {
+	for _, f := range funcs {
 		if f.last <= f.first {
 			continue
 		}
@@ -379,7 +426,7 @@ func analyzePyFile(rel string, src []byte, changed []gitdiff.Range) ([]Row, bool
 		}
 		rows = append(rows, newPyWalker(rel, lines, f).analyze()...)
 	}
-	return rows, true
+	return rows, ""
 }
 
 // pyWalker holds the taint, guards and rows of one Python function.
@@ -427,7 +474,7 @@ func (w *pyWalker) analyze() []Row {
 func (w *pyWalker) walk(from, to int, inLoop bool) {
 	for i := from; i < to; {
 		line := w.lines[i]
-		if _, _, ok := pyDefHeader(line); ok {
+		if _, _, _, ok := pyDefHeader(line); ok {
 			i = w.blockEnd(i, to)
 			continue
 		}

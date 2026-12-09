@@ -7,11 +7,12 @@ import (
 	"github.com/alesierraalta/tsp/internal/gitdiff"
 )
 
-// analyzeJSFile lists the input-to-sink rows of the JavaScript or TypeScript functions a change touches.
-func analyzeJSFile(rel string, src []byte, changed []gitdiff.Range) ([]Row, bool) {
-	toks, ok := lexJS(src)
-	if !ok {
-		return nil, false
+// analyzeJSFile lists the input-to-sink rows of the JavaScript or TypeScript functions a change
+// touches; a non-empty reason names why the file could not be read.
+func analyzeJSFile(rel string, src []byte, changed []gitdiff.Range) ([]Row, string) {
+	toks, reason := lexJS(src)
+	if reason != "" {
+		return nil, reason
 	}
 	whole := gitdiff.WholeFile(changed)
 	funcs := jsFunctions(toks)
@@ -29,7 +30,7 @@ func analyzeJSFile(rel string, src []byte, changed []gitdiff.Range) ([]Row, bool
 		}
 		rows = append(rows, newJSWalker(rel, toks, f, jsNestedFuncs(funcs, f)).analyze()...)
 	}
-	return rows, true
+	return rows, ""
 }
 
 // jsNestedFuncs returns the functions whose bodies sit inside parent's body.

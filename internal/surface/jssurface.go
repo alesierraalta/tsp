@@ -10,16 +10,17 @@ type jsLexer struct {
 	src  string
 	pos  int
 	line int
+	fail string
 	toks []srcTok
 }
 
-// lexJS tokenizes a file; false means the file has a string, template or block comment that never closes.
-func lexJS(src []byte) ([]srcTok, bool) {
+// lexJS tokenizes a file; a non-empty reason names the string, template or comment that never closes.
+func lexJS(src []byte) ([]srcTok, string) {
 	l := &jsLexer{src: string(src), line: 1}
 	if !l.lex(false) {
-		return nil, false
+		return nil, l.fail
 	}
-	return l.toks, true
+	return l.toks, ""
 }
 
 func (l *jsLexer) push(kind srcTokKind, text string, line int) {
@@ -131,6 +132,7 @@ func (l *jsLexer) skipBlockComment() bool {
 			l.pos++
 		}
 	}
+	l.fail = "unterminated block comment"
 	return false
 }
 
@@ -147,11 +149,13 @@ func (l *jsLexer) lexQuoted() bool {
 			l.push(tokString, "", line)
 			return true
 		case c == '\n':
+			l.fail = "unterminated string"
 			return false
 		default:
 			l.pos++
 		}
 	}
+	l.fail = "unterminated string"
 	return false
 }
 
@@ -182,6 +186,7 @@ func (l *jsLexer) lexTemplate() bool {
 			l.pos++
 		}
 	}
+	l.fail = "unterminated template literal"
 	return false
 }
 
@@ -194,6 +199,7 @@ func (l *jsLexer) lexRegex() bool {
 		case c == '\\':
 			l.pos += 2
 		case c == '\n':
+			l.fail = "unterminated regular expression"
 			return false
 		case c == '[':
 			inClass = true
@@ -212,6 +218,7 @@ func (l *jsLexer) lexRegex() bool {
 			l.pos++
 		}
 	}
+	l.fail = "unterminated regular expression"
 	return false
 }
 
@@ -316,7 +323,7 @@ func jsFunctionDecl(toks []srcTok, i int) (jsFunc, bool) {
 }
 
 func jsArrow(toks []srcTok, i int) (jsFunc, bool) {
-	p := i - 1
+	p := jsArrowSignatureEnd(toks, i-1)
 	var params []string
 	var before int
 	switch {
@@ -346,6 +353,39 @@ func jsArrow(toks []srcTok, i int) (jsFunc, bool) {
 		return jsFunc{}, false
 	}
 	return jsFunc{name: name, params: params, from: body, to: stmtEnd(toks, body, len(toks))}, true
+}
+
+// jsArrowSignatureEnd steps back over a `: ReturnType` annotation that sits between the parameter
+// list and the arrow, the way jsFunctionDecl and jsMethod already skip it on their way forward, so
+// the parameters and the name are read from the list itself.
+func jsArrowSignatureEnd(toks []srcTok, p int) int {
+	if p < 0 || toks[p].is(")") {
+		return p
+	}
+	depth := 0
+	for j := p; j >= 0; j-- {
+		t := toks[j]
+		if t.kind != tokPunct {
+			continue
+		}
+		switch t.text {
+		case ")", "]", "}":
+			depth++
+		case "(", "[", "{":
+			if depth == 0 {
+				return p
+			}
+			depth--
+		case ":", "=", ";":
+			if depth == 0 {
+				if j-1 >= 0 && toks[j-1].is(")") {
+					return j - 1
+				}
+				return p
+			}
+		}
+	}
+	return p
 }
 
 // jsMethodStart reports whether the identifier at i opens a class or object method.
@@ -471,7 +511,8 @@ func jsParamNames(toks []srcTok, open, closeIdx int) []string {
 	return names
 }
 
-// jsParamName reads the bound name of one parameter, skipping a destructured or type-only pattern.
+// jsParamName reads the bound name of one parameter, skipping a decorator, a destructured and a
+// type-only pattern: the parameter `@Req() req` binds req.
 func jsParamName(toks []srcTok, from, to int) string {
 	if from >= to {
 		return ""
@@ -479,7 +520,21 @@ func jsParamName(toks []srcTok, from, to int) string {
 	if toks[from].is("{") || toks[from].is("[") {
 		return ""
 	}
-	for i := from; i < to; i++ {
+	i := from
+	for i < to && toks[i].is("@") {
+		i++
+		for i < to && (toks[i].kind == tokIdent || toks[i].is(".")) {
+			i++
+		}
+		if i < to && toks[i].is("(") {
+			closeIdx := matchingClose(toks, i)
+			if closeIdx < 0 || closeIdx >= to {
+				return ""
+			}
+			i = closeIdx + 1
+		}
+	}
+	for ; i < to; i++ {
 		if toks[i].kind != tokIdent || jsReserved[toks[i].text] {
 			continue
 		}

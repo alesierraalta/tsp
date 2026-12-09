@@ -327,3 +327,74 @@ func TestRunTreatsUnlexableJavaScriptAsUnmeasured(t *testing.T) {
 		t.Fatalf("Run() err = %v, want ErrUnusable", err)
 	}
 }
+
+// TestRunReadsTypeScriptArrowReturnTypes keeps the parameters and the name of an arrow whose return
+// type sits between the parameter list and the arrow.
+func TestRunReadsTypeScriptArrowReturnTypes(t *testing.T) {
+	src := `import { execSync } from 'child_process';
+
+const handler = (req: Req): void => {
+  const v = req.query.q;
+  execSync(v);
+};
+
+const promiseHandler = (req: Req): Promise<void> => {
+  db.query(req.body.q);
+};
+
+const asyncHandler = async (req: Req): Promise<Res> => {
+  fs.readFileSync(req.query.file);
+};
+`
+	report := runOn(t, map[string]string{"handlers.ts": src}, diffFor("handlers.ts", 14))
+	by := map[string]Row{}
+	for _, row := range report.Rows {
+		by[row.Function] = row
+	}
+	for _, want := range []struct{ fn, kind, input string }{
+		{"handler", SinkExec, "req.query.q"},
+		{"promiseHandler", SinkSQL, "req.body.q"},
+		{"asyncHandler", SinkFilesystemPath, "req.query.file"},
+	} {
+		row, ok := by[want.fn]
+		if !ok {
+			t.Errorf("missing function %q; rows=%+v", want.fn, report.Rows)
+			continue
+		}
+		if row.SinkKind != want.kind || row.Input != want.input {
+			t.Errorf("%s row = %+v, want %s on %s", want.fn, row, want.kind, want.input)
+		}
+	}
+}
+
+// TestRunSkipsTypeScriptParameterDecorators reads the parameter a decorator wraps, not the decorator.
+func TestRunSkipsTypeScriptParameterDecorators(t *testing.T) {
+	src := `const arrowHandler = (@Req() req, @Res() res) => {
+  fs.readFileSync(req.query.path);
+};
+
+class Users {
+  methodHandler(@Req() req) {
+    execSync(req.query.cmd);
+  }
+}
+
+const bodyHandler = (@Body() payload: Payload) => {
+  fs.readFileSync(payload.path);
+};
+`
+	report := runOn(t, map[string]string{"decorated.ts": src}, diffFor("decorated.ts", 12))
+	by := map[string]Row{}
+	for _, row := range report.Rows {
+		by[row.Function] = row
+	}
+	if row, ok := by["arrowHandler"]; !ok || row.SinkKind != SinkFilesystemPath || row.Input != "req.query.path" {
+		t.Errorf("arrowHandler row = %+v (present %t), want filesystem-path on req.query.path", row, ok)
+	}
+	if row, ok := by["methodHandler"]; !ok || row.SinkKind != SinkExec || row.Input != "req.query.cmd" {
+		t.Errorf("methodHandler row = %+v (present %t), want exec on req.query.cmd", row, ok)
+	}
+	if row, ok := by["bodyHandler"]; !ok || row.SinkKind != SinkFilesystemPath || row.Input != "payload" || row.Origin != "param" {
+		t.Errorf("bodyHandler row = %+v (present %t), want filesystem-path on the typed decorated param payload", row, ok)
+	}
+}

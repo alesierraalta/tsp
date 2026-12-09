@@ -234,15 +234,20 @@ file, or a usage error). It is strictly read-only and never writes to the scanne
 
 **What it cannot see.** Every extractor is intra-procedural, so none of them tracks taint across a
 function call, and guard detection is syntactic — it records prior validating/sanitizing calls or guarding
-`if`/`switch` checks, not whether a guard is sufficient for the sink; that judgment belongs in the empty
-`verdict`. On top of that, each fidelity has its own blind spot. `go/ast` follows neither interface
-dispatch nor reflection nor aliasing through pointers, maps and struct fields. The JavaScript/TypeScript
-tokenizer drops comments, strings and regex literals and reads template interpolations, but JSX,
-decorators, prototype patching and aliasing through object properties are not tracked, and the file is
-read as text rather than resolved, so a sink assembled across statements is missed. The Python
-indentation scan drops comments, docstrings and string literals and reads f-string expressions, but
-generated code, a decorator that replaces a body, attribute aliasing across objects, and code a `lambda`
-or `exec` builds at runtime are not tracked. Extensions no extractor reads stay listed under `skipped`.
+`if`/`switch` checks, and neither a guard's polarity nor its strength is modelled: a sink inside
+`if (p.includes('..'))` reads as guarded, in Go as in every other language, so whether a guard is
+sufficient for the sink is left in the empty `verdict`. On top of that, each fidelity has its own blind
+spot. `go/ast` follows neither interface dispatch nor reflection nor aliasing through pointers, maps and
+struct fields. The JavaScript/TypeScript tokenizer drops comments, strings and regex literals and reads
+template interpolations, but JSX, decorators, prototype patching and aliasing through object properties
+are not tracked, and the file is read as text rather than resolved, so a sink assembled across statements
+is missed. The Python indentation scan drops comments, docstrings and string literals and reads f-string
+expressions, but statements at module level — outside any `def` — are not measured at all, and generated
+code, a decorator that replaces a body, attribute aliasing across objects, and code a `lambda` or `exec`
+builds at runtime are not tracked. A changed source file an extractor cannot read — a JavaScript file
+whose string never closes, a Go file that does not parse — is named under `not_checked` with its reason
+(`app/broken.js: could not be read (unterminated string); not measured`), and the rest of the change is
+measured as usual. Extensions no extractor reads stay listed under `skipped`.
 
 ### What the change publishes
 

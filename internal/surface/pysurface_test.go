@@ -246,3 +246,65 @@ func TestRunTreatsUnlexablePythonAsUnmeasured(t *testing.T) {
 		t.Fatalf("Run() err = %v, want ErrUnusable", err)
 	}
 }
+
+// TestRunReadsPythonReturnAnnotations keeps a def whose header carries a return annotation measurable:
+// a def with one was never recognised, so the file reported measured with no rows at all.
+func TestRunReadsPythonReturnAnnotations(t *testing.T) {
+	src := `import os
+
+def handler(request) -> str:
+    os.system(request.args.get('cmd'))
+    return 'ok'
+
+class Loader:
+    def read(self, request) -> bytes:
+        name = request.args.get('name')
+        return open(os.path.join('/data', name))
+
+def typed(request) -> dict[str, str]:
+    return os.system(request.args.get('c'))
+`
+	report := runOn(t, map[string]string{"handler.py": src}, diffFor("handler.py", 13))
+	if len(report.Rows) != 3 {
+		t.Fatalf("expected 3 rows from the annotated defs, got %+v", report.Rows)
+	}
+	by := map[string]Row{}
+	for _, row := range report.Rows {
+		by[row.Function] = row
+	}
+	if row, ok := by["handler"]; !ok || row.SinkKind != SinkExec || row.Input != "request.args" || row.Line != 4 {
+		t.Errorf("handler row = %+v (present %t), want exec on request.args at line 4", row, ok)
+	}
+	if row, ok := by["Loader.read"]; !ok || row.SinkKind != SinkFilesystemPath || row.Input != "request.args" || row.Line != 10 {
+		t.Errorf("Loader.read row = %+v (present %t), want filesystem-path on request.args at line 10", row, ok)
+	}
+	if row, ok := by["typed"]; !ok || row.SinkKind != SinkExec || row.Line != 13 {
+		t.Errorf("typed row = %+v (present %t), want exec on line 13 under a bracketed annotation", row, ok)
+	}
+}
+
+// TestRunMeasuresOneLinePythonDefs reads the body written on the header's own line, and keeps the def
+// that follows it measurable.
+func TestRunMeasuresOneLinePythonDefs(t *testing.T) {
+	src := `import os
+
+def short(request): return os.system(request.args.get('c'))
+
+def following(request):
+    return open(request.args.get('p'))
+`
+	report := runOn(t, map[string]string{"one.py": src}, diffFor("one.py", 6))
+	if len(report.Rows) != 2 {
+		t.Fatalf("expected 2 rows (the one-line body and the def after it), got %+v", report.Rows)
+	}
+	by := map[string]Row{}
+	for _, row := range report.Rows {
+		by[row.Function] = row
+	}
+	if row, ok := by["short"]; !ok || row.SinkKind != SinkExec || row.Line != 3 {
+		t.Errorf("short row = %+v (present %t), want exec on line 3", row, ok)
+	}
+	if row, ok := by["following"]; !ok || row.SinkKind != SinkFilesystemPath || row.Line != 6 {
+		t.Errorf("following row = %+v (present %t), want filesystem-path on line 6", row, ok)
+	}
+}

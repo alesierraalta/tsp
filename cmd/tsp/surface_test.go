@@ -159,6 +159,28 @@ func ReadSafeFile(r *http.Request) ([]byte, error) {
 		}
 	})
 
+	t.Run("a change that touches only test files exits 2", func(t *testing.T) {
+		dir := initGitRepo(t, map[string]string{
+			"package.json": "{}\n",
+			"foo.js":       "function hello() {}\n",
+			"foo.py":       "def hello():\n    pass\n",
+		})
+		for rel, body := range map[string]string{
+			"foo.test.js": "execSync(req.query.c);\n",
+			"test_foo.py": "open(request.args['p'])\n",
+		} {
+			if err := os.WriteFile(filepath.Join(dir, rel), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.Command(bin, "probe", "surface", "--cwd", dir)
+		out, err := cmd.CombinedOutput()
+		var exitErr *exec.ExitError
+		if !isExitCode(err, 2, &exitErr) {
+			t.Fatalf("expected exit 2 for a change that touches only test files, got err=%v out=%s", err, out)
+		}
+	})
+
 	t.Run("help exits 0 and names probe surface", func(t *testing.T) {
 		cmd := exec.Command(bin, "probe", "surface", "--help")
 		out, err := cmd.CombinedOutput()

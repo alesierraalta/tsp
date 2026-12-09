@@ -488,3 +488,82 @@ func TestRunReturnsErrUnusableOnUnparseableGoFile(t *testing.T) {
 		t.Fatalf("Run() err = %v, want ErrUnusable", err)
 	}
 }
+
+// TestRunSkipsTestFilesOfEveryLanguage gives JavaScript, TypeScript and Python the same test-file
+// exclusion Go has always had.
+func TestRunSkipsTestFilesOfEveryLanguage(t *testing.T) {
+	t.Run("a change that touches only test files measures nothing", func(t *testing.T) {
+		files := map[string]string{
+			"foo.test.js":        "fs.readFileSync(req.query.p);\n",
+			"test_foo.py":        "open(request.args['p'])\n",
+			"helper_test.py":     "open(request.args['p'])\n",
+			"__tests__/x.ts":     "execSync(req.query.c);\n",
+			"tests/deep/util.py": "open(request.args['p'])\n",
+			"src/widget.spec.ts": "execSync(req.query.c);\n",
+		}
+		diff := diffFor("foo.test.js", 1) + diffFor("test_foo.py", 1) +
+			diffFor("helper_test.py", 1) + diffFor("__tests__/x.ts", 1) +
+			diffFor("tests/deep/util.py", 1) + diffFor("src/widget.spec.ts", 1)
+		if _, err := Run(context.Background(), Options{Cwd: "/repo", Deps: fakeDeps(files, diff)}); !errors.Is(err, ErrUnusable) {
+			t.Fatalf("Run() err = %v, want ErrUnusable", err)
+		}
+	})
+
+	t.Run("a test file next to a source file is not measured", func(t *testing.T) {
+		files := map[string]string{
+			"app.js":         "function read(req) {\n  return fs.readFileSync(req.query.path);\n}\n",
+			"foo.test.js":    "function probe(req) {\n  fs.readFileSync(req.query.p);\n}\n",
+			"helper_test.py": "def probe(request):\n    open(request.args['p'])\n",
+		}
+		diff := diffFor("app.js", 3) + diffFor("foo.test.js", 3) + diffFor("helper_test.py", 2)
+		report := runOn(t, files, diff)
+		if got := measured(report); got != "javascript" {
+			t.Fatalf("Measured = %q, want only javascript", got)
+		}
+		for _, row := range report.Rows {
+			if row.File != "app.js" {
+				t.Errorf("row %+v came from a test file", row)
+			}
+		}
+	})
+}
+
+// TestRunNamesAChangedFileItCouldNotRead keeps a file the extractor fails on from disappearing from
+// the report once another file is measured.
+func TestRunNamesAChangedFileItCouldNotRead(t *testing.T) {
+	goSource := "package app\n\nimport \"os\"\n\nfunc Read(path string) {\n\t_, _ = os.ReadFile(path)\n}\n"
+	t.Run("javascript", func(t *testing.T) {
+		files := map[string]string{
+			"app.go":        goSource,
+			"app/broken.js": "const s = 'unterminated\nfs.readFileSync(p);\n",
+		}
+		report := runOn(t, files, diffFor("app.go", 7)+diffFor("app/broken.js", 2))
+		if len(report.Rows) != 1 || report.Rows[0].File != "app.go" {
+			t.Fatalf("rows = %+v, want the one Go row", report.Rows)
+		}
+		want := "app/broken.js: could not be read (unterminated string); not measured"
+		for _, note := range report.NotChecked {
+			if note == want {
+				return
+			}
+		}
+		t.Fatalf("NotChecked = %v, want %q", report.NotChecked, want)
+	})
+
+	t.Run("go", func(t *testing.T) {
+		files := map[string]string{
+			"app.js":        "function read(req) {\n  return fs.readFileSync(req.query.path);\n}\n",
+			"pkg/broken.go": "package pkg\nfunc (\n",
+		}
+		report := runOn(t, files, diffFor("app.js", 3)+diffFor("pkg/broken.go", 2))
+		if len(report.Rows) != 1 || report.Rows[0].File != "app.js" {
+			t.Fatalf("rows = %+v, want the one JavaScript row", report.Rows)
+		}
+		for _, note := range report.NotChecked {
+			if strings.HasPrefix(note, "pkg/broken.go: could not be read (") && strings.HasSuffix(note, "); not measured") {
+				return
+			}
+		}
+		t.Fatalf("NotChecked = %v, want a note naming pkg/broken.go", report.NotChecked)
+	})
+}
