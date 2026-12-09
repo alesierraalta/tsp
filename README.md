@@ -1003,6 +1003,12 @@ benchmark's JavaScript cases run instead of skipping, and it runs
 `go test ./... -count=1` and `make skill-selftest` — the same commands `make vet`, `make build` and
 `make test` run locally.
 
+`.github/workflows/ci.yml` spreads the suite over four shards because it is nearly all of a round; the
+job named `test` that branch protection requires is the one that passes only when every shard and every
+other check passed. `scripts/ci-shard.sh` owns the split: `scripts/ci-shard.sh packages <index> 4`
+prints what one shard runs, and `scripts/ci-shard.sh verify 4` proves the four shards are a partition of
+`go list ./...` — run it after adding a package or changing a weight.
+
 ## Pending
 
 - The plan baseline fingerprint (`assets/skills/test-strategy/assets/fingerprint.sh`) is still shell.
