@@ -2341,3 +2341,62 @@ test("S5: suppressed ask dialog persists decision across reload", async () => {
   await resumed.start("resume");
   assert.equal(resumed.statuses.at(-1), "tsp: ask", "decision survives reload");
 });
+
+test("openQuestion keeps a trailing list question with its framing line and every option (#593)", () => {
+  assert.equal(
+    openQuestion("Should we:\n- update foo.ts?\n- or bar.ts?"),
+    "Should we:\n- update foo.ts?\n- or bar.ts?",
+  );
+  assert.equal(
+    openQuestion("I checked the repo.\n\nShould we:\n- update foo.ts?\n- or bar.ts?"),
+    "Should we:\n- update foo.ts?\n- or bar.ts?",
+  );
+  assert.equal(
+    openQuestion("I checked the repo. Should we:\n\n- update foo.ts?\n- or bar.ts?"),
+    "Should we:\n\n- update foo.ts?\n- or bar.ts?",
+  );
+});
+
+test("openQuestion keeps a question split by a blank line whole (#593)", () => {
+  assert.equal(
+    openQuestion("Should I update foo.ts\n\nand bar.ts?"),
+    "Should I update foo.ts\n\nand bar.ts?",
+  );
+  assert.equal(
+    openQuestion("I checked the repo.\n\nShould I update foo.ts\n\nand bar.ts?"),
+    "Should I update foo.ts\n\nand bar.ts?",
+  );
+});
+
+test("openQuestion splits a sentence boundary after etc. while keeping mid-sentence etc. (#593)", () => {
+  assert.equal(
+    openQuestion("I read the file, etc. Do you want the patch?"),
+    "Do you want the patch?",
+  );
+  assert.equal(
+    openQuestion("Should we include foo, bar, etc. in the patch?"),
+    "Should we include foo, bar, etc. in the patch?",
+  );
+});
+
+test("unanswered feedback request sends the pending closing once on the next settle (#593)", async () => {
+  const h = offerHarness({
+    check: requiredVerdict("policy"),
+    findings: {
+      next: loopReply("done", "settled"),
+      "--template": { stdout: TEMPLATE, stderr: "", code: 0 },
+    },
+  });
+  await h.run("normal turn", [["edit", "src/a.go"]]);
+  assert.deepEqual(h.sent, ["haz el TSP"]);
+  await h.run("haz el TSP", []);
+  assert.equal(h.sent.length, 2);
+  assert.ok(h.sent[1].startsWith(FEEDBACK_LEAD), "feedback is requested first");
+  // Human types something else instead of answering the feedback request.
+  await h.run("something else", []);
+  assert.equal(h.sent.length, 3, "pending closing is sent on the next settle");
+  assert.equal(h.sent[2], "The TSP run finished: done.");
+  // A subsequent turn does not send the closing a second time.
+  await h.run("another turn", []);
+  assert.equal(h.sent.length, 3, "pending closing is sent only once");
+});

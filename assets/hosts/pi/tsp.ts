@@ -679,6 +679,14 @@ export function statusFor(decision: string | undefined, loop: LoopStatus | undef
   return undefined;
 }
 
+const LIST_LINE = /^\s*(?:[-*+]|\d+[.)])\s+/;
+const SENTENCE_SPLIT = /(?<=[.!?])(?<!\.\.\.)(?<!\b[Ee]\.[Gg]\.)(?<!\b[Ii]\.[Ee]\.)(?<!\b[Vv][Ss]\.)(?<!\b[Cc][Ff]\.)(?:\s+(?=[A-Z¿¡])|(?<!\b[Ee][Tt][Cc]\.)\s+)/;
+
+function lastSentence(text: string): string {
+  const parts = text.split(SENTENCE_SPLIT);
+  return (parts[parts.length - 1] ?? "").trim();
+}
+
 /** Returns the final assistant message's last question sentence verbatim when it ends asking the human something. */
 export function openQuestion(text: string): string | undefined {
   const trimmed = text.trim();
@@ -687,9 +695,48 @@ export function openQuestion(text: string): string | undefined {
   const fence = trimmed.lastIndexOf("```");
   const tail = (fence === -1 ? trimmed : trimmed.slice(fence + 3)).trim();
   if (!tail.endsWith("?")) return undefined;
-  const para = tail.split(/\n\s*\n+/).map((p) => p.trim()).filter(Boolean).pop() ?? "";
-  const parts = para.split(/(?<=[.!?])(?<!\.\.\.)(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\betc\.)(?<!\bvs\.)(?<!\bcf\.)\s+/i);
-  const last = (parts[parts.length - 1] ?? "").trim();
+
+  const paras = tail.split(/\n\s*\n+/).map((p) => p.trim()).filter(Boolean);
+  let start = paras.length - 1;
+  while (start > 0) {
+    const prev = paras[start - 1];
+    const curr = paras[start];
+    if (/^#{1,6}\s/.test(prev)) break;
+    const currStartsList = LIST_LINE.test(curr.split("\n")[0] ?? "");
+    const prevEndsList = LIST_LINE.test(prev.split("\n").pop() ?? "");
+    if (currStartsList && (prevEndsList || !/[.!]$/.test(prev))) {
+      start--;
+      continue;
+    }
+    if (!/[.!?]$/.test(prev)) {
+      start--;
+      continue;
+    }
+    break;
+  }
+  const block = paras.slice(start).join("\n\n");
+  const lines = block.split("\n");
+  if (LIST_LINE.test(lines[lines.length - 1] ?? "")) {
+    let firstItem = lines.length - 1;
+    while (firstItem > 0) {
+      const prevLine = lines[firstItem - 1];
+      if (LIST_LINE.test(prevLine) || prevLine.trim() === "" || /^\s+/.test(prevLine)) firstItem--;
+      else break;
+    }
+    while (firstItem < lines.length && lines[firstItem].trim() === "") firstItem++;
+    let frameIdx = firstItem - 1;
+    while (frameIdx >= 0 && lines[frameIdx].trim() === "") frameIdx--;
+    if (frameIdx >= 0) {
+      const frame = lines[frameIdx].trim();
+      if (!/^#{1,6}\s/.test(frame) && !/[.!]$/.test(frame)) {
+        const combined = `${lastSentence(frame)}\n${lines.slice(frameIdx + 1).join("\n")}`.trim();
+        return combined.endsWith("?") ? combined : undefined;
+      }
+    }
+    const listOnly = lines.slice(firstItem).join("\n").trim();
+    return listOnly.endsWith("?") ? listOnly : undefined;
+  }
+  const last = lastSentence(block);
   return last.endsWith("?") ? last : undefined;
 }
 
@@ -1275,7 +1322,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     if (event.aborted || child || optedOut(ctx.cwd)) { pending = ""; return; }
     // Without a UI the loop runs itself, on the same answers and bounds, and only when the automatic run is on:
     // off there is nobody to ask, so nothing is driven. With a UI the same loop runs as it always has (#471).
-    const owedWork = pendingRecord !== "" || feedbackRun || tspRun || fixRun;
+    const owedWork = pendingRecord !== "" || feedbackRun || tspRun || fixRun || pendingClosing !== undefined;
     if (!ctx.hasUI && !(owedWork && (await readFeatures(ctx.cwd, env, exec)).headlessLoop)) {
       // The boundary requested the run; a TSP run that did happen still marks the branch, so it is not requested twice.
       if (tspRun) { ran = true; persist(); }
@@ -1364,7 +1411,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       loop = step.loop;
       // The loop's own round bound decides how many continuations this session may send: two per round.
       if (!ctx.hasUI && loopCap === 0 && loop !== undefined && loop.maxRounds > 0) loopCap = loop.maxRounds * HEADLESS_CAP_FACTOR;
-      if (tspRun) { ran = true; decision = undefined; persist(); }
+      if (tspRun) { ran = true; decision = undefined; pendingClosing = undefined; persist(); }
       if (step.answer !== undefined) commitPending = false; // a record that judged the tree means the commit landed
       if (step.refused !== undefined) {
         // The loop judges commits, and whoever moves first unblocks it: the refusal is one warning to the human and
@@ -1417,6 +1464,13 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         return;
       }
       if (step.answer !== undefined) sendClosing(step.answer);
+      return;
+    }
+    if (pendingClosing !== undefined && !feedbackRun && !commitRun && pendingRecord === "") {
+      const outcome = pendingClosing;
+      pendingClosing = undefined;
+      persist();
+      sendClosing(outcome);
       return;
     }
     if (pendingReturn !== undefined && !pendingReturn.resumed && !feedbackRun && !commitRun && pendingRecord === "") {
