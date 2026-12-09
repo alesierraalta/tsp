@@ -11,6 +11,13 @@ on:
 permissions:
   contents: read
 
+# A push to the same pull request supersedes the gate run it replaced, the same way it supersedes the
+# suite in ci.yml: the verdict that matters is the one on the newest commit, and a superseded run would
+# otherwise keep a runner busy answering for a range nobody will merge.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   gate:
     runs-on: ubuntu-latest
