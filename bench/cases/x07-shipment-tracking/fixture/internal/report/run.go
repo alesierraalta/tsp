@@ -31,9 +31,10 @@ func (d Definition) Run(st *store.Store, values url.Values) (Result, error) {
 	return d.run(st, values, true, 0)
 }
 
-// RunExport runs the report for CSV export: the selection is read under the export cell budget and the
-// table's own ceiling, and a selection the export cannot return whole is refused rather than answered as
-// the cut selection a reader would believe was complete.
+// RunExport runs the report for CSV export: when the request carries no explicit limit, the selection is
+// read under the export cell budget and the table's own ceiling, and a selection the export cannot return
+// whole is refused rather than answered as the cut selection a reader would believe was complete. A
+// request that carries `?limit=` is read at that limit instead, because the reader asked for it.
 func (d Definition) RunExport(st *store.Store, values url.Values, maxCells int) (Result, error) {
 	return d.run(st, values, false, maxCells)
 }

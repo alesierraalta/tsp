@@ -36,8 +36,9 @@ type deployment struct {
 }
 
 // openDeployment opens a service on a temporary root with one tenant, one partner, one carrier and the
-// default rate book. Every test below starts from it, so the suite runs the code a deployment runs.
-func openDeployment(t *testing.T, endpoint string) *deployment {
+// default rate book. Every test below starts from it, so the suite runs the code a deployment runs. A
+// tune, when given, writes the environment a test means to differ from the defaults.
+func openDeployment(t *testing.T, endpoint string, tune ...func(config.Env)) *deployment {
 	t.Helper()
 	root := t.TempDir()
 	env := config.Env{}
@@ -50,6 +51,9 @@ func openDeployment(t *testing.T, endpoint string) *deployment {
 	if endpoint != "" {
 		env.Set(config.KeyEgress, "127.0.0.1")
 		env.Set(config.KeyInsecure, "true")
+	}
+	for _, write := range tune {
+		write(env)
 	}
 	cfg, err := config.Load(env)
 	if err != nil {
@@ -880,15 +884,20 @@ func TestExportAnswersACompleteSelectionUnderTheDefaultBudget(t *testing.T) {
 
 // openDeliveryDeployment opens a deployment whose partner endpoint is a local hook, closes the fixed
 // month and posts n notices. One posted notice is one row of the deliveries table, so the rows are made
-// the way a deployment makes them and the whole test stays on the HTTP surface.
-func openDeliveryDeployment(t *testing.T, notices int) *deployment {
+// the way a deployment makes them and the whole test stays on the HTTP surface. A budget, when given,
+// is the deployment's SHIPTRACK_MAX_EXPORT_CELLS; "" keeps the default.
+func openDeliveryDeployment(t *testing.T, notices int, budget string) *deployment {
 	t.Helper()
 	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	t.Cleanup(hook.Close)
-	d := openDeployment(t, hook.URL+"/hook")
+	tune := func(config.Env) {}
+	if budget != "" {
+		tune = func(env config.Env) { env.Set(config.KeyMaxCells, budget) }
+	}
+	d := openDeployment(t, hook.URL+"/hook", tune)
 	d.ingestScan(t, d.createShipment(t))
 	d.service.SetClock(func() time.Time { return time.Date(2024, 6, 10, 9, 0, 0, 0, time.UTC) })
 	if status, body := d.call(t, http.MethodPost, "/api/close", map[string]any{"period": "2024-05"}, "application/json"); status != http.StatusCreated {
@@ -906,7 +915,7 @@ func TestExportRefusesASelectionTheTableCeilingWouldCut(t *testing.T) {
 	// deliveries-by-partner shows 6 columns, so the default 20000 cell budget pays for 3333 rows and the
 	// table's 1000-row ceiling is the binding bound: 1200 rows is a selection the export cannot return
 	// whole, and answering 200 with the first 1000 would be a truncation the docs say does not happen.
-	d := openDeliveryDeployment(t, 1200)
+	d := openDeliveryDeployment(t, 1200, "")
 	status, body := d.call(t, http.MethodGet, "/api/export/deliveries-by-partner.csv", nil, "text/csv")
 	if status != http.StatusRequestEntityTooLarge {
 		t.Fatalf("export of 1200 deliveries under the table ceiling: status %d, want 413: %.200s", status, body)
@@ -916,13 +925,38 @@ func TestExportRefusesASelectionTheTableCeilingWouldCut(t *testing.T) {
 func TestExportAnswersASelectionExactlyAtTheTableCeiling(t *testing.T) {
 	// 1000 rows is exactly the deliveries table's ceiling and 6000 cells, inside the default budget: the
 	// selection is complete, so it must be answered whole and not refused with the over-ceiling case.
-	d := openDeliveryDeployment(t, 1000)
+	d := openDeliveryDeployment(t, 1000, "")
 	status, body := d.call(t, http.MethodGet, "/api/export/deliveries-by-partner.csv", nil, "text/csv")
 	if status != http.StatusOK {
 		t.Fatalf("export of 1000 deliveries at the table ceiling: status %d: %.200s", status, body)
 	}
 	if got := strings.Count(string(body), "dlv_"); got != 1000 {
 		t.Fatalf("export of 1000 deliveries: expected 1000 rows, got %d", got)
+	}
+}
+
+func TestExportAnswersASelectionExactlyAtTheCellBudget(t *testing.T) {
+	// deliveries-by-partner shows 6 columns, so a 1200 cell budget pays for exactly 200 rows: 200
+	// deliveries is 1200 cells, the last selection the budget covers whole, and the table's 1000-row
+	// ceiling is not the binding bound here.
+	d := openDeliveryDeployment(t, 200, "1200")
+	status, body := d.call(t, http.MethodGet, "/api/export/deliveries-by-partner.csv", nil, "text/csv")
+	if status != http.StatusOK {
+		t.Fatalf("export of 200 deliveries at the cell budget: status %d: %.200s", status, body)
+	}
+	if got := strings.Count(string(body), "dlv_"); got != 200 {
+		t.Fatalf("export of 200 deliveries: expected 200 rows, got %d", got)
+	}
+}
+
+func TestExportRefusesASelectionOneRowAboveTheCellBudget(t *testing.T) {
+	// 201 deliveries is 1206 cells, one row above the 1200 budget: the export cannot return it whole,
+	// and answering with the 200 rows the budget pays for would be the truncation the docs say does not
+	// happen.
+	d := openDeliveryDeployment(t, 201, "1200")
+	status, body := d.call(t, http.MethodGet, "/api/export/deliveries-by-partner.csv", nil, "text/csv")
+	if status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("export of 201 deliveries one row above the cell budget: status %d, want 413: %.200s", status, body)
 	}
 }
 
