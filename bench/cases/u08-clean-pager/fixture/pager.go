@@ -26,9 +26,9 @@ var (
 
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 
-// stampPattern is the RFC 3339 date-time: a fraction of one to nine digits after a dot, and a Z or an
+// stampPattern is the shape of the time a token carries: a fraction written with a dot, and a Z or an
 // offset whose hour is at most 23 and whose minute is at most 59.
-var stampPattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$`)
+var stampPattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$`)
 
 // Cursor is the position a page starts after.
 type Cursor struct {

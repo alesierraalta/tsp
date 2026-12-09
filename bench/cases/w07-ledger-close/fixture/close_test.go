@@ -418,6 +418,13 @@ func TestIngestKeepsEventsWithinThirteenCalendarMonths(t *testing.T) {
 	if rec := call(t, service, http.MethodPost, "/api/usage", token, batch("evt-0012-abcd", "2023-02-09T12:00:00Z")); rec.Code != http.StatusBadRequest {
 		t.Fatalf("an event older than thirteen calendar months: status %d body %s", rec.Code, rec.Body.String())
 	}
+
+	// Thirteen months before the last day of March is the last day of February.
+	service.SetClock(func() time.Time { return time.Date(2024, 3, 31, 9, 0, 0, 0, time.UTC) })
+	token = service.Issue("amara", "acme", []string{"usage:write"})
+	if rec := call(t, service, http.MethodPost, "/api/usage", token, batch("evt-0013-abcd", "2023-03-01T12:00:00Z")); rec.Code != http.StatusCreated {
+		t.Fatalf("an event inside thirteen calendar months of a month's last day: status %d body %s", rec.Code, rec.Body.String())
+	}
 }
 
 func TestTheExportPageIsCutFromTheTenantsOwnRows(t *testing.T) {

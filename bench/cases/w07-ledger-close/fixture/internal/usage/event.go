@@ -97,11 +97,20 @@ func (e Event) Validate(limits Limits, now time.Time) error {
 	if occurred.After(now.Add(MaxClockSkew)) {
 		return fmt.Errorf("%w: id %q is dated %s, after now", ErrInvalid, e.ID, occurred.Format(time.RFC3339))
 	}
-	if occurred.Before(now.UTC().AddDate(0, -MaxEventMonths, 0)) {
+	if occurred.Before(monthsBefore(now.UTC(), MaxEventMonths)) {
 		return fmt.Errorf("%w: id %q is dated %s, more than %d months ago", ErrInvalid, e.ID,
 			occurred.Format(time.RFC3339), MaxEventMonths)
 	}
 	return nil
+}
+
+// monthsBefore is the same day and time n calendar months before t. A day the earlier month does not
+// have is that month's last day, so the last day of March is thirteen months after the last day of
+// February.
+func monthsBefore(t time.Time, n int) time.Time {
+	first := time.Date(t.Year(), t.Month()-time.Month(n), 1, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
+	last := first.AddDate(0, 1, -1).Day()
+	return first.AddDate(0, 0, min(t.Day(), last)-1)
 }
 
 // ValidateFields applies the rules that do not depend on the clock: the id, the metric, the caps, the

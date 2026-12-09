@@ -105,11 +105,12 @@ func TestDecodeRefusesATimeThatIsNotRFC3339WithNanoseconds(t *testing.T) {
 	}
 }
 
-func TestDecodeReadsEveryRFC3339Spelling(t *testing.T) {
+func TestDecodeReadsADotFractionAndANumericOffset(t *testing.T) {
 	for _, stamp := range []string{
 		"2026-03-01T12:00:00.500Z",
 		"2026-03-01T12:00:00+00:00",
 		"2026-03-01T12:00:00.123456789-03:30",
+		"2026-03-01T12:00:00.1234567890Z",
 	} {
 		token := base64.RawURLEncoding.EncodeToString([]byte(stamp + "|order-1001"))
 		if _, err := Decode(token); err != nil {
