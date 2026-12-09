@@ -93,5 +93,8 @@ func printSurfaceReport(report surface.Report, asJSON bool, stdout, stderr io.Wr
 		fmt.Fprintf(stdout, "%s:%d %s %s(%s) -> %s [%s] %s\n",
 			row.File, row.Line, row.Function, row.Input, row.Origin, row.SinkKind, row.Sink, state)
 	}
+	for _, note := range report.NotChecked {
+		fmt.Fprintln(stdout, "note:", note)
+	}
 	return 0
 }

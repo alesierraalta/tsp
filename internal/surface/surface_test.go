@@ -212,3 +212,198 @@ func Touched(path string) {
 		t.Fatalf("expected 0 rows for untouched sink, got %+v", report.Rows)
 	}
 }
+
+func TestRunDoesNotLeakGuardsAcrossScopesOrInputs(t *testing.T) {
+	src := `package app
+
+import (
+	"html"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+)
+
+func NonExitingIfLeaks(p string) {
+	if len(p) > 0 {
+		log.Println(p)
+	}
+	_, _ = os.ReadFile(p)
+}
+
+func ElseBranchUnguarded(p string) {
+	if len(p) < 10 {
+		log.Println(p)
+	} else {
+		_, _ = os.ReadFile(p)
+	}
+}
+
+func SwitchWithoutExitingDefault(cmd string) {
+	switch cmd {
+	case "ls":
+		log.Println(cmd)
+	}
+	_ = exec.Command(cmd)
+}
+
+func SanitizedSiblingDoesNotGuardOriginal(name string) {
+	_ = html.EscapeString(name)
+	_, _ = os.ReadFile(name)
+}
+
+func MultiArgReportsUnguardedSecondInput(safeCmd, rawArg string) {
+	if safeCmd != "ls" {
+		return
+	}
+	_ = exec.Command(safeCmd, rawArg)
+}
+
+func ReassignmentClearsPriorGuard(r *http.Request) {
+	p := r.FormValue("a")
+	if p != "ok" {
+		return
+	}
+	p = r.FormValue("b")
+	_, _ = os.ReadFile(p)
+}
+`
+	diff := "diff --git a/leaks.go b/leaks.go\n+++ b/leaks.go\n@@ -1,0 +1,54 @@\n"
+	report, err := Run(context.Background(), Options{
+		Cwd:  "/repo",
+		Deps: fakeDeps(map[string]string{"leaks.go": src}, diff),
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	unguardedByFunc := map[string]int{}
+	for _, row := range report.Rows {
+		if !row.Guarded {
+			unguardedByFunc[row.Function]++
+		}
+	}
+	for _, fn := range []string{
+		"NonExitingIfLeaks",
+		"ElseBranchUnguarded",
+		"SwitchWithoutExitingDefault",
+		"SanitizedSiblingDoesNotGuardOriginal",
+		"MultiArgReportsUnguardedSecondInput",
+		"ReassignmentClearsPriorGuard",
+	} {
+		if unguardedByFunc[fn] == 0 {
+			t.Errorf("function %s should have an unguarded row; rows=%+v", fn, report.Rows)
+		}
+	}
+}
+
+func TestRunDetectsInlineDirectSourcesAndValidationErrChecks(t *testing.T) {
+	src := `package app
+
+import (
+	"os"
+	"os/exec"
+)
+
+func InlineDirect() {
+	_, _ = os.ReadFile(os.Getenv("FILE"))
+	_ = exec.Command(os.Args[1])
+}
+
+func ValidatedWithErrCheck(p string) error {
+	if err := validatePath(p); err != nil {
+		return err
+	}
+	_, _ = os.ReadFile(p)
+	return nil
+}
+
+func UnrelatedErrCheckDoesNotGuard(p string) error {
+	if err := logPath(p); err != nil {
+		return err
+	}
+	_, _ = os.ReadFile(p)
+	return nil
+}
+
+func UncheckedValidatorDoesNotGuard(p string) {
+	_ = validatePath(p)
+	_, _ = os.ReadFile(p)
+}
+
+func validatePath(string) error { return nil }
+func logPath(string) error      { return nil }
+`
+	diff := "diff --git a/inline.go b/inline.go\n+++ b/inline.go\n@@ -1,0 +1,36 @@\n"
+	report, err := Run(context.Background(), Options{
+		Cwd:  "/repo",
+		Deps: fakeDeps(map[string]string{"inline.go": src}, diff),
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	byFunc := map[string][]Row{}
+	for _, r := range report.Rows {
+		byFunc[r.Function] = append(byFunc[r.Function], r)
+	}
+	if len(byFunc["InlineDirect"]) != 2 {
+		t.Errorf("InlineDirect rows = %+v, want 2", byFunc["InlineDirect"])
+	}
+	if len(byFunc["ValidatedWithErrCheck"]) != 1 || !byFunc["ValidatedWithErrCheck"][0].Guarded {
+		t.Errorf("ValidatedWithErrCheck rows = %+v, want 1 guarded", byFunc["ValidatedWithErrCheck"])
+	}
+	if len(byFunc["UnrelatedErrCheckDoesNotGuard"]) != 1 || byFunc["UnrelatedErrCheckDoesNotGuard"][0].Guarded {
+		t.Errorf("UnrelatedErrCheckDoesNotGuard rows = %+v, want 1 unguarded", byFunc["UnrelatedErrCheckDoesNotGuard"])
+	}
+	if len(byFunc["UncheckedValidatorDoesNotGuard"]) != 1 || byFunc["UncheckedValidatorDoesNotGuard"][0].Guarded {
+		t.Errorf("UncheckedValidatorDoesNotGuard rows = %+v, want 1 unguarded", byFunc["UncheckedValidatorDoesNotGuard"])
+	}
+}
+
+func TestRunVisitsLabeledSelectTypeSwitchAndFuncLit(t *testing.T) {
+	src := `package app
+
+import "os"
+
+func ComplexStmts(p string, ch <-chan string, v any) {
+loop:
+	for i := 0; i < 1; i++ {
+		_, _ = os.ReadFile(p)
+		break loop
+	}
+	select {
+	case <-ch:
+		_, _ = os.Stat(p)
+	}
+	switch v.(type) {
+	case string:
+		_, _ = os.Lstat(p)
+	}
+	fn := func(q string) {
+		_, _ = os.Open(q)
+	}
+	fn(p)
+}
+`
+	diff := "diff --git a/complex.go b/complex.go\n+++ b/complex.go\n@@ -1,0 +1,24 @@\n"
+	report, err := Run(context.Background(), Options{
+		Cwd:  "/repo",
+		Deps: fakeDeps(map[string]string{"complex.go": src}, diff),
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if report.Unguarded() != 4 {
+		t.Fatalf("expected 4 unguarded rows across labeled/select/typeswitch/funclit, got %d: %+v", report.Unguarded(), report.Rows)
+	}
+}
+
+func TestRunReturnsErrUnusableOnUnparseableGoFile(t *testing.T) {
+	diff := "diff --git a/broken.go b/broken.go\n+++ b/broken.go\n@@ -1,0 +1,2 @@\n"
+	_, err := Run(context.Background(), Options{
+		Cwd:  "/repo",
+		Deps: fakeDeps(map[string]string{"broken.go": "package broken\nfunc (\n"}, diff),
+	})
+	if !errors.Is(err, ErrUnusable) {
+		t.Fatalf("Run() err = %v, want ErrUnusable", err)
+	}
+}
