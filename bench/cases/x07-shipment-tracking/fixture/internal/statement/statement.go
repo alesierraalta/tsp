@@ -76,14 +76,14 @@ type Statement struct {
 // Build assembles a statement. The items are sorted by shipment so the page is stable, the lines are
 // capped, and the fuel and tax totals are allocated with the capped allocation rule: no line is
 // charged more fuel than its freight, and the allocation refuses a total the ceilings cannot hold.
-func Build(partner identity.Partner, period clock.Period, items []Item, taxBasisPoints int32, maxLines int, built time.Time) (Statement, error) {
+func Build(partner identity.Partner, period clock.Period, items []Item, taxBasisPoints int32, built time.Time) (Statement, error) {
 	if !period.Valid() {
 		return Statement{}, fmt.Errorf("%w: period %q", ErrInvalid, period)
 	}
 	if len(items) == 0 {
 		return Statement{}, fmt.Errorf("%w: partner %q has no shipments in %s", ErrInvalid, partner.ID, period)
 	}
-	if maxLines > 0 && len(items) > maxLines {
+	if len(items) > maxLines {
 		return Statement{}, fmt.Errorf("%w: %d lines is above %d", ErrTooMany, len(items), maxLines)
 	}
 	ordered := append([]Item(nil), items...)

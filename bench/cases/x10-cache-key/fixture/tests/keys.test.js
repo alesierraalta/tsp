@@ -9,6 +9,7 @@ const names = [
   'Cafe\u0301 Menu',
   'café menu',
   'Ünïcode  Name',
+  'Ϊ́',
 ];
 
 test('a name is normalised into the keyed form', () => {

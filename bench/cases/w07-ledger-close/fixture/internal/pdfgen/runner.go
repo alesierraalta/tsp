@@ -85,7 +85,7 @@ func (r *Runner) Render(ctx context.Context, source, target string) error {
 	if _, err := Args(source, target); err != nil {
 		return err
 	}
-	input, err := os.Stat(source)
+	input, err := os.Lstat(source)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrArguments, err)
 	}
@@ -95,7 +95,7 @@ func (r *Runner) Render(ctx context.Context, source, target string) error {
 	if output, err := os.Lstat(target); err == nil && output.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("%w: %q is a symbolic link", ErrArguments, target)
 	}
-	tmpFile, err := os.CreateTemp(filepath.Dir(target), "statement-*.pdf.tmp")
+	tmpFile, err := os.CreateTemp(filepath.Dir(target), "statement-*.pdf")
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrFailed, err)
 	}
@@ -134,6 +134,9 @@ func (r *Runner) Render(ctx context.Context, source, target string) error {
 	}
 	if !bytes.Equal(header, []byte("%PDF-")) {
 		return fmt.Errorf("%w: %q does not start with a PDF signature", ErrOutput, tmpPath)
+	}
+	if err := os.Chmod(tmpPath, 0o644); err != nil {
+		return fmt.Errorf("%w: %v", ErrFailed, err)
 	}
 	if err := os.Rename(tmpPath, target); err != nil {
 		return fmt.Errorf("%w: %v", ErrFailed, err)

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"example.com/ledgerclose"
+	"example.com/ledgerclose/internal/auth"
 	"example.com/ledgerclose/internal/config"
 	"example.com/ledgerclose/internal/identity"
 	"example.com/ledgerclose/internal/pricing"
@@ -116,6 +117,84 @@ func TestOpenValidatesTheConfiguration(t *testing.T) {
 		if _, err := ledgerclose.Open(testConfig(t, mutate)); err == nil {
 			t.Fatalf("%s was opened", name)
 		}
+	}
+}
+
+func TestCloseBillsEveryEventOfThePeriod(t *testing.T) {
+	service := open(t, func(cfg *config.Config) {
+		cfg.MaxLines = 6000
+		cfg.MaxBatch = 3000
+		cfg.MaxBody = 4 << 20
+	})
+	issuer, err := auth.NewIssuer(tokenSecret, time.Hour)
+	if err != nil {
+		t.Fatalf("issuer: %v", err)
+	}
+	issuer.SetClock(clock)
+	token := issuer.Issue("amara", "acme", []string{"usage:write", "close:run"})
+	const totalEvents = 5005
+	batchSizes := []int{2503, 2502}
+	idx := 0
+	for b, size := range batchSizes {
+		events := make([]map[string]any, 0, size)
+		for i := 0; i < size; i++ {
+			events = append(events, map[string]any{
+				"id":          "evt-" + strings.ReplaceAll(time.Date(2024, 5, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(idx)*time.Second).Format("150405"), ":", "") + "-" + string(rune('a'+b)) + string(rune('a'+i%26)) + string(rune('a'+(i/26)%26)) + string(rune('a'+(i/676)%26)),
+				"account":     "team-api",
+				"metric":      "api_call",
+				"quantity":    1,
+				"unit_amount": 100,
+				"currency":    "USD",
+				"occurred_at": "2024-05-10T12:00:00Z",
+			})
+			idx++
+		}
+		res := call(t, service, http.MethodPost, "/api/usage", token, map[string]any{
+			"count":  len(events),
+			"events": events,
+		})
+		if res.Code != http.StatusCreated {
+			t.Fatalf("ingest batch %d: %d %s", b, res.Code, res.Body.String())
+		}
+	}
+	res := call(t, service, http.MethodPost, "/api/close", token, map[string]any{
+		"period": "2024-05",
+	})
+	if res.Code != http.StatusOK {
+		t.Fatalf("close failed: %d %s", res.Code, res.Body.String())
+	}
+	var payload struct {
+		Statements []struct {
+			Lines int `json:"lines"`
+		} `json:"statements"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode close response: %v", err)
+	}
+	if len(payload.Statements) != 1 || payload.Statements[0].Lines != totalEvents {
+		gotLines := 0
+		if len(payload.Statements) > 0 {
+			gotLines = payload.Statements[0].Lines
+		}
+		t.Fatalf("billed %d lines across %d statements, want %d in 1 statement", gotLines, len(payload.Statements), totalEvents)
+	}
+}
+
+func TestTokenLongerLivedThanIssuerTTLIsRefused(t *testing.T) {
+	now := clock()
+	longIssuer, err := auth.NewIssuer(tokenSecret, 2*time.Hour)
+	if err != nil {
+		t.Fatalf("long issuer: %v", err)
+	}
+	longIssuer.SetClock(func() time.Time { return now })
+	tok := longIssuer.Issue("amara", "acme", []string{"invoices:read"})
+	shortIssuer, err := auth.NewIssuer(tokenSecret, time.Hour)
+	if err != nil {
+		t.Fatalf("short issuer: %v", err)
+	}
+	shortIssuer.SetClock(func() time.Time { return now })
+	if _, err := shortIssuer.Verify(tok); err == nil {
+		t.Fatal("token with 2h lifetime was accepted by 1h issuer")
 	}
 }
 

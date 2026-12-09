@@ -42,14 +42,12 @@ func (s *Store) Select(query binder.Query) ([]binder.Row, error) {
 		selected = append(selected, projected)
 	}
 	orderRows(table, selected, query.Order)
-	if query.Limit > 0 {
-		limit := query.Limit
-		if limit > table.MaxRows {
-			limit = table.MaxRows
-		}
-		if len(selected) > limit {
-			selected = selected[:limit]
-		}
+	limit := query.Limit
+	if limit <= 0 || limit > table.MaxRows {
+		limit = table.MaxRows
+	}
+	if len(selected) > limit {
+		selected = selected[:limit]
 	}
 	return selected, nil
 }
@@ -114,6 +112,7 @@ func (s *Store) rows(table string) ([]binder.Row, error) {
 		for _, delivery := range s.deliveries {
 			rows = append(rows, binder.Row{
 				"id":       delivery.ID,
+				"tenant":   delivery.Tenant,
 				"partner":  delivery.Partner,
 				"endpoint": delivery.Endpoint,
 				"status":   delivery.Status,

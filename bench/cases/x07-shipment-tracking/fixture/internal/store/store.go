@@ -54,6 +54,7 @@ type Statement struct {
 // Delivery is one attempted partner notification.
 type Delivery struct {
 	ID       string
+	Tenant   string
 	Partner  string
 	Endpoint string
 	Status   string

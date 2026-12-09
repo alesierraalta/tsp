@@ -17,6 +17,11 @@ import (
 // and is never resolved to a nearest match: a report a request names is one the catalog declares.
 var ErrUnknownReport = errors.New("report: unknown report")
 
+// ErrTooManyRows is reported for an export whose selection is above the export cell budget. The store
+// may hold more rows than the budget pays for, and the extra row the export reads proves it, so the
+// export is refused rather than answered as if the cut selection were the whole of it.
+var ErrTooManyRows = errors.New("report: selection above the export cell budget")
+
 // Definition is one report.
 type Definition struct {
 	Name        string
@@ -39,6 +44,7 @@ var definitions = []Definition{
 				"at", "shipment", "carrier", "kind", "facility", "grams",
 			},
 			Filters: []binder.Filter{
+				{Name: "tenant", Column: "tenant", Kind: binder.KindText},
 				{Name: "carrier", Column: "carrier", Kind: binder.KindText},
 				{Name: "kind", Column: "kind", Kind: binder.KindText},
 				{Name: "shipment", Column: "shipment", Kind: binder.KindText},
@@ -65,6 +71,7 @@ var definitions = []Definition{
 			Table:   "shipments",
 			Columns: []string{"created", "id", "partner", "carrier", "lane", "service", "grams", "status"},
 			Filters: []binder.Filter{
+				{Name: "tenant", Column: "tenant", Kind: binder.KindText},
 				{Name: "partner", Column: "partner", Kind: binder.KindText},
 				{Name: "lane", Column: "lane", Kind: binder.KindText},
 				{Name: "carrier", Column: "carrier", Kind: binder.KindText},
@@ -111,6 +118,7 @@ var definitions = []Definition{
 			Table:   "deliveries",
 			Columns: []string{"at", "id", "partner", "endpoint", "status", "attempts"},
 			Filters: []binder.Filter{
+				{Name: "tenant", Column: "tenant", Kind: binder.KindText},
 				{Name: "partner", Column: "partner", Kind: binder.KindText},
 				{Name: "status", Column: "status", Kind: binder.KindText},
 				{Name: "since", Column: "at", Kind: binder.KindTime, Op: binder.OpGe},

@@ -45,7 +45,7 @@ func TestStatementPageEscapesThePartnerName(t *testing.T) {
 		Grams:    1500,
 		Base:     money.Amount(698),
 		Fuel:     money.Amount(59),
-	}}, 1900, 100, clock.Period{Year: 2024, Month: 5}.Start())
+	}}, 1900, clock.Period{Year: 2024, Month: 5}.Start())
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}

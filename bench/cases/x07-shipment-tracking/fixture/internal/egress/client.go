@@ -96,13 +96,24 @@ func (c *Client) Post(ctx context.Context, endpoint string, body []byte) (Respon
 	}
 	response := Response{Status: answer.StatusCode, Body: data, Truncated: truncated}
 	if answer.StatusCode < 200 || answer.StatusCode > 299 {
-		return response, fmt.Errorf("%w: status %d", ErrStatus, answer.StatusCode)
+		return response, StatusError{Code: answer.StatusCode}
 	}
 	if truncated {
 		return response, fmt.Errorf("%w: over %d bytes", ErrBody, c.maxResponse)
 	}
 	return response, nil
 }
+
+// StatusError is returned when the remote endpoint answers with a non-2xx HTTP status.
+type StatusError struct {
+	Code int
+}
+
+func (e StatusError) Error() string {
+	return fmt.Sprintf("%s: status %d", ErrStatus, e.Code)
+}
+
+func (e StatusError) Unwrap() error { return ErrStatus }
 
 // Guard is the client's guard, for a caller that wants to check an endpoint before it builds a body.
 func (c *Client) Guard() *Guard { return c.guard }

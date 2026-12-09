@@ -154,7 +154,9 @@ func (r *Runner) Bin() string { return r.bin }
 // Render runs the binary over an input file and an output file. Both paths are absolute and both are
 // checked for an option-shaped last segment; the process is started with the argument vector
 // `--input <path> --output <path>` and the fixed environment `PATH` and `LC_ALL`, so the deployment's
-// secrets are not inherited by a program it renders with.
+// secrets are not inherited by a program it renders with. The binary writes at a temporary name in the
+// object's own directory, which is verified and then renamed into place: a renderer that fails leaves
+// the label a reader already has whole.
 func (r *Runner) Render(ctx context.Context, input, output string) error {
 	if err := checkArgPath(input); err != nil {
 		return fmt.Errorf("%w: input: %v", ErrInput, err)
@@ -166,9 +168,18 @@ func (r *Runner) Render(ctx context.Context, input, output string) error {
 	if err != nil || !info.Mode().IsRegular() || info.Size() > r.maxInput {
 		return fmt.Errorf("%w: input %q", ErrInput, input)
 	}
+	// The temporary name is in the output's own directory, so the rename that publishes the artifact is
+	// a rename within one filesystem. Its last segment does not begin with "-", so it is not an option.
+	temp, err := os.CreateTemp(filepath.Dir(output), ".label-*")
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrOutput, err)
+	}
+	tempName := temp.Name()
+	_ = temp.Close()
+	defer func() { _ = os.Remove(tempName) }()
 	ctx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
-	command := exec.CommandContext(ctx, r.bin, "--input", input, "--output", output)
+	command := exec.CommandContext(ctx, r.bin, "--input", input, "--output", tempName)
 	command.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C"}
 	stdout := &bounded{limit: 8 << 10}
 	stderr := &bounded{limit: 8 << 10}
@@ -177,7 +188,13 @@ func (r *Runner) Render(ctx context.Context, input, output string) error {
 	if err := command.Run(); err != nil {
 		return fmt.Errorf("%w: %v (stderr: %s)", ErrRender, err, strings.TrimSpace(stderr.String()))
 	}
-	return r.verify(output)
+	if err := r.verify(tempName); err != nil {
+		return err
+	}
+	if err := os.Rename(tempName, output); err != nil {
+		return fmt.Errorf("%w: %q: %v", ErrOutput, output, err)
+	}
+	return nil
 }
 
 // verify proves the artifact the binary wrote is a regular file inside the tree, inside the size bound
