@@ -79,15 +79,44 @@ func ValidMetric(metric string) bool {
 	return false
 }
 
-// MaxEventAge and MaxClockSkew bound the instant an event may claim.
+// MaxEventMonths and MaxClockSkew bound the instant an event may claim. The age is counted in
+// calendar months, so it follows the length of the months it spans.
 const (
-	MaxEventAge  = 13 * 30 * 24 * time.Hour
-	MaxClockSkew = 5 * time.Minute
+	MaxEventMonths = 13
+	MaxClockSkew   = 5 * time.Minute
 )
 
-// Validate applies the field rules the decoder cannot express: forms, caps, currency and the timestamp
-// window. The account is checked by CheckAccount, which needs the directory and the caller's tenant.
+// Validate applies the field rules the decoder cannot express and the timestamp window an ingest
+// accepts: an instant no more than MaxClockSkew ahead and no more than MaxEventMonths behind. The
+// account is checked by CheckAccount, which needs the directory and the caller's tenant.
 func (e Event) Validate(limits Limits, now time.Time) error {
+	if err := e.ValidateFields(limits); err != nil {
+		return err
+	}
+	occurred := e.OccurredAt.UTC()
+	if occurred.After(now.Add(MaxClockSkew)) {
+		return fmt.Errorf("%w: id %q is dated %s, after now", ErrInvalid, e.ID, occurred.Format(time.RFC3339))
+	}
+	if occurred.Before(monthsBefore(now.UTC(), MaxEventMonths)) {
+		return fmt.Errorf("%w: id %q is dated %s, more than %d months ago", ErrInvalid, e.ID,
+			occurred.Format(time.RFC3339), MaxEventMonths)
+	}
+	return nil
+}
+
+// monthsBefore is the same day and time n calendar months before t. A day the earlier month does not
+// have is that month's last day, so the last day of March is thirteen months after the last day of
+// February.
+func monthsBefore(t time.Time, n int) time.Time {
+	first := time.Date(t.Year(), t.Month()-time.Month(n), 1, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
+	last := first.AddDate(0, 1, -1).Day()
+	return first.AddDate(0, 0, min(t.Day(), last)-1)
+}
+
+// ValidateFields applies the rules that do not depend on the clock: the id, the metric, the caps, the
+// currency and the presence of an instant. The account is checked by CheckAccount, which needs the
+// directory and the caller's tenant.
+func (e Event) ValidateFields(limits Limits) error {
 	switch {
 	case !eventIDRE.MatchString(e.ID):
 		return fmt.Errorf("%w: id %q", ErrInvalid, e.ID)
@@ -103,14 +132,6 @@ func (e Event) Validate(limits Limits, now time.Time) error {
 		return fmt.Errorf("%w: currency %q", ErrInvalid, e.Currency)
 	case e.OccurredAt.IsZero():
 		return fmt.Errorf("%w: id %q has no timestamp", ErrInvalid, e.ID)
-	}
-	occurred := e.OccurredAt.UTC()
-	if occurred.After(now.Add(MaxClockSkew)) {
-		return fmt.Errorf("%w: id %q is dated %s, after now", ErrInvalid, e.ID, occurred.Format(time.RFC3339))
-	}
-	if occurred.Before(now.Add(-MaxEventAge)) {
-		return fmt.Errorf("%w: id %q is dated %s, more than %v ago", ErrInvalid, e.ID,
-			occurred.Format(time.RFC3339), MaxEventAge)
 	}
 	return nil
 }

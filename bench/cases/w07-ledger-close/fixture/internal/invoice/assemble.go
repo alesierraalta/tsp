@@ -63,9 +63,11 @@ func (inv Invoice) LineCount() int { return len(inv.Lines) }
 // Assemble builds one account's statement.
 //
 // The inputs are checked before any arithmetic: the account's own rules, the account against the caller's
-// tenant, every event against the period, and the line count against the configured cap. A statement is
-// never truncated — an account with more events than the cap fails the close, so an operator raises the
-// cap rather than billing half a month.
+// tenant, every event's fields and its instant against the period, and the line count against the
+// configured cap. The age bound belongs to the ingest request; a close runs for a month inside the
+// configured window, and the events carry the instants the ingest accepted. A statement is never
+// truncated — an account with more events than the cap fails the close, so an operator raises the cap
+// rather than billing half a month.
 func Assemble(account identity.Account, period calendar.Period, events []usage.Event, book *pricing.Book,
 	limits usage.Limits, now time.Time) (Invoice, error) {
 	if err := account.Validate(); err != nil {
@@ -91,7 +93,7 @@ func Assemble(account identity.Account, period calendar.Period, events []usage.E
 	// a per-event walk would price the first event in one band and the last in another.
 	quantities := make(map[string]int64, len(usage.Metrics))
 	for _, event := range events {
-		if err := event.Validate(limits, now); err != nil {
+		if err := event.ValidateFields(limits); err != nil {
 			return Invoice{}, fmt.Errorf("%w: %v", ErrInvalid, err)
 		}
 		if err := usage.CheckAccount(event, account, account.Tenant); err != nil {

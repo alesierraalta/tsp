@@ -18,7 +18,7 @@ import (
 var ErrUnknownReport = errors.New("report: unknown report")
 
 // ErrTooManyRows is reported for an export whose selection is larger than the export can return whole:
-// above the export cell budget, or above the table's own row ceiling. The store reports when it cut a
+// above the export cell budget, or above the report's own row ceiling. The store reports when it cut a
 // selection, so the export is refused rather than answered as if the cut selection were the whole of it.
 var ErrTooManyRows = errors.New("report: selection larger than the export returns")
 

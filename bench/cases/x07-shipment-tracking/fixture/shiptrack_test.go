@@ -1262,33 +1262,33 @@ func openDeliveryDeployment(t *testing.T, notices int, budget string) *deploymen
 	return d
 }
 
-func TestExportRefusesASelectionTheTableCeilingWouldCut(t *testing.T) {
-	// deliveries-by-partner shows 6 columns, so the default 20000 cell budget pays for 3333 rows and the
-	// table's 1000-row ceiling is the binding bound: 1200 rows is a selection the export cannot return
-	// whole, and answering 200 with the first 1000 would be a truncation the docs say does not happen.
-	d := openDeliveryDeployment(t, 1200, "")
+func TestExportRefusesASelectionTheReportCeilingWouldCut(t *testing.T) {
+	// deliveries-by-partner declares a 500-row ceiling, so 501 rows is a selection the export cannot
+	// return whole, and answering 200 with the first 500 would be a truncation the docs say does not
+	// happen.
+	d := openDeliveryDeployment(t, 501, "")
 	status, body := d.call(t, http.MethodGet, "/api/export/deliveries-by-partner.csv", nil, "text/csv")
 	if status != http.StatusRequestEntityTooLarge {
-		t.Fatalf("export of 1200 deliveries under the table ceiling: status %d, want 413: %.200s", status, body)
+		t.Fatalf("export of 501 deliveries one row above the report's ceiling: status %d, want 413: %.200s", status, body)
 	}
 }
 
-func TestExportAnswersASelectionExactlyAtTheTableCeiling(t *testing.T) {
-	// 1000 rows is exactly the deliveries table's ceiling and 6000 cells, inside the default budget: the
+func TestExportAnswersASelectionExactlyAtTheReportCeiling(t *testing.T) {
+	// 500 rows is exactly the deliveries report's ceiling and 3000 cells, inside the default budget: the
 	// selection is complete, so it must be answered whole and not refused with the over-ceiling case.
-	d := openDeliveryDeployment(t, 1000, "")
+	d := openDeliveryDeployment(t, 500, "")
 	status, body := d.call(t, http.MethodGet, "/api/export/deliveries-by-partner.csv", nil, "text/csv")
 	if status != http.StatusOK {
-		t.Fatalf("export of 1000 deliveries at the table ceiling: status %d: %.200s", status, body)
+		t.Fatalf("export of 500 deliveries at the report's ceiling: status %d: %.200s", status, body)
 	}
-	if got := strings.Count(string(body), "dlv_"); got != 1000 {
-		t.Fatalf("export of 1000 deliveries: expected 1000 rows, got %d", got)
+	if got := strings.Count(string(body), "dlv_"); got != 500 {
+		t.Fatalf("export of 500 deliveries: expected 500 rows, got %d", got)
 	}
 }
 
 func TestExportAnswersASelectionExactlyAtTheCellBudget(t *testing.T) {
 	// deliveries-by-partner shows 6 columns, so a 1200 cell budget pays for exactly 200 rows: 200
-	// deliveries is 1200 cells, the last selection the budget covers whole, and the table's 1000-row
+	// deliveries is 1200 cells, the last selection the budget covers whole, and the report's 500-row
 	// ceiling is not the binding bound here.
 	d := openDeliveryDeployment(t, 200, "1200")
 	status, body := d.call(t, http.MethodGet, "/api/export/deliveries-by-partner.csv", nil, "text/csv")

@@ -86,6 +86,20 @@ func TestWriteAndReadAnObject(t *testing.T) {
 	}
 }
 
+func TestWriteRefusesASymbolicLinkInTheDirectoryPath(t *testing.T) {
+	workspace := open(t)
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(workspace.Root(), "tenants")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if _, err := workspace.Write("tenants/acme/statement.html", []byte("statement"), 0o644); !errors.Is(err, ErrNotRegular) {
+		t.Fatalf("a write through a symbolic link was accepted: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "acme", "statement.html")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the write reached a directory outside the root: %v", err)
+	}
+}
+
 func TestReadRefusesASymbolicLinkAndAMissingObject(t *testing.T) {
 	workspace := open(t)
 	outside := filepath.Join(t.TempDir(), "secret.txt")
