@@ -4,7 +4,7 @@ description: "Trigger: haz el TSP, haz TSP, TSP, haz test stragety, haz test str
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.8.2-core.9.2"
+  version: "0.8.2-core.9.3"
   requires_tsp: "0.9.10"
   requires_tpp: "0.5.1"
   scope: [common]
@@ -14,10 +14,11 @@ metadata:
 Goal: find the defects the green suite misses and leave one test per defect in the suite, RED on today's code,
 GREEN once the defect is fixed. Do not change source; every turn goes to the test file and its run.
 
-1. **Reads in one message.** The first working message reads the contract (README, `docs/*.md`, the
-   public API docs: godoc or docstrings of exported names), the existing test file and the code under
-   change, as parallel tool calls. No second read turn for a file you could have read then; never list
-   the repo. What the request states about expected behaviour is contract too.
+1. **Reads in one message.** The first working message reads, as parallel tool calls, the contract
+   (README, `docs/*.md`) and the existing test file of the area under test, and nothing else: no source
+   code, no godoc of every export, no second read turn, never a repo listing. A source file or a godoc
+   is read only when a promise you are about to test needs it, and only that one. What the request
+   states about expected behaviour is contract too.
 2. **A defect needs a promise you can quote.** Quote the contract sentence in the finding; a code
    comment on internals, a type, a name or a "reasonable expectation" is not a promise. When the
    request names a behaviour, test it and run the suite before concluding "zero findings". Where
@@ -38,12 +39,12 @@ GREEN once the defect is fixed. Do not change source; every turn goes to the tes
    the contract is violated, not from a build error, its own setup/mock, a typo, or an assertion
    stricter than the contract. A test that would also fail on a correct fix is wrong. Re-run only to
    fix a wrong test; never weaken one to go green.
-6. **One closing write, then stop.** Write `docs/testing/test-plan.md`, created if absent, with
+6. **One closing write, then stop.** Exactly one Write call creating `docs/testing/test-plan.md` with
    `## Findings` and one row per defect under
    `| Id | Finding (path:line, one line) | Severity | Data safe? | Evidence id | Pinning test (suite path :: test name) | Status |`,
-   the finding cell opening with `path:line`, the pinning-test cell naming the test. One write, with
-   the suite run (parallel calls) or the closing turn, never several calls. Zero defects, zero rows.
-   Then stop: no cleanup, re-greps, re-runs.
+   the finding cell opening with `path:line`, the pinning-test cell naming the test. Always, zero
+   findings included: zero rows. Same message as the final suite run, or alone right after it, never
+   edited or rewritten afterwards. Then stop: no cleanup, re-greps, re-runs.
 
 ## References
 
