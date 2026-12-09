@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"example.com/shiptrack/internal/identity"
 	"example.com/shiptrack/internal/idgen"
 	"example.com/shiptrack/internal/labels"
+	"example.com/shiptrack/internal/store"
 	"example.com/shiptrack/internal/workspace"
 )
 
@@ -83,6 +85,12 @@ func (a *API) createShipment(w http.ResponseWriter, r *http.Request) {
 	now := a.now()
 	shipment, err := a.deps.Store.AddShipment(storeShipment(request, p, carrier.ID, now))
 	if err != nil {
+		if errors.Is(err, store.ErrForeign) {
+			// The id is one another partner holds, so the request names a shipment this caller cannot
+			// see and the answer is the one a read of an unknown id gives.
+			missingShipment(w)
+			return
+		}
 		httpx.Error(w, err)
 		return
 	}
@@ -137,7 +145,7 @@ func (a *API) showShipment(w http.ResponseWriter, r *http.Request) {
 	id := httpx.Path(r, "id")
 	shipment, err := a.deps.Store.Shipment(id)
 	if err != nil || !ownedBy(shipment.Tenant, shipment.Partner, p) {
-		httpx.JSONError(w, http.StatusNotFound, "not found", "no such shipment")
+		missingShipment(w)
 		return
 	}
 	timeline := a.deps.Store.Events(shipment.ID)
@@ -175,7 +183,7 @@ func (a *API) renderLabel(w http.ResponseWriter, r *http.Request) {
 	id := httpx.Path(r, "id")
 	shipment, err := a.deps.Store.Shipment(id)
 	if err != nil || !ownedBy(shipment.Tenant, shipment.Partner, p) {
-		httpx.JSONError(w, http.StatusNotFound, "not found", "no such shipment")
+		missingShipment(w)
 		return
 	}
 	at := shipment.Created
@@ -239,6 +247,13 @@ func (a *API) renderLabel(w http.ResponseWriter, r *http.Request) {
 		"bytes":    len(artifact),
 		"digest":   checksum.Of(artifact),
 	})
+}
+
+// missingShipment answers as a shipment this service never minted. The shipment routes that read or book
+// one by id answer through it, so a shipment of another partner and one that does not exist are one
+// answer: a guessed id tells a caller nothing.
+func missingShipment(w http.ResponseWriter) {
+	httpx.JSONError(w, http.StatusNotFound, "not found", "no such shipment")
 }
 
 // ownedBy reports whether a record belongs to the principal's partner. The comparison is exact: a

@@ -68,20 +68,19 @@ func (k Kind) Final() bool { return k == KindDelivered || k == KindReturned }
 
 // Event is one accepted scan.
 type Event struct {
-	ID          string
-	Tenant      string
-	Partner     string
-	Shipment    string
-	Carrier     string
-	Lane        string
-	Service     string
-	Kind        Kind
-	Instant     time.Time
-	Facility    string
-	Grams       int64
-	Note        string
-	Recorded    time.Time
-	PayloadName string
+	ID       string
+	Tenant   string
+	Partner  string
+	Shipment string
+	Carrier  string
+	Lane     string
+	Service  string
+	Kind     Kind
+	Instant  time.Time
+	Facility string
+	Grams    int64
+	Note     string
+	Recorded time.Time
 }
 
 // Lane renders the lane an event belongs to. It is built from the two validated facility codes, so a
