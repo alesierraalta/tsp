@@ -206,6 +206,30 @@ cannot exist, and reporting one would be an opinion. Exit codes are the probe's 
 **0** clean, **2** nothing measurable — a repository without a declaration exits 2, because "no rule
 was enforced" is not "the architecture is clean". JavaScript and TypeScript imports are read without a parser — `from`, `require` and dynamic `import` are matched per line — so a cycle between two of them is not reported, and a specifier inside a comment counts at worst as one extra line.
 
+### Input-to-sink surface of a Go change
+
+`tsp probe surface [--cwd <dir>] [--base <ref>] [--json]` lists, for each Go function a change touches,
+every input and its origin (`param`, `receiver`, `http`, `env`, `cli`, `io`), the sensitive sinks it reaches
+(filesystem path, exec, SQL, network/URL, template/HTML, deserialization, regex construction, arithmetic
+accumulation/division, case/locale, time zone, and input-bounded loop or allocation), and whether a guard
+appears between them — with an empty `verdict` field left for the model or reviewer.
+
+```
+$ tsp probe surface --base main
+handler.go:18 Handle path(http) -> filesystem-path [os.ReadFile] unguarded
+handler.go:24 SafeHandler name(http) -> filesystem-path [os.ReadFile] guarded (containment-check)
+```
+
+Exit codes follow the other probes: **1** when unguarded input-to-sink rows exist, **0** when none do,
+and **2** when nothing is measurable (no git repo, no changed Go source files, or usage error). It is
+strictly read-only and never writes to the scanned tree.
+
+**What it cannot see.** `tsp probe surface` is an intra-procedural `go/ast` pass: it does not track taint
+across function calls, through interface dispatch, reflection, or indirect aliasing via pointers, maps, or
+struct fields, and it does not analyze non-Go files (which are listed under `skipped`). Guard detection is
+syntactic — it records prior validating/sanitizing calls or guarding `if`/`switch` checks, not whether a
+guard is semantically sufficient for the sink; that judgment belongs in the empty `verdict`.
+
 ### What the change publishes
 
 A repository that publishes a surface — a CLI flag or output, a config key, an HTTP response, a stored
@@ -640,6 +664,7 @@ Additional commands:
 | `tsp probe env [dir] [--json]` | Reports undelivered environment settings (read-only). |
 | `tsp probe quality [--cwd <dir>] [--base <ref>]` | Reports complexity and copied blocks inside the lines a change touches, and names the languages it cannot measure. Exit 0 clean, 1 findings, 2 nothing measurable. |
 | `tsp probe arch [--cwd <dir>] [--base <ref>] [--rules <file>]` | Reports the import edges a change added that `.tsp-arch.json` refuses, and refuses a rule naming a layer by a selector that matches no path here, so a vacuous rule is unmeasurable instead of clean. Exit 0 clean, 1 findings, 2 nothing measurable. |
+| `tsp probe surface [--cwd <dir>] [--base <ref>] [--json]` | Lists, for Go functions a change touches, each input and its origin, the sensitive sinks reached, and whether a guard appears between them, with an empty verdict for the model. Exit 0 no unguarded rows, 1 unguarded rows, 2 nothing measurable. |
 | `tsp plan upgrade [--run <slug>] [--path <path>]` | Upgrades a plan to the current contract. |
 | `tsp bench adjudicate` | Records or shows decisions for finding rows; undecided rows stay pending. |
 
