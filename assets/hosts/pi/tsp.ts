@@ -680,7 +680,8 @@ export function statusFor(decision: string | undefined, loop: LoopStatus | undef
 }
 
 const LIST_LINE = /^\s*(?:[-*+]|\d+[.)])\s+/;
-const SENTENCE_SPLIT = /(?<=[.!?])(?<!\.\.\.)(?<!\b[Ee]\.[Gg]\.)(?<!\b[Ii]\.[Ee]\.)(?<!\b[Vv][Ss]\.)(?<!\b[Cc][Ff]\.)(?:\s+(?=[A-Z¿¡])|(?<!\b[Ee][Tt][Cc]\.)\s+)/;
+const STRUCTURAL_LINE = /^(?:\s*(?:[-*+]|\d+[.)])\s+|#{1,6}\s|\s*\||\s*([-*_])(?:\s*\1){2,}\s*$|\s*(?:\*\*[^*]+\*\*|__[^_]+__)\s*:?\s*$)/;
+const SENTENCE_SPLIT = /(?<=[.!?])(?<!\.\.\.)(?<!\b[Ee]\.[Gg]\.)(?<!\b[Ii]\.[Ee]\.)(?<!\b[Vv][Ss]\.)(?<!\b[Cc][Ff]\.)(?:\s+(?=\p{Lu}|[¿¡])|(?<!\b[Ee][Tt][Cc]\.)\s+)/u;
 
 function lastSentence(text: string): string {
   const parts = text.split(SENTENCE_SPLIT);
@@ -701,14 +702,17 @@ export function openQuestion(text: string): string | undefined {
   while (start > 0) {
     const prev = paras[start - 1];
     const curr = paras[start];
-    if (/^#{1,6}\s/.test(prev)) break;
+    const prevLastLine = prev.split("\n").pop() ?? "";
     const currStartsList = LIST_LINE.test(curr.split("\n")[0] ?? "");
-    const prevEndsList = LIST_LINE.test(prev.split("\n").pop() ?? "");
-    if (currStartsList && (prevEndsList || !/[.!]$/.test(prev))) {
-      start--;
-      continue;
+    const prevEndsList = LIST_LINE.test(prevLastLine);
+    if (currStartsList) {
+      if (prevEndsList || (!STRUCTURAL_LINE.test(prevLastLine) && !/[.!]$/.test(prevLastLine))) {
+        start--;
+        continue;
+      }
+      break;
     }
-    if (!/[.!?]$/.test(prev)) {
+    if (!STRUCTURAL_LINE.test(prevLastLine) && !/[.!?]$/.test(prevLastLine) && (/^\p{Ll}/u.test(curr) || /[,;:]$/.test(prevLastLine))) {
       start--;
       continue;
     }
@@ -716,20 +720,27 @@ export function openQuestion(text: string): string | undefined {
   }
   const block = paras.slice(start).join("\n\n");
   const lines = block.split("\n");
-  if (LIST_LINE.test(lines[lines.length - 1] ?? "")) {
-    let firstItem = lines.length - 1;
+  let lastItemIdx = lines.length - 1;
+  while (lastItemIdx > 0 && /^\s+\S/.test(lines[lastItemIdx]) && !LIST_LINE.test(lines[lastItemIdx])) lastItemIdx--;
+  if (LIST_LINE.test(lines[lastItemIdx] ?? "")) {
+    let firstItem = lastItemIdx;
     while (firstItem > 0) {
       const prevLine = lines[firstItem - 1];
-      if (LIST_LINE.test(prevLine) || prevLine.trim() === "" || /^\s+/.test(prevLine)) firstItem--;
+      if (LIST_LINE.test(prevLine) || prevLine.trim() === "" || /^\s+\S/.test(prevLine)) firstItem--;
       else break;
     }
     while (firstItem < lines.length && lines[firstItem].trim() === "") firstItem++;
     let frameIdx = firstItem - 1;
     while (frameIdx >= 0 && lines[frameIdx].trim() === "") frameIdx--;
     if (frameIdx >= 0) {
-      const frame = lines[frameIdx].trim();
-      if (!/^#{1,6}\s/.test(frame) && !/[.!]$/.test(frame)) {
-        const combined = `${lastSentence(frame)}\n${lines.slice(frameIdx + 1).join("\n")}`.trim();
+      const frameEnd = lines[frameIdx].trim();
+      if (!STRUCTURAL_LINE.test(frameEnd) && !/[.!]$/.test(frameEnd)) {
+        let frameStart = frameIdx;
+        while (frameStart > 0 && lines[frameStart - 1].trim() !== "" && !STRUCTURAL_LINE.test(lines[frameStart - 1])) {
+          frameStart--;
+        }
+        const framePara = lines.slice(frameStart, frameIdx + 1).join("\n").trim();
+        const combined = `${lastSentence(framePara)}\n${lines.slice(frameIdx + 1).join("\n")}`.trim();
         return combined.endsWith("?") ? combined : undefined;
       }
     }
@@ -1366,6 +1377,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       loop = undefined;
       commitPending = false;
       pending = ""; // a loop message the bound will never deliver must not be replayed after a resume
+      pendingClosing = undefined;
       persist();
       if (command !== "headless-bound") sendClosing(why);
     };

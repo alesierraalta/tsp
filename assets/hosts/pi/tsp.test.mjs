@@ -2355,9 +2355,13 @@ test("openQuestion keeps a trailing list question with its framing line and ever
     openQuestion("I checked the repo. Should we:\n\n- update foo.ts?\n- or bar.ts?"),
     "Should we:\n\n- update foo.ts?\n- or bar.ts?",
   );
+  assert.equal(
+    openQuestion("Which of the following files in the repo\nshould we update:\n- update foo.ts?\n- or update bar.ts\n  and baz.ts?"),
+    "Which of the following files in the repo\nshould we update:\n- update foo.ts?\n- or update bar.ts\n  and baz.ts?",
+  );
 });
 
-test("openQuestion keeps a question split by a blank line whole (#593)", () => {
+test("openQuestion keeps a question split by a blank line whole without pulling preceding blocks (#593)", () => {
   assert.equal(
     openQuestion("Should I update foo.ts\n\nand bar.ts?"),
     "Should I update foo.ts\n\nand bar.ts?",
@@ -2366,12 +2370,36 @@ test("openQuestion keeps a question split by a blank line whole (#593)", () => {
     openQuestion("I checked the repo.\n\nShould I update foo.ts\n\nand bar.ts?"),
     "Should I update foo.ts\n\nand bar.ts?",
   );
+  assert.equal(
+    openQuestion("Summary of changes:\n- updated a.go\n- updated b.go\n\nShould I push?"),
+    "Should I push?",
+  );
+  assert.equal(
+    openQuestion("| File | Status |\n| --- | --- |\n| a.go | ok |\n\nShould I push?"),
+    "Should I push?",
+  );
+  assert.equal(
+    openQuestion("Done.\n\n---\n\nShould I push?"),
+    "Should I push?",
+  );
+  assert.equal(
+    openQuestion("Done.\n## Next steps\n\nShould I push?"),
+    "Should I push?",
+  );
+  assert.equal(
+    openQuestion("**Next steps**\n\nShould I push?"),
+    "Should I push?",
+  );
 });
 
 test("openQuestion splits a sentence boundary after etc. while keeping mid-sentence etc. (#593)", () => {
   assert.equal(
     openQuestion("I read the file, etc. Do you want the patch?"),
     "Do you want the patch?",
+  );
+  assert.equal(
+    openQuestion("I read the file, etc. Ésta es la opción?"),
+    "Ésta es la opción?",
   );
   assert.equal(
     openQuestion("Should we include foo, bar, etc. in the patch?"),
