@@ -170,7 +170,10 @@ CORPUS_RULE_FILE=internal/bench/corpus_test.go
 OWN_HISTORY_CASES=bench/cases
 OWN_HISTORY_GLOB='o*'
 
-# The own-history case ids, sorted: exactly the subtest names the test runs.
+# The own-history case ids, sorted: the case directories, which are what the plan places. Only a
+# directory can be materialized as a case, so a regular file matching the glob is not planned here;
+# `verify_bench` compares this against a separate, unfiltered read of the same glob, so such a file
+# fails there by name instead of being planned into a cell.
 own_history_ids() {
   local dir
   for dir in "$OWN_HISTORY_CASES"/$OWN_HISTORY_GLOB; do
@@ -482,11 +485,14 @@ verify_bench() {
     echo "ci-shard: $OWN_HISTORY_CASES/$OWN_HISTORY_GLOB holds no case: the own-history cells would run nothing" >&2
     return 1
   fi
-  # The plan is checked against the tree, and the cells against the plan. One read on each side, so a
-  # case that falls out of the plan is named here instead of shrinking both sides of the comparison.
-  planned=$(for dir in "$OWN_HISTORY_CASES"/$OWN_HISTORY_GLOB; do
-    [ -d "$dir" ] || continue
-    printf '%s\n' "${dir##*/}"
+  # What the test will run: its own glob with no filter, because the test filters nothing either — it
+  # globs and calls t.Run(filepath.Base(dir)) for every match. The plan above holds only case
+  # directories, so this read is the other side of the comparison on purpose: a regular file named like
+  # a case is a subtest no cell runs, and it is reported from `missing` below. Filtering here as well
+  # would drop it from both sides and pass a partition that does not cover what the test runs. A glob
+  # that matches nothing stays literal here, and the empty-ids check above reports that case first.
+  planned=$(for path in "$OWN_HISTORY_CASES"/$OWN_HISTORY_GLOB; do
+    printf '%s\n' "${path##*/}"
   done | LC_ALL=C sort)
   if [ "$ids" != "$planned" ]; then
     echo "ci-shard: $OWN_HISTORY_CASES/$OWN_HISTORY_GLOB yields cases that bench_assign does not place:" >&2
