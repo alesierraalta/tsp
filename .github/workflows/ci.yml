@@ -57,19 +57,18 @@ jobs:
       - name: test pi extension
         run: node --test assets/hosts/pi/tsp.test.mjs
 
-  # `go test ./...` is 88-93% of a round (#379), so the suite runs as shards of packages instead of
-  # one step. scripts/ci-shard.sh owns the split: the same tree always yields the same shards, every
-  # package lands in exactly one of them, and the heavy packages are spread across shards instead of
-  # landing in whichever one holds internal/bench. The matrix list is the shard count — the split is
-  # computed from `strategy.job-total`, so a shard cannot quietly run a list that omits another shard's
-  # packages.
+  # `go test ./...` is 88-93% of a round (#379), so the suite runs as a matrix of cells instead of one
+  # step. scripts/ci-shard.sh owns the split: the same tree always yields the same cells, and every
+  # package lands in exactly one of them. Packages are the unit here. The matrix list is the shard
+  # count — the split is computed from `strategy.job-total`, so a shard cannot quietly run a list that
+  # omits another shard's packages.
   shard:
     name: test shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -82,29 +81,73 @@ jobs:
         with:
           node-version: 22
       # A package the split cannot place would never run, and no shard would report it. Every shard
-      # proves the split covers `go list ./...` before it trusts the list it was given.
+      # proves the split covers `go list ./...` less internal/bench before it trusts the list it was
+      # given; internal/bench proves its own slices in the job below.
       - name: prove the shards cover go list ./...
-        run: ./scripts/ci-shard.sh verify "${{ strategy.job-total }}"
+        run: ./scripts/ci-shard.sh verify-packages "${{ strategy.job-total }}"
       # The corpus fixture check runs the suite of every corpus case on every fix variant: ~95 s of a ~195 s round,
       # on work that only changes when the corpus or the code that runs its suites does. It runs in corpus.yml
       # when those paths change instead of in every round (#435). Every other test runs here as before.
+      #
+      # The list is captured before it is used: a failing `$(...)` inside an argument does not stop the
+      # step, so `go test $(...)` on a failed split would run a bare `go test` in the repository root and
+      # report whatever that found.
       - name: test
-        run: go test $(./scripts/ci-shard.sh packages "${{ matrix.shard }}" "${{ strategy.job-total }}") -count=1 -skip '^TestCorpusSuitesAreGreenOnEveryVariant$'
+        run: |
+          pkgs=$(./scripts/ci-shard.sh packages "${{ matrix.shard }}" "${{ strategy.job-total }}") || exit 1
+          go test $pkgs -count=1 -skip '^TestCorpusSuitesAreGreenOnEveryVariant$'
+
+  # internal/bench measured 7m10s of a 7m15s round, 96% of the critical path, and no package shard can
+  # shorten it: a package is not a fine enough unit. So its top-level tests are sliced by name and each
+  # slice runs as one anchored `-run` regex; a subtest runs under its top-level parent. Nothing measures
+  # a single test, so the slices are round-robin over the sorted names — 121/120/120/120 tests here —
+  # and the next run's timings are what rebalance them.
+  bench:
+    name: test bench ${{ matrix.slice }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        slice: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      # The bench drives `node --test` for the JavaScript corpus. Without node those tests skip, and a
+      # silent skip is a green run that verified less than it claims.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # A test the split cannot place would never run, and no slice would report it: the slices have to
+      # partition `go test -list` exactly before any of them is trusted.
+      - name: prove the bench slices cover every bench test
+        run: ./scripts/ci-shard.sh verify-bench "${{ strategy.job-total }}"
+      # The regex is captured for the same reason the package list is: on a failed split `-run ""` would
+      # run every test in the slice's place instead of failing.
+      - name: test
+        run: |
+          names=$(./scripts/ci-shard.sh bench-run "${{ matrix.slice }}" "${{ strategy.job-total }}") || exit 1
+          go test ./internal/bench -count=1 -skip '^TestCorpusSuitesAreGreenOnEveryVariant$' -run "$names"
 
   # Branch protection on `main` requires the check context `test`, so `test` stays one job that
   # answers for all of them: green only when every job above is green. `always()` makes it run when a
   # shard was skipped, cancelled or failed, where it then fails instead of reporting nothing.
   test:
-    needs: [checks, shard]
+    needs: [checks, shard, bench]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # The keys are asserted, not only counted: an object missing a job it should have been told about
+      # holds nothing but "success" in its values, so checking the results alone passes when a job was
+      # never joined to this one. Keep this list equal to `needs:` above.
       - name: every needed job succeeded
         env:
           NEEDED: ${{ toJSON(needs) }}
         run: |
           echo "$NEEDED" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           echo "$NEEDED" | jq -e '
-            to_entries | map(.value.result) as $r
-            | ($r | length) > 0 and ($r | all(. == "success"))'
+            (keys | sort) == ["bench", "checks", "shard"]
+            and (to_entries | map(.value.result) | all(. == "success"))'

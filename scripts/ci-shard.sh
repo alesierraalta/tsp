@@ -1,29 +1,37 @@
 #!/usr/bin/env bash
 #
-# Split `go list ./...` into the package shards CI runs (#379).
+# Split the Go suite into the cells CI runs (#379).
 #
-# `go test ./...` is 88-93% of a pull request's `test` job, so the suite runs as a matrix of shards
-# instead of one step. The split has to be a function of the package list alone: the same tree always
-# yields the same shards, every package lands in exactly one of them, and the packages that dominate
-# the suite are spread across shards instead of collected in whichever shard holds internal/bench.
+# `go test ./...` is 88-93% of a pull request's `test` job, so the suite runs as a matrix of cells
+# instead of one step. The split has to be a function of the tree alone: the same tree always yields the
+# same cells, every package lands in exactly one cell, and every one of internal/bench's tests lands in
+# exactly one slice.
 #
-#   scripts/ci-shard.sh packages <index> <total>   the packages of one shard, one per line
-#   scripts/ci-shard.sh verify <total>             fail unless the shards partition go list ./...
+# Two dimensions, because a package is not a fine enough unit of time. Measured on the four-job round:
+# internal/bench alone took 7m10s of a 7m15s round, 96% of the critical path, so bench cannot stay one
+# cell; its top-level tests are sliced by name. The rest of the module ran 33 s to 2m59s per shard, so
+# packages stay the unit there.
 #
-# `packages` prints the package list a shard runs; `verify` is what CI runs before it trusts one, and
-# what to run locally after adding a package or changing a weight.
+#   scripts/ci-shard.sh packages <index> <total>   one shard's packages, one per line
+#   scripts/ci-shard.sh bench-run <index> <total>  one bench slice, as a `go test -run` regex
+#   scripts/ci-shard.sh verify-packages <total>    fail unless the shards partition `go list ./...`
+#                                                  less internal/bench
+#   scripts/ci-shard.sh verify-bench <total>       fail unless the bench slices partition
+#                                                  `go test -list` exactly
+#   scripts/ci-shard.sh verify <packages> <bench>  both, and that they cover the module between them
+#
+# `verify` is what CI runs before it trusts a list, and what to run locally after adding a package,
+# adding a test to internal/bench, or changing a weight.
 set -euo pipefail
 
-# The weight of a package is the size of its suite: the number of `func Test` its test files declare.
-# Test count is not seconds, but it is the one weight that is reproducible on any machine and it ranks
-# the package list the way the clock does — internal/bench (485) and cmd/tsp (325) hold a third of the
-# suite between them and no other package is close, so they land in different shards. A package that
-# is not listed weighs 1, which spreads the small suites by count.
-#
-# If a shard ever runs long, time the run and move a weight: the balance changes only through this
-# table, and `verify` re-proves the partition after every edit.
+BENCH=github.com/alesierraalta/tsp/internal/bench
+
+# The weight of a package is the number of `func Test` its test files declare. Count is not time:
+# measured, internal/plan at weight 255 ran in 2.5 s while cmd/tsp's 325 and a package's own compile
+# dominate its shard. Treat the table as a tie-break that keeps the large suites off one shard, not as a
+# clock, and move a weight only from an observed shard time. internal/bench has no entry: it never joins
+# the package split, its tests are sliced by name instead. A package that is not listed weighs 1.
 declare -A WEIGHTS=(
-  [github.com/alesierraalta/tsp/internal/bench]=485
   [github.com/alesierraalta/tsp/cmd/tsp]=325
   [github.com/alesierraalta/tsp/internal/plan]=255
   [github.com/alesierraalta/tsp/internal/findings]=89
@@ -68,16 +76,51 @@ weight() {
 }
 
 usage() {
-  echo "usage: $0 packages <index> <total> | verify <total>" >&2
+  echo "usage: $0 packages <index> <total> | bench-run <index> <total> |" >&2
+  echo "       verify-packages <total> | verify-bench <total> | verify <packages> <bench>" >&2
   exit 2
 }
 
+go_list() {
+  local out
+  if ! out=$(go list ./...); then
+    echo "ci-shard: go list ./... failed" >&2
+    return 1
+  fi
+  printf '%s\n' "$out"
+}
+
+# internal/bench's top-level tests, sorted. `go test -list` prints one name per line and then a summary
+# line (`ok ...`), or nothing at all for a package without tests. These four prefixes are what `-run`
+# can select, and `verify_bench` refuses any line that is neither a name nor that summary, so a name
+# this rule would miss is reported rather than silently dropped from the comparison below.
+BENCH_NAME='^(Test|Example|Fuzz|Benchmark)'
+
+bench_raw() {
+  local raw
+  if ! raw=$(go test -list '.*' ./internal/bench); then
+    echo "ci-shard: go test -list failed for $BENCH" >&2
+    return 1
+  fi
+  printf '%s\n' "$raw"
+}
+
+bench_names() {
+  bench_raw | awk -v rule="$BENCH_NAME" '$0 ~ rule' | LC_ALL=C sort
+}
+
+# Round-robin over the sorted names: test i belongs to slice (i - 1) % total. No durations exist for a
+# single test, so the split is by count and the next run's timings are what rebalance it.
+slice_names() {
+  awk -v want="$1" -v total="$2" '(NR - 1) % total == want'
+}
+
 # Longest processing time first: the heaviest package goes to the least loaded shard, so the shards end
-# up within one heavy package of each other. Ties go to the lowest index and the package list is sorted,
-# so the result does not depend on the order `go list` happens to print.
-split() {
+# up within one heavy package of each other. Ties go to the lowest index and the list is sorted, so the
+# result does not depend on the order `go list` happens to print. Reads the package list on stdin.
+split_from() {
   local total=$1
-  go list ./... \
+  awk -v skip="$BENCH" '$0 != skip && NF' \
     | while IFS= read -r pkg; do printf '%s %s\n' "$(weight "$pkg")" "$pkg"; done \
     | LC_ALL=C sort -k1,1nr -k2,2 \
     | awk -v total="$total" '
@@ -90,8 +133,13 @@ split() {
 }
 
 shard_packages() {
-  local index=$1 total=$2 list
-  list=$(split "$total" | awk -v want="$index" '$1 == want { print $3 }' | LC_ALL=C sort)
+  local index=$1 total=$2 full split_out list
+  if ! full=$(go_list); then return 1; fi
+  if ! split_out=$(printf '%s\n' "$full" | split_from "$total"); then
+    echo "ci-shard: the split of $total shards failed" >&2
+    return 1
+  fi
+  list=$(printf '%s\n' "$split_out" | awk -v want="$index" '$1 == want { print $3 }' | LC_ALL=C sort)
   if [ -z "$list" ]; then
     echo "ci-shard: shard $index of $total has no packages: $total shards are more than the split allows" >&2
     return 1
@@ -99,24 +147,51 @@ shard_packages() {
   printf '%s\n' "$list"
 }
 
-verify() {
-  local total=$1 expected actual duplicates
-  expected=$(go list ./... | LC_ALL=C sort)
-  actual=$(split "$total" | awk '{ print $3 }' | LC_ALL=C sort)
+bench_run() {
+  local index=$1 total=$2 names slice
+  if ! names=$(bench_names); then return 1; fi
+  if [ -z "$names" ]; then
+    echo "ci-shard: go test -list printed no test for $BENCH" >&2
+    return 1
+  fi
+  slice=$(printf '%s\n' "$names" | slice_names "$index" "$total")
+  if [ -z "$slice" ]; then
+    echo "ci-shard: bench slice $index of $total has no tests: $total slices are more than $BENCH allows" >&2
+    return 1
+  fi
+  # Anchored, so a test whose name is a prefix of another cannot pull the other into its slice.
+  printf '^(%s)$\n' "$(printf '%s\n' "$slice" | paste -sd '|' -)"
+}
+
+verify_packages() {
+  local total=$1 full expected actual missing extra duplicates
+  if ! full=$(go_list); then return 1; fi
+  if ! printf '%s\n' "$full" | grep -qxF "$BENCH"; then
+    echo "ci-shard: $BENCH is not in go list ./...: the bench slices would cover nothing" >&2
+    return 1
+  fi
+  expected=$(printf '%s\n' "$full" | awk -v skip="$BENCH" '$0 != skip' | LC_ALL=C sort)
+  actual=$(printf '%s\n' "$full" | split_from "$total" | awk '{ print $3 }' | LC_ALL=C sort)
   if [ "$actual" != "$expected" ]; then
-    echo "ci-shard: the shards of $total are not a partition of go list ./...:" >&2
-    comm -3 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") >&2 || true
+    echo "ci-shard: the $total package shards are not a partition of go list ./... less $BENCH:" >&2
+    missing=$(comm -23 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true)
+    extra=$(comm -13 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true)
+    [ -z "$missing" ] || { echo "  in no shard:" >&2; printf '  %s\n' $missing >&2; }
+    [ -z "$extra" ] || { echo "  in no package list, or in a shard twice:" >&2; printf '  %s\n' $extra >&2; }
     return 1
   fi
   duplicates=$(printf '%s\n' "$actual" | uniq -d)
   if [ -n "$duplicates" ]; then
     echo "ci-shard: these packages are in more than one shard:" >&2
-    printf '%s\n' "$duplicates" >&2
+    printf '  %s\n' $duplicates >&2
     return 1
   fi
-  split "$total" \
+  printf '%s\n' "$full" | split_from "$total" \
     | awk -v total="$total" '
-        { packages[$1]++; load[$1] += $2 }
+        {
+          packages[$1]++
+          load[$1] += $2
+        }
         END {
           for (shard = 0; shard < total; shard++) {
             if (packages[shard] == 0) {
@@ -126,7 +201,67 @@ verify() {
             printf "ci-shard: shard %d: %d packages, weight %d\n", shard, packages[shard], load[shard] > "/dev/stderr"
           }
         }'
-  echo "ci-shard: $total shards partition all $(printf '%s\n' "$actual" | wc -l) packages of go list ./..." >&2
+  echo "ci-shard: $total package shards partition all $(printf '%s\n' "$actual" | wc -l) packages of go list ./... less $BENCH" >&2
+}
+
+verify_bench() {
+  local total=$1 raw names actual expected slice i missing extra duplicates count unaccounted
+  if ! raw=$(bench_raw); then return 1; fi
+  names=$(printf '%s\n' "$raw" | awk -v rule="$BENCH_NAME" '$0 ~ rule' | LC_ALL=C sort)
+  if [ -z "$names" ]; then
+    echo "ci-shard: go test -list printed no test for $BENCH" >&2
+    return 1
+  fi
+  # The slices are compared to the names, so a name the rule drops would drop out of both sides and
+  # still look like a partition. Every line -list printed has to be a name or the `ok` summary, or the
+  # comparison proves nothing about the line it left out.
+  unaccounted=$(printf '%s\n' "$raw" | awk -v rule="$BENCH_NAME" '$0 !~ rule && $0 !~ /^ok[[:space:]]/ && NF')
+  if [ -n "$unaccounted" ]; then
+    echo "ci-shard: go test -list printed lines that are neither a test name nor the ok summary:" >&2
+    printf '  %s\n' $unaccounted >&2
+    return 1
+  fi
+  expected=$(printf '%s\n' "$names")
+  actual=""
+  for ((i = 0; i < total; i++)); do
+    slice=$(printf '%s\n' "$names" | slice_names "$i" "$total")
+    if [ -z "$slice" ]; then
+      echo "ci-shard: bench slice $i of $total has no tests: $total slices are more than $BENCH allows" >&2
+      return 1
+    fi
+    actual+="$slice"$'\n'
+  done
+  actual=$(printf '%s' "$actual" | LC_ALL=C sort)
+  if [ "$actual" != "$expected" ]; then
+    echo "ci-shard: the $total bench slices are not a partition of go test -list $BENCH:" >&2
+    missing=$(comm -23 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true)
+    extra=$(comm -13 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true)
+    if [ -n "$missing" ]; then
+      echo "  in no slice:" >&2
+      printf '  %s\n' $missing >&2
+    fi
+    duplicates=$(printf '%s\n' "$actual" | uniq -d)
+    if [ -n "$duplicates" ]; then
+      echo "  in more than one slice:" >&2
+      printf '  %s\n' $duplicates >&2
+    fi
+    if [ -n "$extra" ] && [ -z "$duplicates" ]; then
+      echo "  listed by go test -list but not by any name rule:" >&2
+      printf '  %s\n' $extra >&2
+    fi
+    return 1
+  fi
+  for ((i = 0; i < total; i++)); do
+    count=$(printf '%s\n' "$names" | slice_names "$i" "$total" | wc -l)
+    printf 'ci-shard: bench slice %d: %d tests\n' "$i" "$count" >&2
+  done
+  echo "ci-shard: $total bench slices partition all $(printf '%s\n' "$expected" | wc -l) tests of $BENCH" >&2
+}
+
+verify() {
+  verify_packages "$1" || return 1
+  verify_bench "$2" || return 1
+  echo "ci-shard: $1 package shards and $2 bench slices cover go list ./... exactly: every package and every $BENCH test runs in exactly one cell" >&2
 }
 
 is_count() {
@@ -136,18 +271,45 @@ is_count() {
   esac
 }
 
+is_cell() {
+  is_count "$1" && [ "$1" -lt "$2" ] || {
+    if is_count "$1"; then
+      echo "ci-shard: cell index $1 is not below the cell count $2" >&2
+    fi
+    return 1
+  }
+}
+
 case "${1:-}" in
   packages)
     [ "$#" -eq 3 ] || usage
     is_count "$2" && is_count "$3" || usage
     [ "$3" -gt 0 ] || usage
-    [ "$2" -lt "$3" ] || { echo "ci-shard: shard index $2 is not below the shard count $3" >&2; exit 2; }
+    is_cell "$2" "$3" || exit 2
     shard_packages "$2" "$3"
     ;;
-  verify)
+  bench-run)
+    [ "$#" -eq 3 ] || usage
+    is_count "$2" && is_count "$3" || usage
+    [ "$3" -gt 0 ] || usage
+    is_cell "$2" "$3" || exit 2
+    bench_run "$2" "$3"
+    ;;
+  verify-packages)
     [ "$#" -eq 2 ] || usage
     is_count "$2" && [ "$2" -gt 0 ] || usage
-    verify "$2"
+    verify_packages "$2"
+    ;;
+  verify-bench)
+    [ "$#" -eq 2 ] || usage
+    is_count "$2" && [ "$2" -gt 0 ] || usage
+    verify_bench "$2"
+    ;;
+  verify)
+    [ "$#" -eq 3 ] || usage
+    is_count "$2" && [ "$2" -gt 0 ] || usage
+    is_count "$3" && [ "$3" -gt 0 ] || usage
+    verify "$2" "$3"
     ;;
   *)
     usage
