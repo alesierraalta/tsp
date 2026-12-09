@@ -109,10 +109,66 @@ bench_names() {
   bench_raw | awk -v rule="$BENCH_NAME" '$0 ~ rule' | LC_ALL=C sort
 }
 
-# Round-robin over the sorted names: test i belongs to slice (i - 1) % total. No durations exist for a
-# single test, so the split is by count and the next run's timings are what rebalance it.
-slice_names() {
-  awk -v want="$1" -v total="$2" '(NR - 1) % total == want'
+# Measured seconds of the top-level tests that dominate internal/bench, from a `-v` run:
+#
+#   TMPDIR=$HOME/.cache/tsp-tmp go test -count=1 -v -timeout 20m \
+#     -run "$(scripts/ci-shard.sh bench-run 0 3)" \
+#     -skip '^TestCorpusSuitesAreGreenOnEveryVariant$' ./internal/bench
+#
+# and read the `--- PASS: TestX (Ns)` lines. Refresh the number from an observed slice time, never from a
+# guess. Measured on a loaded laptop: TestCorpusOwnHistory... took 286.3 s while the other 116 tests of its
+# slice summed to ~17 s, and CI's whole slice 0 was 285.7 s — the count-based split it replaced had put
+# 121 tests in a cell whose time was almost entirely this one. A name listed here that `go test -list`
+# no longer prints fails `verify`, so the table cannot rot into a stale reservation.
+declare -A HEAVY=(
+  [TestCorpusOwnHistoryFixtureSuitesUnderAnEnclosingRepository]=286
+)
+
+# Assignment, in two parts. The heavy tests take slices 0..H-1, longest first to the least loaded of
+# them, because a test that is minutes long cannot share a cell with anything: it sets the round's floor
+# whether or not it has company. Every other test goes to `cksum(name) % (total - H)`, offset past the
+# heavy slices. The hash is a function of the name alone, so adding or deleting one test moves that test
+# and nothing else — position round-robin over sorted names moved all 481 of them when one name that
+# sorted early was added. Prints `slice<TAB>name` lines; reads the sorted names on stdin.
+bench_assign() {
+  local total=$1 names=$2 name count rest stale=0
+  for name in "${!HEAVY[@]}"; do
+    if ! printf '%s\n' "$names" | grep -qxF "$name"; then
+      echo "ci-shard: HEAVY names $name, which go test -list $BENCH does not print:" >&2
+      echo "  refresh the table from a -v run instead of reserving a slice for a test that is gone" >&2
+      stale=1
+    fi
+  done
+  [ "$stale" -eq 0 ] || return 1
+  count=${#HEAVY[@]}
+  if [ "$count" -gt "$total" ]; then
+    echo "ci-shard: HEAVY holds $count tests but there are only $total bench slices" >&2
+    return 1
+  fi
+  rest=$((total - count))
+  {
+    for name in "${!HEAVY[@]}"; do printf '%s %s\n' "${HEAVY[$name]}" "$name"; done \
+      | LC_ALL=C sort -k1,1nr -k2,2 \
+      | awk -v limit="$count" '
+          {
+            slice = 0
+            for (i = 1; i < limit; i++) if (load[i] < load[slice]) slice = i
+            load[slice] += $1
+            print slice, $2
+          }'
+    if [ "$rest" -gt 0 ]; then
+      printf '%s\n' "$names" \
+        | grep -vxF -f <(for name in "${!HEAVY[@]}"; do printf '%s\n' "$name"; done) \
+        | while IFS= read -r name; do
+            printf '%s %s\n' "$(( $(printf '%s' "$name" | cksum | cut -d' ' -f1) % rest + count ))" "$name"
+          done || true
+    fi
+  }
+}
+
+# One slice of the assignment above, sorted.
+bench_slice() {
+  bench_assign "$2" "$1" | awk -v want="$3" '$1 == want { print $2 }' | LC_ALL=C sort
 }
 
 # Longest processing time first: the heaviest package goes to the least loaded shard, so the shards end
@@ -154,7 +210,7 @@ bench_run() {
     echo "ci-shard: go test -list printed no test for $BENCH" >&2
     return 1
   fi
-  slice=$(printf '%s\n' "$names" | slice_names "$index" "$total")
+  slice=$(bench_slice "$names" "$total" "$index")
   if [ -z "$slice" ]; then
     echo "ci-shard: bench slice $index of $total has no tests: $total slices are more than $BENCH allows" >&2
     return 1
@@ -205,7 +261,7 @@ verify_packages() {
 }
 
 verify_bench() {
-  local total=$1 raw names actual expected slice i missing extra duplicates count unaccounted
+  local total=$1 raw names actual expected slice i missing extra duplicates count unaccounted assignment seconds name
   if ! raw=$(bench_raw); then return 1; fi
   names=$(printf '%s\n' "$raw" | awk -v rule="$BENCH_NAME" '$0 ~ rule' | LC_ALL=C sort)
   if [ -z "$names" ]; then
@@ -218,13 +274,14 @@ verify_bench() {
   unaccounted=$(printf '%s\n' "$raw" | awk -v rule="$BENCH_NAME" '$0 !~ rule && $0 !~ /^ok[[:space:]]/ && NF')
   if [ -n "$unaccounted" ]; then
     echo "ci-shard: go test -list printed lines that are neither a test name nor the ok summary:" >&2
-    printf '  %s\n' $unaccounted >&2
+    printf '  %s\n' "$unaccounted" >&2
     return 1
   fi
   expected=$(printf '%s\n' "$names")
+  if ! assignment=$(bench_assign "$total" "$names"); then return 1; fi
   actual=""
   for ((i = 0; i < total; i++)); do
-    slice=$(printf '%s\n' "$names" | slice_names "$i" "$total")
+    slice=$(printf '%s\n' "$assignment" | awk -v want="$i" '$1 == want { print $2 }' | LC_ALL=C sort)
     if [ -z "$slice" ]; then
       echo "ci-shard: bench slice $i of $total has no tests: $total slices are more than $BENCH allows" >&2
       return 1
@@ -252,8 +309,12 @@ verify_bench() {
     return 1
   fi
   for ((i = 0; i < total; i++)); do
-    count=$(printf '%s\n' "$names" | slice_names "$i" "$total" | wc -l)
-    printf 'ci-shard: bench slice %d: %d tests\n' "$i" "$count" >&2
+    count=$(printf '%s\n' "$assignment" | awk -v want="$i" '$1 == want { print $2 }' | wc -l)
+    seconds=0
+    while IFS= read -r name; do
+      seconds=$((seconds + ${HEAVY[$name]:-0}))
+    done < <(printf '%s\n' "$assignment" | awk -v want="$i" '$1 == want { print $2 }')
+    printf 'ci-shard: bench slice %d: %d tests, %d s of measured heavy time\n' "$i" "$count" "$seconds" >&2
   done
   echo "ci-shard: $total bench slices partition all $(printf '%s\n' "$expected" | wc -l) tests of $BENCH" >&2
 }

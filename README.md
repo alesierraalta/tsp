@@ -1004,14 +1004,17 @@ benchmark's JavaScript cases run instead of skipping, and it runs
 `make test` run locally, except that CI runs the module's tests in parallel cells rather than as one
 `go test ./...`.
 
-`.github/workflows/ci.yml` spreads the suite over seven cells because it is nearly all of a round:
-three shards of packages and four slices of `internal/bench`'s tests, since that one package measured
-96% of a round's critical path on its own and a package is not a fine enough unit to shard. The job
-named `test` that branch protection requires is the one that passes only when every cell and every
-other check passed. `scripts/ci-shard.sh` owns the split: `scripts/ci-shard.sh packages <index> 3` and
-`scripts/ci-shard.sh bench-run <index> 4` print what one cell runs, and `scripts/ci-shard.sh verify 3 4`
-proves the cells are a partition of `go list ./...` and of `go test -list ./internal/bench` — run it
-after adding a package, adding a bench test, or changing a weight.
+`.github/workflows/ci.yml` spreads the suite over six cells because it is nearly all of a round:
+three shards of packages and three slices of `internal/bench`'s tests, since that one package measured
+96% of a round's critical path on its own and a package is not a fine enough unit to shard. One of its
+tests, `TestCorpusOwnHistoryFixtureSuitesUnderAnEnclosingRepository`, measured 286 s while the other 116
+in its cell summed to 17 s, so it now runs alone and the round is floored by its own time; the rest go by
+a hash of their names, so adding a test moves only that test. The job named `test` that branch protection
+requires is the one that passes only when every cell and every other check passed. `scripts/ci-shard.sh`
+owns the split: `scripts/ci-shard.sh packages <index> 3` and `scripts/ci-shard.sh bench-run <index> 3`
+print what one cell runs, and `scripts/ci-shard.sh verify 3 3` proves the cells are a partition of
+`go list ./...` and of `go test -list ./internal/bench` — run it after adding a package, adding a bench
+test, or changing a weight or the table of measured heavy bench tests.
 
 ## Pending
 

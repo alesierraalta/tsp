@@ -92,23 +92,28 @@ jobs:
       # The list is captured before it is used: a failing `$(...)` inside an argument does not stop the
       # step, so `go test $(...)` on a failed split would run a bare `go test` in the repository root and
       # report whatever that found.
+      # `-timeout 20m` outlasts the job's own limit so a hung test is reported as a hung test instead of a
+      # cancelled job with no output.
       - name: test
         run: |
           pkgs=$(./scripts/ci-shard.sh packages "${{ matrix.shard }}" "${{ strategy.job-total }}") || exit 1
-          go test $pkgs -count=1 -skip '^TestCorpusSuitesAreGreenOnEveryVariant$'
+          go test $pkgs -count=1 -timeout 20m -skip '^TestCorpusSuitesAreGreenOnEveryVariant$'
 
   # internal/bench measured 7m10s of a 7m15s round, 96% of the critical path, and no package shard can
   # shorten it: a package is not a fine enough unit. So its top-level tests are sliced by name and each
-  # slice runs as one anchored `-run` regex; a subtest runs under its top-level parent. Nothing measures
-  # a single test, so the slices are round-robin over the sorted names — 121/120/120/120 tests here —
-  # and the next run's timings are what rebalance them.
+  # slice runs as one anchored `-run` regex; a subtest runs under its top-level parent. Measured on the
+  # next round, one test — TestCorpusOwnHistoryFixtureSuitesUnderAnEnclosingRepository — was 286 s of its
+  # 303 s slice, so it now runs alone and the round is floored by its own time; the other 480 tests take
+  # ~70 s together. scripts/ci-shard.sh assigns it from a table of measured heavy tests (longest first,
+  # least loaded slice) and every remaining test by a stable hash of its name, so adding one test moves
+  # only that test.
   bench:
     name: test bench ${{ matrix.slice }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       matrix:
-        slice: [0, 1, 2, 3]
+        slice: [0, 1, 2]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -129,7 +134,7 @@ jobs:
       - name: test
         run: |
           names=$(./scripts/ci-shard.sh bench-run "${{ matrix.slice }}" "${{ strategy.job-total }}") || exit 1
-          go test ./internal/bench -count=1 -skip '^TestCorpusSuitesAreGreenOnEveryVariant$' -run "$names"
+          go test ./internal/bench -count=1 -timeout 20m -skip '^TestCorpusSuitesAreGreenOnEveryVariant$' -run "$names"
 
   # Branch protection on `main` requires the check context `test`, so `test` stays one job that
   # answers for all of them: green only when every job above is green. `always()` makes it run when a
