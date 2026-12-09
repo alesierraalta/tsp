@@ -1,0 +1,168 @@
+package surface
+
+// srcTok is one lexical token of a file read without a parser. Strings, comments and regular
+// expressions are dropped, so text that only looks like a sink is never one.
+type srcTokKind int
+
+const (
+	tokIdent srcTokKind = iota
+	tokNumber
+	tokString
+	tokPunct
+)
+
+type srcTok struct {
+	kind srcTokKind
+	text string
+	line int
+	col  int
+}
+
+func (t srcTok) is(punct string) bool { return t.kind == tokPunct && t.text == punct }
+
+func (t srcTok) word(word string) bool { return t.kind == tokIdent && t.text == word }
+
+// closers pairs each opening bracket with the token that closes it.
+var closers = map[string]string{"(": ")", "[": "]", "{": "}"}
+
+// matchingClose returns the index of the token closing the bracket at open, or -1.
+func matchingClose(toks []srcTok, open int) int {
+	if open < 0 || open >= len(toks) {
+		return -1
+	}
+	close, ok := closers[toks[open].text]
+	if !ok || toks[open].kind != tokPunct {
+		return -1
+	}
+	depth := 0
+	for i := open; i < len(toks); i++ {
+		switch {
+		case toks[i].kind != tokPunct:
+		case toks[i].text == toks[open].text:
+			depth++
+		case toks[i].text == close:
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// matchingOpen returns the index of the token opening the bracket closed at close, or -1.
+func matchingOpen(toks []srcTok, close int) int {
+	if close < 0 || close >= len(toks) {
+		return -1
+	}
+	open, ok := map[string]string{")": "(", "]": "[", "}": "{"}[toks[close].text]
+	if !ok || toks[close].kind != tokPunct {
+		return -1
+	}
+	depth := 0
+	for i := close; i >= 0; i-- {
+		switch {
+		case toks[i].kind != tokPunct:
+		case toks[i].text == toks[close].text:
+			depth++
+		case toks[i].text == open:
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// chainAt reads ident (. ident)* starting at i and returns the segments with the index after them.
+func chainAt(toks []srcTok, i int) ([]string, int) {
+	var chain []string
+	for i < len(toks) {
+		if toks[i].kind != tokIdent {
+			return chain, i
+		}
+		chain = append(chain, toks[i].text)
+		if i+1 < len(toks) && toks[i+1].is(".") && i+2 < len(toks) && toks[i+2].kind == tokIdent {
+			i += 2
+			continue
+		}
+		return chain, i + 1
+	}
+	return chain, i
+}
+
+// lineContinuation lists the tokens after which a line break does not end a statement.
+var lineContinuation = map[string]bool{
+	",": true, ".": true, "=": true, "+": true, "-": true, "*": true, "/": true, "%": true,
+	"&&": true, "||": true, "??": true, "?": true, ":": true, "=>": true, "(": true,
+	"[": true, "{": true, "+=": true, "-=": true, "*=": true, "/=": true, "==": true,
+	"===": true, "!=": true, "!==": true, "<": true, ">": true, "<=": true, ">=": true,
+	"&": true, "|": true, "^": true, "!": true,
+}
+
+// stmtEnd returns the index where the statement starting at from ends: the first semicolon or
+// closing bracket at depth zero, or the first line break that follows a token no line continues from.
+func stmtEnd(toks []srcTok, from, to int) int {
+	if from >= to {
+		return to
+	}
+	depth := 0
+	prev := toks[from]
+	for i := from; i < to; i++ {
+		t := toks[i]
+		if t.kind == tokPunct {
+			switch t.text {
+			case "(", "[", "{":
+				depth++
+			case ")", "]", "}":
+				if depth == 0 {
+					return i
+				}
+				depth--
+			case ";":
+				if depth == 0 {
+					return i
+				}
+			}
+		}
+		if i > from && depth == 0 && t.line > prev.line && !lineContinuation[prev.text] {
+			return i
+		}
+		prev = t
+	}
+	return to
+}
+
+// spanLines reports the first and last line a token span covers.
+func spanLines(toks []srcTok, from, to int) (int, int) {
+	if from < 0 || from >= len(toks) || from >= to {
+		return 0, 0
+	}
+	return toks[from].line, toks[to-1].line
+}
+
+// lineGuard is a guard active for one variable over a line range; end 0 means the rest of the function.
+type lineGuard struct {
+	start int
+	end   int
+	desc  string
+}
+
+// guardAt returns the guard description that covers line for name, or "".
+func guardAt(guards map[string][]lineGuard, line int, name string) string {
+	for _, g := range guards[name] {
+		if g.start <= line && (g.end == 0 || line <= g.end) {
+			return g.desc
+		}
+	}
+	return ""
+}
+
+func isIdentStart(c byte) bool {
+	return c == '_' || c == '$' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isIdentPart(c byte) bool {
+	return isIdentStart(c) || (c >= '0' && c <= '9')
+}

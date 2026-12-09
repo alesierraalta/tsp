@@ -206,29 +206,43 @@ cannot exist, and reporting one would be an opinion. Exit codes are the probe's 
 **0** clean, **2** nothing measurable — a repository without a declaration exits 2, because "no rule
 was enforced" is not "the architecture is clean". JavaScript and TypeScript imports are read without a parser — `from`, `require` and dynamic `import` are matched per line — so a cycle between two of them is not reported, and a specifier inside a comment counts at worst as one extra line.
 
-### Input-to-sink surface of a Go change
+### Input-to-sink surface of a change
 
-`tsp probe surface [--cwd <dir>] [--base <ref>] [--json]` lists, for each Go function a change touches,
-every input and its origin (`param`, `receiver`, `http`, `env`, `cli`, `io`), the sensitive sinks it reaches
-(filesystem path, exec, SQL, network/URL, template/HTML, deserialization, regex construction, arithmetic
-accumulation/division, case/locale, time zone, and input-bounded loop or allocation), and whether a guard
-appears between them — with an empty `verdict` field left for the model or reviewer.
+`tsp probe surface [--cwd <dir>] [--base <ref>] [--json]` lists, for each Go, JavaScript/TypeScript or
+Python function a change touches, every input and its origin (`param`, `receiver`, `http`, `env`, `cli`,
+`io`), the sensitive sinks it reaches (filesystem path, exec, SQL, network/URL, template/HTML,
+deserialization, regex construction, arithmetic accumulation/division, case/locale, time zone, and
+input-bounded loop or allocation), and whether a guard appears between them — with an empty `verdict`
+field left for the model or reviewer. Every language reuses the same row model, the same eleven sink
+kinds and the same exit codes; the report names the languages it `measured` and the extensions it
+`skipped`, and a file an extractor reads is never listed in both.
+
+Go rows come from `go/ast` and carry no fidelity. JavaScript/TypeScript and Python rows are read
+heuristically — a tokenizer for the first two, an indentation scan of `def` bodies for the last — and say
+so on every row:
 
 ```
 $ tsp probe surface --base main
 handler.go:18 Handle path(http) -> filesystem-path [os.ReadFile] unguarded
-handler.go:24 SafeHandler name(http) -> filesystem-path [os.ReadFile] guarded (containment-check)
+app.js:6 handle req.query.file(http) -> filesystem-path [fs.readFileSync] heuristic, unguarded
+loader.py:5 Loader.read request.args(http) -> filesystem-path [open] heuristic, guarded (containment-check)
 ```
 
 Exit codes follow the other probes: **1** when unguarded input-to-sink rows exist, **0** when none do,
-and **2** when nothing is measurable (no git repo, no changed Go source files, or usage error). It is
-strictly read-only and never writes to the scanned tree.
+and **2** when nothing is measurable (no git repo, no changed Go, JavaScript/TypeScript or Python source
+file, or a usage error). It is strictly read-only and never writes to the scanned tree.
 
-**What it cannot see.** `tsp probe surface` is an intra-procedural `go/ast` pass: it does not track taint
-across function calls, through interface dispatch, reflection, or indirect aliasing via pointers, maps, or
-struct fields, and it does not analyze non-Go files (which are listed under `skipped`). Guard detection is
-syntactic — it records prior validating/sanitizing calls or guarding `if`/`switch` checks, not whether a
-guard is semantically sufficient for the sink; that judgment belongs in the empty `verdict`.
+**What it cannot see.** Every extractor is intra-procedural, so none of them tracks taint across a
+function call, and guard detection is syntactic — it records prior validating/sanitizing calls or guarding
+`if`/`switch` checks, not whether a guard is sufficient for the sink; that judgment belongs in the empty
+`verdict`. On top of that, each fidelity has its own blind spot. `go/ast` follows neither interface
+dispatch nor reflection nor aliasing through pointers, maps and struct fields. The JavaScript/TypeScript
+tokenizer drops comments, strings and regex literals and reads template interpolations, but JSX,
+decorators, prototype patching and aliasing through object properties are not tracked, and the file is
+read as text rather than resolved, so a sink assembled across statements is missed. The Python
+indentation scan drops comments, docstrings and string literals and reads f-string expressions, but
+generated code, a decorator that replaces a body, attribute aliasing across objects, and code a `lambda`
+or `exec` builds at runtime are not tracked. Extensions no extractor reads stay listed under `skipped`.
 
 ### What the change publishes
 
@@ -664,7 +678,7 @@ Additional commands:
 | `tsp probe env [dir] [--json]` | Reports undelivered environment settings (read-only). |
 | `tsp probe quality [--cwd <dir>] [--base <ref>]` | Reports complexity and copied blocks inside the lines a change touches, and names the languages it cannot measure. Exit 0 clean, 1 findings, 2 nothing measurable. |
 | `tsp probe arch [--cwd <dir>] [--base <ref>] [--rules <file>]` | Reports the import edges a change added that `.tsp-arch.json` refuses, and refuses a rule naming a layer by a selector that matches no path here, so a vacuous rule is unmeasurable instead of clean. Exit 0 clean, 1 findings, 2 nothing measurable. |
-| `tsp probe surface [--cwd <dir>] [--base <ref>] [--json]` | Lists, for Go functions a change touches, each input and its origin, the sensitive sinks reached, and whether a guard appears between them, with an empty verdict for the model. Exit 0 no unguarded rows, 1 unguarded rows, 2 nothing measurable. |
+| `tsp probe surface [--cwd <dir>] [--base <ref>] [--json]` | Lists, for the Go, JavaScript/TypeScript and Python functions a change touches, each input and its origin, the sensitive sinks reached, and whether a guard appears between them, with an empty verdict for the model; heuristic rows say so in their `fidelity` field. Exit 0 no unguarded rows, 1 unguarded rows, 2 nothing measurable. |
 | `tsp plan upgrade [--run <slug>] [--path <path>]` | Upgrades a plan to the current contract. |
 | `tsp bench adjudicate` | Records or shows decisions for finding rows; undecided rows stay pending. |
 

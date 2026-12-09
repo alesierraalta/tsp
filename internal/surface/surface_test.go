@@ -172,17 +172,98 @@ func SafeHandler(w http.ResponseWriter, r *http.Request, db *sql.DB, n int) erro
 	}
 }
 
-func TestRunReturnsErrUnusableWhenNoGoSourceChanged(t *testing.T) {
-	diff := "diff --git a/app.py b/app.py\n+++ b/app.py\n@@ -1,0 +1,3 @@\n"
+func TestRunReturnsErrUnusableWhenNoMeasurableSourceChanged(t *testing.T) {
+	diff := "diff --git a/app.rb b/app.rb\n+++ b/app.rb\n@@ -1,0 +1,3 @@\n"
 	report, err := Run(context.Background(), Options{
 		Cwd:  "/repo",
-		Deps: fakeDeps(map[string]string{"app.py": "print(1)\n"}, diff),
+		Deps: fakeDeps(map[string]string{"app.rb": "puts 1\n"}, diff),
 	})
 	if !errors.Is(err, ErrUnusable) {
 		t.Fatalf("Run() err = %v, want ErrUnusable", err)
 	}
-	if len(report.Skipped) != 1 || report.Skipped[0] != "py" {
-		t.Errorf("Skipped = %v, want [py]", report.Skipped)
+	if len(report.Skipped) != 1 || report.Skipped[0] != "rb" {
+		t.Errorf("Skipped = %v, want [rb]", report.Skipped)
+	}
+}
+
+func TestRunMeasuresEveryLanguageTheChangeTouches(t *testing.T) {
+	src := `package app
+
+import "os"
+
+func Read(path string) {
+	_, _ = os.ReadFile(path)
+}
+`
+	js := `const fs = require('fs');
+
+function read(req) {
+  return fs.readFileSync(req.query.path);
+}
+`
+	diff := "diff --git a/app.go b/app.go\n+++ b/app.go\n@@ -1,0 +1,7 @@\n" +
+		"diff --git a/app.js b/app.js\n+++ b/app.js\n@@ -1,0 +1,5 @@\n"
+	report, err := Run(context.Background(), Options{
+		Cwd:  "/repo",
+		Deps: fakeDeps(map[string]string{"app.go": src, "app.js": js}, diff),
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if got := strings.Join(report.Measured, ","); got != "go,javascript" {
+		t.Fatalf("Measured = %q, want go,javascript", got)
+	}
+	files := map[string]string{}
+	for _, row := range report.Rows {
+		files[row.File] = row.Fidelity
+	}
+	if files["app.go"] != "" {
+		t.Errorf("Go row fidelity = %q, want empty (go/ast is not a heuristic)", files["app.go"])
+	}
+	if files["app.js"] != FidelityHeuristic {
+		t.Errorf("JS row fidelity = %q, want %q", files["app.js"], FidelityHeuristic)
+	}
+}
+
+func TestRunNamesEachMeasuredLanguageOnce(t *testing.T) {
+	first := "import os\n\ndef read(path):\n    return open(path)\n"
+	second := "import os\n\ndef write(path):\n    return os.remove(path)\n"
+	diff := "diff --git a/first.py b/first.py\n+++ b/first.py\n@@ -1,0 +1,4 @@\n" +
+		"diff --git a/second.py b/second.py\n+++ b/second.py\n@@ -1,0 +1,4 @@\n"
+	report, err := Run(context.Background(), Options{
+		Cwd:  "/repo",
+		Deps: fakeDeps(map[string]string{"first.py": first, "second.py": second}, diff),
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if got := strings.Join(report.Measured, ","); got != "python" {
+		t.Fatalf("Measured = %q, want each language named once", got)
+	}
+	if len(report.Rows) == 0 {
+		t.Fatalf("expected rows from both Python files, got %+v", report.Rows)
+	}
+}
+
+func TestRunNeverSkipsAFileItMeasured(t *testing.T) {
+	js := "function read(req) {\n  return fs.readFileSync(req.query.path);\n}\n"
+	py := "def read(path):\n    return open(path)\n"
+	ruby := "puts 1\n"
+	diff := "diff --git a/app.js b/app.js\n+++ b/app.js\n@@ -1,0 +1,3 @@\n" +
+		"diff --git a/app.py b/app.py\n+++ b/app.py\n@@ -1,0 +1,2 @@\n" +
+		"diff --git a/app.rb b/app.rb\n+++ b/app.rb\n@@ -1,0 +1,1 @@\n"
+	report, err := Run(context.Background(), Options{
+		Cwd:  "/repo",
+		Deps: fakeDeps(map[string]string{"app.js": js, "app.py": py, "app.rb": ruby}, diff),
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if got := strings.Join(report.Measured, ","); got != "javascript,python" {
+		t.Fatalf("Measured = %q, want javascript,python", got)
+	}
+	if len(report.Skipped) != 1 || report.Skipped[0] != "rb" {
+		t.Fatalf("Skipped = %v, want only the extension no extractor reads", report.Skipped)
 	}
 }
 

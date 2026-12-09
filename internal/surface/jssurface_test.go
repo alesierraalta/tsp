@@ -1,0 +1,329 @@
+package surface
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+)
+
+// diffFor is a unified diff that marks the first n lines of one file as changed.
+func diffFor(name string, lines int) string {
+	return fmt.Sprintf("diff --git a/%s b/%s\n+++ b/%s\n@@ -1,0 +1,%d @@\n", name, name, name, lines)
+}
+
+func runOn(t *testing.T, files map[string]string, diff string) Report {
+	t.Helper()
+	report, err := Run(context.Background(), Options{Cwd: "/repo", Deps: fakeDeps(files, diff)})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	return report
+}
+
+func kindsOf(report Report) map[string]int {
+	kinds := map[string]int{}
+	for _, row := range report.Rows {
+		kinds[row.SinkKind]++
+	}
+	return kinds
+}
+
+func rowsOf(report Report, kind string) []Row {
+	var rows []Row
+	for _, row := range report.Rows {
+		if row.SinkKind == kind {
+			rows = append(rows, row)
+		}
+	}
+	return rows
+}
+
+func measured(report Report) string {
+	return strings.Join(report.Measured, ",")
+}
+
+func unguardedByFunction(report Report) map[string]int {
+	counts := map[string]int{}
+	for _, row := range report.Rows {
+		if !row.Guarded {
+			counts[row.Function]++
+		}
+	}
+	return counts
+}
+
+// TestRunMeasuresJavaScriptSinksAcrossCategories is the JS counterpart of the Go category sweep:
+// every sink kind the contract names, reached from a request value, with an empty verdict.
+func TestRunMeasuresJavaScriptSinksAcrossCategories(t *testing.T) {
+	src := `const fs = require('fs');
+const { exec } = require('child_process');
+
+function handle(req, res, payload) {
+  fs.readFileSync(req.query.path);
+  exec(req.query.cmd);
+  db.query("SELECT * FROM users WHERE name = '" + req.query.q + "'");
+  fetch(req.query.url);
+  res.send('<h1>' + req.query.title + '</h1>');
+  JSON.parse(payload);
+  new RegExp(req.query.pattern);
+  req.query.name.toLowerCase();
+  req.query.when.toLocaleString();
+  new Array(req.query.count);
+  let total = 0;
+  for (let i = 0; i < req.query.n; i++) {
+    total += i;
+  }
+}
+`
+	report := runOn(t, map[string]string{"app.js": src}, diffFor("app.js", 21))
+	if report.Unguarded() == 0 {
+		t.Fatalf("expected unguarded JS rows, got %+v", report.Rows)
+	}
+	if got := measured(report); !strings.Contains(got, "javascript") {
+		t.Fatalf("Measured = %q, want javascript named", got)
+	}
+	got := kindsOf(report)
+	for _, want := range []string{
+		SinkFilesystemPath,
+		SinkExec,
+		SinkSQL,
+		SinkNetworkURL,
+		SinkTemplateHTML,
+		SinkDeserialization,
+		SinkRegex,
+		SinkCaseLocale,
+		SinkTimezone,
+		SinkBoundedLoopAlloc,
+		SinkArithmetic,
+	} {
+		if got[want] == 0 {
+			t.Errorf("missing expected JS sink kind %q; got %v", want, got)
+		}
+	}
+	raw, err := json.Marshal(report)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(raw), `"fidelity":"heuristic"`) {
+		t.Errorf("expected JS rows to state they are heuristic, got %s", raw)
+	}
+	for _, row := range report.Rows {
+		if row.Verdict != "" {
+			t.Errorf("row verdict = %q, want empty", row.Verdict)
+		}
+		if row.Guarded {
+			t.Errorf("row %+v unexpectedly marked guarded", row)
+		}
+	}
+}
+
+// TestRunMeasuresTypeScriptThroughTheSameTokenizer covers the TS half of the same file family:
+// type annotations, generics and arrow functions are still read.
+func TestRunMeasuresTypeScript(t *testing.T) {
+	src := `import * as fs from 'fs';
+
+export async function load(req: Request, id: string): Promise<string> {
+  const file: string = req.query.file as string;
+  return fs.readFileSync(file, 'utf8');
+}
+
+export const handler = async (req: Request) => {
+  const q: string = req.body.q;
+  return db.query(` + "`SELECT * FROM t WHERE n = '${q}'`" + `);
+};
+`
+	report := runOn(t, map[string]string{"app.ts": src}, diffFor("app.ts", 12))
+	if got := measured(report); !strings.Contains(got, "typescript") {
+		t.Fatalf("Measured = %q, want typescript named", got)
+	}
+	byKind := map[string]Row{}
+	for _, row := range report.Rows {
+		byKind[row.SinkKind] = row
+	}
+	if row, ok := byKind[SinkFilesystemPath]; !ok || row.Function != "load" || row.Input != "req.query.file" {
+		t.Errorf("filesystem row = %+v (present %t), want load reading req.query.file", row, ok)
+	}
+	if row, ok := byKind[SinkSQL]; !ok || row.Function != "handler" || row.Input != "req.body.q" {
+		t.Errorf("sql row = %+v (present %t), want handler querying req.body.q", row, ok)
+	}
+}
+
+// TestRunIgnoresJavaScriptCommentsStringsAndRegexLiterals is the "what it cannot see" contract:
+// text that only looks like a sink is not a sink.
+func TestRunIgnoresJavaScriptCommentsStringsAndRegexLiterals(t *testing.T) {
+	src := `// fs.readFileSync(req.query.path)
+/* exec(req.query.cmd)
+   db.query(req.query.sql) */
+const examples = "fs.readFileSync(path)";
+const matcher = /exec\(req\.query\.cmd\)/;
+
+function noop(req) {
+  const text = 'exec(' + req.query.x + ')';
+  return text;
+}
+`
+	report := runOn(t, map[string]string{"clean.js": src}, diffFor("clean.js", 11))
+	if len(report.Rows) != 0 {
+		t.Fatalf("expected no rows from comments, strings and regex literals, got %+v", report.Rows)
+	}
+}
+
+// TestRunRecognizesJavaScriptGuards covers the guarded acceptance case: a containment check whose
+// body exits, and a sanitizer whose result is what reaches the sink.
+func TestRunRecognizesJavaScriptGuards(t *testing.T) {
+	src := `const fs = require('fs');
+const path = require('path');
+
+function readBeneath(req) {
+  const target = req.query.file;
+  if (!target.startsWith('/srv/data/')) {
+    throw new Error('denied');
+  }
+  return fs.readFileSync(target);
+}
+
+function readSanitized(req) {
+  const clean = path.basename(req.query.file);
+  return fs.readFileSync(clean);
+}
+
+function readValidated(req) {
+  const safe = validatePath(req.query.file);
+  return fs.readFileSync(safe);
+}
+`
+	report := runOn(t, map[string]string{"guarded.js": src}, diffFor("guarded.js", 20))
+	if report.Unguarded() != 0 {
+		t.Fatalf("expected 0 unguarded rows, got %d: %+v", report.Unguarded(), report.Rows)
+	}
+	if len(report.Rows) != 3 {
+		t.Fatalf("expected 3 guarded rows in the inventory, got %+v", report.Rows)
+	}
+	for _, row := range report.Rows {
+		if !row.Guarded || row.Guard == "" {
+			t.Errorf("row %+v should be guarded with a guard reason", row)
+		}
+	}
+}
+
+// TestRunDoesNotLeakJavaScriptGuards mirrors the Go leak suite: a guard applies only where it holds.
+func TestRunDoesNotLeakJavaScriptGuards(t *testing.T) {
+	src := `const fs = require('fs');
+
+function nonExitingIf(req, log) {
+  const p = req.query.p;
+  if (p) {
+    log(p);
+  }
+  fs.readFileSync(p);
+}
+
+function elseBranch(req) {
+  const p = req.query.p;
+  if (p.length < 10) {
+    log(p);
+  } else {
+    fs.readFileSync(p);
+  }
+}
+
+function reassigned(req) {
+  let p = req.query.a;
+  if (p.startsWith('/srv/')) {
+    return null;
+  }
+  p = req.query.b;
+  fs.readFileSync(p);
+}
+
+function sanitizedSibling(req) {
+  const p = req.query.p;
+  sanitizePath(p);
+  fs.readFileSync(p);
+}
+`
+	report := runOn(t, map[string]string{"leaks.js": src}, diffFor("leaks.js", 30))
+	unguarded := unguardedByFunction(report)
+	for _, fn := range []string{"nonExitingIf", "elseBranch", "reassigned", "sanitizedSibling"} {
+		if unguarded[fn] == 0 {
+			t.Errorf("function %s should have an unguarded row; rows=%+v", fn, report.Rows)
+		}
+	}
+}
+
+// TestRunPropagatesJavaScriptTaintThroughAliasesAndTemplates names the propagation cases JS makes
+// unavoidable: local aliases, concatenation, and template-literal interpolation.
+func TestRunPropagatesJavaScriptTaintThroughAliasesAndTemplates(t *testing.T) {
+	src := "const fs = require('fs');\n\n" +
+		"function aliased(req) {\n" +
+		"  const first = req.query.path;\n" +
+		"  const second = first;\n" +
+		"  const third = second + '.txt';\n" +
+		"  return fs.readFileSync(third);\n" +
+		"}\n\n" +
+		"function templated(req) {\n" +
+		"  return db.query(`SELECT * FROM t WHERE name = '${req.query.name}'`);\n" +
+		"}\n"
+	report := runOn(t, map[string]string{"alias.js": src}, diffFor("alias.js", 13))
+	if len(report.Rows) != 2 {
+		t.Fatalf("expected 2 rows (alias and template), got %+v", report.Rows)
+	}
+	if row := rowsOf(report, SinkFilesystemPath); len(row) != 1 || row[0].Input != "req.query.path" {
+		t.Errorf("filesystem rows = %+v, want the root input req.query.path", row)
+	}
+	if row := rowsOf(report, SinkSQL); len(row) != 1 || row[0].Input != "req.query.name" {
+		t.Errorf("sql rows = %+v, want the interpolated req.query.name", row)
+	}
+	for _, row := range report.Rows {
+		if row.Function != "aliased" && row.Function != "templated" {
+			t.Errorf("row %+v attributed to the wrong function", row)
+		}
+	}
+}
+
+// TestRunReportsJavaScriptOrigins checks the origin vocabulary the Go extractor uses carries over.
+func TestRunReportsJavaScriptOrigins(t *testing.T) {
+	src := `const fs = require('fs');
+const { exec } = require('child_process');
+
+function fromParam(file) {
+  fs.readFileSync(file);
+}
+
+function fromEnv() {
+  fs.readFileSync(process.env.FILE);
+}
+
+function fromCLI() {
+  exec(process.argv[2]);
+}
+`
+	report := runOn(t, map[string]string{"origins.js": src}, diffFor("origins.js", 15))
+	origins := map[string]Row{}
+	for _, row := range report.Rows {
+		origins[row.Function] = row
+	}
+	if row := origins["fromParam"]; row.Origin != "param" || row.Input != "file" {
+		t.Errorf("param row = %+v, want origin param input file", row)
+	}
+	if row := origins["fromEnv"]; row.Origin != "env" || row.Input != "process.env.FILE" {
+		t.Errorf("env row = %+v, want origin env input process.env.FILE", row)
+	}
+	if row := origins["fromCLI"]; row.Origin != "cli" || row.Input != "process.argv" {
+		t.Errorf("cli row = %+v, want origin cli input process.argv", row)
+	}
+}
+
+// TestRunTreatsUnlexableJavaScriptAsUnmeasured keeps a broken file from being reported as clean.
+func TestRunTreatsUnlexableJavaScriptAsUnmeasured(t *testing.T) {
+	_, err := Run(context.Background(), Options{
+		Cwd:  "/repo",
+		Deps: fakeDeps(map[string]string{"broken.js": "const s = 'unterminated\nfs.readFileSync(p);\n"}, diffFor("broken.js", 2)),
+	})
+	if !errors.Is(err, ErrUnusable) {
+		t.Fatalf("Run() err = %v, want ErrUnusable", err)
+	}
+}
