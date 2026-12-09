@@ -74,6 +74,24 @@ func TestDecodeRefusesTokensItCannotRead(t *testing.T) {
 	}
 }
 
+func TestDecodeRefusesATokenOutsideTheBase64urlAlphabet(t *testing.T) {
+	good, err := Encode(Cursor{CreatedAt: now, ID: "order-1001"})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	for _, token := range []string{
+		good[:4] + "\n" + good[4:],
+		good[:4] + "\r" + good[4:],
+		good[:4] + "+" + good[4:],
+		good[:4] + "/" + good[4:],
+		good[:4] + "=" + good[4:],
+	} {
+		if _, got := Decode(token); !errors.Is(got, ErrToken) {
+			t.Fatalf("Decode(%q) = %v, want ErrToken", token, got)
+		}
+	}
+}
+
 func TestQueryWithoutCursorStartsAtTheBounds(t *testing.T) {
 	bounds := Cursor{CreatedAt: now, ID: "order-1001"}
 	page, err := Query(bounds, struct {

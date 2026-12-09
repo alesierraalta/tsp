@@ -73,9 +73,10 @@ type Statement struct {
 	Built    time.Time
 }
 
-// Build assembles a statement. The items are sorted by shipment so the page is stable, the lines are
-// capped, and the fuel and tax totals are allocated with the capped allocation rule: no line is
-// charged more fuel than its freight, and the allocation refuses a total the ceilings cannot hold.
+// Build assembles a statement. The items are sorted by instant, then shipment, so the page is
+// stable, the lines are capped, and the fuel and tax totals are allocated with the capped allocation
+// rule: no line is charged more fuel than its freight, and the allocation refuses a total the
+// ceilings cannot hold.
 func Build(partner identity.Partner, period clock.Period, items []Item, taxBasisPoints int32, built time.Time) (Statement, error) {
 	if !period.Valid() {
 		return Statement{}, fmt.Errorf("%w: period %q", ErrInvalid, period)

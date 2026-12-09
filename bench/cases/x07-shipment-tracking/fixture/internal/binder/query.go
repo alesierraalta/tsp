@@ -361,10 +361,10 @@ func checkValue(column Column, value any) error {
 	return nil
 }
 
-// Render writes the SQL text and the bound arguments. The text carries one `?` per predicate and the
-// arguments are returned beside it, in the same order: the values never enter the text, so a value
-// that looks like SQL is a value. A limit of zero means the table's ceiling, which is a bound the
-// engine applies, not a clamp of a caller's larger number.
+// Render writes the SQL text and the bound arguments. The text carries one `?` per predicate and one for
+// the limit, and the arguments are returned beside it, in the same order: the values never enter the text,
+// so a value that looks like SQL is a value. A limit of zero means the table's ceiling, which is a bound
+// the engine applies, not a clamp of a caller's larger number.
 func (q Query) Render() (string, []any, error) {
 	if err := q.Validate(); err != nil {
 		return "", nil, err
@@ -430,8 +430,8 @@ func (q Query) Render() (string, []any, error) {
 	if limit <= 0 {
 		limit = table.MaxRows
 	}
-	text.WriteString(" LIMIT ")
-	text.WriteString(fmt.Sprint(limit))
+	text.WriteString(" LIMIT ?")
+	args = append(args, int64(limit))
 	return text.String(), args, nil
 }
 
@@ -453,7 +453,7 @@ func (q Query) Describe() string {
 		}
 		parts = append(parts, "order "+strings.Join(terms, ", "))
 	}
-	parts = append(parts, fmt.Sprintf("limit %d", q.Limit))
+	parts = append(parts, "limit ?")
 	return strings.Join(parts, " ")
 }
 

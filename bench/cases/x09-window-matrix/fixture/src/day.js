@@ -15,7 +15,7 @@ function parts(instant, timeZone) {
 export function localDay(instant, timeZone) {
   const found = parts(instant, timeZone);
   const part = (type) => found.find((p) => p.type === type)?.value ?? '';
-  return `${part('year')}-${part('month')}-${part('day')}`;
+  return `${part('year').padStart(4, '0')}-${part('month')}-${part('day')}`;
 }
 
 export function reportHeader(instant, timeZone) {

@@ -85,7 +85,7 @@ func TestDeliverPostsAndReadsABoundedResponse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("client: %v", err)
 	}
-	result, err := client.Deliver(context.Background(), server.URL+"/hooks", []byte(`{"invoice":"inv-acme-team-api-2024-05"}`))
+	result, err := client.Deliver(context.Background(), server.URL+"/hooks", []byte(`{"invoice":"inv-acme:team-api:2024-05"}`))
 	if err != nil {
 		t.Fatalf("deliver: %v", err)
 	}

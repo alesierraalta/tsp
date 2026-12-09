@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/csv"
 	"encoding/json"
 	"io"
 	"log"
@@ -409,6 +410,70 @@ func TestStatementCloseAndPage(t *testing.T) {
 	}
 }
 
+// TestStatementLinesAreOrderedByScanInstantThenShipment pins the order of a statement's lines: the instant
+// of the shipment's latest scan, then the shipment id. Two shipments booked in one order and scanned in the
+// other make the two orders disagree, so only the scan instant closes the month to this page.
+func TestStatementLinesAreOrderedByScanInstantThenShipment(t *testing.T) {
+	d := openDeployment(t, "")
+	// bookedFirst is booked before bookedSecond and scanned after it.
+	const bookedFirst = "shp_0000000000000000000000000000000a"
+	const bookedSecond = "shp_0000000000000000000000000000000b"
+	scans := []struct {
+		shipment string
+		booked   time.Time
+		at       time.Time
+	}{
+		{bookedFirst, time.Date(2024, 5, 2, 10, 0, 0, 0, time.UTC), time.Date(2024, 5, 12, 8, 30, 0, 0, time.UTC)},
+		{bookedSecond, time.Date(2024, 5, 4, 10, 0, 0, 0, time.UTC), time.Date(2024, 5, 6, 8, 30, 0, 0, time.UTC)},
+	}
+	for _, scan := range scans {
+		d.service.SetClock(func() time.Time { return scan.booked })
+		if status, body := d.call(t, http.MethodPost, "/api/shipments", booking(scan.shipment), "application/json"); status != http.StatusCreated {
+			t.Fatalf("book %s: status %d: %s", scan.shipment, status, body)
+		}
+	}
+	// Both scans are in the past once the month is under way, and inside the ingest window.
+	d.service.SetClock(func() time.Time { return time.Date(2024, 5, 20, 10, 0, 0, 0, time.UTC) })
+	for _, scan := range scans {
+		event := scanBatch(scan.shipment, "delivered")
+		event["at"] = scan.at.Format(time.RFC3339)
+		batch := map[string]any{"count": 1, "events": []map[string]any{event}}
+		if status, body := d.call(t, http.MethodPost, "/api/events", batch, "application/json"); status != http.StatusAccepted {
+			t.Fatalf("scan %s: status %d: %s", scan.shipment, status, body)
+		}
+	}
+
+	// The month the shipments were booked in is over by the time the close runs.
+	d.service.SetClock(func() time.Time { return time.Date(2024, 6, 10, 9, 0, 0, 0, time.UTC) })
+	if status, body := d.call(t, http.MethodPost, "/api/close", map[string]any{"period": "2024-05"}, "application/json"); status != http.StatusCreated {
+		t.Fatalf("close: status %d: %s", status, body)
+	}
+	status, page := d.call(t, http.MethodGet, "/api/statements/2024-05", nil, "text/html")
+	if status != http.StatusOK {
+		t.Fatalf("statement page: status %d: %s", status, page)
+	}
+	later, earlier := strings.Index(string(page), bookedFirst), strings.Index(string(page), bookedSecond)
+	if later < 0 || earlier < 0 {
+		t.Fatalf("the page does not carry both lines: %s", page)
+	}
+	if later < earlier {
+		t.Fatalf("the page puts the shipment scanned at 2024-05-12 above the one scanned at 2024-05-06")
+	}
+
+	// The close a script runs is the same close, so its lines carry the same order.
+	period, err := clock.ParsePeriod("2024-05")
+	if err != nil {
+		t.Fatalf("period: %v", err)
+	}
+	built, err := d.service.ClosePeriod(context.Background(), identity.Partner{Tenant: "acme", ID: "shop"}, period)
+	if err != nil {
+		t.Fatalf("close period: %v", err)
+	}
+	if got := built.Lines[0].Shipment; got != bookedSecond {
+		t.Fatalf("the first line is %s, want the shipment scanned at 2024-05-06", got)
+	}
+}
+
 func TestReportRunAndExport(t *testing.T) {
 	d := openDeployment(t, "")
 	id := d.createShipment(t)
@@ -451,6 +516,60 @@ func TestReportRunAndExport(t *testing.T) {
 	}
 	if !strings.Contains(string(csv), "?") {
 		t.Fatalf("export header does not carry the selection: %s", csv)
+	}
+}
+
+// selectionHeader is the selection an export header names, read back as the CSV field it is.
+func selectionHeader(t *testing.T, body []byte) string {
+	t.Helper()
+	for _, line := range strings.Split(string(body), "\n") {
+		if !strings.HasPrefix(line, "# selection,") {
+			continue
+		}
+		record, err := csv.NewReader(strings.NewReader(line)).Read()
+		if err != nil {
+			t.Fatalf("decode export header: %v", err)
+		}
+		if len(record) != 2 {
+			t.Fatalf("export selection header = %q", record)
+		}
+		return record[1]
+	}
+	t.Fatalf("the export carries no selection header: %s", body)
+	return ""
+}
+
+// TestSelectionTextCarriesAPlaceholderForEveryValue pins a rendered selection: one `?` per value with the
+// values beside it as bound arguments, so neither the selection a report prints nor the one an export
+// header names carries a value.
+func TestSelectionTextCarriesAPlaceholderForEveryValue(t *testing.T) {
+	d := openDeployment(t, "")
+	d.ingestScan(t, d.createShipment(t))
+
+	status, body := d.call(t, http.MethodGet, "/api/reports/events-by-carrier?kind=delivered", nil, "application/json")
+	if status != http.StatusOK {
+		t.Fatalf("report: status %d: %s", status, body)
+	}
+	var ran struct {
+		SQL  string `json:"sql"`
+		Args int    `json:"args"`
+	}
+	if err := json.Unmarshal(body, &ran); err != nil {
+		t.Fatalf("decode report: %v", err)
+	}
+	if got := strings.Count(ran.SQL, "?"); got != ran.Args {
+		t.Fatalf("the selection text %q carries %d placeholders for %d bound values", ran.SQL, got, ran.Args)
+	}
+	if strings.ContainsAny(ran.SQL, "0123456789") {
+		t.Fatalf("the selection text carries a value: %q", ran.SQL)
+	}
+
+	status, csvBody := d.call(t, http.MethodGet, "/api/export/events-by-carrier.csv", nil, "text/csv")
+	if status != http.StatusOK {
+		t.Fatalf("export: status %d: %s", status, csvBody)
+	}
+	if selection := selectionHeader(t, csvBody); strings.ContainsAny(selection, "0123456789") {
+		t.Fatalf("the export header's selection carries a value: %q", selection)
 	}
 }
 
