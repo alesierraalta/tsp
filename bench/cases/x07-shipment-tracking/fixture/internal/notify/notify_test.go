@@ -1,6 +1,7 @@
 package notify_test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -38,14 +39,14 @@ func TestDeliveryRetries5xxNot4xx(t *testing.T) {
 
 	attempts = 0
 	statusToReturn = http.StatusBadRequest
-	_, err = q.Deliver(t.Context(), partner, srv.URL+"/hook", payload)
+	_, err = q.Deliver(context.Background(), partner, srv.URL+"/hook", payload)
 	if attempts != 1 {
 		t.Fatalf("4xx delivery: err=%v, attempts=%d", err, attempts)
 	}
 
 	attempts = 0
 	statusToReturn = http.StatusInternalServerError
-	_, _ = q.Deliver(t.Context(), partner, srv.URL+"/hook", payload)
+	_, _ = q.Deliver(context.Background(), partner, srv.URL+"/hook", payload)
 	if attempts < 2 {
 		t.Fatalf("5xx delivery: expected retry (>=2 attempts), got %d", attempts)
 	}
