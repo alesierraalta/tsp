@@ -480,7 +480,7 @@ func TestConfiguredMaxLinesRefusesClose(t *testing.T) {
 		}
 	}
 	now = time.Date(2024, 6, 2, 10, 0, 0, 0, time.UTC)
-	if _, err := service.ClosePeriod(t.Context(), partner, clock.Period{Year: 2024, Month: 5}); err == nil {
+	if _, err := service.ClosePeriod(context.Background(), partner, clock.Period{Year: 2024, Month: 5}); err == nil {
 		t.Fatal("expected ClosePeriod to refuse 3 shipments when SHIPTRACK_MAX_LINES=2")
 	}
 }
@@ -554,7 +554,7 @@ func TestClosePeriodWritesAndRecordsStatement(t *testing.T) {
 		t.Fatalf("book: %d: %s", st, b)
 	}
 	d.service.SetClock(func() time.Time { return time.Date(2024, 6, 2, 10, 0, 0, 0, time.UTC) })
-	if _, err := d.service.ClosePeriod(t.Context(), partner, clock.Period{Year: 2024, Month: 5}); err != nil {
+	if _, err := d.service.ClosePeriod(context.Background(), partner, clock.Period{Year: 2024, Month: 5}); err != nil {
 		t.Fatalf("ClosePeriod: %v", err)
 	}
 	if st, body := d.call(t, http.MethodGet, "/api/statements/2024-05", nil, "text/html"); st != http.StatusOK {
@@ -756,6 +756,71 @@ func TestEventBatchForeignShipmentRefused(t *testing.T) {
 	}
 	if got.Events != 0 {
 		t.Fatalf("expected 0 events on owner shipment, got %d", got.Events)
+	}
+}
+
+// TestKeptScansKeepTheirPayloadArchive pins the archive rule for a batch the service refuses part way:
+// every scan the service keeps is stored with its payload archive, a file under the tree named by
+// tenant, calendar day and minted event id, holding the scan the carrier sent.
+func TestKeptScansKeepTheirPayloadArchive(t *testing.T) {
+	d := openDeployment(t, "")
+	kept := d.createShipment(t)
+	batch := map[string]any{
+		"count": 2,
+		"events": []map[string]any{
+			{
+				"shipment": kept, "carrier": "fastco", "origin": "mad", "destination": "bcn",
+				"service": "ground", "kind": "delivered", "at": fixedNow.Format(time.RFC3339),
+				"facility": "bcn-hub", "grams": 1500, "note": "left at the desk",
+			},
+			{
+				"shipment": kept, "carrier": "fastco", "origin": "mad", "destination": "bcn",
+				"service": "ground", "kind": "lost", "at": fixedNow.Format(time.RFC3339),
+				"facility": "bcn-hub", "grams": 1500,
+			},
+		},
+	}
+	status, body := d.call(t, http.MethodPost, "/api/events", batch, "application/json")
+	if status != http.StatusBadRequest {
+		t.Fatalf("batch whose second scan is refused: status %d: %s", status, body)
+	}
+
+	// The scans before the refusal are kept, and each keeps its payload archive.
+	status, body = d.call(t, http.MethodGet, "/api/shipments/"+kept, nil, "application/json")
+	if status != http.StatusOK {
+		t.Fatalf("show shipment: status %d: %s", status, body)
+	}
+	var shown struct {
+		Events int `json:"events"`
+	}
+	if err := json.Unmarshal(body, &shown); err != nil {
+		t.Fatalf("decode shipment: %v", err)
+	}
+	if shown.Events != 1 {
+		t.Fatalf("scans kept from the batch = %d, want 1", shown.Events)
+	}
+	dir := filepath.Join(d.service.Root(), "events", "acme", clock.FormatDay(fixedNow, time.UTC))
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("payload archive of the kept scan: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("payload archives under %s = %d, want 1", dir, len(entries))
+	}
+	archived, err := os.ReadFile(filepath.Join(dir, entries[0].Name()))
+	if err != nil {
+		t.Fatalf("read payload archive: %v", err)
+	}
+	var wire struct {
+		Shipment string `json:"shipment"`
+		Kind     string `json:"kind"`
+		Note     string `json:"note"`
+	}
+	if err := json.Unmarshal(archived, &wire); err != nil {
+		t.Fatalf("decode payload archive: %v", err)
+	}
+	if wire.Shipment != kept || wire.Kind != "delivered" || wire.Note != "left at the desk" {
+		t.Fatalf("payload archive holds %+v, want the scan the carrier sent for %s", wire, kept)
 	}
 }
 

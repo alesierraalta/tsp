@@ -70,11 +70,9 @@ func (a *API) ingestEvents(w http.ResponseWriter, r *http.Request) {
 			httpx.Error(w, err)
 			return
 		}
-		accepted = append(accepted, event)
-	}
-	// The payload archive is written after the store holds the scan: a file with no record would be a
-	// scan a partner cannot query, and the record is what a statement bills against.
-	for _, event := range accepted {
+		// The payload archive is written as soon as the store holds the scan: a file with no record
+		// would be a scan a partner cannot query, and a kept scan whose archive is missing would be a
+		// payload the service says it keeps and does not.
 		raw, err := json.Marshal(wireOf(event))
 		if err != nil {
 			httpx.Error(w, err)
@@ -90,6 +88,7 @@ func (a *API) ingestEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		event.PayloadName = name
+		accepted = append(accepted, event)
 	}
 	if err := a.auditWrite(p, "events.ingest", fmt.Sprintf("%d scans %s", len(accepted), p.partner.ID)); err != nil {
 		httpx.Error(w, err)
