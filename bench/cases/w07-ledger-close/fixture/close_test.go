@@ -398,6 +398,28 @@ func TestIngestRefusesWhatItCannotBill(t *testing.T) {
 	}
 }
 
+func TestIngestKeepsEventsWithinThirteenCalendarMonths(t *testing.T) {
+	service := open(t, nil)
+	service.SetClock(func() time.Time { return time.Date(2024, 3, 10, 9, 0, 0, 0, time.UTC) })
+	token := service.Issue("amara", "acme", []string{"usage:write"})
+	batch := func(id, occurred string) map[string]any {
+		return map[string]any{
+			"count": 1,
+			"events": []map[string]any{{
+				"id": id, "account": "team-api", "metric": "api_call",
+				"quantity": 1, "unit_amount": 100, "currency": "USD",
+				"occurred_at": occurred,
+			}},
+		}
+	}
+	if rec := call(t, service, http.MethodPost, "/api/usage", token, batch("evt-0011-abcd", "2023-02-12T12:00:00Z")); rec.Code != http.StatusCreated {
+		t.Fatalf("an event inside thirteen calendar months: status %d body %s", rec.Code, rec.Body.String())
+	}
+	if rec := call(t, service, http.MethodPost, "/api/usage", token, batch("evt-0012-abcd", "2023-02-09T12:00:00Z")); rec.Code != http.StatusBadRequest {
+		t.Fatalf("an event older than thirteen calendar months: status %d body %s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestTheExportPageIsCutFromTheTenantsOwnRows(t *testing.T) {
 	service := open(t, func(cfg *config.Config) { cfg.PageSize = 1 })
 	acme := service.Issue("amara", "acme", []string{"usage:write", "invoices:export", "invoices:read"})
@@ -459,6 +481,20 @@ func TestCloseRefusesAPeriodOutsideTheWindow(t *testing.T) {
 	}
 	if rec := call(t, service, http.MethodPost, "/api/close", token, map[string]any{"period": "2024-13"}); rec.Code != http.StatusBadRequest {
 		t.Fatalf("a period outside 1..12: status %d body %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestACloseInsideTheWindowBillsItsFinishedMonth(t *testing.T) {
+	service := open(t, func(cfg *config.Config) { cfg.CloseWindow = 24 })
+	token := service.Issue("amara", "acme", []string{"usage:write", "close:run"})
+	batch := usageBatch()
+	batch["events"].([]map[string]any)[0]["occurred_at"] = "2023-05-10T12:00:00Z"
+	if rec := call(t, service, http.MethodPost, "/api/usage", token, batch); rec.Code != http.StatusCreated {
+		t.Fatalf("ingest: status %d body %s", rec.Code, rec.Body.String())
+	}
+	service.SetClock(func() time.Time { return time.Date(2024, 6, 10, 20, 0, 0, 0, time.UTC) })
+	if rec := call(t, service, http.MethodPost, "/api/close", token, map[string]any{"period": "2023-05"}); rec.Code != http.StatusOK {
+		t.Fatalf("a close inside the window: status %d body %s", rec.Code, rec.Body.String())
 	}
 }
 

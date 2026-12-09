@@ -32,9 +32,9 @@ func (d Definition) Run(st *store.Store, values url.Values) (Result, error) {
 }
 
 // RunExport runs the report for CSV export: when the request carries no explicit limit, the selection is
-// read under the export cell budget and the table's own ceiling, and a selection the export cannot return
-// whole is refused rather than answered as the cut selection a reader would believe was complete. A
-// request that carries `?limit=` is read at that limit instead, because the reader asked for it.
+// read under the export cell budget and the report's own row ceiling, and a selection the export cannot
+// return whole is refused rather than answered as the cut selection a reader would believe was complete.
+// A request that carries `?limit=` is read at that limit instead, because the reader asked for it.
 func (d Definition) RunExport(st *store.Store, values url.Values, maxCells int) (Result, error) {
 	return d.run(st, values, false, maxCells)
 }
@@ -73,15 +73,15 @@ func (d Definition) run(st *store.Store, values url.Values, paginated bool, maxC
 }
 
 // exportLimit is the number of rows the export cell budget pays for: the budget divided by the columns
-// the report shows, held at the table's ceiling because a selection larger than that is not one the
-// table reads. A budget smaller than the row itself pays for no row, so any row is above it.
+// the report shows, held at the report's own ceiling because a selection larger than that is not one
+// the report returns. A budget smaller than the row itself pays for no row, so any row is above it.
 func (d Definition) exportLimit(columns, maxCells int) int {
 	if columns <= 0 {
 		return 0
 	}
 	rows := maxCells / columns
-	if table, ok := binder.TableOf(d.Declaration.Table); ok && rows > table.MaxRows {
-		rows = table.MaxRows
+	if rows > d.Declaration.MaxRows {
+		rows = d.Declaration.MaxRows
 	}
 	return rows
 }

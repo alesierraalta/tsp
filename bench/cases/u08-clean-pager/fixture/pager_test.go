@@ -1,6 +1,7 @@
 package pager
 
 import (
+	"encoding/base64"
 	"errors"
 	"testing"
 	"time"
@@ -89,6 +90,46 @@ func TestDecodeRefusesATokenOutsideTheBase64urlAlphabet(t *testing.T) {
 		if _, got := Decode(token); !errors.Is(got, ErrToken) {
 			t.Fatalf("Decode(%q) = %v, want ErrToken", token, got)
 		}
+	}
+}
+
+func TestDecodeRefusesATimeThatIsNotRFC3339WithNanoseconds(t *testing.T) {
+	for _, stamp := range []string{
+		"2026-03-01T12:00:00,5Z",
+		"2026-03-01T12:00:00+05:60",
+	} {
+		token := base64.RawURLEncoding.EncodeToString([]byte(stamp + "|order-1001"))
+		if _, err := Decode(token); !errors.Is(err, ErrToken) {
+			t.Errorf("Decode of a token stamped %q = %v, want ErrToken", stamp, err)
+		}
+	}
+}
+
+func TestDecodeReadsEveryRFC3339Spelling(t *testing.T) {
+	for _, stamp := range []string{
+		"2026-03-01T12:00:00.500Z",
+		"2026-03-01T12:00:00+00:00",
+		"2026-03-01T12:00:00.123456789-03:30",
+	} {
+		token := base64.RawURLEncoding.EncodeToString([]byte(stamp + "|order-1001"))
+		if _, err := Decode(token); err != nil {
+			t.Errorf("Decode of a token stamped %q = %v, want the cursor", stamp, err)
+		}
+	}
+}
+
+func TestDecodeKeepsTheNanosecondsEncodeWrote(t *testing.T) {
+	cursor := Cursor{CreatedAt: now.Add(123 * time.Millisecond), ID: "order-1001"}
+	token, err := Encode(cursor)
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	got, err := Decode(token)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if !got.CreatedAt.Equal(cursor.CreatedAt) {
+		t.Fatalf("Decode = %v, want %v", got.CreatedAt, cursor.CreatedAt)
 	}
 }
 

@@ -1,7 +1,8 @@
 // Package audit is the append-only trail of what the service did: an ingest, an assignment, a close, an
-// export, a delivery and every refusal a mutating route answered. Each entry gets the next sequence
-// number, and the trail refuses to grow past its cap rather than dropping the oldest entry: a dropped
-// entry is a gap nobody can reconstruct, and an audit trail with a hole is worse than one that stopped.
+// export, a delivery, a refused label render and a mutating request its scopes do not allow. Each entry
+// gets the next sequence number, and the trail refuses to grow past its cap rather than dropping the
+// oldest entry: a dropped entry is a gap nobody can reconstruct, and an audit trail with a hole is worse
+// than one that stopped.
 package audit
 
 import (

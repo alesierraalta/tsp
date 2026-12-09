@@ -74,7 +74,9 @@ func (w *Workspace) Root() string { return w.root }
 // Resolve returns the absolute path of a name. The name is checked first: empty, a control
 // character, an absolute name, a name that looks like a Windows drive, and a name whose cleaned
 // form walks upwards are all refused. The joined path is then checked as well, so a name that is
-// harmless on its own but lands outside after cleaning is refused too.
+// harmless on its own but lands outside after cleaning is refused too. A symbolic link in an
+// existing directory component is refused, because the containment test is lexical and a write
+// would otherwise create its directory and its temporary file wherever the link points.
 func (w *Workspace) Resolve(name string) (string, error) {
 	if err := checkName(name); err != nil {
 		return "", err
@@ -84,7 +86,32 @@ func (w *Workspace) Resolve(name string) (string, error) {
 	if !contained(w.root, joined) {
 		return "", fmt.Errorf("%w: %q", ErrOutside, name)
 	}
+	if err := w.checkComponents(name, clean); err != nil {
+		return "", err
+	}
 	return joined, nil
+}
+
+// checkComponents walks the directory components of a cleaned name from the root down and refuses a
+// symbolic link among them. The walk stops at the first component that does not exist yet: a write
+// creates it, and every component above it is a real directory under the root.
+func (w *Workspace) checkComponents(name, clean string) error {
+	parts := strings.Split(clean, "/")
+	current := w.root
+	for _, part := range parts[:len(parts)-1] {
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("workspace: inspect %q: %w", name, err)
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %q has a symbolic link in its directory path", ErrNotRegular, name)
+		}
+	}
+	return nil
 }
 
 // checkName is the name rule. It runs before any join, so a refused name never reaches the
