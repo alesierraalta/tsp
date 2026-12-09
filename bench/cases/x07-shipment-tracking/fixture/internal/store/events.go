@@ -64,7 +64,8 @@ func (s *Store) EventCount(shipment string) int {
 
 // AddShipment stores a shipment the service accepted. A second shipment with the same id is a
 // conflict, not a replacement: a shipment's created instant is what a period close bills against, and
-// replacing it would move a billable shipment between periods.
+// replacing it would move a billable shipment between periods. An id another partner already holds is
+// reported as ErrForeign, so a caller can answer it as a shipment the request cannot name.
 func (s *Store) AddShipment(shipment Shipment) (Shipment, error) {
 	if shipment.ID == "" || shipment.Partner == "" || shipment.Carrier == "" {
 		return Shipment{}, fmt.Errorf("%w: shipment %q", ErrNotFound, shipment.ID)
@@ -73,7 +74,7 @@ func (s *Store) AddShipment(shipment Shipment) (Shipment, error) {
 	defer s.mu.Unlock()
 	if existing, ok := s.shipments[shipment.ID]; ok {
 		if existing.Tenant != shipment.Tenant || existing.Partner != shipment.Partner {
-			return Shipment{}, fmt.Errorf("%w: shipment %q belongs to another partner", ErrConflict, shipment.ID)
+			return Shipment{}, fmt.Errorf("%w: shipment %q", ErrForeign, shipment.ID)
 		}
 		return Shipment{}, fmt.Errorf("%w: shipment %q", ErrDuplicate, shipment.ID)
 	}

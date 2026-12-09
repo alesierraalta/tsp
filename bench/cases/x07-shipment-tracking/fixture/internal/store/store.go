@@ -21,6 +21,7 @@ var (
 	ErrNotFound  = errors.New("store: not found")
 	ErrFull      = errors.New("store: capacity reached")
 	ErrConflict  = errors.New("store: conflicting record")
+	ErrForeign   = errors.New("store: record belongs to another partner")
 )
 
 // Shipment is one shipment the service has accepted. Its weight is grams, its lane is display text and

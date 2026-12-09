@@ -91,8 +91,15 @@ func openDeployment(t *testing.T, endpoint string, tune ...func(config.Env)) *de
 	return &deployment{service: service, server: server, token: token, now: now}
 }
 
-// call performs one request against the service and returns the status and the body.
+// call performs one request against the service with the console's token and returns the status and the
+// body.
 func (d *deployment) call(t *testing.T, method, path string, body any, accept string) (int, []byte) {
+	t.Helper()
+	return d.callAs(t, d.token, method, path, body, accept)
+}
+
+// callAs performs one request with a given token, so a test can act as another partner.
+func (d *deployment) callAs(t *testing.T, token, method, path string, body any, accept string) (int, []byte) {
 	t.Helper()
 	var reader io.Reader
 	if body != nil {
@@ -106,7 +113,7 @@ func (d *deployment) call(t *testing.T, method, path string, body any, accept st
 	if err != nil {
 		t.Fatalf("request: %v", err)
 	}
-	request.Header.Set("Authorization", "Bearer "+d.token)
+	request.Header.Set("Authorization", "Bearer "+token)
 	if accept != "" {
 		request.Header.Set("Accept", accept)
 	}
@@ -122,15 +129,40 @@ func (d *deployment) call(t *testing.T, method, path string, body any, accept st
 	return response.StatusCode, payload
 }
 
-// createShipment books one shipment and returns its id.
-func (d *deployment) createShipment(t *testing.T) string {
+// refusalCode is the error field of a response the service refused, so a test pins the answer and not only
+// its status.
+func refusalCode(t *testing.T, body []byte) string {
 	t.Helper()
-	status, body := d.call(t, http.MethodPost, "/api/shipments", map[string]any{
+	var answered struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(body, &answered); err != nil {
+		t.Fatalf("decode refusal: %v", err)
+	}
+	return answered.Error
+}
+
+// statedShipmentID is a well-formed identifier a body can carry, so a test names the shipment it books.
+const statedShipmentID = "shp_0123456789abcdef0123456789abcdef"
+
+// booking is the body a partner posts to book one shipment. An empty id asks the service to mint one.
+func booking(id string) map[string]any {
+	body := map[string]any{
 		"carrier": "fastco",
 		"lane":    "mad>bcn",
 		"service": "ground",
 		"grams":   1500,
-	}, "application/json")
+	}
+	if id != "" {
+		body["shipment"] = id
+	}
+	return body
+}
+
+// createShipment books one shipment and returns its id.
+func (d *deployment) createShipment(t *testing.T) string {
+	t.Helper()
+	status, body := d.call(t, http.MethodPost, "/api/shipments", booking(""), "application/json")
 	if status != http.StatusCreated {
 		t.Fatalf("create shipment: status %d: %s", status, body)
 	}
@@ -148,23 +180,29 @@ func (d *deployment) createShipment(t *testing.T) string {
 	return created.Shipment.ID
 }
 
+// scanBatch is one scan in the wire form a carrier posts. Its shipment, kind, instant and facility are
+// what make a scan the scan it is, so a second batch carrying the same four is the same scan again.
+func scanBatch(shipment, kind string) map[string]any {
+	return map[string]any{
+		"shipment":    shipment,
+		"carrier":     "fastco",
+		"origin":      "mad",
+		"destination": "bcn",
+		"service":     "ground",
+		"kind":        kind,
+		"at":          time.Date(2024, 5, 20, 8, 30, 0, 0, time.UTC).Format(time.RFC3339),
+		"facility":    "bcn-hub",
+		"grams":       1500,
+		"note":        "left at the desk",
+	}
+}
+
 // ingestScan posts one delivered scan for a shipment.
 func (d *deployment) ingestScan(t *testing.T, shipment string) {
 	t.Helper()
 	batch := map[string]any{
-		"count": 1,
-		"events": []map[string]any{{
-			"shipment":    shipment,
-			"carrier":     "fastco",
-			"origin":      "mad",
-			"destination": "bcn",
-			"service":     "ground",
-			"kind":        "delivered",
-			"at":          time.Date(2024, 5, 20, 8, 30, 0, 0, time.UTC).Format(time.RFC3339),
-			"facility":    "bcn-hub",
-			"grams":       1500,
-			"note":        "left at the desk",
-		}},
+		"count":  1,
+		"events": []map[string]any{scanBatch(shipment, "delivered")},
 	}
 	status, body := d.call(t, http.MethodPost, "/api/events", batch, "application/json")
 	if status != http.StatusAccepted {
@@ -196,6 +234,135 @@ func TestShipmentIngestAndTimeline(t *testing.T) {
 	}
 	if shown.Timeline[0].Note != "left at the desk" {
 		t.Fatalf("note = %q", shown.Timeline[0].Note)
+	}
+}
+
+// TestRepeatedScanIsRefused pins the duplicate rule: two scans with the same shipment, kind, instant and
+// facility are one scan, and the second is answered as a conflict with the scan already stored.
+func TestRepeatedScanIsRefused(t *testing.T) {
+	d := openDeployment(t, "")
+	shipment := d.createShipment(t)
+	d.ingestScan(t, shipment)
+
+	batch := map[string]any{"count": 1, "events": []map[string]any{scanBatch(shipment, "delivered")}}
+	status, body := d.call(t, http.MethodPost, "/api/events", batch, "application/json")
+	if status != http.StatusConflict {
+		t.Fatalf("re-sent scan: status %d, want %d: %s", status, http.StatusConflict, body)
+	}
+	if code := refusalCode(t, body); code != "conflict" {
+		t.Fatalf("re-sent scan: error %q, want %q", code, "conflict")
+	}
+
+	// The scan the service already holds stays the shipment's one scan.
+	status, body = d.call(t, http.MethodGet, "/api/shipments/"+shipment, nil, "application/json")
+	if status != http.StatusOK {
+		t.Fatalf("show shipment: status %d: %s", status, body)
+	}
+	var shown struct {
+		Events int `json:"events"`
+	}
+	if err := json.Unmarshal(body, &shown); err != nil {
+		t.Fatalf("decode shipment: %v", err)
+	}
+	if shown.Events != 1 {
+		t.Fatalf("scans on the shipment = %d, want 1", shown.Events)
+	}
+}
+
+// TestScanAboveTheRecordCeilingIsRefused pins the record cap: at SHIPTRACK_MAX_EVENTS the service refuses
+// the next scan, answers that the deployment cannot hold the record, and keeps the scans it already
+// stores.
+func TestScanAboveTheRecordCeilingIsRefused(t *testing.T) {
+	d := openDeployment(t, "", func(env config.Env) { env.Set(config.KeyMaxEvents, "1") })
+	shipment := d.createShipment(t)
+	d.ingestScan(t, shipment)
+
+	batch := map[string]any{"count": 1, "events": []map[string]any{scanBatch(shipment, "arrived")}}
+	status, body := d.call(t, http.MethodPost, "/api/events", batch, "application/json")
+	if status != http.StatusInsufficientStorage {
+		t.Fatalf("scan above the record cap: status %d, want %d: %s", status, http.StatusInsufficientStorage, body)
+	}
+	if code := refusalCode(t, body); code != "capacity reached" {
+		t.Fatalf("scan above the record cap: error %q, want %q", code, "capacity reached")
+	}
+
+	// The scan already stored is kept: the ceiling refuses a new record and never evicts one.
+	status, body = d.call(t, http.MethodGet, "/api/shipments/"+shipment, nil, "application/json")
+	if status != http.StatusOK {
+		t.Fatalf("show shipment: status %d: %s", status, body)
+	}
+	var shown struct {
+		Events int `json:"events"`
+	}
+	if err := json.Unmarshal(body, &shown); err != nil {
+		t.Fatalf("decode shipment: %v", err)
+	}
+	if shown.Events != 1 {
+		t.Fatalf("scans on the shipment = %d, want 1", shown.Events)
+	}
+}
+
+// TestShipmentOfAnotherPartnerIsAnsweredAsMissing pins the ownership rule: a shipment that belongs to
+// another partner is answered exactly as a shipment this service never minted, status and body alike, so a
+// guessed id tells a caller nothing about whether it exists.
+func TestShipmentOfAnotherPartnerIsAnsweredAsMissing(t *testing.T) {
+	d := openDeployment(t, "")
+	if _, err := d.service.RegisterPartner(identity.Partner{Tenant: "acme", ID: "kiosk", Name: "Kiosk"}); err != nil {
+		t.Fatalf("register partner: %v", err)
+	}
+	neighbour := d.service.Issue("partner:kiosk", "acme", []string{"shipments:write", "shipments:read"})
+
+	status, body := d.call(t, http.MethodPost, "/api/shipments", booking(statedShipmentID), "application/json")
+	if status != http.StatusCreated {
+		t.Fatalf("book shipment: status %d: %s", status, body)
+	}
+
+	unknown := "shp_" + strings.Repeat("f", 32)
+	missingStatus, missingBody := d.callAs(t, neighbour, http.MethodGet, "/api/shipments/"+unknown, nil, "application/json")
+	if missingStatus != http.StatusNotFound {
+		t.Fatalf("a read of an unknown id: status %d, want %d: %s", missingStatus, http.StatusNotFound, missingBody)
+	}
+	status, body = d.callAs(t, neighbour, http.MethodPost, "/api/shipments", booking(statedShipmentID), "application/json")
+	if status != missingStatus || strings.TrimSpace(string(body)) != strings.TrimSpace(string(missingBody)) {
+		t.Fatalf("another partner's id answered %d %s, a read of an unknown id answers %d %s",
+			status, body, missingStatus, missingBody)
+	}
+
+	// The partner that booked the shipment still reads it.
+	if status, body := d.call(t, http.MethodGet, "/api/shipments/"+statedShipmentID, nil, "application/json"); status != http.StatusOK {
+		t.Fatalf("the partner that booked the shipment: status %d: %s", status, body)
+	}
+}
+
+// TestRepeatedShipmentIsRefused pins the shipment duplicate rule: a partner that books an id twice is
+// answered as a conflict with the shipment the service already holds.
+func TestRepeatedShipmentIsRefused(t *testing.T) {
+	d := openDeployment(t, "")
+	if status, body := d.call(t, http.MethodPost, "/api/shipments", booking(statedShipmentID), "application/json"); status != http.StatusCreated {
+		t.Fatalf("book shipment: status %d: %s", status, body)
+	}
+
+	status, body := d.call(t, http.MethodPost, "/api/shipments", booking(statedShipmentID), "application/json")
+	if status != http.StatusConflict {
+		t.Fatalf("re-booked shipment: status %d, want %d: %s", status, http.StatusConflict, body)
+	}
+	if code := refusalCode(t, body); code != "conflict" {
+		t.Fatalf("re-booked shipment: error %q, want %q", code, "conflict")
+	}
+}
+
+// TestShipmentAboveTheRecordCeilingIsRefused pins the shipment cap: at SHIPTRACK_MAX_SHIPMENTS the service
+// refuses the next shipment and answers that the deployment cannot hold the record.
+func TestShipmentAboveTheRecordCeilingIsRefused(t *testing.T) {
+	d := openDeployment(t, "", func(env config.Env) { env.Set(config.KeyMaxShips, "1") })
+	d.createShipment(t)
+
+	status, body := d.call(t, http.MethodPost, "/api/shipments", booking(statedShipmentID), "application/json")
+	if status != http.StatusInsufficientStorage {
+		t.Fatalf("shipment above the record cap: status %d, want %d: %s", status, http.StatusInsufficientStorage, body)
+	}
+	if code := refusalCode(t, body); code != "capacity reached" {
+		t.Fatalf("shipment above the record cap: error %q, want %q", code, "capacity reached")
 	}
 }
 
