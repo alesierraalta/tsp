@@ -87,7 +87,8 @@ Configuration comes from the process environment and is validated before the lis
   lines in proportion to their weight under a ceiling per line — no line is charged more fuel, or more
   tax, than its own freight — and the same rule places the tax. The allocation is exact: every minor
   unit is placed, and a total whose ceilings cannot hold it fails the close instead of being truncated.
-  Lines are ordered by scan instant and shipment id, so the same month closes to the same page.
+  Each line is one shipment dated at its latest scan (its booking instant while it has none), and
+  lines are ordered by scan instant and shipment id, so the same month closes to the same page.
 - **A close is for a finished month.** The period must parse exactly as `YYYY-MM`, must be over by the
   UTC clock, and must be inside `SHIPTRACK_CLOSE_WINDOW`. Accounting months are UTC months: the period
   of an instant is decided after converting it to UTC, whatever the reporting zone says. The reporting
