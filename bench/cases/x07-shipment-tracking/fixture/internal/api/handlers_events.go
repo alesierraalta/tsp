@@ -35,7 +35,8 @@ func (a *API) ingestLimits() events.Limits {
 // ingestEvents accepts a batch of carrier scans. The tenant and the partner come from the token; the body
 // names the shipment, the carrier and the lane, and each is validated against the directory before it
 // reaches the store. A scan is stored as it passes, so a batch refused part-way keeps the scans before
-// the refusal: no transaction spans the batch, which is what the operations document describes.
+// the refusal: the store write and the trail entry are not one transaction, which is what the operations
+// document describes.
 func (a *API) ingestEvents(w http.ResponseWriter, r *http.Request) {
 	p, ok := principalOf(r)
 	if !ok {

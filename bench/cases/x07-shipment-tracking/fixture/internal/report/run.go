@@ -31,10 +31,9 @@ func (d Definition) Run(st *store.Store, values url.Values) (Result, error) {
 	return d.run(st, values, true, 0)
 }
 
-// RunExport runs the report for CSV export: when no explicit limit is given, it selects one row past
-// the number the export cell budget pays for, so a selection above that budget is refused rather than
-// answered as the cut selection a reader would believe was complete. The row the budget cannot pay for
-// is read but never written to the export.
+// RunExport runs the report for CSV export: the selection is read under the export cell budget and the
+// table's own ceiling, and a selection the export cannot return whole is refused rather than answered as
+// the cut selection a reader would believe was complete.
 func (d Definition) RunExport(st *store.Store, values url.Values, maxCells int) (Result, error) {
 	return d.run(st, values, false, maxCells)
 }
@@ -47,20 +46,17 @@ func (d Definition) run(st *store.Store, values url.Values, paginated bool, maxC
 	limit, bounded := 0, !paginated && !values.Has("limit")
 	if bounded {
 		limit = d.exportLimit(len(query.Columns), maxCells)
-		query.Limit = limit + 1
-		if table, ok := binder.TableOf(query.Table); ok && query.Limit > table.MaxRows {
-			query.Limit = table.MaxRows
-		}
+		query.Limit = limit
 	}
 	text, args, err := query.Render()
 	if err != nil {
 		return Result{}, err
 	}
-	rows, err := st.Select(query)
+	rows, cut, err := st.Select(query)
 	if err != nil {
 		return Result{}, err
 	}
-	if bounded && len(rows) > limit {
+	if bounded && (cut || len(rows) > limit) {
 		return Result{}, fmt.Errorf("%w: %s selects more than %d rows across %d columns, budget %d cells",
 			ErrTooManyRows, d.Name, limit, len(query.Columns), maxCells)
 	}

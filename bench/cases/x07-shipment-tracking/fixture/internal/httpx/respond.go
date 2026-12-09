@@ -106,7 +106,7 @@ func Error(w http.ResponseWriter, err error) {
 	case errors.Is(err, binder.ErrUnknownTable), errors.Is(err, binder.ErrUnknownColumn):
 		JSONError(w, http.StatusInternalServerError, "internal error", "the report definition is not valid")
 	case errors.Is(err, report.ErrTooManyRows):
-		JSONError(w, http.StatusRequestEntityTooLarge, "too large", "the export is above the cell budget")
+		JSONError(w, http.StatusRequestEntityTooLarge, "too large", "the export cannot be returned whole")
 	case errors.Is(err, workspace.ErrNoObject), errors.Is(err, store.ErrNotFound):
 		JSONError(w, http.StatusNotFound, "not found", "no such object")
 	case errors.Is(err, workspace.ErrBadName), errors.Is(err, workspace.ErrOutside):

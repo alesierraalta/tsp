@@ -878,6 +878,54 @@ func TestExportAnswersACompleteSelectionUnderTheDefaultBudget(t *testing.T) {
 	}
 }
 
+// openDeliveryDeployment opens a deployment whose partner endpoint is a local hook, closes the fixed
+// month and posts n notices. One posted notice is one row of the deliveries table, so the rows are made
+// the way a deployment makes them and the whole test stays on the HTTP surface.
+func openDeliveryDeployment(t *testing.T, notices int) *deployment {
+	t.Helper()
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(hook.Close)
+	d := openDeployment(t, hook.URL+"/hook")
+	d.ingestScan(t, d.createShipment(t))
+	d.service.SetClock(func() time.Time { return time.Date(2024, 6, 10, 9, 0, 0, 0, time.UTC) })
+	if status, body := d.call(t, http.MethodPost, "/api/close", map[string]any{"period": "2024-05"}, "application/json"); status != http.StatusCreated {
+		t.Fatalf("close: status %d: %s", status, body)
+	}
+	for i := 0; i < notices; i++ {
+		if status, body := d.call(t, http.MethodPost, "/api/deliveries", map[string]any{"period": "2024-05"}, "application/json"); status != http.StatusAccepted {
+			t.Fatalf("delivery %d: status %d: %s", i, status, body)
+		}
+	}
+	return d
+}
+
+func TestExportRefusesASelectionTheTableCeilingWouldCut(t *testing.T) {
+	// deliveries-by-partner shows 6 columns, so the default 20000 cell budget pays for 3333 rows and the
+	// table's 1000-row ceiling is the binding bound: 1200 rows is a selection the export cannot return
+	// whole, and answering 200 with the first 1000 would be a truncation the docs say does not happen.
+	d := openDeliveryDeployment(t, 1200)
+	status, body := d.call(t, http.MethodGet, "/api/export/deliveries-by-partner.csv", nil, "text/csv")
+	if status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("export of 1200 deliveries under the table ceiling: status %d, want 413: %.200s", status, body)
+	}
+}
+
+func TestExportAnswersASelectionExactlyAtTheTableCeiling(t *testing.T) {
+	// 1000 rows is exactly the deliveries table's ceiling and 6000 cells, inside the default budget: the
+	// selection is complete, so it must be answered whole and not refused with the over-ceiling case.
+	d := openDeliveryDeployment(t, 1000)
+	status, body := d.call(t, http.MethodGet, "/api/export/deliveries-by-partner.csv", nil, "text/csv")
+	if status != http.StatusOK {
+		t.Fatalf("export of 1000 deliveries at the table ceiling: status %d: %.200s", status, body)
+	}
+	if got := strings.Count(string(body), "dlv_"); got != 1000 {
+		t.Fatalf("export of 1000 deliveries: expected 1000 rows, got %d", got)
+	}
+}
+
 func TestTokenLongerLivedThanTheIssuersLifetimeIsRefused(t *testing.T) {
 	d := openDeployment(t, "")
 	const secret = "0123456789abcdef0123456789abcdef"

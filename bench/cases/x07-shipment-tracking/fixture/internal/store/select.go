@@ -10,27 +10,28 @@ import (
 	"example.com/shiptrack/internal/clock"
 )
 
-// Select runs a validated selection over the store and returns its rows. The table, its columns, the
-// filters and the order have already been checked against the declared schema by binder.Query, so this
-// function never decides what a name means: it reads the row values the table declares and applies the
-// comparison the query carries. A value is compared by its column's kind, which is why a text filter
-// cannot compare against an integer column, and why two runs of the same selection return the same rows.
-func (s *Store) Select(query binder.Query) ([]binder.Row, error) {
+// Select runs a validated selection over the store and returns its rows, and whether the limit or the
+// table's own ceiling cut a selection that held more. The table, its columns, the filters and the order
+// have already been checked against the declared schema by binder.Query, so this function never decides
+// what a name means: it reads the row values the table declares and applies the comparison the query
+// carries. A value is compared by its column's kind, which is why a text filter cannot compare against an
+// integer column, and why two runs of the same selection return the same rows.
+func (s *Store) Select(query binder.Query) ([]binder.Row, bool, error) {
 	if err := query.Validate(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rows, err := s.rows(query.Table)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	table, _ := binder.TableOf(query.Table)
 	selected := make([]binder.Row, 0, len(rows))
 	for _, row := range rows {
 		keep, err := matches(table, row, query.Preds)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if !keep {
 			continue
@@ -46,10 +47,11 @@ func (s *Store) Select(query binder.Query) ([]binder.Row, error) {
 	if limit <= 0 || limit > table.MaxRows {
 		limit = table.MaxRows
 	}
-	if len(selected) > limit {
+	cut := len(selected) > limit
+	if cut {
 		selected = selected[:limit]
 	}
-	return selected, nil
+	return selected, cut, nil
 }
 
 // rows builds the table's rows from the records. A row is a fresh map, so a caller that keeps one

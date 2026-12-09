@@ -17,10 +17,10 @@ import (
 // and is never resolved to a nearest match: a report a request names is one the catalog declares.
 var ErrUnknownReport = errors.New("report: unknown report")
 
-// ErrTooManyRows is reported for an export whose selection is above the export cell budget. The store
-// may hold more rows than the budget pays for, and the extra row the export reads proves it, so the
-// export is refused rather than answered as if the cut selection were the whole of it.
-var ErrTooManyRows = errors.New("report: selection above the export cell budget")
+// ErrTooManyRows is reported for an export whose selection is larger than the export can return whole:
+// above the export cell budget, or above the table's own row ceiling. The store reports when it cut a
+// selection, so the export is refused rather than answered as if the cut selection were the whole of it.
+var ErrTooManyRows = errors.New("report: selection larger than the export returns")
 
 // Definition is one report.
 type Definition struct {
