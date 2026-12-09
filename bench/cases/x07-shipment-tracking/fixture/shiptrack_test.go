@@ -2,6 +2,10 @@ package shiptrack_test
 
 import (
 	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"log"
@@ -14,6 +18,7 @@ import (
 	"time"
 
 	"example.com/shiptrack"
+	"example.com/shiptrack/internal/clock"
 	"example.com/shiptrack/internal/config"
 	"example.com/shiptrack/internal/identity"
 )
@@ -31,8 +36,9 @@ type deployment struct {
 }
 
 // openDeployment opens a service on a temporary root with one tenant, one partner, one carrier and the
-// default rate book. Every test below starts from it, so the suite runs the code a deployment runs.
-func openDeployment(t *testing.T, endpoint string) *deployment {
+// default rate book. Every test below starts from it, so the suite runs the code a deployment runs. A
+// tune, when given, writes the environment a test means to differ from the defaults.
+func openDeployment(t *testing.T, endpoint string, tune ...func(config.Env)) *deployment {
 	t.Helper()
 	root := t.TempDir()
 	env := config.Env{}
@@ -45,6 +51,9 @@ func openDeployment(t *testing.T, endpoint string) *deployment {
 	if endpoint != "" {
 		env.Set(config.KeyEgress, "127.0.0.1")
 		env.Set(config.KeyInsecure, "true")
+	}
+	for _, write := range tune {
+		write(env)
 	}
 	cfg, err := config.Load(env)
 	if err != nil {
@@ -426,5 +435,702 @@ func TestHealthNeedsNoToken(t *testing.T) {
 	payload, _ := io.ReadAll(response.Body)
 	if response.StatusCode != http.StatusOK || !strings.Contains(string(payload), `"ok"`) {
 		t.Fatalf("health = %d %s", response.StatusCode, payload)
+	}
+}
+
+func TestConfiguredMaxLinesRefusesClose(t *testing.T) {
+	root := t.TempDir()
+	env := config.Env{}
+	env.Set(config.KeyRoot, root)
+	env.Set(config.KeySecret, "0123456789abcdef0123456789abcdef")
+	env.Set(config.KeyTenants, "acme")
+	env.Set(config.KeyZone, "UTC")
+	env.Set(config.KeyMaxLines, "2")
+	cfg, err := config.Load(env)
+	if err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	service, err := shiptrack.Open(cfg)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	now := fixedNow
+	service.SetClock(func() time.Time { return now })
+	partner := identity.Partner{Tenant: "acme", ID: "shop", Name: "Shop"}
+	if _, err := service.RegisterPartner(partner); err != nil {
+		t.Fatalf("register partner: %v", err)
+	}
+	if _, err := service.RegisterCarrier(identity.Carrier{
+		ID: "fastco", Name: "Fast Co",
+		Lanes: []identity.Lane{{Origin: "mad", Destination: "bcn", Services: []string{"ground"}}},
+	}); err != nil {
+		t.Fatalf("register carrier: %v", err)
+	}
+	server := httptest.NewServer(service.Handler(log.New(io.Discard, "", 0)))
+	t.Cleanup(server.Close)
+	d := &deployment{
+		service: service, server: server, now: now,
+		token: service.Issue("partner:shop", "acme", []string{"shipments:write", "statements:close"}),
+	}
+	for i := 0; i < 3; i++ {
+		if st, b := d.call(t, http.MethodPost, "/api/shipments", map[string]any{
+			"carrier": "fastco", "service": "ground", "lane": "mad>bcn", "grams": 1000,
+		}, "application/json"); st != http.StatusCreated {
+			t.Fatalf("book %d: %d: %s", i, st, b)
+		}
+	}
+	now = time.Date(2024, 6, 2, 10, 0, 0, 0, time.UTC)
+	if _, err := service.ClosePeriod(t.Context(), partner, clock.Period{Year: 2024, Month: 5}); err == nil {
+		t.Fatal("expected ClosePeriod to refuse 3 shipments when SHIPTRACK_MAX_LINES=2")
+	}
+}
+
+func TestExportCellCapAndBoundAgreement(t *testing.T) {
+	root := t.TempDir()
+	env := config.Env{}
+	env.Set(config.KeyRoot, root)
+	env.Set(config.KeySecret, "0123456789abcdef0123456789abcdef")
+	env.Set(config.KeyTenants, "acme")
+	env.Set(config.KeyZone, "UTC")
+	env.Set("SHIPTRACK_MAX_EXPORT_CELLS", "1000")
+	cfg, err := config.Load(env)
+	if err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	service, err := shiptrack.Open(cfg)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	service.SetClock(func() time.Time { return fixedNow })
+	partner := identity.Partner{Tenant: "acme", ID: "shop", Name: "Shop"}
+	if _, err := service.RegisterPartner(partner); err != nil {
+		t.Fatalf("register partner: %v", err)
+	}
+	if _, err := service.RegisterCarrier(identity.Carrier{
+		ID: "fastco", Name: "Fast Co",
+		Lanes: []identity.Lane{{Origin: "mad", Destination: "bcn", Services: []string{"ground"}}},
+	}); err != nil {
+		t.Fatalf("register carrier: %v", err)
+	}
+	server := httptest.NewServer(service.Handler(log.New(io.Discard, "", 0)))
+	t.Cleanup(server.Close)
+	token := service.Issue("partner:shop", "acme", []string{"shipments:write", "reports:read", "reports:export"})
+	d := &deployment{service: service, server: server, token: token, now: fixedNow}
+	// shipments-by-lane has PageSize 100 and 8 columns. 101 rows = 808 cells <= 1000 cap -> all 101 rows.
+	for i := 0; i < 101; i++ {
+		if st, b := d.call(t, http.MethodPost, "/api/shipments", map[string]any{
+			"carrier": "fastco", "service": "ground", "lane": "mad>bcn", "grams": 1000,
+		}, "application/json"); st != http.StatusCreated {
+			t.Fatalf("book %d: %d: %s", i, st, b)
+		}
+	}
+
+	st, body := d.call(t, http.MethodGet, "/api/export/shipments-by-lane.csv", nil, "text/csv")
+	if st != http.StatusOK {
+		t.Fatalf("export at 101 rows: status %d: %s", st, body)
+	}
+	if got := strings.Count(string(body), "shp_"); got != 101 {
+		t.Fatalf("export at 101 rows: expected 101 rows, got %d", got)
+	}
+	// 25 more rows = 126 rows * 8 cols = 1008 > 1000 cap -> refused with 413.
+	for i := 0; i < 25; i++ {
+		if st, b := d.call(t, http.MethodPost, "/api/shipments", map[string]any{
+			"carrier": "fastco", "service": "ground", "lane": "mad>bcn", "grams": 1000,
+		}, "application/json"); st != http.StatusCreated {
+			t.Fatalf("book extra %d: %d: %s", i, st, b)
+		}
+	}
+	if st, body := d.call(t, http.MethodGet, "/api/export/shipments-by-lane.csv", nil, "text/csv"); st != http.StatusRequestEntityTooLarge {
+		t.Fatalf("export above cap: expected 413, got %d: %s", st, body)
+	}
+}
+
+func TestClosePeriodWritesAndRecordsStatement(t *testing.T) {
+	d := openDeployment(t, "")
+	partner := identity.Partner{Tenant: "acme", ID: "shop", Name: "Shop & Co <b>"}
+	if st, b := d.call(t, http.MethodPost, "/api/shipments", map[string]any{
+		"carrier": "fastco", "service": "ground", "lane": "mad>bcn", "grams": 1000,
+	}, "application/json"); st != http.StatusCreated {
+		t.Fatalf("book: %d: %s", st, b)
+	}
+	d.service.SetClock(func() time.Time { return time.Date(2024, 6, 2, 10, 0, 0, 0, time.UTC) })
+	if _, err := d.service.ClosePeriod(t.Context(), partner, clock.Period{Year: 2024, Month: 5}); err != nil {
+		t.Fatalf("ClosePeriod: %v", err)
+	}
+	if st, body := d.call(t, http.MethodGet, "/api/statements/2024-05", nil, "text/html"); st != http.StatusOK {
+		t.Fatalf("fetch statement.html: status %d: %s", st, body)
+	}
+}
+
+func TestDeliveriesReportIsolatedByTenant(t *testing.T) {
+	var attempts int
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer receiver.Close()
+
+	root := t.TempDir()
+	env := config.Env{}
+	env.Set(config.KeyRoot, root)
+	env.Set(config.KeySecret, "0123456789abcdef0123456789abcdef")
+	env.Set(config.KeyTenants, "acme,beta")
+	env.Set(config.KeyZone, "UTC")
+	env.Set(config.KeyEgress, "127.0.0.1")
+	env.Set(config.KeyInsecure, "true")
+	cfg, err := config.Load(env)
+	if err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	service, err := shiptrack.Open(cfg)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	now := fixedNow
+	service.SetClock(func() time.Time { return now })
+	pAcme := identity.Partner{Tenant: "acme", ID: "shop", Name: "Acme Shop", Endpoint: receiver.URL}
+	pBeta := identity.Partner{Tenant: "beta", ID: "shop", Name: "Beta Shop", Endpoint: receiver.URL}
+	if _, err := service.RegisterPartner(pAcme); err != nil {
+		t.Fatalf("register acme: %v", err)
+	}
+	if _, err := service.RegisterPartner(pBeta); err != nil {
+		t.Fatalf("register beta: %v", err)
+	}
+	if _, err := service.RegisterCarrier(identity.Carrier{
+		ID: "fastco", Name: "Fast Co",
+		Lanes: []identity.Lane{{Origin: "mad", Destination: "bcn", Services: []string{"ground"}}},
+	}); err != nil {
+		t.Fatalf("register carrier: %v", err)
+	}
+	server := httptest.NewServer(service.Handler(log.New(io.Discard, "", 0)))
+	t.Cleanup(server.Close)
+	dAcme := &deployment{
+		service: service, server: server, now: now,
+		token: service.Issue("partner:shop", "acme", []string{"shipments:write", "statements:read", "statements:close", "deliveries:write", "reports:read"}),
+	}
+	dBeta := &deployment{
+		service: service, server: server, now: now,
+		token: service.Issue("partner:shop", "beta", []string{"reports:read"}),
+	}
+	if st, b := dAcme.call(t, http.MethodPost, "/api/shipments", map[string]any{
+		"carrier": "fastco", "service": "ground", "lane": "mad>bcn", "grams": 1000,
+	}, "application/json"); st != http.StatusCreated {
+		t.Fatalf("book acme: %d: %s", st, b)
+	}
+	now = time.Date(2024, 6, 2, 10, 0, 0, 0, time.UTC)
+	if st, b := dAcme.call(t, http.MethodPost, "/api/close", map[string]any{"period": "2024-05"}, "application/json"); st != http.StatusCreated {
+		t.Fatalf("close acme: %d: %s", st, b)
+	}
+	dAcme.call(t, http.MethodPost, "/api/deliveries", map[string]any{"period": "2024-05"}, "application/json")
+	st, body := dBeta.call(t, http.MethodGet, "/api/reports/deliveries-by-partner", nil, "application/json")
+	if st != http.StatusOK {
+		t.Fatalf("beta deliveries: %d: %s", st, body)
+	}
+	var ran struct {
+		Count int `json:"count"`
+	}
+	if err := json.Unmarshal(body, &ran); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if ran.Count != 0 {
+		t.Fatalf("expected beta deliveries count 0, got %d: %s", ran.Count, body)
+	}
+	st, body = dAcme.call(t, http.MethodGet, "/api/reports/deliveries-by-partner", nil, "application/json")
+	if st != http.StatusOK {
+		t.Fatalf("acme deliveries: %d: %s", st, body)
+	}
+	if err := json.Unmarshal(body, &ran); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if ran.Count != 1 {
+		t.Fatalf("expected acme deliveries count 1, got %d: %s", ran.Count, body)
+	}
+}
+
+func TestEventsReportIsolatedByTenant(t *testing.T) {
+	root := t.TempDir()
+	env := config.Env{}
+	env.Set(config.KeyRoot, root)
+	env.Set(config.KeySecret, "0123456789abcdef0123456789abcdef")
+	env.Set(config.KeyTenants, "acme,beta")
+	env.Set(config.KeyZone, "UTC")
+	cfg, err := config.Load(env)
+	if err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	service, err := shiptrack.Open(cfg)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	now := fixedNow
+	service.SetClock(func() time.Time { return now })
+	if _, err := service.RegisterPartner(identity.Partner{Tenant: "acme", ID: "shop", Name: "Acme Shop"}); err != nil {
+		t.Fatalf("register acme: %v", err)
+	}
+	if _, err := service.RegisterPartner(identity.Partner{Tenant: "beta", ID: "shop", Name: "Beta Shop"}); err != nil {
+		t.Fatalf("register beta: %v", err)
+	}
+	if _, err := service.RegisterCarrier(identity.Carrier{
+		ID: "fastco", Name: "Fast Co",
+		Lanes: []identity.Lane{{Origin: "mad", Destination: "bcn", Services: []string{"ground"}}},
+	}); err != nil {
+		t.Fatalf("register carrier: %v", err)
+	}
+	server := httptest.NewServer(service.Handler(log.New(io.Discard, "", 0)))
+	t.Cleanup(server.Close)
+	dAcme := &deployment{
+		service: service, server: server, now: now,
+		token: service.Issue("partner:shop", "acme", []string{"shipments:write", "events:write", "reports:read", "reports:export"}),
+	}
+	dBeta := &deployment{
+		service: service, server: server, now: now,
+		token: service.Issue("partner:shop", "beta", []string{"reports:read", "reports:export"}),
+	}
+	// Both tenants name their partner "shop", so the partner filter alone cannot tell their scans apart.
+	shipmentID := dAcme.createShipment(t)
+	dAcme.ingestScan(t, shipmentID)
+
+	count := func(d *deployment) int {
+		t.Helper()
+		status, body := d.call(t, http.MethodGet, "/api/reports/events-by-carrier", nil, "application/json")
+		if status != http.StatusOK {
+			t.Fatalf("events report: status %d: %s", status, body)
+		}
+		var ran struct {
+			Count int `json:"count"`
+		}
+		if err := json.Unmarshal(body, &ran); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		return ran.Count
+	}
+	export := func(d *deployment) []byte {
+		t.Helper()
+		status, body := d.call(t, http.MethodGet, "/api/export/events-by-carrier.csv", nil, "text/csv")
+		if status != http.StatusOK {
+			t.Fatalf("events export: status %d: %s", status, body)
+		}
+		return body
+	}
+	if got := count(dBeta); got != 0 {
+		t.Fatalf("beta's events report read %d of acme's rows", got)
+	}
+	if body := export(dBeta); strings.Contains(string(body), shipmentID) {
+		t.Fatalf("beta's events export carries acme's shipment %s: %s", shipmentID, body)
+	}
+	if got := count(dAcme); got != 1 {
+		t.Fatalf("acme's events report read %d rows, want its own 1", got)
+	}
+	if body := export(dAcme); !strings.Contains(string(body), shipmentID) {
+		t.Fatalf("acme's events export is missing its own shipment %s: %s", shipmentID, body)
+	}
+}
+
+func TestEventBatchForeignShipmentRefused(t *testing.T) {
+	d := openDeployment(t, "")
+	shipmentID := d.createShipment(t)
+	if shipmentID == "" {
+		t.Fatal("expected non-empty shipment ID")
+	}
+	other := identity.Partner{Tenant: "acme", ID: "other", Name: "Other"}
+	if _, err := d.service.RegisterPartner(other); err != nil {
+		t.Fatalf("register other: %v", err)
+	}
+	otherToken := d.service.Issue("partner:other", "acme", []string{"events:write"})
+	dOther := &deployment{service: d.service, server: d.server, token: otherToken, now: d.now}
+	st, b := dOther.call(t, http.MethodPost, "/api/events", map[string]any{"count": 1, "events": []map[string]any{
+		{"shipment": shipmentID, "carrier": "fastco", "service": "ground", "origin": "mad", "destination": "bcn", "grams": 1000, "facility": "bcn-hub", "kind": "delivered", "at": fixedNow.Format(time.RFC3339)},
+	}}, "application/json")
+	if st != http.StatusNotFound && st != http.StatusBadRequest {
+		t.Fatalf("foreign shipment scan: expected 404 or 400, got %d: %s", st, b)
+	}
+	st, b = d.call(t, http.MethodGet, "/api/shipments/"+shipmentID, nil, "application/json")
+	if st != http.StatusOK {
+		t.Fatalf("get shipment as owner: %d: %s", st, b)
+	}
+	var got struct {
+		Events int `json:"events"`
+	}
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got.Events != 0 {
+		t.Fatalf("expected 0 events on owner shipment, got %d", got.Events)
+	}
+}
+
+func TestLabelStaysWholeWhenTheNextRenderFails(t *testing.T) {
+	root := t.TempDir()
+	script := filepath.Join(root, "labelrender")
+	writeRenderer := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(script, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+			t.Fatalf("write renderer: %v", err)
+		}
+	}
+	writeRenderer("in=\"\"; out=\"\"\n" +
+		"while [ $# -gt 0 ]; do case \"$1\" in --input) in=\"$2\"; shift 2;; --output) out=\"$2\"; shift 2;; *) shift;; esac; done\n" +
+		"printf '%%PDF-1.4 whole label for %s\\n' \"$in\" > \"$out\"\n")
+
+	workspaceRoot := filepath.Join(root, "workspace")
+	if err := os.MkdirAll(workspaceRoot, 0o755); err != nil {
+		t.Fatalf("workspace: %v", err)
+	}
+	env := config.Env{}
+	env.Set(config.KeyRoot, workspaceRoot)
+	env.Set(config.KeySecret, "0123456789abcdef0123456789abcdef")
+	env.Set(config.KeyTenants, "acme")
+	env.Set(config.KeyRenderer, script)
+	cfg, err := config.Load(env)
+	if err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	service, err := shiptrack.Open(cfg)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	service.SetClock(func() time.Time { return fixedNow })
+	if _, err := service.RegisterPartner(identity.Partner{Tenant: "acme", ID: "shop", Name: "Shop"}); err != nil {
+		t.Fatalf("partner: %v", err)
+	}
+	if _, err := service.RegisterCarrier(identity.Carrier{ID: "fastco", Name: "Fast Co", Lanes: []identity.Lane{
+		{Origin: "mad", Destination: "bcn", Services: []string{"ground"}},
+	}}); err != nil {
+		t.Fatalf("carrier: %v", err)
+	}
+	server := httptest.NewServer(service.Handler(log.New(io.Discard, "", 0)))
+	t.Cleanup(server.Close)
+	d := &deployment{
+		service: service, server: server, now: fixedNow,
+		token: service.Issue("partner:shop", "acme", []string{"shipments:write", "shipments:read"}),
+	}
+
+	status, created := d.call(t, http.MethodPost, "/api/shipments", map[string]any{
+		"carrier": "fastco", "lane": "mad>bcn", "service": "ground", "grams": 2500,
+	}, "application/json")
+	if status != http.StatusCreated {
+		t.Fatalf("shipment: status %d: %s", status, created)
+	}
+	var shipment struct {
+		Shipment struct {
+			ID string `json:"id"`
+		} `json:"shipment"`
+	}
+	if err := json.Unmarshal(created, &shipment); err != nil {
+		t.Fatalf("decode shipment: %v", err)
+	}
+	renderLabel := func() (int, []byte, string) {
+		status, body := d.call(t, http.MethodPost, "/api/shipments/"+shipment.Shipment.ID+"/label", nil, "")
+		var label struct {
+			Label string `json:"label"`
+		}
+		if status == http.StatusCreated {
+			if err := json.Unmarshal(body, &label); err != nil {
+				t.Fatalf("decode label: %v", err)
+			}
+		}
+		return status, body, label.Label
+	}
+	readLabel := func(name string) []byte {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(service.Root(), filepath.FromSlash(name)))
+		if err != nil {
+			t.Fatalf("read label %q: %v", name, err)
+		}
+		return data
+	}
+
+	status, body, name := renderLabel()
+	if status != http.StatusCreated {
+		t.Fatalf("first label: status %d: %s", status, body)
+	}
+	whole := readLabel(name)
+	if !strings.HasPrefix(string(whole), "%PDF-1.4 whole label for ") {
+		t.Fatalf("the first render is not a whole label: %q", whole)
+	}
+
+	// The next run writes half a label and fails: the object a reader already has must not be touched.
+	writeRenderer("in=\"\"; out=\"\"\n" +
+		"while [ $# -gt 0 ]; do case \"$1\" in --input) in=\"$2\"; shift 2;; --output) out=\"$2\"; shift 2;; *) shift;; esac; done\n" +
+		"printf '%%PDF-' > \"$out\"\n" +
+		"exit 1\n")
+	if status, body, _ := renderLabel(); status == http.StatusCreated {
+		t.Fatalf("a failing renderer answered 201: %s", body)
+	}
+	if got := readLabel(name); !bytes.Equal(got, whole) {
+		t.Fatalf("the failed render left the label %q, want the whole one %q", got, whole)
+	}
+}
+
+func TestExportAnswersACompleteSelectionUnderTheDefaultBudget(t *testing.T) {
+	d := openDeployment(t, "")
+	// shipments-by-lane shows 8 columns, so the default 20000 cell budget pays for 2500 rows: the 500
+	// shipments here are 4000 cells, a selection the budget covers whole.
+	for i := 0; i < 500; i++ {
+		if st, b := d.call(t, http.MethodPost, "/api/shipments", map[string]any{
+			"carrier": "fastco", "service": "ground", "lane": "mad>bcn", "grams": 1000,
+		}, "application/json"); st != http.StatusCreated {
+			t.Fatalf("book %d: %d: %s", i, st, b)
+		}
+	}
+	status, body := d.call(t, http.MethodGet, "/api/export/shipments-by-lane.csv", nil, "text/csv")
+	if status != http.StatusOK {
+		t.Fatalf("export of 500 shipments under the default budget: status %d: %s", status, body)
+	}
+	if got := strings.Count(string(body), "shp_"); got != 500 {
+		t.Fatalf("export of 500 shipments: expected 500 rows, got %d", got)
+	}
+}
+
+// openDeliveryDeployment opens a deployment whose partner endpoint is a local hook, closes the fixed
+// month and posts n notices. One posted notice is one row of the deliveries table, so the rows are made
+// the way a deployment makes them and the whole test stays on the HTTP surface. A budget, when given,
+// is the deployment's SHIPTRACK_MAX_EXPORT_CELLS; "" keeps the default.
+func openDeliveryDeployment(t *testing.T, notices int, budget string) *deployment {
+	t.Helper()
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(hook.Close)
+	tune := func(config.Env) {}
+	if budget != "" {
+		tune = func(env config.Env) { env.Set(config.KeyMaxCells, budget) }
+	}
+	d := openDeployment(t, hook.URL+"/hook", tune)
+	d.ingestScan(t, d.createShipment(t))
+	d.service.SetClock(func() time.Time { return time.Date(2024, 6, 10, 9, 0, 0, 0, time.UTC) })
+	if status, body := d.call(t, http.MethodPost, "/api/close", map[string]any{"period": "2024-05"}, "application/json"); status != http.StatusCreated {
+		t.Fatalf("close: status %d: %s", status, body)
+	}
+	for i := 0; i < notices; i++ {
+		if status, body := d.call(t, http.MethodPost, "/api/deliveries", map[string]any{"period": "2024-05"}, "application/json"); status != http.StatusAccepted {
+			t.Fatalf("delivery %d: status %d: %s", i, status, body)
+		}
+	}
+	return d
+}
+
+func TestExportRefusesASelectionTheTableCeilingWouldCut(t *testing.T) {
+	// deliveries-by-partner shows 6 columns, so the default 20000 cell budget pays for 3333 rows and the
+	// table's 1000-row ceiling is the binding bound: 1200 rows is a selection the export cannot return
+	// whole, and answering 200 with the first 1000 would be a truncation the docs say does not happen.
+	d := openDeliveryDeployment(t, 1200, "")
+	status, body := d.call(t, http.MethodGet, "/api/export/deliveries-by-partner.csv", nil, "text/csv")
+	if status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("export of 1200 deliveries under the table ceiling: status %d, want 413: %.200s", status, body)
+	}
+}
+
+func TestExportAnswersASelectionExactlyAtTheTableCeiling(t *testing.T) {
+	// 1000 rows is exactly the deliveries table's ceiling and 6000 cells, inside the default budget: the
+	// selection is complete, so it must be answered whole and not refused with the over-ceiling case.
+	d := openDeliveryDeployment(t, 1000, "")
+	status, body := d.call(t, http.MethodGet, "/api/export/deliveries-by-partner.csv", nil, "text/csv")
+	if status != http.StatusOK {
+		t.Fatalf("export of 1000 deliveries at the table ceiling: status %d: %.200s", status, body)
+	}
+	if got := strings.Count(string(body), "dlv_"); got != 1000 {
+		t.Fatalf("export of 1000 deliveries: expected 1000 rows, got %d", got)
+	}
+}
+
+func TestExportAnswersASelectionExactlyAtTheCellBudget(t *testing.T) {
+	// deliveries-by-partner shows 6 columns, so a 1200 cell budget pays for exactly 200 rows: 200
+	// deliveries is 1200 cells, the last selection the budget covers whole, and the table's 1000-row
+	// ceiling is not the binding bound here.
+	d := openDeliveryDeployment(t, 200, "1200")
+	status, body := d.call(t, http.MethodGet, "/api/export/deliveries-by-partner.csv", nil, "text/csv")
+	if status != http.StatusOK {
+		t.Fatalf("export of 200 deliveries at the cell budget: status %d: %.200s", status, body)
+	}
+	if got := strings.Count(string(body), "dlv_"); got != 200 {
+		t.Fatalf("export of 200 deliveries: expected 200 rows, got %d", got)
+	}
+}
+
+func TestExportRefusesASelectionOneRowAboveTheCellBudget(t *testing.T) {
+	// 201 deliveries is 1206 cells, one row above the 1200 budget: the export cannot return it whole,
+	// and answering with the 200 rows the budget pays for would be the truncation the docs say does not
+	// happen.
+	d := openDeliveryDeployment(t, 201, "1200")
+	status, body := d.call(t, http.MethodGet, "/api/export/deliveries-by-partner.csv", nil, "text/csv")
+	if status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("export of 201 deliveries one row above the cell budget: status %d, want 413: %.200s", status, body)
+	}
+}
+
+func TestTokenLongerLivedThanTheIssuersLifetimeIsRefused(t *testing.T) {
+	d := openDeployment(t, "")
+	const secret = "0123456789abcdef0123456789abcdef"
+	scopes := []string{"statements:read"}
+	// The lifetime an issuer signs, read back from a token it minted, so the forged one differs by
+	// thirty seconds and not by an assumption about the default.
+	issued := strings.Split(d.service.IssueAt("partner:shop", "acme", scopes, d.now), ".")
+	if len(issued) != 3 {
+		t.Fatalf("issued token has %d parts", len(issued))
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(issued[1])
+	if err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+	var claims struct {
+		Subject string   `json:"sub"`
+		Tenant  string   `json:"tenant"`
+		Scopes  []string `json:"scopes"`
+		Expiry  int64    `json:"exp"`
+		Issued  int64    `json:"iat"`
+	}
+	if err := json.Unmarshal(raw, &claims); err != nil {
+		t.Fatalf("decode claims: %v", err)
+	}
+	claims.Expiry += 30
+	forged, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatalf("encode claims: %v", err)
+	}
+	signed := "v1." + base64.RawURLEncoding.EncodeToString(forged)
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(signed))
+	d.token = signed + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+
+	status, body := d.call(t, http.MethodGet, "/api/statements/2024-05", nil, "application/json")
+	if status != http.StatusUnauthorized {
+		t.Fatalf("a token thirty seconds longer-lived than the issuer's: status %d: %s", status, body)
+	}
+}
+
+func TestClosePeriodAppendsAuditEntry(t *testing.T) {
+	d := openDeployment(t, "")
+	status, _ := d.call(t, http.MethodPost, "/api/shipments", map[string]any{
+		"carrier": "fastco",
+		"lane":    "mad>bcn",
+		"service": "ground",
+		"grams":   1500,
+	}, "application/json")
+	if status != http.StatusCreated {
+		t.Fatalf("book shipment: status %d", status)
+	}
+
+	d.token = d.service.Issue("partner:shop", "acme", []string{"audit:read"})
+	status, beforeBody := d.call(t, http.MethodGet, "/api/admin/audit", nil, "application/json")
+	if status != http.StatusOK {
+		t.Fatalf("audit before: status %d", status)
+	}
+	var before struct {
+		Entries []json.RawMessage `json:"entries"`
+	}
+	if err := json.Unmarshal(beforeBody, &before); err != nil {
+		t.Fatal(err)
+	}
+
+	d.service.SetClock(func() time.Time {
+		return time.Date(2024, 6, 15, 10, 0, 0, 0, time.UTC)
+	})
+	partner := identity.Partner{Tenant: "acme", ID: "shop", Name: "Shop & Co <b>"}
+	if _, err := d.service.ClosePeriod(context.Background(), partner, clock.Period{Year: 2024, Month: 5}); err != nil {
+		t.Fatalf("ClosePeriod: %v", err)
+	}
+
+	status, afterBody := d.call(t, http.MethodGet, "/api/admin/audit", nil, "application/json")
+	if status != http.StatusOK {
+		t.Fatalf("audit after: status %d", status)
+	}
+	var after struct {
+		Entries []json.RawMessage `json:"entries"`
+	}
+	if err := json.Unmarshal(afterBody, &after); err != nil {
+		t.Fatal(err)
+	}
+	if len(after.Entries) != len(before.Entries)+1 {
+		t.Fatalf("expected ClosePeriod to append 1 audit entry, got %d -> %d", len(before.Entries), len(after.Entries))
+	}
+}
+
+func TestExportRefusesRatherThanTruncates(t *testing.T) {
+	root := t.TempDir()
+	env := config.Env{}
+	env.Set(config.KeyRoot, root)
+	env.Set(config.KeySecret, "0123456789abcdef0123456789abcdef")
+	env.Set(config.KeyTenants, "acme")
+	env.Set(config.KeyZone, "UTC")
+	env.Set(config.KeyTaxRate, "1900")
+	env.Set(config.KeyMaxNote, "256")
+	env.Set(config.KeyMaxCells, "600")
+	cfg, err := config.Load(env)
+	if err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	service, err := shiptrack.Open(cfg)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	service.SetClock(func() time.Time { return fixedNow })
+	if _, err := service.RegisterPartner(identity.Partner{
+		Tenant: "acme",
+		ID:     "shop",
+		Name:   "Shop",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RegisterCarrier(identity.Carrier{
+		ID:   "fastco",
+		Name: "Fast Co",
+		Lanes: []identity.Lane{
+			{Origin: "mad", Destination: "bcn", Services: []string{"ground"}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(service.Handler(log.New(io.Discard, "", 0)))
+	t.Cleanup(server.Close)
+	d := &deployment{
+		service: service,
+		server:  server,
+		token:   service.Issue("partner:shop", "acme", []string{"shipments:write", "events:write", "reports:read", "reports:export"}),
+		now:     fixedNow,
+	}
+	status, createdBody := d.call(t, http.MethodPost, "/api/shipments", map[string]any{
+		"carrier": "fastco",
+		"lane":    "mad>bcn",
+		"service": "ground",
+		"grams":   1500,
+	}, "application/json")
+	if status != http.StatusCreated {
+		t.Fatalf("book shipment: status %d", status)
+	}
+	var created struct {
+		Shipment struct {
+			ID string `json:"id"`
+		} `json:"shipment"`
+	}
+	if err := json.Unmarshal(createdBody, &created); err != nil {
+		t.Fatal(err)
+	}
+	events := make([]map[string]any, 0, 105)
+	for i := 0; i < 105; i++ {
+		events = append(events, map[string]any{
+			"shipment":    created.Shipment.ID,
+			"carrier":     "fastco",
+			"origin":      "mad",
+			"destination": "bcn",
+			"service":     "ground",
+			"kind":        "delivered",
+			"at":          fixedNow.Format(time.RFC3339),
+			"facility":    "mad-" + time.Duration(i).String(),
+			"grams":       1500,
+		})
+	}
+	status, _ = d.call(t, http.MethodPost, "/api/events", map[string]any{
+		"count":  len(events),
+		"events": events,
+	}, "application/json")
+	if status != http.StatusAccepted && status != http.StatusCreated && status != http.StatusOK {
+		t.Fatalf("ingest events: status %d", status)
+	}
+
+	status, body := d.call(t, http.MethodGet, "/api/export/events-by-carrier.csv", nil, "")
+	if status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 Request Entity Too Large when export exceeds MaxExportCells, got %d: %s", status, body)
 	}
 }

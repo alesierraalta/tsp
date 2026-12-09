@@ -147,6 +147,7 @@ var catalog = []Table{
 		Name: "deliveries",
 		Columns: []Column{
 			{Name: "id", Kind: KindText},
+			{Name: "tenant", Kind: KindText},
 			{Name: "partner", Kind: KindText},
 			{Name: "endpoint", Kind: KindText},
 			{Name: "status", Kind: KindText},

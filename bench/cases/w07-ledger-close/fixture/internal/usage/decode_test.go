@@ -82,6 +82,11 @@ func TestDecodeStreamReadsTheHeaderThenTheLines(t *testing.T) {
 	if _, err := DecodeStream(strings.NewReader(overstated), limits()); !errors.Is(err, ErrMalformed) {
 		t.Fatalf("a stream that claims two lines and carries one was accepted: %v", err)
 	}
+	trailing := `{"count":1}{"extra":1}` + "\n" +
+		`{"id":"evt-0003-abcd","account":"team-api","metric":"message","quantity":5,"unit_amount":20,"currency":"USD","occurred_at":"2024-05-10T12:00:00Z"}` + "\n"
+	if _, err := DecodeStream(strings.NewReader(trailing), limits()); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("a stream header with a trailing value was accepted: %v", err)
+	}
 }
 
 func TestBatchValidationAppliesTheCapsAndTheWindow(t *testing.T) {

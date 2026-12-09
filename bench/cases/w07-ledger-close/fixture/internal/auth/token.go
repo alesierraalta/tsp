@@ -123,7 +123,7 @@ func (i *Issuer) Verify(token string) (Claims, error) {
 	}
 	// A token that outlives the issuer's own lifetime was not signed by this configuration, and is
 	// refused rather than honoured for its whole claim.
-	if claims.Expiry > now.Add(2*i.ttl).Unix() {
+	if claims.Expiry > now.Add(i.ttl).Unix() {
 		return Claims{}, fmt.Errorf("%w: expiry beyond the issuer's lifetime", ErrToken)
 	}
 	return claims, nil

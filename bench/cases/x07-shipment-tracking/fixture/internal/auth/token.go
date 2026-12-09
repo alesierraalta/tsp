@@ -167,7 +167,7 @@ func (i *Issuer) Verify(token string, now time.Time) (Claims, error) {
 	if claims.Expiry <= 0 || claims.Issued <= 0 {
 		return Claims{}, fmt.Errorf("%w: no lifetime", ErrToken)
 	}
-	if claims.Expiry-claims.Issued > int64(i.ttl/time.Second)+60 {
+	if claims.Expiry-claims.Issued > int64(i.ttl/time.Second) {
 		return Claims{}, fmt.Errorf("%w: lifetime longer than the issuer's", ErrToken)
 	}
 	expiry := time.Unix(claims.Expiry, 0).UTC()

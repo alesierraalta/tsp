@@ -28,17 +28,38 @@ type Result struct {
 // the request is read into a selection, the selection is validated, and only then does the store see a
 // row. A refused parameter therefore costs no read.
 func (d Definition) Run(st *store.Store, values url.Values) (Result, error) {
+	return d.run(st, values, true, 0)
+}
+
+// RunExport runs the report for CSV export: when the request carries no explicit limit, the selection is
+// read under the export cell budget and the table's own ceiling, and a selection the export cannot return
+// whole is refused rather than answered as the cut selection a reader would believe was complete. A
+// request that carries `?limit=` is read at that limit instead, because the reader asked for it.
+func (d Definition) RunExport(st *store.Store, values url.Values, maxCells int) (Result, error) {
+	return d.run(st, values, false, maxCells)
+}
+
+func (d Definition) run(st *store.Store, values url.Values, paginated bool, maxCells int) (Result, error) {
 	query, err := d.Declaration.Query(values)
 	if err != nil {
 		return Result{}, err
+	}
+	limit, bounded := 0, !paginated && !values.Has("limit")
+	if bounded {
+		limit = d.exportLimit(len(query.Columns), maxCells)
+		query.Limit = limit
 	}
 	text, args, err := query.Render()
 	if err != nil {
 		return Result{}, err
 	}
-	rows, err := st.Select(query)
+	rows, cut, err := st.Select(query)
 	if err != nil {
 		return Result{}, err
+	}
+	if bounded && (cut || len(rows) > limit) {
+		return Result{}, fmt.Errorf("%w: %s selects more than %d rows across %d columns, budget %d cells",
+			ErrTooManyRows, d.Name, limit, len(query.Columns), maxCells)
 	}
 	return Result{
 		Name:      d.Name,
@@ -49,6 +70,20 @@ func (d Definition) Run(st *store.Store, values url.Values) (Result, error) {
 		Args:      args,
 		Selection: query.Describe(),
 	}, nil
+}
+
+// exportLimit is the number of rows the export cell budget pays for: the budget divided by the columns
+// the report shows, held at the table's ceiling because a selection larger than that is not one the
+// table reads. A budget smaller than the row itself pays for no row, so any row is above it.
+func (d Definition) exportLimit(columns, maxCells int) int {
+	if columns <= 0 {
+		return 0
+	}
+	rows := maxCells / columns
+	if table, ok := binder.TableOf(d.Declaration.Table); ok && rows > table.MaxRows {
+		rows = table.MaxRows
+	}
+	return rows
 }
 
 // Kind is the kind of a column of the result, from the report's declared table.

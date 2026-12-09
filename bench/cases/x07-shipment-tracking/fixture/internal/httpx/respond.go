@@ -15,6 +15,7 @@ import (
 	"example.com/shiptrack/internal/labels"
 	"example.com/shiptrack/internal/money"
 	"example.com/shiptrack/internal/notify"
+	"example.com/shiptrack/internal/report"
 	"example.com/shiptrack/internal/statement"
 	"example.com/shiptrack/internal/store"
 	"example.com/shiptrack/internal/workspace"
@@ -104,6 +105,8 @@ func Error(w http.ResponseWriter, err error) {
 		JSONError(w, http.StatusBadRequest, "invalid selection", err.Error())
 	case errors.Is(err, binder.ErrUnknownTable), errors.Is(err, binder.ErrUnknownColumn):
 		JSONError(w, http.StatusInternalServerError, "internal error", "the report definition is not valid")
+	case errors.Is(err, report.ErrTooManyRows):
+		JSONError(w, http.StatusRequestEntityTooLarge, "too large", "the export cannot be returned whole")
 	case errors.Is(err, workspace.ErrNoObject), errors.Is(err, store.ErrNotFound):
 		JSONError(w, http.StatusNotFound, "not found", "no such object")
 	case errors.Is(err, workspace.ErrBadName), errors.Is(err, workspace.ErrOutside):

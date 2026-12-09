@@ -114,10 +114,18 @@ func DecodeStream(r io.Reader, limits Limits) (Batch, error) {
 	if err := decoder.Decode(&header); err != nil {
 		return Batch{}, fmt.Errorf("%w: header: %v", ErrMalformed, err)
 	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return Batch{}, fmt.Errorf("%w: header: trailing data", ErrMalformed)
+	}
 	if header.Count < 0 || header.Count > limits.MaxBatch {
 		return Batch{}, fmt.Errorf("%w: count %d is not in 0..%d", ErrTooLarge, header.Count, limits.MaxBatch)
 	}
-	payload := make([][]byte, 0, header.Count)
+	capHint := header.Count
+	if maxCap := len(data) / minEventBytes; capHint > maxCap {
+		capHint = maxCap
+	}
+	payload := make([][]byte, 0, capHint)
 	for _, line := range lines[1:] {
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue

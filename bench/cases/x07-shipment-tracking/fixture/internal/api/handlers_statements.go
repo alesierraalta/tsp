@@ -75,6 +75,10 @@ func (a *API) closeStatement(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("partner %q has no shipments in %s", p.partner.ID, period))
 		return
 	}
+	if max := a.deps.Config.Caps.MaxLines; max > 0 && len(items) > max {
+		httpx.Error(w, fmt.Errorf("%w: %d lines is above %d", statement.ErrTooMany, len(items), max))
+		return
+	}
 	built, err := statement.Build(p.partner, period, items, a.deps.Book.TaxBasisPoints(), now)
 	if err != nil {
 		httpx.Error(w, err)
@@ -253,6 +257,7 @@ func (a *API) deliverStatement(w http.ResponseWriter, r *http.Request) {
 	delivery, err := a.deps.Notify.Deliver(r.Context(), p.partner, p.partner.Endpoint, payload)
 	stored, storeErr := a.deps.Store.RecordDelivery(store.Delivery{
 		ID:       delivery.ID,
+		Tenant:   p.partner.Tenant,
 		Partner:  delivery.Partner,
 		Endpoint: delivery.Endpoint,
 		Status:   delivery.Status,

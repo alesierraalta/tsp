@@ -133,7 +133,7 @@ func Build(partner identity.Partner, period clock.Period, items []Item, taxBasis
 		weights = append(weights, item.Grams)
 		// A line can never be charged more tax than the freight it rides on: the ceiling is the line's own
 		// freight, so a statement's tax is spread over the lines and never lands on one of them twice.
-		ceilings = append(ceilings, lineTotal)
+		ceilings = append(ceilings, item.Base)
 	}
 	tax, err := money.ApplyBasisPoints(net, taxBasisPoints)
 	if err != nil {

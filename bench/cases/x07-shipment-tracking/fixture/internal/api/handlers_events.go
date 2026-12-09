@@ -34,8 +34,9 @@ func (a *API) ingestLimits() events.Limits {
 
 // ingestEvents accepts a batch of carrier scans. The tenant and the partner come from the token; the body
 // names the shipment, the carrier and the lane, and each is validated against the directory before it
-// reaches the store. A batch that fails validation stores nothing: a partially accepted batch would leave
-// the sender unable to tell which scans landed.
+// reaches the store. A scan is stored as it passes, so a batch refused part-way keeps the scans before
+// the refusal: the store write and the trail entry are not one transaction, which is what the operations
+// document describes.
 func (a *API) ingestEvents(w http.ResponseWriter, r *http.Request) {
 	p, ok := principalOf(r)
 	if !ok {
@@ -58,6 +59,11 @@ func (a *API) ingestEvents(w http.ResponseWriter, r *http.Request) {
 		event, err := wire.Validate(now, p.partner, a.deps.Directory, a.ingestLimits())
 		if err != nil {
 			httpx.JSONError(w, http.StatusBadRequest, "invalid", fmt.Sprintf("event %d: %v", i, err))
+			return
+		}
+		shipment, err := a.deps.Store.Shipment(event.Shipment)
+		if err != nil || shipment.Tenant != p.partner.Tenant || shipment.Partner != p.partner.ID {
+			httpx.JSONError(w, http.StatusNotFound, "not found", fmt.Sprintf("event %d: unknown shipment %q", i, event.Shipment))
 			return
 		}
 		if err := a.deps.Store.AddEvent(event); err != nil {

@@ -138,7 +138,7 @@ func (a *API) exportReport(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, err)
 		return
 	}
-	result, err := definition.Run(a.deps.Store, values)
+	result, err := definition.RunExport(a.deps.Store, values, a.deps.Config.Caps.MaxExportCells)
 	if err != nil {
 		httpx.Error(w, err)
 		return
@@ -180,7 +180,8 @@ func (a *API) exportReport(w http.ResponseWriter, r *http.Request) {
 }
 
 // scopedValues fills a request's parameters in for one partner. The partner filter is set to the
-// principal's partner, and an order or a limit the definition does not declare is refused by the binder.
+// principal's partner and the tenant filter to the principal's tenant, both after the request's
+// parameters are read; an order or a limit the definition does not declare is refused by the binder.
 func scopedValues(values url.Values, definition report.Definition, p principal) (url.Values, error) {
 	scoped := url.Values{}
 	for key, list := range values {
@@ -189,13 +190,8 @@ func scopedValues(values url.Values, definition report.Definition, p principal) 
 	if _, ok := definition.Declaration.Filter("partner"); ok {
 		scoped.Set("partner", p.partner.ID)
 	}
-	if definition.Declaration.Table != "events" {
-		// Every table but events carries a tenant column as well; the partner filter already scopes the
-		// selection, and a tenant parameter a request sends is replaced with the token's when the report
-		// declares one.
-		if _, ok := definition.Declaration.Filter("tenant"); ok {
-			scoped.Set("tenant", p.partner.Tenant)
-		}
+	if _, ok := definition.Declaration.Filter("tenant"); ok {
+		scoped.Set("tenant", p.partner.Tenant)
 	}
 	if err := definition.Declaration.Validate(); err != nil {
 		return nil, fmt.Errorf("api: report %q: %w", definition.Name, err)

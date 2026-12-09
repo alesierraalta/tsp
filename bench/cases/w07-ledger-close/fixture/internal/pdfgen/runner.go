@@ -82,11 +82,10 @@ func Args(source, target string) ([]string, error) {
 // checked for size and regularity first; the output is checked for size, regularity and the PDF
 // signature afterwards.
 func (r *Runner) Render(ctx context.Context, source, target string) error {
-	args, err := Args(source, target)
-	if err != nil {
+	if _, err := Args(source, target); err != nil {
 		return err
 	}
-	input, err := os.Stat(source)
+	input, err := os.Lstat(source)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrArguments, err)
 	}
@@ -96,32 +95,51 @@ func (r *Runner) Render(ctx context.Context, source, target string) error {
 	if output, err := os.Lstat(target); err == nil && output.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("%w: %q is a symbolic link", ErrArguments, target)
 	}
+	tmpFile, err := os.CreateTemp(filepath.Dir(target), "statement-*.pdf")
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrFailed, err)
+	}
+	tmpPath := tmpFile.Name()
+	tmpFile.Close()
+	defer os.Remove(tmpPath)
+
+	tmpArgs, err := Args(source, tmpPath)
+	if err != nil {
+		return err
+	}
 	stderr := &cappedBuffer{limit: MaxStderrBytes}
-	command := exec.CommandContext(ctx, r.binary, args...)
+	command := exec.CommandContext(ctx, r.binary, tmpArgs...)
 	command.Env = append([]string(nil), r.env...)
 	command.Stderr = stderr
 	command.Stdout = stderr
 	if err := command.Run(); err != nil {
 		return fmt.Errorf("%w: %v: %s", ErrFailed, err, stderr.String())
 	}
-	rendered, err := os.Lstat(target)
+	rendered, err := os.Lstat(tmpPath)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrFailed, err)
 	}
 	if !rendered.Mode().IsRegular() || rendered.Size() == 0 || rendered.Size() > MaxOutputBytes {
-		return fmt.Errorf("%w: %d bytes at %q", ErrOutput, rendered.Size(), target)
+		return fmt.Errorf("%w: %d bytes at %q", ErrOutput, rendered.Size(), tmpPath)
 	}
 	header := make([]byte, 5)
-	file, err := os.Open(target)
+	file, err := os.Open(tmpPath)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrFailed, err)
 	}
-	defer file.Close()
-	if _, err := file.Read(header); err != nil {
-		return fmt.Errorf("%w: %v", ErrFailed, err)
+	_, readErr := file.Read(header)
+	file.Close()
+	if readErr != nil {
+		return fmt.Errorf("%w: %v", ErrFailed, readErr)
 	}
 	if !bytes.Equal(header, []byte("%PDF-")) {
-		return fmt.Errorf("%w: %q does not start with a PDF signature", ErrOutput, target)
+		return fmt.Errorf("%w: %q does not start with a PDF signature", ErrOutput, tmpPath)
+	}
+	if err := os.Chmod(tmpPath, 0o644); err != nil {
+		return fmt.Errorf("%w: %v", ErrFailed, err)
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		return fmt.Errorf("%w: %v", ErrFailed, err)
 	}
 	return nil
 }

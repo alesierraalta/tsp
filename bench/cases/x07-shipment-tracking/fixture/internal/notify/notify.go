@@ -140,6 +140,10 @@ func retryable(err error) bool {
 		errors.Is(err, egress.ErrRedirect), errors.Is(err, egress.ErrNoGuard):
 		return false
 	case errors.Is(err, egress.ErrStatus):
+		var se egress.StatusError
+		if errors.As(err, &se) && se.Code >= 400 && se.Code < 500 {
+			return false
+		}
 		return true
 	}
 	// A connection failure, a timeout and a truncated response are worth one more attempt.

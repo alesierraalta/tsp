@@ -62,8 +62,9 @@ needs; a suffix match gets the default port only.
 A report is a declared selection. `GET /api/reports` lists the catalog, its parameters and its
 selection. An export writes the same selection as CSV under `<root>/exports/<partner>/<report>-<period>.csv`
 and answers with the bytes; its header names the selection it ran, with `?` in place of every value. An
-export above `SHIPTRACK_MAX_EXPORT_CELLS` is refused rather than truncated. A report's partner filter is
-set from the token, so a request cannot read another partner's rows.
+export above `SHIPTRACK_MAX_EXPORT_CELLS`, or above the report's row ceiling, is refused rather than
+truncated. A report's partner filter is set from the token, so a request cannot read another partner's
+rows.
 
 ## What the service does not do
 

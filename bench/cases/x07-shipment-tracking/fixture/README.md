@@ -105,7 +105,8 @@ Configuration comes from the process environment and is validated before the lis
 - **The CSV export is text, never a formula.** Cells are quoted by `encoding/csv`, and a text cell
   whose first non-space byte a spreadsheet would evaluate (`=`, `+`, `-`, `@`, tab, carriage return) is
   prefixed with an apostrophe. Amount and weight cells are rendered by the report from integers and are
-  the only cells that may begin with `-`. An export above the cell budget is refused, not truncated.
+  the only cells that may begin with `-`. An export above the cell budget, or above the report's row
+  ceiling, is refused, not truncated.
 - **Writes are audited and the trail is bounded.** Every ingest, assignment, close, label render, export
   and delivery appends a sequenced entry, and the sequence does not wrap. The trail refuses to grow
   past its cap instead of dropping the oldest entry, because a dropped entry is a gap nobody can

@@ -19,8 +19,10 @@ import (
 	"example.com/shiptrack/internal/config"
 	"example.com/shiptrack/internal/egress"
 	"example.com/shiptrack/internal/identity"
+	"example.com/shiptrack/internal/idgen"
 	"example.com/shiptrack/internal/labels"
 	"example.com/shiptrack/internal/notify"
+	"example.com/shiptrack/internal/render"
 	"example.com/shiptrack/internal/statement"
 	"example.com/shiptrack/internal/store"
 	"example.com/shiptrack/internal/tariff"
@@ -248,7 +250,45 @@ func (s *Service) ClosePeriod(ctx context.Context, partner identity.Partner, per
 	if len(items) == 0 {
 		return statement.Statement{}, fmt.Errorf("%w: partner %q has no shipments in %s", statement.ErrInvalid, partner.ID, period)
 	}
-	return statement.Build(partner, period, items, s.book.TaxBasisPoints(), now)
+	if max := s.cfg.Caps.MaxLines; max > 0 && len(items) > max {
+		return statement.Statement{}, fmt.Errorf("%w: %d lines is above %d", statement.ErrTooMany, len(items), max)
+	}
+	built, err := statement.Build(partner, period, items, s.book.TaxBasisPoints(), now)
+	if err != nil {
+		return statement.Statement{}, err
+	}
+	page, err := render.StatementPage(built)
+	if err != nil {
+		return statement.Statement{}, err
+	}
+	name, err := workspace.StatementName(partner.ID, period, "html")
+	if err != nil {
+		return statement.Statement{}, err
+	}
+	if _, err := s.workspace.Write(name, []byte(page), 0o644); err != nil {
+		return statement.Statement{}, err
+	}
+	id, err := idgen.New("stm")
+	if err != nil {
+		return statement.Statement{}, err
+	}
+	if _, err := s.store.RecordStatement(store.Statement{
+		ID:      id,
+		Tenant:  built.Tenant,
+		Partner: built.Partner.ID,
+		Period:  period,
+		Lines:   len(built.Lines),
+		Net:     built.Net,
+		Tax:     built.Tax,
+		Total:   built.Total,
+		Written: now,
+	}); err != nil {
+		return statement.Statement{}, err
+	}
+	if _, err := s.trail.Append("statement.close", partner.Describe(), fmt.Sprintf("period %s (%d lines)", period, len(built.Lines)), now); err != nil {
+		return statement.Statement{}, err
+	}
+	return built, nil
 }
 
 // Priced reports what the rate book charges for a weight on a service, which is what a partner's console

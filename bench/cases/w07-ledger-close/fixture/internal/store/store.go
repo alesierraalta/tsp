@@ -33,8 +33,10 @@ const (
 	ColumnOccurred = "usage_occurred_at"
 )
 
-// MaxRows bounds every read: a definition with a larger page cap still cannot ask for an unbounded
-// walk.
+// MaxRows bounds a selection and an ingest batch: a definition with a larger page cap still cannot ask
+// for an unbounded walk, and a batch larger than this is refused rather than stored. A close reads one
+// account's period instead: the month's events under the line cap, plus the one row that proves they
+// are over it.
 const MaxRows = 5_000
 
 // Store is the service state. It is safe for concurrent use.
@@ -96,7 +98,7 @@ func (s *Store) Invoice(id string) (invoice.Invoice, error) {
 // applied here as well as in the assembly, so a close can never bill an event another month owns.
 // The account id comes from the directory's tenant list: an event does not carry a tenant.
 func (s *Store) EventsByAccount(account string, period calendar.Period, limit int) []usage.Event {
-	if limit <= 0 || limit > MaxRows {
+	if limit <= 0 {
 		limit = MaxRows
 	}
 	s.mu.RLock()
