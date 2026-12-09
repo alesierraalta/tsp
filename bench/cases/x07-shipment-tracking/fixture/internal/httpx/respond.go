@@ -98,7 +98,7 @@ func Error(w http.ResponseWriter, err error) {
 		JSONError(w, http.StatusForbidden, "forbidden", "the requested action is not in the policy")
 	case errors.Is(err, events.ErrTooLarge):
 		JSONError(w, http.StatusRequestEntityTooLarge, "too large", "the request body is over the cap")
-	case errors.Is(err, events.ErrInvalid), errors.Is(err, events.ErrDuplicate):
+	case errors.Is(err, events.ErrInvalid):
 		JSONError(w, http.StatusBadRequest, "invalid", err.Error())
 	case errors.Is(err, binder.ErrUnknownFilter), errors.Is(err, binder.ErrBadValue),
 		errors.Is(err, binder.ErrLimit), errors.Is(err, binder.ErrUnknownOrder):
@@ -109,9 +109,9 @@ func Error(w http.ResponseWriter, err error) {
 		JSONError(w, http.StatusRequestEntityTooLarge, "too large", "the export cannot be returned whole")
 	case errors.Is(err, workspace.ErrNoObject), errors.Is(err, store.ErrNotFound):
 		JSONError(w, http.StatusNotFound, "not found", "no such object")
-	case errors.Is(err, store.ErrDuplicate):
-		// The record the request carries is already stored, so the request is refused as a conflict with
-		// what the service holds rather than reported as a failure of the service.
+	case errors.Is(err, store.ErrDuplicate), errors.Is(err, events.ErrDuplicate):
+		// The record the request carries is already held, so the request is answered as a conflict with what
+		// the service holds. A duplicate scan and a duplicate shipment are one rule.
 		JSONError(w, http.StatusConflict, "conflict", "the record is already stored")
 	case errors.Is(err, store.ErrFull):
 		// The store is at its configured cap: it refuses a new record instead of evicting one.
