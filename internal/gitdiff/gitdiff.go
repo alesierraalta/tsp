@@ -6,6 +6,7 @@ package gitdiff
 import (
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -83,16 +84,14 @@ func WholeFile(ranges []Range) bool {
 }
 
 // ChangedRanges reads the lines a change touches, per file. A base is compared with the working tree, so
-// a probe run before committing sees the change it is about to review; an untracked file is entirely new.
+// a probe run before committing sees the change it is about to review; without a base, the working tree
+// is compared with HEAD (or the empty tree on an unborn repository) so staged and unstaged edits both count,
+// and an untracked file is entirely new.
 func ChangedRanges(root, base string, git Runner) (map[string][]Range, error) {
 	if git == nil {
 		git = Default
 	}
-	args := []string{"diff", "-U0", "--no-renames"}
-	if base != "" {
-		args = append(args, base)
-	}
-	out, err := git(root, args...)
+	out, err := diffAgainstWorktree(root, base, git)
 	if err != nil {
 		return nil, fmt.Errorf("git diff failed while reading the changed lines")
 	}
@@ -108,6 +107,38 @@ func ChangedRanges(root, base string, git Runner) (map[string][]Range, error) {
 		ranges[strings.TrimPrefix(entry, "?? ")] = []Range{{First: 1, Last: 1 << 30}}
 	}
 	return ranges, nil
+}
+
+// diffAgainstWorktree runs unified diff with zero context against the working tree. When base is empty,
+// it compares against HEAD so staged-only changes are visible; on an unborn repository (no commits yet)
+// it falls back to the repository's empty tree hash so staged and working-tree edits merge in one pass.
+func diffAgainstWorktree(root, base string, git Runner) (string, error) {
+	if base != "" {
+		return git(root, "diff", "-U0", "--no-renames", "--no-ext-diff", "--no-color", "--dst-prefix=b/", "--end-of-options", base, "--")
+	}
+	out, err := git(root, "diff", "-U0", "--no-renames", "--no-ext-diff", "--no-color", "--dst-prefix=b/", "HEAD", "--")
+	if err == nil || !isUnbornHead(root, git) {
+		return out, err
+	}
+	emptyTree, hashErr := git(root, "hash-object", "-t", "tree", os.DevNull)
+	if hashErr != nil {
+		return "", err
+	}
+	emptyTree = strings.TrimSpace(emptyTree)
+	if emptyTree == "" {
+		return "", err
+	}
+	return git(root, "diff", "-U0", "--no-renames", "--no-ext-diff", "--no-color", "--dst-prefix=b/", emptyTree, "--")
+}
+
+// isUnbornHead reports whether HEAD is a symbolic branch reference with no commit yet, distinguishing an
+// unborn repository from a genuine git failure or a non-repository directory.
+func isUnbornHead(root string, git Runner) bool {
+	if _, err := git(root, "rev-parse", "--verify", "--quiet", "HEAD"); err == nil {
+		return false
+	}
+	sym, err := git(root, "symbolic-ref", "--quiet", "HEAD")
+	return err == nil && strings.TrimSpace(sym) != ""
 }
 
 // parseHunks reads the new-side ranges out of a unified diff: the file changes with "+++ b/<path>" and the
