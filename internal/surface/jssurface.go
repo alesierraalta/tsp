@@ -162,9 +162,9 @@ func (l *jsLexer) lexQuoted() bool {
 	return false
 }
 
-// lexTemplate reads a template literal, lexing ${...} interpolations as ordinary tokens wrapped in
-// the braces that delimit them: an interpolation holds code, and a comma inside it must not read as
-// the end of an enclosing arrow body.
+// lexTemplate reads a template literal, lexing ${...} interpolations as ordinary tokens bracketed by
+// interpOpen and interpClose: an interpolation holds code, so a comma inside it must not read as the
+// end of an enclosing arrow body, while its braces must not read as a block or an object literal.
 func (l *jsLexer) lexTemplate() bool {
 	line := l.line
 	l.pos++
@@ -181,12 +181,12 @@ func (l *jsLexer) lexTemplate() bool {
 			return true
 		case c == '$' && l.at(1) == '{':
 			l.pos += 2
-			l.push(tokPunct, "{", l.line)
+			l.push(tokPunct, interpOpen, l.line)
 			if !l.lex(true) {
 				return false
 			}
 			if l.pos < len(l.src) && l.src[l.pos] == '}' {
-				l.push(tokPunct, "}", l.line)
+				l.push(tokPunct, interpClose, l.line)
 				l.pos++
 			}
 		default:
@@ -353,6 +353,7 @@ func jsArrow(toks []srcTok, i int) (jsFunc, bool) {
 	}
 	name := jsNameOrAnonymous(jsAssignedName(toks, before))
 	body := i + 1
+	// A template-led body starts with interpOpen, never with "{", so it is read as a concise body.
 	if body < len(toks) && toks[body].is("{") {
 		end := matchingClose(toks, body)
 		if end < 0 {

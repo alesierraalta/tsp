@@ -624,6 +624,52 @@ func TestRunReadsTemplateInterpolationAcrossArrowBodies(t *testing.T) {
 	}
 }
 
+// TestRunKeepsTemplateLedArrowBodiesConcise keeps `${` from reading as a block brace: a template
+// interpolation used to lex as a real `{`, so jsArrow took the first hole's `}` as the end of the
+// body and every sink after it belonged to no function.
+func TestRunKeepsTemplateLedArrowBodiesConcise(t *testing.T) {
+	src := "const fs = require('fs');\n" +
+		"const { exec } = require('child_process');\n" +
+		"\n" +
+		"const holes = (req) => `${req.query.a}${fs.readFileSync(req.query.p)}`;\n" +
+		"\n" +
+		"const concat = (req) => `${req.query.a}` + fs.readFileSync(req.query.p);\n" +
+		"\n" +
+		"const called = (req) => `${req.query.a}`.concat(fs.readFileSync(req.query.p));\n" +
+		"\n" +
+		"const replaced = (req) => `${req.query.a}`.replace(/x/, fs.readFileSync(req.query.p));\n" +
+		"\n" +
+		"const upper = (req) => `${req.query.a}`.toUpperCase() + fs.readFileSync(req.query.p);\n" +
+		"\n" +
+		"const mixed = (req) => `hello ${req.query.a} and ${fs.readFileSync(req.query.p)}`;\n" +
+		"\n" +
+		"const run = (req) => `${process.env.PREFIX}${exec(req.query.cmd)}`;\n" +
+		"\n" +
+		"const queried = (req) => db.query(`SELECT a FROM t WHERE x = '${req.query.a, req.query.b}'`);\n"
+	report := runOn(t, map[string]string{"led.js": src}, diffFor("led.js", 20))
+	for _, w := range []struct{ fn, input, kind string }{
+		{"holes", "req.query.p", SinkFilesystemPath},
+		{"concat", "req.query.p", SinkFilesystemPath},
+		{"called", "req.query.p", SinkFilesystemPath},
+		{"replaced", "req.query.p", SinkFilesystemPath},
+		{"upper", "req.query.p", SinkFilesystemPath},
+		{"mixed", "req.query.p", SinkFilesystemPath},
+		{"run", "req.query.cmd", SinkExec},
+		// A comma inside a hole must not split the argument around it either.
+		{"queried", "req.query.a", SinkSQL},
+		{"queried", "req.query.b", SinkSQL},
+	} {
+		row := rowOn(report, w.fn, w.input)
+		if row == nil {
+			t.Errorf("missing %s row on %s; rows=%+v", w.fn, w.input, report.Rows)
+			continue
+		}
+		if row.SinkKind != w.kind {
+			t.Errorf("%s row = %+v, want %s", w.fn, row, w.kind)
+		}
+	}
+}
+
 // rowOn returns the first row of one function whose input is input, or nil.
 func rowOn(report Report, function, input string) *Row {
 	for i := range report.Rows {

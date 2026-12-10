@@ -22,8 +22,17 @@ func (t srcTok) is(punct string) bool { return t.kind == tokPunct && t.text == p
 
 func (t srcTok) word(word string) bool { return t.kind == tokIdent && t.text == word }
 
+// interpOpen and interpClose bracket a template interpolation, `${...}`. They pair like a bracket, and
+// the scans that end or split an expression a hole can sit in — scanEnd, argumentSpans — count them as
+// one group, so a comma inside a hole never ends or splits the expression around it. They are not
+// `{`/`}`: no test for a block or an object literal mistakes a hole for one.
+const (
+	interpOpen  = "${"
+	interpClose = "}$"
+)
+
 // closers pairs each opening bracket with the token that closes it.
-var closers = map[string]string{"(": ")", "[": "]", "{": "}"}
+var closers = map[string]string{"(": ")", "[": "]", "{": "}", interpOpen: interpClose}
 
 // matchingClose returns the index of the token closing the bracket at open, or -1.
 func matchingClose(toks []srcTok, open int) int {
@@ -55,7 +64,7 @@ func matchingOpen(toks []srcTok, close int) int {
 	if close < 0 || close >= len(toks) {
 		return -1
 	}
-	open, ok := map[string]string{")": "(", "]": "[", "}": "{"}[toks[close].text]
+	open, ok := map[string]string{")": "(", "]": "[", "}": "{", interpClose: interpOpen}[toks[close].text]
 	if !ok || toks[close].kind != tokPunct {
 		return -1
 	}
@@ -120,9 +129,9 @@ func scanEnd(toks []srcTok, from, to int, stopComma bool) int {
 		t := toks[i]
 		if t.kind == tokPunct {
 			switch t.text {
-			case "(", "[", "{":
+			case "(", "[", "{", interpOpen:
 				depth++
-			case ")", "]", "}":
+			case ")", "]", "}", interpClose:
 				if depth == 0 {
 					return i
 				}

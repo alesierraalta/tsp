@@ -538,9 +538,9 @@ func (w *jsWalker) argumentSpans(open, closeIdx int, want []int) [][2]int {
 		}
 		if w.toks[i].kind == tokPunct {
 			switch w.toks[i].text {
-			case "(", "[", "{":
+			case "(", "[", "{", interpOpen:
 				depth++
-			case ")", "]", "}":
+			case ")", "]", "}", interpClose:
 				depth--
 			}
 		}
