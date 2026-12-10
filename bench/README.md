@@ -234,7 +234,7 @@ Known limits of the overlays, verified by running every trigger against every va
 ## Key schema
 
 ```json
-{"id":"<id>","language":"node|go|python","suite":"node --test|go test ./...|python -m pytest","surface":"library|cli|http|worker|etl|state-machine","family":"time|boundary|concurrency|contract|input-domain|numeric|performance|resilience-io|security|state-logic",
+{"id":"<id>","language":"node|go|python","suite":"node --test|go test ./...|python -m pytest","surface":"library|cli|http|worker|etl|state-machine|screen|web","family":"time|boundary|concurrency|contract|input-domain|numeric|performance|resilience-io|security|state-logic|ui",
  "defects":[{"id":"D1","file":"src/x.js","line":42,"class":"<class>","keywords":["k1","k2","k3"],
    "description":"one sentence, what is wrong",
    "trigger":{"input":"<exact call or command>","expected":"<per contract>","actual":"<observed>"},
@@ -257,7 +257,7 @@ every defect line, so a trap report can never be mechanically mis-attributed to 
 Each entry's `documented` names the fixture README line that states the behavior is intentional.
 
 `family` is the failure kind the case's defects belong to, one of `Families` (boundary, concurrency,
-contract, input-domain, numeric, performance, resilience-io, security, state-logic, time). Every
+contract, input-domain, numeric, performance, resilience-io, security, state-logic, time, ui). Every
 reading publishes a `caught by family:` line next to its table, in that declared order, so a run says
 which kinds it caught and which it missed instead of one aggregate that hides a weak family behind a
 strong one. Cases written before the field carry no family and are published together as

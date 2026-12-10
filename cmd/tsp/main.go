@@ -1446,7 +1446,7 @@ func runFindings(args []string) int {
 	if args[0] == "record" {
 		fs.StringVar(&suite, "suite", "", "test command: go test, pytest, node --test, jest, vitest run (also npx), cargo test (tests/ witnesses, not inline unit tests); default: inferred")
 		fs.StringVar(&since, "since", "", "commit the round starts from (records <rev>..HEAD as one round); default: the parent of HEAD for a new loop")
-		fs.StringVar(&class, "class", "", "defect class of the witnesses this round pins: boundary, concurrency, contract, input-domain, numeric, performance, resilience-io, security, state-logic, time")
+		fs.StringVar(&class, "class", "", "defect class of the witnesses this round pins: boundary, concurrency, contract, input-domain, numeric, performance, resilience-io, security, state-logic, time, ui")
 	}
 	if code, ok := parseFlags(fs, flags); !ok {
 		return code
@@ -2324,7 +2324,7 @@ func runBenchRun(args []string) (exitCode int) {
 		bench.DefaultModel(bench.RunnerPi)+" for pi, "+bench.DefaultModel(bench.RunnerAgy)+" for agy, "+bench.DefaultModel(bench.RunnerClaude)+" for claude)")
 	escalateModel := fs.String("escalate-model", "", "rerun a case with this model, from a fresh workspace, when the first run left no new test failing on the unmodified code (tsp redcheck found no witness); cost and turns count both attempts; recorded in the provenance")
 	runs := fs.Int("runs", 1, "runs per case")
-	families := fs.String("families", "", "comma-separated failure families to run, aiming the budget at the kinds earlier readings missed (boundary, concurrency, contract, input-domain, numeric, performance, resilience-io, security, state-logic, time); empty runs every case")
+	families := fs.String("families", "", "comma-separated failure families to run, aiming the budget at the kinds earlier readings missed (boundary, concurrency, contract, input-domain, numeric, performance, resilience-io, security, state-logic, time, ui); empty runs every case")
 	emptyBase := fs.Bool("empty-base", false, "with --as-change, commit an empty base so the whole fixture is the change and a defect is found in the code rather than read off its own diff; a clean control always gets an empty base")
 	recordNudge := fs.Bool("record-nudge", false, "ask a run once to record what it found when it changed a test and the plan holds no finding: the plan is what every later reader sees (#398)")
 	asChange := fs.Bool("as-change", false, "present every case as a change: a base commit with the fixed code (fixture plus fix/all) and a candidate commit with the fixture, so a review arm and a test arm read the same repository; required by --runner gentle-review")

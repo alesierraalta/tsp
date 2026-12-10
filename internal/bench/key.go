@@ -95,7 +95,7 @@ func controlProblems(control string, defectCount int) []string {
 }
 
 // Families are the failure kinds a case may declare.
-var Families = []string{"boundary", "concurrency", "contract", "input-domain", "numeric", "performance", "resilience-io", "security", "state-logic", "time"}
+var Families = []string{"boundary", "concurrency", "contract", "input-domain", "numeric", "performance", "resilience-io", "security", "state-logic", "time", "ui"}
 
 func familyProblems(family string) []string {
 	if family == "" || slices.Contains(Families, family) {

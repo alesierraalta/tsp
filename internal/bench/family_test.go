@@ -14,6 +14,7 @@ func TestPerFamilyCaughtSplitsValidRuns(t *testing.T) {
 		{Case: "a", Family: "time", Total: 4, Caught: 3},
 		{Case: "b", Family: "time", Total: 2, Caught: 2},
 		{Case: "c", Family: "contract", Total: 3, Caught: 1},
+		{Case: "h", Family: "ui", Total: 1, Caught: 1},
 		{Case: "d", Total: 2, Caught: 2}, // predates families: unclassified
 		{Case: "e", Family: "boundary", Total: 5, Caught: 5, Invalid: true},
 		{Case: "f", Family: "boundary", Total: 5, Caught: 1, Failed: true},
@@ -24,6 +25,7 @@ func TestPerFamilyCaughtSplitsValidRuns(t *testing.T) {
 	want := []familyTotal{
 		{Name: "contract", Caught: 1, Defects: 3},
 		{Name: "time", Caught: 5, Defects: 6},
+		{Name: "ui", Caught: 1, Defects: 1},
 		{Name: unclassifiedFamily, Caught: 2, Defects: 2},
 	}
 	if len(got) != len(want) {
@@ -46,8 +48,8 @@ func TestPerFamilyCaughtSplitsValidRuns(t *testing.T) {
 	if defects != valid {
 		t.Fatalf("per-family defects = %d, want the %d valid defect-runs", defects, valid)
 	}
-	if caught != 8 {
-		t.Fatalf("per-family caught = %d, want 8", caught)
+	if caught != 9 {
+		t.Fatalf("per-family caught = %d, want 9", caught)
 	}
 }
 
@@ -57,6 +59,7 @@ func TestSummaryShowsCaughtByFamily(t *testing.T) {
 	withPlan := Aggregate{Cases: []Result{
 		{Case: "a", Family: "time", Total: 4, Caught: 3, PlanFound: true, FindingRows: 1},
 		{Case: "b", Family: "time", Total: 2, Caught: 2, PlanFound: true, FindingRows: 1},
+		{Case: "c", Family: "ui", Total: 1, Caught: 1, PlanFound: true, FindingRows: 1},
 	}}
 	planless := Aggregate{Cases: []Result{
 		{Case: "a", Family: "time", Total: 4, Caught: 3},
@@ -68,8 +71,8 @@ func TestSummaryShowsCaughtByFamily(t *testing.T) {
 			t.Fatalf("%s summary has no family line:\n%s", name, text)
 		}
 	}
-	if got := Summary(withPlan); !strings.Contains(got, "time 5/6") {
-		t.Fatalf("plan summary does not report time 5/6:\n%s", got)
+	if got := Summary(withPlan); !strings.Contains(got, "time 5/6") || !strings.Contains(got, "ui 1/1") {
+		t.Fatalf("plan summary does not report time 5/6 and ui 1/1:\n%s", got)
 	}
 	if got := Summary(planless); !strings.Contains(got, unclassifiedFamily+" 2/2") {
 		t.Fatalf("planless summary does not report the unclassified bucket:\n%s", got)

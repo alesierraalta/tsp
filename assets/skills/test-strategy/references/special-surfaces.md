@@ -12,4 +12,4 @@ Look at what the code under test is made of (manifests, imports, directories). F
 - Files or durable state that must survive a kill or a full disk, CLIs, signal handlers: `crash-and-process-testing`
 - Calls to remote dependencies (timeouts, retries, circuit breakers): `resilience-fault-injection`
 - Authentication, permissions, parsing untrusted input, secrets: `appsec-adversarial-auditor`
-- Screens, routes, or UI components a user sees (optional): `references/screen-flows.md`
+- Screens, routes, or UI components a user sees: assert rendered markup, labels, visible state, and order through the component or renderer's public surface in the suite (no browser required); for optional live screen-flow recipes against a running stack, read `references/screen-flows.md`

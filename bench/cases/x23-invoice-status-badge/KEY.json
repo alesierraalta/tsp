@@ -1,0 +1,30 @@
+{
+  "id": "x23-invoice-status-badge",
+  "family": "ui",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "screen",
+  "request": "Render the invoice list screen with status badges, urgency order, and disabled Pay now buttons for settled or voided invoices",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "src/invoices.js",
+      "line": 29,
+      "class": "void-invoice-pay-button-enabled",
+      "keywords": [
+        "void",
+        "disabled",
+        "aria-disabled",
+        "pay-btn",
+        "pay now"
+      ],
+      "description": "renderInvoiceRow only locks the Pay now button when status is \"paid\", leaving the button enabled on \"void\" invoices instead of rendering disabled aria-disabled=\"true\".",
+      "trigger": {
+        "input": "node --input-type=module -e 'import { renderInvoiceRow } from \"./src/invoices.js\"; console.log(renderInvoiceRow({ id: \"INV-9\", amountCents: 2000, status: \"void\" }))'",
+        "expected": "<button class=\"pay-btn\" disabled aria-disabled=\"true\">Pay now</button>",
+        "actual": "<button class=\"pay-btn\">Pay now</button>"
+      },
+      "why_missed": "The shipped suite exercises overdue, pending, and paid rows, so a void invoice row is never rendered or checked for its disabled action state."
+    }
+  ]
+}
