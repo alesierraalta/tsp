@@ -60,7 +60,10 @@ It is reported as cost per catch, together with the number of catches.
 ## Shipped result: 0.8.2 (core.9.1), owner decision 2026-12-10
 
 Model claude-haiku-5-5, full corpus of 224 cases × 3 runs, native arm `--agent-config none` run at the same time, paired.
-Bootstrap 95% CI over cases, 2000 resamples, seed 622. Ratio is native $/catch ÷ skill $/catch; a CI crossing 1 counts as parity.
+Bootstrap 95% CI over cases, 2000 resamples, seed 622. Ratio is skill $/catch ÷ native $/catch, computed per
+reading from the paired runs' `result.json` cost and caught counts: below 1 the skill pays less per catch, and a
+CI crossing 1 counts as parity. Catches count caught defect-runs; reading 1 pairs 960 defect-runs per arm,
+reading 2 pairs 960 over 223 cases (h03 drops: every native run was invalid).
 
 | Reading | Catches (native vs skill) | $/catch (native vs skill) | Ratio | 95% CI |
 | --- | --- | --- | --- | --- |
@@ -74,7 +77,7 @@ Variants measured and rejected, each paired against its own native at the same t
 
 | Variant | Ratio | 95% CI | Note |
 | --- | --- | --- | --- |
-| core.8 | +24.3% | | |
+| core.8 | 1.243 | | |
 | core.9.2 | 1.167 | [1.020, 1.358] | |
 | core.9.3 | 1.132 | [1.009, 1.253] | |
 | core.9.4 | 1.131 | [1.002, 1.272] | 870 vs 770 catches |
@@ -83,8 +86,9 @@ Cause per variant:
 
 - core.9.2: reading all the source up front made the first read about 2.7× longer.
 - core.9.3: banning source reads lost catches.
-- core.9.4: promise-scoped reads recovered the catches but cost about 2 more turns per run.
-- All variants: the Skill turn is a fixed ~2750 cache-write tokens, about 45% of the gap, and shortening the text does not remove it.
+- core.9.4: promise-scoped reads recovered the catches but took 13.2 turns per run against native's 9.3.
+- All variants: loading the skill is a fixed turn of about 2750 cache-write tokens, 43-47% of the cost gap in
+  core.9.3 and core.9.4, and a shorter SKILL.md does not shrink it.
 
 Control rows in reading 2: core91b 3, native 0.
 
