@@ -546,3 +546,90 @@ class Users {
 		}
 	}
 }
+
+// TestRunReadsArrowParamListsAfterGenericsAndKeywords covers the positions a parameter list sits in
+// besides `=` and a statement start: after a generic parameter list, after `export default`, and
+// after another arrow. Each shape used to lose the function entirely, and a return type could be
+// bound as the shorthand parameter instead.
+func TestRunReadsArrowParamListsAfterGenericsAndKeywords(t *testing.T) {
+	src := `import fs from 'fs';
+
+const h = <T>(x: T): T => fs.readFileSync(x);
+
+const pair = <T, U>(x: T): U => fs.readFileSync(x);
+
+const bounded = <T extends object>(x: T): T => {
+  fs.readFileSync(x);
+};
+
+const voided = <T>(x: T): void => {
+  fs.readFileSync(x);
+};
+
+export default (req: Req): void => {
+  fs.readFileSync(req.query.p);
+};
+
+const chained = a => (b: T): T => fs.readFileSync(b);
+`
+	report := runOn(t, map[string]string{"generics.ts": src}, diffFor("generics.ts", 21))
+	for _, w := range []struct{ fn, input, origin string }{
+		{"h", "x", "param"},
+		{"pair", "x", "param"},
+		{"bounded", "x", "param"},
+		{"voided", "x", "param"},
+		{"<anonymous>", "req.query.p", "http"},
+		{"<anonymous>", "b", "param"},
+	} {
+		row := rowOn(report, w.fn, w.input)
+		if row == nil {
+			t.Errorf("missing %s row on %s; rows=%+v", w.fn, w.input, report.Rows)
+			continue
+		}
+		if row.SinkKind != SinkFilesystemPath || row.Origin != w.origin {
+			t.Errorf("%s row on %s = %+v, want filesystem-path from %s", w.fn, w.input, row, w.origin)
+		}
+	}
+	for _, row := range report.Rows {
+		if row.Input == "T" || row.Input == "U" {
+			t.Errorf("row %+v binds the return type as the parameter", row)
+		}
+	}
+}
+
+// TestRunReadsTemplateInterpolationAcrossArrowBodies keeps a comma inside `${...}` from ending a
+// concise arrow body: the interpolation holds code, so its first comma must not cut the body short
+// and hand the sink to the enclosing function.
+func TestRunReadsTemplateInterpolationAcrossArrowBodies(t *testing.T) {
+	src := "const fs = require('fs');\n\n" +
+		"const h = (req) => `${a, fs.readFileSync(req.query.p)}`;\n\n" +
+		"function outer(req) {\n" +
+		"  const inner = (req) => `${req.query.a, fs.readFileSync(req.query.p)}`;\n" +
+		"  fs.readFileSync(req.query.o);\n" +
+		"}\n"
+	report := runOn(t, map[string]string{"templates.js": src}, diffFor("templates.js", 8))
+	for _, w := range []struct{ fn, input string }{
+		{"h", "req.query.p"},
+		{"inner", "req.query.p"},
+		{"outer", "req.query.o"},
+	} {
+		row := rowOn(report, w.fn, w.input)
+		if row == nil {
+			t.Errorf("missing %s row on %s; rows=%+v", w.fn, w.input, report.Rows)
+			continue
+		}
+		if row.SinkKind != SinkFilesystemPath {
+			t.Errorf("%s row = %+v, want filesystem-path", w.fn, row)
+		}
+	}
+}
+
+// rowOn returns the first row of one function whose input is input, or nil.
+func rowOn(report Report, function, input string) *Row {
+	for i := range report.Rows {
+		if report.Rows[i].Function == function && report.Rows[i].Input == input {
+			return &report.Rows[i]
+		}
+	}
+	return nil
+}

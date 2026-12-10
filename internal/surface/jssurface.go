@@ -162,7 +162,9 @@ func (l *jsLexer) lexQuoted() bool {
 	return false
 }
 
-// lexTemplate reads a template literal, lexing ${...} interpolations as ordinary tokens.
+// lexTemplate reads a template literal, lexing ${...} interpolations as ordinary tokens wrapped in
+// the braces that delimit them: an interpolation holds code, and a comma inside it must not read as
+// the end of an enclosing arrow body.
 func (l *jsLexer) lexTemplate() bool {
 	line := l.line
 	l.pos++
@@ -179,10 +181,12 @@ func (l *jsLexer) lexTemplate() bool {
 			return true
 		case c == '$' && l.at(1) == '{':
 			l.pos += 2
+			l.push(tokPunct, "{", l.line)
 			if !l.lex(true) {
 				return false
 			}
 			if l.pos < len(l.src) && l.src[l.pos] == '}' {
+				l.push(tokPunct, "}", l.line)
 				l.pos++
 			}
 		default:
@@ -331,18 +335,20 @@ func jsFunctionDecl(toks []srcTok, i int) (jsFunc, bool) {
 func jsArrow(toks []srcTok, i int) (jsFunc, bool) {
 	var params []string
 	var before int
-	switch p := jsArrowParamListEnd(toks, i); {
-	case p >= 0:
+	if p := jsArrowParamListEnd(toks, i); p >= 0 {
 		open := matchingOpen(toks, p)
 		if open < 0 {
 			return jsFunc{}, false
 		}
 		params = jsParamNames(toks, open, p)
 		before = open
-	case i > 0 && toks[i-1].kind == tokIdent && !jsReserved[toks[i-1].text]:
-		params = []string{toks[i-1].text}
+		if g, ok := jsGenericParamStart(toks, open-1); ok {
+			before = g
+		}
+	} else if name, ok := jsShorthandParam(toks, i); ok {
+		params = []string{name}
 		before = i - 1
-	default:
+	} else {
 		return jsFunc{}, false
 	}
 	name := jsNameOrAnonymous(jsAssignedName(toks, before))
@@ -412,30 +418,83 @@ func jsReturnTypeParams(toks []srcTok, p int) (int, bool) {
 }
 
 // jsParamListBeforeColon returns the `)` closing the parameter list that ends before the colon at c,
-// when that list sits where an arrow's parameters sit: after `=`, `(`, `[`, `,`, `async`, `return`, an
-// object key's `:` or the start of a statement. A ternary's `:` followed by a group is not one, so
-// `flag ? (a) : p =>` keeps p as its shorthand parameter.
+// when that list sits where an arrow's parameters sit: after `=`, `(`, `[`, `,`, `=>`, `default`,
+// `export`, `async`, `return`, `yield`, `await`, an object key's `:` or the start of a statement, and
+// after a generic parameter list in any of those positions. A ternary's `:` followed by a group is not
+// one, so `flag ? (a) : p =>` keeps p as its shorthand parameter.
 func jsParamListBeforeColon(toks []srcTok, c int) (int, bool) {
 	closeIdx := c - 1
 	if closeIdx < 0 || !toks[closeIdx].is(")") {
 		return 0, false
 	}
 	open := matchingOpen(toks, closeIdx)
-	if open < 0 {
+	if open < 0 || !jsArrowParamStart(toks, open) {
 		return 0, false
 	}
+	return closeIdx, true
+}
+
+// jsArrowParamStart reports whether the token before the `(` at open puts a parameter list where an
+// arrow's parameters sit. `<T>(x: T) =>` and `export default (x) =>` both start one, so a generic
+// parameter list is stepped over and the keywords that introduce an expression are accepted.
+func jsArrowParamStart(toks []srcTok, open int) bool {
 	if open == 0 {
-		return closeIdx, true
+		return true
 	}
-	prev := toks[open-1]
+	j := open - 1
+	if toks[j].is(">") {
+		g, ok := jsGenericParamStart(toks, j)
+		if !ok || g == 0 {
+			return false
+		}
+		j = g - 1
+	}
+	prev := toks[j]
 	switch {
 	case prev.is("=") || prev.is("(") || prev.is("[") || prev.is(",") || prev.is(":") ||
-		prev.is(";") || prev.is("{") || prev.is("}"):
-		return closeIdx, true
-	case prev.kind == tokIdent && (prev.text == "async" || prev.text == "return"):
-		return closeIdx, true
+		prev.is(";") || prev.is("{") || prev.is("}") || prev.is("=>"):
+		return true
+	case prev.kind == tokIdent && (prev.text == "async" || prev.text == "return" ||
+		prev.text == "default" || prev.text == "export" || prev.text == "yield" || prev.text == "await"):
+		return true
+	}
+	return false
+}
+
+// jsGenericParamStart returns the index of the `<` that opens the generic parameter list closed by the
+// `>` at end, or false when the brackets do not pair. The walk stops at a statement or assignment
+// boundary, so a comparison is never read as a generic list.
+func jsGenericParamStart(toks []srcTok, end int) (int, bool) {
+	if end < 0 || !toks[end].is(">") {
+		return 0, false
+	}
+	depth := 0
+	for j := end; j >= 0; j-- {
+		switch {
+		case toks[j].is(">"):
+			depth++
+		case toks[j].is("<"):
+			depth--
+			if depth == 0 {
+				return j, true
+			}
+		case toks[j].is(";") || toks[j].is("=") || toks[j].is("{") || toks[j].is("}"):
+			return 0, false
+		}
 	}
 	return 0, false
+}
+
+// jsShorthandParam returns the identifier an arrow binds without a parameter list, `x => x`. An
+// identifier that sits after the colon of a return type is an annotation, never a parameter.
+func jsShorthandParam(toks []srcTok, i int) (string, bool) {
+	if i == 0 || toks[i-1].kind != tokIdent || jsReserved[toks[i-1].text] {
+		return "", false
+	}
+	if _, ok := jsParamListBeforeColon(toks, i-1); ok {
+		return "", false
+	}
+	return toks[i-1].text, true
 }
 
 // jsMethodStart reports whether the identifier at i opens a class or object method, looking past the

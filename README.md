@@ -217,9 +217,10 @@ field left for the model or reviewer. Every language reuses the same row model, 
 kinds and the same exit codes; the report names the languages it `measured` and the extensions it
 `skipped`, and a file an extractor reads is never listed in both. Test files are excluded the way the
 gate excludes them: Go skips `*_test.go` only, while JavaScript, TypeScript and Python skip `*.test.*`,
-`*.spec.*`, `*.d.ts`, `test_*.py`, `*_test.py`, and anything under the gate's `test`, `tests`, `spec`,
-`__tests__`, `e2e`, fixture, dependency and build directories. An excluded file is not a `skipped`
-extension, and a change that touches only them exits **2**.
+`*.spec.*`, `*.d.ts`, `test_*.py`, `*_test.py`, and anything under a directory the gate excludes —
+`test`, `tests`, `spec`, `__tests__`, `e2e`, fixture, dependency and build trees — at any depth, so
+`src/build/x.js` is skipped too. An excluded file is not a `skipped` extension, and a change that touches
+only them exits **2**.
 
 Go rows come from `go/ast` and carry no fidelity. JavaScript/TypeScript and Python rows are read
 heuristically — a tokenizer for the first two, an indentation scan of `def` bodies for the last — and say
@@ -245,11 +246,14 @@ spot. `go/ast` follows neither interface dispatch nor reflection nor aliasing th
 struct fields. The JavaScript/TypeScript tokenizer drops comments, strings and regex literals and reads
 template interpolations, but JSX, decorators, prototype patching and aliasing through object properties
 are not tracked, and the file is read as text rather than resolved, so a sink assembled across statements
-is missed. The Python indentation scan drops comments, docstrings and string literals and reads f-string
-expressions, but statements at module level — outside any `def` — are not measured at all, and generated
-code, a decorator that replaces a body, attribute aliasing across objects, and code a `lambda` or `exec`
-builds at runtime are not tracked. A changed source file an extractor cannot read — a JavaScript file
-whose string never closes, a Go file that does not parse — is named under `not_checked` with its reason
+is missed. Walking the functions of a very large generated file, with arrows nested inside arrows, is
+quadratic in that nesting. The Python indentation scan drops comments, docstrings and string literals and
+reads f-string expressions, but statements at module level — outside any `def` — are not measured at all,
+and generated code, a decorator that replaces a body, attribute aliasing across objects, and code a
+`lambda` or `exec` builds at runtime are not tracked. Python is read by indentation, never parsed, so a
+file whose syntax does not disturb the indentation — an unbalanced parenthesis, say — is measured as if
+it were valid. A changed source file an extractor cannot read — a JavaScript file whose string never
+closes, a Go file that does not parse — is named under `not_checked` with its reason
 (`app/broken.js: could not be read (unterminated string); not measured`), and the rest of the change is
 measured as usual; when no file is readable at all, the exit-**2** message repeats each name and reason.
 Extensions no extractor reads stay listed under `skipped`.

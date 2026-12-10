@@ -206,6 +206,20 @@ func ReadSafeFile(r *http.Request) ([]byte, error) {
 		}
 	})
 
+	t.Run("help says test files are skipped and points at the README", func(t *testing.T) {
+		cmd := exec.Command(bin, "probe", "surface", "--help")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("expected exit 0 for --help, got err=%v out=%s", err, out)
+		}
+		text := string(out)
+		for _, want := range []string{"Test files are skipped", "README"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("help does not say %q: %s", want, text)
+			}
+		}
+	})
+
 	t.Run("javascript fixture exits 1 with heuristic rows", func(t *testing.T) {
 		dir := initGitRepo(t, map[string]string{
 			"package.json": "{}\n",

@@ -47,7 +47,7 @@ type surfaceFlags struct {
 	asJSON bool
 }
 
-const surfaceHelp = "Usage of probe surface:\n  tsp probe surface [dir] [--cwd <dir>] [--base <ref>] [--json]\nLists, for each Go, JavaScript/TypeScript or Python function a change touches, the inputs and their origins,\nthe sensitive sinks reached, and whether a guard appears between them, with an empty verdict left for the model.\nGo is read with go/ast; JavaScript/TypeScript and Python rows are heuristic (a tokenizer and an indentation\nscan) and carry that fidelity on every row, next to the languages measured and the ones skipped.\nExit 1: unguarded input-to-sink rows; 0: none; 2: nothing measurable or usage error. Never writes.\n"
+const surfaceHelp = "Usage of probe surface:\n  tsp probe surface [dir] [--cwd <dir>] [--base <ref>] [--json]\nLists, for each Go, JavaScript/TypeScript or Python function a change touches, the inputs and their origins,\nthe sensitive sinks reached, and whether a guard appears between them, with an empty verdict left for the model.\nGo is read with go/ast; JavaScript/TypeScript and Python rows are heuristic (a tokenizer and an indentation\nscan) and carry that fidelity on every row, next to the languages measured and the ones skipped.\nTest files are skipped: *_test.go for Go, and *.test.*, *.spec.*, test_*.py, *_test.py and every file\nunder a test, fixture or build directory for JavaScript/TypeScript and Python; the README lists the rule.\nExit 1: unguarded input-to-sink rows; 0: none; 2: nothing measurable or usage error. Never writes.\n"
 
 func parseSurfaceFlags(args []string, stderr io.Writer) (surfaceFlags, int, bool) {
 	fs := flag.NewFlagSet("probe surface", flag.ContinueOnError)

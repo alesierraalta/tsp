@@ -3,7 +3,11 @@ package surface
 import (
 	"context"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -622,26 +626,23 @@ func TestRunDoesNotListExcludedFilesAsSkipped(t *testing.T) {
 
 // TestTestSourceVocabularyMatchesTheGate pins the copy of the gate's non-production source rule. The
 // surface package may not import gate (.tsp-arch.json forbids the edge: a probe has to run outside a
-// session), so internal/gate/gate.go's excludedDirs (:28) and IsProductionSource (:131) are
-// transcribed here. Change one list and this test fails until the other follows.
+// session), so internal/gate/gate.go is read as source here: its excludedDirs (:28) is parsed out of
+// the file and compared with testDirs in both directions, and the file-name rules of
+// IsProductionSource (:131) are held by the behavioural cases below. Change one side and this test
+// fails until the other follows.
 func TestTestSourceVocabularyMatchesTheGate(t *testing.T) {
-	gateDirs := []string{
-		"test", "tests", "spec", "__tests__", "e2e",
-		"fixture", "fixtures", "eval", "evals",
-		"node_modules", "vendor", "dist", "build", "target",
-		".venv", "venv", ".cache", ".claude",
-		"site-packages", "dist-packages", "__pypackages__",
-	}
-	pinned := map[string]bool{}
-	for _, dir := range gateDirs {
-		pinned[dir] = true
-	}
+	gateDirs := readGateExcludedDirs(t, "../gate/gate.go")
 	for dir := range testDirs {
-		if !pinned[dir] {
+		if !gateDirs[dir] {
 			t.Errorf("testDirs names %q, which gate.go's excludedDirs does not", dir)
 		}
 	}
-	for _, dir := range gateDirs {
+	for dir := range gateDirs {
+		if !testDirs[dir] {
+			t.Errorf("gate.go excludes %q but testDirs does not, so the copy is out of sync", dir)
+		}
+	}
+	for dir := range gateDirs {
 		for _, name := range []string{"app.js", "app.ts", "app.py"} {
 			if !isTestSource(dir + "/" + name) {
 				t.Errorf("%s/%s = measured, want the gate's exclusion", dir, name)
@@ -679,6 +680,54 @@ func TestTestSourceVocabularyMatchesTheGate(t *testing.T) {
 			t.Errorf("isTestSource(%q) = %t, want %t", want.rel, got, want.test)
 		}
 	}
+}
+
+// readGateExcludedDirs parses the excludedDirs composite literal out of the gate's source. The probe
+// may not import gate, so it reads the vocabulary the only way an analyzer can: as a file.
+func readGateExcludedDirs(t *testing.T, path string) map[string]bool {
+	t.Helper()
+	file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+	if err != nil {
+		t.Fatalf("cannot parse %s: %v", path, err)
+	}
+	for _, decl := range file.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.VAR {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			value, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for i, name := range value.Names {
+				if name.Name != "excludedDirs" || i >= len(value.Values) {
+					continue
+				}
+				lit, ok := value.Values[i].(*ast.CompositeLit)
+				if !ok {
+					continue
+				}
+				dirs := map[string]bool{}
+				for _, elt := range lit.Elts {
+					kv, ok := elt.(*ast.KeyValueExpr)
+					if !ok {
+						continue
+					}
+					key, ok := kv.Key.(*ast.BasicLit)
+					if !ok || key.Kind != token.STRING {
+						continue
+					}
+					if unquoted, err := strconv.Unquote(key.Value); err == nil {
+						dirs[unquoted] = true
+					}
+				}
+				return dirs
+			}
+		}
+	}
+	t.Fatalf("%s declares no excludedDirs composite literal", path)
+	return nil
 }
 
 // TestRunNamesEveryUnreadableFileWhenNothingIsMeasured keeps the exit-2 message honest: with no file
