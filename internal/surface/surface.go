@@ -1,9 +1,10 @@
-// Package surface lists, for each Go function a change touches, every input and its origin,
+// Package surface lists, for each function a change touches, every input and its origin,
 // the sensitive sinks that input reaches, and whether a guard appears between them — with an
 // empty verdict left for the reviewer or model.
 //
 // Like quality and arch, it is read-only and scoped to the change so pre-existing code does
-// not drown the diff. It uses go/ast from the standard library only.
+// not drown the diff. Go functions are read with go/ast; JavaScript, TypeScript and Python are
+// read by a tokenizer and an indentation scan, and their rows say so. Both are standard library only.
 package surface
 
 import (
@@ -12,6 +13,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/parser"
+	"go/scanner"
 	"go/token"
 	"os"
 	"path/filepath"
@@ -21,8 +23,11 @@ import (
 	"github.com/alesierraalta/tsp/internal/gitdiff"
 )
 
-// ErrUnusable marks a probe that measured no Go source file in the change.
+// ErrUnusable marks a probe that measured no source file in the change.
 var ErrUnusable = errors.New("surface probe unusable")
+
+// FidelityHeuristic marks a row read by a tokenizer or an indentation scan rather than a parser.
+const FidelityHeuristic = "heuristic"
 
 // Sink kinds named by the probe.
 const (
@@ -41,8 +46,8 @@ const (
 
 // Limitations named on every report so callers never mistake intra-procedural silence for safety.
 const (
-	noteInterprocedural = "cross-function taint, interface dispatch, reflection, and pointer/map/struct aliasing are not tracked (intra-procedural go/ast only)"
-	noteGuardSemantics  = "guards are syntactic (prior validating/sanitizing calls or guarding if-checks); whether a guard is sufficient for the sink is left to the verdict"
+	noteInterprocedural = "cross-function taint, interface dispatch, reflection, and pointer/map/struct aliasing are not tracked (intra-procedural)"
+	noteGuardSemantics  = "guards are syntactic (prior validating/sanitizing calls or guarding if-checks); neither their polarity nor their strength is modelled, so a sink inside if (p.includes('..')) reads as guarded in every language, Go included, and whether a guard is sufficient for the sink is left to the verdict"
 )
 
 // Row is one input-to-sink path inside a function touched by the change.
@@ -56,6 +61,7 @@ type Row struct {
 	Sink     string `json:"sink"`
 	Guarded  bool   `json:"guarded"`
 	Guard    string `json:"guard,omitempty"`
+	Fidelity string `json:"fidelity,omitempty"`
 	Verdict  string `json:"verdict"`
 }
 
@@ -108,30 +114,85 @@ func Run(_ context.Context, opts Options) (Report, error) {
 	if len(ranges) == 0 {
 		return report, fmt.Errorf("%w: no changed files to probe", ErrUnusable)
 	}
-	goFiles, skipped := classifyFiles(ranges)
+	files, skipped := classifyFiles(ranges)
 	report.Skipped = skipped
-	if len(goFiles) == 0 {
-		return report, fmt.Errorf("%w: no measurable Go source files in the change", ErrUnusable)
+	changed := 0
+	for _, lang := range measuredLanguages {
+		changed += len(files[lang])
 	}
-	parsedCount := 0
-	for _, rel := range goFiles {
-		src, err := d.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
-		if err != nil {
-			continue
+	if changed == 0 {
+		return report, fmt.Errorf("%w: no measurable Go, JavaScript/TypeScript or Python source files in the change", ErrUnusable)
+	}
+	analyzed := 0
+	var unreadable []string
+	// The note that names an unreadable file is also what the exit-2 message repeats, so a change whose
+	// every file is unreadable still says which files those are.
+	notMeasured := func(note string) {
+		report.NotChecked = append(report.NotChecked, note)
+		unreadable = append(unreadable, note)
+	}
+	for _, lang := range measuredLanguages {
+		measured := false
+		for _, rel := range files[lang] {
+			src, err := d.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+			if err != nil {
+				notMeasured(fmt.Sprintf("%s: could not be read (%v); not measured", rel, err))
+				continue
+			}
+			rows, problem := analyzeSource(lang, rel, src, ranges[rel])
+			if problem != "" {
+				notMeasured(fmt.Sprintf("%s: could not be read (%s); not measured", rel, problem))
+				continue
+			}
+			analyzed++
+			measured = true
+			report.Rows = append(report.Rows, rows...)
 		}
-		rows, ok := analyzeGoFile(rel, src, ranges[rel])
-		if !ok {
-			continue
+		if measured {
+			report.Measured = append(report.Measured, lang)
 		}
-		parsedCount++
-		report.Rows = append(report.Rows, rows...)
 	}
-	if parsedCount == 0 {
-		return report, fmt.Errorf("%w: could not read or parse any changed Go source file", ErrUnusable)
+	if analyzed == 0 {
+		return report, fmt.Errorf("%w: could not read or analyze any changed source file: %s", ErrUnusable, strings.Join(unreadable, "; "))
 	}
-	report.Measured = []string{"go"}
+	report.NotChecked = append(report.NotChecked, fidelityNotes(report.Measured)...)
 	sortRows(report.Rows)
 	return report, nil
+}
+
+// measuredLanguages fixes the order languages are measured in, so a report reads the same every run.
+var measuredLanguages = []string{"go", "javascript", "typescript", "python"}
+
+// analyzeSource reads one file with the extractor its language needs; a non-empty problem names why
+// the file could not be read.
+func analyzeSource(lang, rel string, src []byte, changed []gitdiff.Range) ([]Row, string) {
+	switch lang {
+	case "go":
+		return analyzeGoFile(rel, src, changed)
+	case "javascript", "typescript":
+		return analyzeJSFile(rel, src, changed)
+	case "python":
+		return analyzePyFile(rel, src, changed)
+	}
+	return nil, "no extractor reads this language"
+}
+
+// fidelityNotes names what each measured heuristic extractor cannot see.
+func fidelityNotes(measured []string) []string {
+	var notes []string
+	jsNoted := false
+	for _, lang := range measured {
+		switch lang {
+		case "javascript", "typescript":
+			if !jsNoted {
+				notes = append(notes, noteJSTokenizer)
+				jsNoted = true
+			}
+		case "python":
+			notes = append(notes, notePythonIndentation)
+		}
+	}
+	return notes
 }
 
 func withDefaults(d Deps) Deps {
@@ -144,31 +205,91 @@ func withDefaults(d Deps) Deps {
 	return d
 }
 
-// classifyFiles splits changed paths into measurable Go source files (excluding _test.go)
-// and unsupported non-Go file extensions recorded in Skipped.
-func classifyFiles(ranges map[string][]gitdiff.Range) ([]string, []string) {
-	var goFiles []string
+// classifyFiles groups changed paths by the extractor that can read them, and records the file
+// extensions no extractor reads in Skipped. A test file is neither: it is excluded from the probe, so
+// a change that touches only tests exits 2 without calling a test extension unsupported.
+func classifyFiles(ranges map[string][]gitdiff.Range) (map[string][]string, []string) {
+	files := map[string][]string{}
 	skippedSet := map[string]struct{}{}
 	for rel := range ranges {
 		ext := strings.ToLower(filepath.Ext(rel))
-		if ext == ".go" {
-			if strings.HasSuffix(rel, "_test.go") {
-				continue
-			}
-			goFiles = append(goFiles, rel)
+		if isTestSource(rel) {
+			continue
+		}
+		if lang, ok := languageOf(ext); ok {
+			files[lang] = append(files[lang], rel)
 			continue
 		}
 		if ext != "" && !isDocOrConfigExt(ext) {
 			skippedSet[strings.TrimPrefix(ext, ".")] = struct{}{}
 		}
 	}
-	sort.Strings(goFiles)
+	for _, list := range files {
+		sort.Strings(list)
+	}
 	skipped := make([]string, 0, len(skippedSet))
 	for k := range skippedSet {
 		skipped = append(skipped, k)
 	}
 	sort.Strings(skipped)
-	return goFiles, skipped
+	return files, skipped
+}
+
+// languageOf names the measured language of a file extension.
+func languageOf(ext string) (string, bool) {
+	switch ext {
+	case ".go":
+		return "go", true
+	case ".js", ".jsx", ".mjs", ".cjs":
+		return "javascript", true
+	case ".ts", ".tsx":
+		return "typescript", true
+	case ".py":
+		return "python", true
+	}
+	return "", false
+}
+
+// testDirs is the directory vocabulary the gate skips, copied from internal/gate/gate.go's
+// excludedDirs (gate.go:28): test, fixture, dependency and build trees. A JS/TS/Python file under one
+// is not production source, so the probe does not measure it.
+var testDirs = map[string]bool{
+	"test": true, "tests": true, "spec": true, "__tests__": true, "e2e": true,
+	"fixture": true, "fixtures": true, "eval": true, "evals": true,
+	"node_modules": true, "vendor": true, "dist": true, "build": true, "target": true,
+	".venv": true, "venv": true, ".cache": true, ".claude": true,
+	"site-packages": true, "dist-packages": true, "__pypackages__": true,
+}
+
+// isTestSource reports whether a changed source file is excluded from the probe. Go keeps the contract
+// it has always had — only *_test.go — while JavaScript, TypeScript and Python follow the gate's
+// non-production rule: *.test.*, *.spec.*, *.d.ts, test_*.py and *_test.py anywhere, plus anything
+// under a directory testDirs names. This is a copy of internal/gate/gate.go (excludedDirs at :28,
+// IsProductionSource at :131) because a probe may not import the gate — .tsp-arch.json forbids the
+// edge — so the two lists must stay in sync; TestTestSourceVocabularyMatchesTheGate pins them.
+func isTestSource(rel string) bool {
+	lower := filepath.ToSlash(strings.ToLower(rel))
+	segments := strings.Split(lower, "/")
+	base := segments[len(segments)-1]
+	switch filepath.Ext(lower) {
+	case ".go":
+		return strings.HasSuffix(base, "_test.go")
+	case ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".py":
+	default:
+		return false
+	}
+	if strings.HasSuffix(lower, ".d.ts") || strings.Contains(lower, ".test.") || strings.Contains(lower, ".spec.") {
+		return true
+	}
+	if strings.HasSuffix(base, "_test.py") || (strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")) {
+		return true
+	}
+	for _, dir := range segments[:len(segments)-1] {
+		if testDirs[dir] {
+			return true
+		}
+	}
+	return false
 }
 
 func isDocOrConfigExt(ext string) bool {
@@ -198,11 +319,11 @@ type guardInfo struct {
 	desc  string
 }
 
-func analyzeGoFile(rel string, src []byte, changed []gitdiff.Range) ([]Row, bool) {
+func analyzeGoFile(rel string, src []byte, changed []gitdiff.Range) ([]Row, string) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, rel, src, 0)
 	if err != nil {
-		return nil, false
+		return nil, goSyntaxReason(err)
 	}
 	whole := gitdiff.WholeFile(changed)
 	var rows []Row
@@ -218,7 +339,17 @@ func analyzeGoFile(rel string, src []byte, changed []gitdiff.Range) ([]Row, bool
 		}
 		rows = append(rows, analyzeFunc(fset, rel, fn)...)
 	}
-	return rows, true
+	return rows, ""
+}
+
+// goSyntaxReason keeps the first syntax error, without the position the file is already named by, so
+// one note stays one line.
+func goSyntaxReason(err error) string {
+	var list scanner.ErrorList
+	if errors.As(err, &list) && len(list) > 0 {
+		return list[0].Msg
+	}
+	return "invalid syntax"
 }
 
 func overlapsAny(start, end int, ranges []gitdiff.Range) bool {
