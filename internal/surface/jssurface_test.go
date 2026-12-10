@@ -919,6 +919,182 @@ func TestStmtEndKeepsASI(t *testing.T) {
 	}
 }
 
+// TestStmtEndContinuesAcrossEveryContinuationToken pins every token in continuesStatement so
+// dropping any entry fails immediately, while a non-continuing token still ends the statement.
+func TestStmtEndContinuesAcrossEveryContinuationToken(t *testing.T) {
+	cases := []struct {
+		token string
+		src   string
+		want  string
+	}{
+		{".", "a\n.b\nnext\n", "a . b"},
+		{"?.", "a\n?.b\nnext\n", "a ?. b"},
+		{"?", "cond\n? a : b\nnext\n", "cond ? a : b"},
+		{":", "cond ? a\n: b\nnext\n", "cond ? a : b"},
+		{"+", "a\n+ b\nnext\n", "a + b"},
+		{"-", "a\n- b\nnext\n", "a - b"},
+		{"*", "a\n* b\nnext\n", "a * b"},
+		{"/", "a\n/ b\nnext\n", "a / b"},
+		{"%", "a\n% b\nnext\n", "a % b"},
+		{"**", "a\n** b\nnext\n", "a ** b"},
+		{"&&", "a\n&& b\nnext\n", "a && b"},
+		{"||", "a\n|| b\nnext\n", "a || b"},
+		{"??", "a\n?? b\nnext\n", "a ?? b"},
+		{"==", "a\n== b\nnext\n", "a == b"},
+		{"===", "a\n=== b\nnext\n", "a === b"},
+		{"!=", "a\n!= b\nnext\n", "a != b"},
+		{"!==", "a\n!== b\nnext\n", "a !== b"},
+		{"<", "a\n< b\nnext\n", "a < b"},
+		{">", "a\n> b\nnext\n", "a > b"},
+		{"<=", "a\n<= b\nnext\n", "a <= b"},
+		{">=", "a\n>= b\nnext\n", "a >= b"},
+		{"&", "a\n& b\nnext\n", "a & b"},
+		{"|", "a\n| b\nnext\n", "a | b"},
+		{"^", "a\n^ b\nnext\n", "a ^ b"},
+		{"<<", "a\n<< b\nnext\n", "a << b"},
+		{">>", "a\n>> b\nnext\n", "a >> b"},
+	}
+	covered := make(map[string]bool, len(cases))
+	for _, tc := range cases {
+		covered[tc.token] = true
+		t.Run("continue_"+tc.token, func(t *testing.T) {
+			toks, reason := lexJS([]byte(tc.src))
+			if reason != "" {
+				t.Fatalf("lexJS(%q) reason = %q, want none", tc.src, reason)
+			}
+			got := tokText(toks, 0, stmtEnd(toks, 0, len(toks)))
+			if got != tc.want {
+				t.Errorf("stmtEnd(%q) = %q, want %q", tc.src, got, tc.want)
+			}
+		})
+	}
+	for tok := range continuesStatement {
+		if !covered[tok] {
+			t.Errorf("continuesStatement entry %q is not covered by TestStmtEndContinuesAcrossEveryContinuationToken", tok)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		src  string
+		want string
+	}{
+		{"ident", "a\nb\n", "a"},
+		{"bang", "a\n!b\n", "a"},
+		{"increment", "a\n++b\n", "a"},
+	} {
+		t.Run("break_"+tc.name, func(t *testing.T) {
+			toks, reason := lexJS([]byte(tc.src))
+			if reason != "" {
+				t.Fatalf("lexJS(%q) reason = %q, want none", tc.src, reason)
+			}
+			got := tokText(toks, 0, stmtEnd(toks, 0, len(toks)))
+			if got != tc.want {
+				t.Errorf("stmtEnd(%q) = %q, want %q", tc.src, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestStmtEndClosingBracketsOnNewLine pins closedGroup across every bracket kind: a closing bracket
+// on its own line finishes the group without cutting the statement short, while the statement still
+// ends before the next line's unrelated token.
+func TestStmtEndClosingBracketsOnNewLine(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{"paren", "f(\n  a\n)\nnext\n", "f ( a )"},
+		{"bracket", "arr[\n  i\n]\nnext\n", "arr [ i ]"},
+		{"brace", "x = {\n  a\n}\nnext\n", "x = { a }"},
+		{"interp", "x = `${a\n}`\nnext\n", "x = ${ a }$ STRING"},
+		{"paren_then_same_line_chain", "f(\n  a\n).bar()\nnext\n", "f ( a ) . bar ( )"},
+		{"paren_then_next_line_chain", "f(\n  a\n)\n.bar()\nnext\n", "f ( a ) . bar ( )"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			toks, reason := lexJS([]byte(tc.src))
+			if reason != "" {
+				t.Fatalf("lexJS(%q) reason = %q, want none", tc.src, reason)
+			}
+			got := tokText(toks, 0, stmtEnd(toks, 0, len(toks)))
+			if got != tc.want {
+				t.Errorf("stmtEnd(%q) = %q, want %q", tc.src, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestRunPinsChainedCallBreakingBeforeDot pins the row shape when a chained call breaks before `.`:
+// the row names the full receiver-and-method chain on the receiver's line, including receiver-gated
+// sinks and adjacent semicolon-free statements.
+func TestRunPinsChainedCallBreakingBeforeDot(t *testing.T) {
+	src := `const fs = require('fs')
+
+function load(req) {
+  const p = req.query.p
+  db
+    .query(p)
+  fs
+    .open(p)
+}
+`
+	report := runOn(t, map[string]string{"chain.js": src}, diffFor("chain.js", 9))
+	if len(report.Rows) != 2 {
+		t.Fatalf("expected 2 rows, got %+v", report.Rows)
+	}
+	wantRows := []struct {
+		kind string
+		sink string
+		line int
+	}{
+		{SinkSQL, "db.query", 5},
+		{SinkFilesystemPath, "fs.open", 7},
+	}
+	for _, want := range wantRows {
+		got := rowsOf(report, want.kind)
+		if len(got) != 1 {
+			t.Fatalf("%s rows = %+v, want 1", want.kind, got)
+		}
+		row := got[0]
+		if row.Sink != want.sink || row.Line != want.line || row.Function != "load" || row.Input != "req.query.p" || row.Guarded {
+			t.Errorf("%s row = %+v, want sink=%q line=%d function=load input=req.query.p unguarded", want.kind, row, want.sink, want.line)
+		}
+	}
+}
+
+// TestRunDoesNotWalkClassFieldInitializersOrComputedMemberKeys pins the documented limit that only
+// function, arrow and method bodies are walked, and that NotChecked states this blind spot.
+func TestRunDoesNotWalkClassFieldInitializersOrComputedMemberKeys(t *testing.T) {
+	src := "const fs = require('fs');\n\n" +
+		"class Box {\n" +
+		"  field = `${fs.readFileSync(process.env.FILE)}`;\n" +
+		"  [`${fs.readFileSync(process.env.KEY)}`]() {\n" +
+		"    return 1;\n" +
+		"  }\n" +
+		"  load(req) {\n" +
+		"    fs.readFileSync(req.query.p);\n" +
+		"  }\n" +
+		"}\n\n" +
+		"function wrap(req) {\n" +
+		"  class Inner {\n" +
+		"    field = `${fs.readFileSync(req.query.a)}`;\n" +
+		"  }\n" +
+		"  return Inner;\n" +
+		"}\n"
+	report := runOn(t, map[string]string{"fields.js": src}, diffFor("fields.js", 18))
+	if len(report.Rows) != 1 {
+		t.Fatalf("rows = %+v, want only the load method row", report.Rows)
+	}
+	if row := report.Rows[0]; row.Function != "load" || row.Input != "req.query.p" || row.SinkKind != SinkFilesystemPath {
+		t.Errorf("row = %+v, want load on req.query.p", row)
+	}
+	notes := strings.Join(report.NotChecked, "\n")
+	if !strings.Contains(notes, "class field initializers") || !strings.Contains(notes, "computed class member keys") {
+		t.Errorf("NotChecked = %v, want it to state that class field initializers and computed class member keys are not tracked", report.NotChecked)
+	}
+}
+
 // tokText joins the text of a token span, so a statement boundary can be asserted readably.
 func tokText(toks []srcTok, from, to int) string {
 	var parts []string

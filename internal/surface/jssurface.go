@@ -6,7 +6,7 @@ import (
 )
 
 // noteJSTokenizer names what the JavaScript/TypeScript half of the probe cannot see.
-const noteJSTokenizer = "javascript/typescript rows come from a tokenizer, not a parser: comments, strings and regex literals are skipped and template interpolations are read, but JSX, decorators, prototype patching, property/object aliasing and taint crossing a function boundary are not tracked (heuristic)"
+const noteJSTokenizer = "javascript/typescript rows come from a tokenizer, not a parser: comments, strings and regex literals are skipped and template interpolations are read, but JSX, decorators, prototype patching, property/object aliasing, class field initializers, computed class member keys and taint crossing a function boundary are not tracked (heuristic)"
 
 // jsLexer reads JavaScript and TypeScript tokens, dropping the text that must never count as code.
 type jsLexer struct {
