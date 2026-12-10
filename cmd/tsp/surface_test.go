@@ -324,6 +324,33 @@ def read(path):
 			t.Fatalf("expected rows from both files, got %+v", report.Rows)
 		}
 	})
+
+	t.Run("a change whose every file is unreadable exits 2 and names each", func(t *testing.T) {
+		dir := initGitRepo(t, map[string]string{
+			"package.json": "{}\n",
+			"app.js":       "function hello() {}\n",
+			"tools/gen.js": "function gen() {}\n",
+		})
+		for rel, body := range map[string]string{
+			"app.js":       "const s = 'unterminated\nfs.readFileSync(p);\n",
+			"tools/gen.js": "/* never closed\nfs.readFileSync(p);\n",
+		} {
+			if err := os.WriteFile(filepath.Join(dir, rel), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.Command(bin, "probe", "surface", "--cwd", dir)
+		out, err := cmd.CombinedOutput()
+		var exitErr *exec.ExitError
+		if !isExitCode(err, 2, &exitErr) {
+			t.Fatalf("expected exit 2 when every changed file is unreadable, got err=%v out=%s", err, out)
+		}
+		for _, want := range []string{"app.js", "tools/gen.js", "could not be read"} {
+			if !strings.Contains(string(out), want) {
+				t.Errorf("exit-2 message does not name %q: %s", want, out)
+			}
+		}
+	})
 }
 
 func isExitCode(err error, want int, target **exec.ExitError) bool {

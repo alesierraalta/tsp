@@ -1,6 +1,9 @@
 package surface
 
-import "strings"
+import (
+	"sort"
+	"strings"
+)
 
 // noteJSTokenizer names what the JavaScript/TypeScript half of the probe cannot see.
 const noteJSTokenizer = "javascript/typescript rows come from a tokenizer, not a parser: comments, strings and regex literals are skipped and template interpolations are read, but JSX, decorators, prototype patching, property/object aliasing and taint crossing a function boundary are not tracked (heuristic)"
@@ -286,6 +289,9 @@ func jsFunctions(toks []srcTok) []jsFunc {
 			}
 		}
 	}
+	// A parameter default can hold an arrow that is discovered before the declaration around it, so the
+	// order jsNestedFuncs searches in is set here rather than assumed from the walk.
+	sort.Slice(out, func(a, b int) bool { return out[a].from < out[b].from })
 	return out
 }
 
@@ -323,20 +329,19 @@ func jsFunctionDecl(toks []srcTok, i int) (jsFunc, bool) {
 }
 
 func jsArrow(toks []srcTok, i int) (jsFunc, bool) {
-	p := jsArrowSignatureEnd(toks, i-1)
 	var params []string
 	var before int
-	switch {
-	case p >= 0 && toks[p].is(")"):
+	switch p := jsArrowParamListEnd(toks, i); {
+	case p >= 0:
 		open := matchingOpen(toks, p)
 		if open < 0 {
 			return jsFunc{}, false
 		}
 		params = jsParamNames(toks, open, p)
 		before = open
-	case p >= 0 && toks[p].kind == tokIdent:
-		params = []string{toks[p].text}
-		before = p
+	case i > 0 && toks[i-1].kind == tokIdent && !jsReserved[toks[i-1].text]:
+		params = []string{toks[i-1].text}
+		before = i - 1
 	default:
 		return jsFunc{}, false
 	}
@@ -352,16 +357,33 @@ func jsArrow(toks []srcTok, i int) (jsFunc, bool) {
 	if body >= len(toks) {
 		return jsFunc{}, false
 	}
-	return jsFunc{name: name, params: params, from: body, to: stmtEnd(toks, body, len(toks))}, true
+	return jsFunc{name: name, params: params, from: body, to: arrowBodyEnd(toks, body, len(toks))}, true
 }
 
-// jsArrowSignatureEnd steps back over a `: ReturnType` annotation that sits between the parameter
-// list and the arrow, the way jsFunctionDecl and jsMethod already skip it on their way forward, so
-// the parameters and the name are read from the list itself.
-func jsArrowSignatureEnd(toks []srcTok, p int) int {
-	if p < 0 || toks[p].is(")") {
+// jsArrowParamListEnd returns the index of the `)` closing the parameter list the arrow at i binds, or
+// -1 when the arrow binds a bare identifier. TypeScript writes the return type between the two —
+// `(req: Req): void =>`, `(): (() => void) =>` — so the boundary is decided from the `:` that follows a
+// parameter list, never from the token before `=>`: a group after that colon is a return type, and a
+// group before a ternary's colon is not a parameter list.
+func jsArrowParamListEnd(toks []srcTok, i int) int {
+	if i <= 0 {
+		return -1
+	}
+	p := i - 1
+	if close, ok := jsReturnTypeParams(toks, p); ok {
+		return close
+	}
+	if toks[p].is(")") {
 		return p
 	}
+	return -1
+}
+
+// jsReturnTypeParams walks back from the last token of an arrow's return type to the `:` that separates
+// it from the parameter list, and returns that list's `)`. The walk stops at a statement, argument or
+// element boundary — `,`, `;`, `=>`, `=`, `?` and an unmatched bracket — so a flat list of arrows stays
+// linear instead of rescanning every arrow before it.
+func jsReturnTypeParams(toks []srcTok, p int) (int, bool) {
 	depth := 0
 	for j := p; j >= 0; j-- {
 		t := toks[j]
@@ -369,41 +391,107 @@ func jsArrowSignatureEnd(toks []srcTok, p int) int {
 			continue
 		}
 		switch t.text {
-		case ")", "]", "}":
+		case ")", "]", "}", ">":
 			depth++
-		case "(", "[", "{":
+		case "(", "[", "{", "<":
 			if depth == 0 {
-				return p
+				return 0, false
 			}
 			depth--
-		case ":", "=", ";":
+		case ":":
 			if depth == 0 {
-				if j-1 >= 0 && toks[j-1].is(")") {
-					return j - 1
-				}
-				return p
+				return jsParamListBeforeColon(toks, j)
+			}
+		case ",", ";", "=>", "=", "?":
+			if depth == 0 {
+				return 0, false
 			}
 		}
 	}
-	return p
+	return 0, false
 }
 
-// jsMethodStart reports whether the identifier at i opens a class or object method.
+// jsParamListBeforeColon returns the `)` closing the parameter list that ends before the colon at c,
+// when that list sits where an arrow's parameters sit: after `=`, `(`, `[`, `,`, `async`, `return`, an
+// object key's `:` or the start of a statement. A ternary's `:` followed by a group is not one, so
+// `flag ? (a) : p =>` keeps p as its shorthand parameter.
+func jsParamListBeforeColon(toks []srcTok, c int) (int, bool) {
+	closeIdx := c - 1
+	if closeIdx < 0 || !toks[closeIdx].is(")") {
+		return 0, false
+	}
+	open := matchingOpen(toks, closeIdx)
+	if open < 0 {
+		return 0, false
+	}
+	if open == 0 {
+		return closeIdx, true
+	}
+	prev := toks[open-1]
+	switch {
+	case prev.is("=") || prev.is("(") || prev.is("[") || prev.is(",") || prev.is(":") ||
+		prev.is(";") || prev.is("{") || prev.is("}"):
+		return closeIdx, true
+	case prev.kind == tokIdent && (prev.text == "async" || prev.text == "return"):
+		return closeIdx, true
+	}
+	return 0, false
+}
+
+// jsMethodStart reports whether the identifier at i opens a class or object method, looking past the
+// decorators a class member carries: `@Get('/x')` above `handler(req)` used to hide the method.
 func jsMethodStart(toks []srcTok, i int) bool {
 	if i+1 >= len(toks) || !toks[i+1].is("(") {
 		return false
 	}
-	if i == 0 {
+	prev := jsMemberPrev(toks, i)
+	if prev < 0 {
 		return false
 	}
-	prev := toks[i-1]
 	switch {
-	case prev.is("{") || prev.is("}") || prev.is(";") || prev.is(","):
+	case toks[prev].is("{") || toks[prev].is("}") || toks[prev].is(";") || toks[prev].is(","):
 		return true
-	case prev.kind == tokIdent && (prev.text == "async" || prev.text == "static" || prev.text == "get" || prev.text == "set"):
+	case toks[prev].kind == tokIdent && (toks[prev].text == "async" || toks[prev].text == "static" || toks[prev].text == "get" || toks[prev].text == "set"):
 		return true
 	}
 	return false
+}
+
+// jsMemberPrev returns the index of the token before the decorators that sit in front of the member at
+// i, or -1 at the start of the file.
+func jsMemberPrev(toks []srcTok, i int) int {
+	j := i - 1
+	for j >= 0 {
+		start, ok := jsDecoratorStart(toks, j)
+		if !ok {
+			break
+		}
+		j = start - 1
+	}
+	return j
+}
+
+// jsDecoratorStart returns the index of the `@` opening the decorator that ends at j: `@Get`,
+// `@Get('/x')` and `@ns.Get('/x')` are decorators, a plain call is not.
+func jsDecoratorStart(toks []srcTok, j int) (int, bool) {
+	if j >= len(toks) || j < 0 {
+		return 0, false
+	}
+	if toks[j].is(")") {
+		open := matchingOpen(toks, j)
+		if open < 0 {
+			return 0, false
+		}
+		j = open - 1
+	}
+	end := j
+	for j >= 0 && (toks[j].kind == tokIdent || toks[j].is(".")) {
+		j--
+	}
+	if j < 0 || j == end || !toks[j].is("@") {
+		return 0, false
+	}
+	return j, true
 }
 
 func jsMethod(toks []srcTok, i int) (jsFunc, bool) {

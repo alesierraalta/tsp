@@ -103,7 +103,14 @@ var lineContinuation = map[string]bool{
 
 // stmtEnd returns the index where the statement starting at from ends: the first semicolon or
 // closing bracket at depth zero, or the first line break that follows a token no line continues from.
-func stmtEnd(toks []srcTok, from, to int) int {
+func stmtEnd(toks []srcTok, from, to int) int { return scanEnd(toks, from, to, false) }
+
+// arrowBodyEnd returns the index where a concise arrow body starting at from ends. The body is an
+// assignment expression, so a comma at depth zero ends it where the same comma continues a statement;
+// bounding it this way keeps one arrow of a flat list from reading the arrows after it.
+func arrowBodyEnd(toks []srcTok, from, to int) int { return scanEnd(toks, from, to, true) }
+
+func scanEnd(toks []srcTok, from, to int, stopComma bool) int {
 	if from >= to {
 		return to
 	}
@@ -122,6 +129,10 @@ func stmtEnd(toks []srcTok, from, to int) int {
 				depth--
 			case ";":
 				if depth == 0 {
+					return i
+				}
+			case ",":
+				if stopComma && depth == 0 {
 					return i
 				}
 			}

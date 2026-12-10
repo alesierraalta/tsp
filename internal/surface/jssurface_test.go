@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // diffFor is a unified diff that marks the first n lines of one file as changed.
@@ -396,5 +397,152 @@ const bodyHandler = (@Body() payload: Payload) => {
 	}
 	if row, ok := by["bodyHandler"]; !ok || row.SinkKind != SinkFilesystemPath || row.Input != "payload" || row.Origin != "param" {
 		t.Errorf("bodyHandler row = %+v (present %t), want filesystem-path on the typed decorated param payload", row, ok)
+	}
+}
+
+// TestRunSeparatesArrowReturnTypesFromTernaryColons decides an arrow's signature from the `:` that
+// separates the parameter list from the return type, never from the token before `=>`: a group after
+// that colon is a return type, a group before a ternary's colon is not a parameter list, and a bare
+// identifier before `=>` stays the shorthand parameter it is. The plain `: void` and `: Promise<void>`
+// shapes are pinned by TestRunReadsTypeScriptArrowReturnTypes.
+func TestRunSeparatesArrowReturnTypesFromTernaryColons(t *testing.T) {
+	src := `const fs = require('fs');
+
+const factory = (req: Req): (() => void) => {
+  const p = req.query.p;
+  fs.readFileSync(p);
+};
+
+function choose(flag, req) {
+  const first = flag ? (0) : p => {
+    fs.readFileSync(p);
+  };
+  const second = flag ? (a) : p => {
+    fs.readFileSync(p);
+  };
+}
+
+const plain = x => {
+  fs.readFileSync(x);
+};
+
+const parenthesized = (a) => {
+  fs.readFileSync(a);
+};
+
+const keyed = {
+  a: (x) => {
+    fs.readFileSync(x);
+  },
+};
+`
+	report := runOn(t, map[string]string{"arrows.ts": src}, diffFor("arrows.ts", 29))
+	if row := rowFor(report, "factory"); row == nil {
+		t.Fatalf("missing factory row; rows=%+v", report.Rows)
+	} else if row.Input != "req.query.p" || row.Origin != "http" || row.SinkKind != SinkFilesystemPath {
+		t.Errorf("factory row = %+v, want filesystem-path on req.query.p", row)
+	}
+	anonymous := 0
+	for _, row := range report.Rows {
+		if row.Function != "<anonymous>" {
+			continue
+		}
+		anonymous++
+		if row.Input != "p" || row.Origin != "param" {
+			t.Errorf("ternary arrow row = %+v, want the shorthand parameter p", row)
+		}
+	}
+	if anonymous != 2 {
+		t.Errorf("ternary arrows produced %d rows, want 2 for the shorthand parameter p; rows=%+v", anonymous, report.Rows)
+	}
+	for _, want := range []struct{ fn, input string }{
+		{"plain", "x"},
+		{"parenthesized", "a"},
+		{"a", "x"},
+	} {
+		row := rowFor(report, want.fn)
+		if row == nil {
+			t.Errorf("missing %s row; rows=%+v", want.fn, report.Rows)
+			continue
+		}
+		if row.Input != want.input || row.Origin != "param" {
+			t.Errorf("%s row = %+v, want the parameter %s", want.fn, row, want.input)
+		}
+	}
+}
+
+// rowFor returns the first row of a function, or nil.
+func rowFor(report Report, function string) *Row {
+	for i := range report.Rows {
+		if report.Rows[i].Function == function {
+			return &report.Rows[i]
+		}
+	}
+	return nil
+}
+
+// TestRunScansManyArrowsQuickly bounds the backward scan from an arrow to its parameters: a flat list
+// of 20k shorthand arrows used to take tens of seconds because every arrow rescanned the whole list.
+func TestRunScansManyArrowsQuickly(t *testing.T) {
+	var src strings.Builder
+	src.WriteString("const handlers = [\n")
+	for i := 0; i < 20000; i++ {
+		fmt.Fprintf(&src, "  x%d => x%d,\n", i, i)
+	}
+	src.WriteString("];\n")
+	start := time.Now()
+	report := runOn(t, map[string]string{"many.js": src.String()}, diffFor("many.js", 20002))
+	elapsed := time.Since(start)
+	if len(report.Rows) != 0 {
+		t.Fatalf("expected no rows from arrows without a sink, got %d", len(report.Rows))
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("20k arrows took %v, want well under 2s", elapsed)
+	}
+}
+
+// TestRunReadsDecoratedClassMethods skips the decorator above a class member: it used to hide the
+// member and its body from the inventory, so an unguarded sink in it exited 0.
+func TestRunReadsDecoratedClassMethods(t *testing.T) {
+	src := `const fs = require('fs');
+const { execSync } = require('child_process');
+
+class Users {
+  @Get('/list')
+  handler(req) {
+    const p = req.query.p;
+    fs.readFileSync(p);
+  }
+
+  @Post('/save')
+  @Logged()
+  save(@Body() body) {
+    execSync(body.cmd);
+  }
+
+  @Plain
+  health() {
+    return true;
+  }
+}
+`
+	report := runOn(t, map[string]string{"controller.ts": src}, diffFor("controller.ts", 20))
+	for _, want := range []struct {
+		fn, kind, input string
+	}{
+		{"handler", SinkFilesystemPath, "req.query.p"},
+		{"save", SinkExec, "body"},
+	} {
+		row := rowFor(report, want.fn)
+		if row == nil {
+			t.Errorf("missing decorated method %q; rows=%+v", want.fn, report.Rows)
+			continue
+		}
+		if row.SinkKind != want.kind || row.Input != want.input {
+			t.Errorf("%s row = %+v, want %s on %s", want.fn, row, want.kind, want.input)
+		}
+		if row.Guarded {
+			t.Errorf("%s row = %+v, want unguarded", want.fn, row)
+		}
 	}
 }

@@ -124,17 +124,24 @@ func Run(_ context.Context, opts Options) (Report, error) {
 		return report, fmt.Errorf("%w: no measurable Go, JavaScript/TypeScript or Python source files in the change", ErrUnusable)
 	}
 	analyzed := 0
+	var unreadable []string
+	// The note that names an unreadable file is also what the exit-2 message repeats, so a change whose
+	// every file is unreadable still says which files those are.
+	notMeasured := func(note string) {
+		report.NotChecked = append(report.NotChecked, note)
+		unreadable = append(unreadable, note)
+	}
 	for _, lang := range measuredLanguages {
 		measured := false
 		for _, rel := range files[lang] {
 			src, err := d.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
 			if err != nil {
-				report.NotChecked = append(report.NotChecked, fmt.Sprintf("%s: could not be read (%v); not measured", rel, err))
+				notMeasured(fmt.Sprintf("%s: could not be read (%v); not measured", rel, err))
 				continue
 			}
 			rows, problem := analyzeSource(lang, rel, src, ranges[rel])
 			if problem != "" {
-				report.NotChecked = append(report.NotChecked, fmt.Sprintf("%s: could not be read (%s); not measured", rel, problem))
+				notMeasured(fmt.Sprintf("%s: could not be read (%s); not measured", rel, problem))
 				continue
 			}
 			analyzed++
@@ -146,7 +153,7 @@ func Run(_ context.Context, opts Options) (Report, error) {
 		}
 	}
 	if analyzed == 0 {
-		return report, fmt.Errorf("%w: could not read or analyze any changed source file", ErrUnusable)
+		return report, fmt.Errorf("%w: could not read or analyze any changed source file: %s", ErrUnusable, strings.Join(unreadable, "; "))
 	}
 	report.NotChecked = append(report.NotChecked, fidelityNotes(report.Measured)...)
 	sortRows(report.Rows)
@@ -199,13 +206,17 @@ func withDefaults(d Deps) Deps {
 }
 
 // classifyFiles groups changed paths by the extractor that can read them, and records the file
-// extensions no extractor reads in Skipped.
+// extensions no extractor reads in Skipped. A test file is neither: it is excluded from the probe, so
+// a change that touches only tests exits 2 without calling a test extension unsupported.
 func classifyFiles(ranges map[string][]gitdiff.Range) (map[string][]string, []string) {
 	files := map[string][]string{}
 	skippedSet := map[string]struct{}{}
 	for rel := range ranges {
 		ext := strings.ToLower(filepath.Ext(rel))
-		if lang, ok := languageOf(rel, ext); ok {
+		if isTestSource(rel) {
+			continue
+		}
+		if lang, ok := languageOf(ext); ok {
 			files[lang] = append(files[lang], rel)
 			continue
 		}
@@ -224,11 +235,8 @@ func classifyFiles(ranges map[string][]gitdiff.Range) (map[string][]string, []st
 	return files, skipped
 }
 
-// languageOf names the measured language of a path; test files are not measured.
-func languageOf(rel, ext string) (string, bool) {
-	if isTestSource(rel) {
-		return "", false
-	}
+// languageOf names the measured language of a file extension.
+func languageOf(ext string) (string, bool) {
 	switch ext {
 	case ".go":
 		return "go", true
@@ -242,19 +250,42 @@ func languageOf(rel, ext string) (string, bool) {
 	return "", false
 }
 
-// isTestSource recognises a test file by the vocabulary README names for the gate: *.test.*, *.spec.*,
-// x_test.go, test_x.py, x_test.py, and anything under tests/ or __tests__/. Go has always excluded its
-// own tests; every measured language does now.
+// testDirs is the directory vocabulary the gate skips, copied from internal/gate/gate.go's
+// excludedDirs (gate.go:28): test, fixture, dependency and build trees. A JS/TS/Python file under one
+// is not production source, so the probe does not measure it.
+var testDirs = map[string]bool{
+	"test": true, "tests": true, "spec": true, "__tests__": true, "e2e": true,
+	"fixture": true, "fixtures": true, "eval": true, "evals": true,
+	"node_modules": true, "vendor": true, "dist": true, "build": true, "target": true,
+	".venv": true, "venv": true, ".cache": true, ".claude": true,
+	"site-packages": true, "dist-packages": true, "__pypackages__": true,
+}
+
+// isTestSource reports whether a changed source file is excluded from the probe. Go keeps the contract
+// it has always had — only *_test.go — while JavaScript, TypeScript and Python follow the gate's
+// non-production rule: *.test.*, *.spec.*, *.d.ts, test_*.py and *_test.py anywhere, plus anything
+// under a directory testDirs names. This is a copy of internal/gate/gate.go (excludedDirs at :28,
+// IsProductionSource at :131) because a probe may not import the gate — .tsp-arch.json forbids the
+// edge — so the two lists must stay in sync; TestTestSourceVocabularyMatchesTheGate pins them.
 func isTestSource(rel string) bool {
-	segments := strings.Split(filepath.ToSlash(strings.ToLower(rel)), "/")
+	lower := filepath.ToSlash(strings.ToLower(rel))
+	segments := strings.Split(lower, "/")
 	base := segments[len(segments)-1]
-	if strings.Contains(base, ".test.") || strings.Contains(base, ".spec.") ||
-		strings.HasSuffix(base, "_test.go") || strings.HasSuffix(base, "_test.py") ||
-		(strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")) {
+	switch filepath.Ext(lower) {
+	case ".go":
+		return strings.HasSuffix(base, "_test.go")
+	case ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".py":
+	default:
+		return false
+	}
+	if strings.HasSuffix(lower, ".d.ts") || strings.Contains(lower, ".test.") || strings.Contains(lower, ".spec.") {
+		return true
+	}
+	if strings.HasSuffix(base, "_test.py") || (strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")) {
 		return true
 	}
 	for _, dir := range segments[:len(segments)-1] {
-		if dir == "tests" || dir == "__tests__" {
+		if testDirs[dir] {
 			return true
 		}
 	}

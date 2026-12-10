@@ -567,3 +567,134 @@ func TestRunNamesAChangedFileItCouldNotRead(t *testing.T) {
 		t.Fatalf("NotChecked = %v, want a note naming pkg/broken.go", report.NotChecked)
 	})
 }
+
+// TestRunMeasuresGoOutsideTestDirectories keeps Go's own contract — only *_test.go is excluded — while
+// JavaScript and TypeScript drop a test directory the way the gate does.
+func TestRunMeasuresGoOutsideTestDirectories(t *testing.T) {
+	goSource := "package helper\n\nimport \"os\"\n\nfunc Read(path string) {\n\t_, _ = os.ReadFile(path)\n}\n"
+	jsSource := "function read(req) {\n  return fs.readFileSync(req.query.p);\n}\n"
+	t.Run("tests/helper.go is measured", func(t *testing.T) {
+		report := runOn(t, map[string]string{"tests/helper.go": goSource}, diffFor("tests/helper.go", 7))
+		if got := measured(report); got != "go" {
+			t.Fatalf("Measured = %q, want go", got)
+		}
+		if row := rowFor(report, "Read"); row == nil || row.File != "tests/helper.go" {
+			t.Fatalf("rows = %+v, want the row of tests/helper.go", report.Rows)
+		}
+	})
+	t.Run("tests/x.js is skipped", func(t *testing.T) {
+		files := map[string]string{"tests/helper.go": goSource, "tests/x.js": jsSource}
+		report := runOn(t, files, diffFor("tests/helper.go", 7)+diffFor("tests/x.js", 3))
+		if got := measured(report); got != "go" {
+			t.Fatalf("Measured = %q, want only go", got)
+		}
+		for _, row := range report.Rows {
+			if row.File != "tests/helper.go" {
+				t.Errorf("row %+v came from a test file", row)
+			}
+		}
+		if _, err := Run(context.Background(), Options{
+			Cwd:  "/repo",
+			Deps: fakeDeps(map[string]string{"tests/x.js": jsSource}, diffFor("tests/x.js", 3)),
+		}); !errors.Is(err, ErrUnusable) {
+			t.Fatalf("a change that touches only tests/x.js: Run() err = %v, want ErrUnusable", err)
+		}
+	})
+}
+
+// TestRunDoesNotListExcludedFilesAsSkipped keeps a test file out of skipped: it is excluded from the
+// probe, not an extension no extractor reads, which is what a _test.go change reported before.
+func TestRunDoesNotListExcludedFilesAsSkipped(t *testing.T) {
+	files := map[string]string{
+		"app.js":      "function read(req) {\n  return fs.readFileSync(req.query.p);\n}\n",
+		"foo.test.js": "execSync(req.query.c);\n",
+		"app.go":      "package app\n\nfunc Hello() {}\n",
+		"app_test.go": "package app\n\nfunc TestHello(t *testing.T) {}\n",
+		"notes.rb":    "puts 1\n",
+	}
+	diff := diffFor("app.js", 3) + diffFor("foo.test.js", 1) + diffFor("app.go", 3) +
+		diffFor("app_test.go", 3) + diffFor("notes.rb", 1)
+	report := runOn(t, files, diff)
+	if got := strings.Join(report.Skipped, ","); got != "rb" {
+		t.Fatalf("Skipped = %v, want only the unsupported extension rb", report.Skipped)
+	}
+}
+
+// TestTestSourceVocabularyMatchesTheGate pins the copy of the gate's non-production source rule. The
+// surface package may not import gate (.tsp-arch.json forbids the edge: a probe has to run outside a
+// session), so internal/gate/gate.go's excludedDirs (:28) and IsProductionSource (:131) are
+// transcribed here. Change one list and this test fails until the other follows.
+func TestTestSourceVocabularyMatchesTheGate(t *testing.T) {
+	gateDirs := []string{
+		"test", "tests", "spec", "__tests__", "e2e",
+		"fixture", "fixtures", "eval", "evals",
+		"node_modules", "vendor", "dist", "build", "target",
+		".venv", "venv", ".cache", ".claude",
+		"site-packages", "dist-packages", "__pypackages__",
+	}
+	pinned := map[string]bool{}
+	for _, dir := range gateDirs {
+		pinned[dir] = true
+	}
+	for dir := range testDirs {
+		if !pinned[dir] {
+			t.Errorf("testDirs names %q, which gate.go's excludedDirs does not", dir)
+		}
+	}
+	for _, dir := range gateDirs {
+		for _, name := range []string{"app.js", "app.ts", "app.py"} {
+			if !isTestSource(dir + "/" + name) {
+				t.Errorf("%s/%s = measured, want the gate's exclusion", dir, name)
+			}
+		}
+		if isTestSource(dir + "/app.go") {
+			t.Errorf("%s/app.go = excluded, want Go's narrower rule (only *_test.go)", dir)
+		}
+	}
+	for _, dir := range []string{"src", "lib", "app", "pkg", "internal", "web"} {
+		if isTestSource(dir+"/app.js") || isTestSource(dir+"/app.py") {
+			t.Errorf("%s/ is not in gate.go's excludedDirs but was excluded", dir)
+		}
+	}
+	for _, want := range []struct {
+		rel  string
+		test bool
+	}{
+		{"app.js", false},
+		{"app.ts", false},
+		{"app.tsx", false},
+		{"app.py", false},
+		{"app.test.js", true},
+		{"app.spec.ts", true},
+		{"nested/dir/app.test.ts", true},
+		{"types.d.ts", true},
+		{"app-test.js", false},
+		{"app_test.js", false},
+		{"test_app.py", true},
+		{"app_test.py", true},
+		{"app_test.go", true},
+		{"tests/app.go", false},
+	} {
+		if got := isTestSource(want.rel); got != want.test {
+			t.Errorf("isTestSource(%q) = %t, want %t", want.rel, got, want.test)
+		}
+	}
+}
+
+// TestRunNamesEveryUnreadableFileWhenNothingIsMeasured keeps the exit-2 message honest: with no file
+// readable, each changed path and its reason still reaches the caller.
+func TestRunNamesEveryUnreadableFileWhenNothingIsMeasured(t *testing.T) {
+	diff := diffFor("app/broken.js", 2) + diffFor("tools/gen.py", 1)
+	_, err := Run(context.Background(), Options{
+		Cwd:  "/repo",
+		Deps: fakeDeps(map[string]string{}, diff),
+	})
+	if !errors.Is(err, ErrUnusable) {
+		t.Fatalf("Run() err = %v, want ErrUnusable", err)
+	}
+	for _, want := range []string{"app/broken.js", "tools/gen.py", "could not be read"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %q", err, want)
+		}
+	}
+}

@@ -2,6 +2,7 @@ package surface
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/alesierraalta/tsp/internal/gitdiff"
@@ -33,11 +34,17 @@ func analyzeJSFile(rel string, src []byte, changed []gitdiff.Range) ([]Row, stri
 	return rows, ""
 }
 
-// jsNestedFuncs returns the functions whose bodies sit inside parent's body.
+// jsNestedFuncs returns the functions whose bodies sit inside parent's body. jsFunctions leaves them in
+// source order, so the scan starts at the first one after the parent's body and stops at the first one
+// that begins outside it.
 func jsNestedFuncs(funcs []jsFunc, parent jsFunc) []jsFunc {
 	var nested []jsFunc
-	for _, f := range funcs {
-		if f.from > parent.from && f.to <= parent.to {
+	lo := sort.Search(len(funcs), func(i int) bool { return funcs[i].from > parent.from })
+	for _, f := range funcs[lo:] {
+		if f.from >= parent.to {
+			break
+		}
+		if f.to <= parent.to {
 			nested = append(nested, f)
 		}
 	}
