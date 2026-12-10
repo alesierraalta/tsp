@@ -5,7 +5,7 @@ license: Apache-2.0
 metadata:
   author: "alesierraalta"
   version: "0.8.2"
-  requires_tsp: "0.9.10"
+  requires_tsp: "0.9.11"
   requires_tpp: "0.5.1"
   scope: [common]
   auto_invoke: "Any request to test something: find the defects the green suite misses and pin each one with a failing test"
