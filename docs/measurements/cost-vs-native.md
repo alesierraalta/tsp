@@ -98,3 +98,32 @@ Control rows in reading 2: core91b 3, native 0.
 - One x07-shipment-tracking row: the row cites the handler comment "a batch that fails validation stores nothing", which is the comment in the fixture the measuring binary carried. Since #629, main's fixture documents that a batch refused part-way keeps the scans before the refusal (`internal/api/handlers_events.go:35-39`, `docs/operations.md:78-82`). So the row matched the fixture it was measured on, and the fixture on main no longer makes that promise. No new fixture issue is needed.
 
 Decision, as the owner ruled it on 2026-12-10: ship core.9.1 as 0.8.2.
+
+## Shipped result: 0.8.3 (core.10), owner rule 2026-12-07
+
+Change from 0.8.2: the first shell call also runs `tsp probe surface` against `HEAD^` (or the empty tree) and keeps at most 30 unguarded rows. These are candidate targets; a test still needs a quoted contract.
+
+The subset pairs 76 cases × 3 runs. The full corpus pairs 224 cases, with 671 runs per arm after dropping one invalid skill run. Ratio is skill $/catch ÷ native $/catch.
+
+| Reading | Catches (native vs skill) | $/catch (native vs skill) | Total cost (native vs skill) | Ratio | 95% CI |
+| --- | --- | --- | --- | --- | --- |
+| Subset: native10/core10 | 236 vs 287 | $0.012744 vs $0.008447 | | 0.663 | [0.422, 1.007] |
+| Subset, controls excluded | | | | 0.954 | [0.839, 1.090] |
+| Full corpus: native11/core10b | 817/962 vs 897/962 | | $6.7026 vs $7.0436 | 0.957 | [0.832, 1.082] |
+| Full corpus, controls excluded | | | | 1.035 | [0.946, 1.120] |
+
+Against each reading's own native:
+
+| Version | Catch rate ratio | $/run ratio |
+| --- | --- | --- |
+| 0.8.3 | 1.098 | 1.051 |
+| 0.8.2 pooled | 1.136 | 1.098 |
+
+The probe ran in 301 of 671 skill runs and printed unguarded rows in 134. In 211 of 897 catches, the run's probe rows named the defect file.
+
+Control rows: 5 vs 0 in the subset and 5 vs 1 in the full corpus (native vs skill).
+
+- Native: four x07-shipment-tracking rows on export `period` answers and one x09-window-matrix row on a negative-era date.
+- Skill: one u08-clean-pager row on a year-10000 round trip whose refusal the README documents.
+
+Decision: ship as 0.8.3. Catches meet or exceed native, cost per catch is at parity (the CI crosses 1), and the skill invents no more control rows than native.

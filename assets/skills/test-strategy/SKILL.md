@@ -4,8 +4,8 @@ description: "Trigger: haz el TSP, haz TSP, TSP, haz test stragety, haz test str
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.8.2"
-  requires_tsp: "0.9.11"
+  version: "0.8.3"
+  requires_tsp: "0.9.12"
   requires_tpp: "0.5.1"
   scope: [common]
   auto_invoke: "Any request to test something: find the defects the green suite misses and pin each one with a failing test"
@@ -17,7 +17,11 @@ every turn on the test file and its run.
 
 1. **Contract in one call.** `cat README.md docs/*.md 2>/dev/null` first, plus a spec file only
    when the README names one. Never re-read them file by file, never list the repository: the
-   promises are your only oracle.
+   promises are your only oracle. Append the probe to that same shell call:
+   ```sh
+   { if [ -z "$(git status --porcelain 2>/dev/null)" ]; then tsp probe surface --base "$(git rev-parse --verify HEAD^ 2>/dev/null || git hash-object -t tree --stdin </dev/null)"; else tsp probe surface; fi || :; } 2>/dev/null | awk '/ unguarded$/ && ++n <= 30'
+   ```
+   Unguarded rows are candidate targets, not defects; write a test only if step 2's quoted contract warrants it.
 2. **A defect needs a promise you can quote.** Quote the contract sentence (README, spec, docs,
    issue) in the finding; a code comment, a type, a name or a "reasonable expectation" is not a
    promise. Where the contract is silent—NaN, an unlisted encoding, an input outside the documented
