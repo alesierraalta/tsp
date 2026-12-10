@@ -244,12 +244,17 @@ function call, and guard detection is syntactic — it records prior validating/
 sufficient for the sink is left in the empty `verdict`. On top of that, each fidelity has its own blind
 spot. `go/ast` follows neither interface dispatch nor reflection nor aliasing through pointers, maps and
 struct fields. The JavaScript/TypeScript tokenizer drops comments, strings and regex literals and reads
-template interpolations, but JSX, decorators, prototype patching and aliasing through object properties
-are not tracked, and the file is read as text rather than resolved, so a sink assembled across statements
-is missed. Walking the functions of a very large generated file, with arrows nested inside arrows, is
-quadratic in that nesting. The Python indentation scan drops comments, docstrings and string literals and
-reads f-string expressions, but statements at module level — outside any `def` — are not measured at all,
-and generated code, a decorator that replaces a body, attribute aliasing across objects, and code a
+template interpolations — `${...}` wherever it sits, a return type or a parameter default included — but
+JSX, decorators, prototype patching and aliasing through object properties are not tracked, and the file
+is read as text rather than resolved, so a sink assembled across statements is missed. Taint does not
+cross a function boundary either, so a nested arrow or function that reads its enclosing function's
+parameter is not followed, a template hole included: the sink in
+``const outer = (req) => () => `${fs.readFileSync(req.query.p)}` `` sits in a function whose parameter
+list is empty, and the walk of `outer` skips it, so no row names that sink.
+Walking the functions of a very large generated file, with arrows nested inside arrows, is quadratic in
+that nesting. The Python indentation scan drops comments, docstrings and string literals and reads
+f-string expressions, but statements at module level — outside any `def` — are not measured at all, and
+generated code, a decorator that replaces a body, attribute aliasing across objects, and code a
 `lambda` or `exec` builds at runtime are not tracked. Python is read by indentation, never parsed, so a
 file whose syntax does not disturb the indentation — an unbalanced parenthesis, say — is measured as if
 it were valid. A changed source file an extractor cannot read — a JavaScript file whose string never

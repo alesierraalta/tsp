@@ -183,6 +183,9 @@ func (l *jsLexer) lexTemplate() bool {
 			l.pos += 2
 			l.push(tokPunct, interpOpen, l.line)
 			if !l.lex(true) {
+				if l.fail == "" {
+					l.fail = "unterminated template interpolation"
+				}
 				return false
 			}
 			if l.pos < len(l.src) && l.src[l.pos] == '}' {
@@ -389,7 +392,8 @@ func jsArrowParamListEnd(toks []srcTok, i int) int {
 // jsReturnTypeParams walks back from the last token of an arrow's return type to the `:` that separates
 // it from the parameter list, and returns that list's `)`. The walk stops at a statement, argument or
 // element boundary — `,`, `;`, `=>`, `=`, `?` and an unmatched bracket — so a flat list of arrows stays
-// linear instead of rescanning every arrow before it.
+// linear instead of rescanning every arrow before it. A `${...}` hole in the type is one group, so the
+// `:` of a conditional inside it is never the separator.
 func jsReturnTypeParams(toks []srcTok, p int) (int, bool) {
 	depth := 0
 	for j := p; j >= 0; j-- {
@@ -398,9 +402,9 @@ func jsReturnTypeParams(toks []srcTok, p int) (int, bool) {
 			continue
 		}
 		switch t.text {
-		case ")", "]", "}", ">":
+		case ")", "]", "}", ">", interpClose:
 			depth++
-		case "(", "[", "{", "<":
+		case "(", "[", "{", "<", interpOpen:
 			if depth == 0 {
 				return 0, false
 			}
@@ -649,9 +653,9 @@ func jsParamNames(toks []srcTok, open, closeIdx int) []string {
 		}
 		if toks[i].kind == tokPunct {
 			switch toks[i].text {
-			case "(", "[", "{", "<":
+			case "(", "[", "{", "<", interpOpen:
 				depth++
-			case ")", "]", "}", ">":
+			case ")", "]", "}", ">", interpClose:
 				depth--
 			}
 		}

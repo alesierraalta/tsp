@@ -485,9 +485,9 @@ func (w *jsWalker) divisorEnd(from, to int) int {
 			continue
 		}
 		switch t.text {
-		case "(", "[", "{":
+		case "(", "[", "{", interpOpen:
 			depth++
-		case ")", "]", "}":
+		case ")", "]", "}", interpClose:
 			if depth == 0 {
 				return i
 			}
@@ -701,11 +701,15 @@ func (w *jsWalker) lastStatementStart(from, to int) int {
 		}
 		ended := 0
 		switch t.text {
-		case "(", "[", "{":
+		case "(", "[", "{", interpOpen:
 			depth++
 		case ")", "]", "}":
 			depth--
 			ended = i + 1
+		case interpClose:
+			// A hole closes an expression, never a statement: the template it sits in continues, so
+			// `return `${f(x)}`` is still one statement that starts at `return`.
+			depth--
 		case ";":
 			ended = i + 1
 		}

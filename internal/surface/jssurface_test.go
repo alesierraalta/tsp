@@ -670,6 +670,268 @@ func TestRunKeepsTemplateLedArrowBodiesConcise(t *testing.T) {
 	}
 }
 
+// TestRunDoesNotFollowANestedArrowToItsEnclosingParameter pins the limit the README names: taint does not
+// cross a function boundary, so a sink in a nested arrow is not followed even when it sits in a template
+// hole and reads the enclosing function's parameter.
+func TestRunDoesNotFollowANestedArrowToItsEnclosingParameter(t *testing.T) {
+	src := "const fs = require('fs');\n" +
+		"const outer = (req) => () => `${fs.readFileSync(req.query.p)}`;\n"
+	report := runOn(t, map[string]string{"nested.js": src}, diffFor("nested.js", 2))
+	if len(report.Rows) != 0 {
+		t.Fatalf("rows = %+v, want none: the sink belongs to the nested arrow, which names no parameter", report.Rows)
+	}
+}
+
+// TestRunReadsTemplateReturnTypes counts `${...}` in a return type as a pair: the `:` inside the hole
+// used to read as the colon that separates the parameter list from the type, so the arrow vanished.
+func TestRunReadsTemplateReturnTypes(t *testing.T) {
+	src := "const fs = require('fs');\n" +
+		"const concise = (req: Req): `${string extends string ? 'a' : 'b'}` => fs.readFileSync(req.query.p);\n" +
+		"\n" +
+		"const blocked = (req: Req): `${string extends string ? 'a' : 'b'}` => {\n" +
+		"  fs.readFileSync(req.query.q);\n" +
+		"};\n"
+	report := runOn(t, map[string]string{"types.ts": src}, diffFor("types.ts", 6))
+	for _, want := range []struct{ fn, input string }{
+		{"concise", "req.query.p"},
+		{"blocked", "req.query.q"},
+	} {
+		row := rowOn(report, want.fn, want.input)
+		if row == nil {
+			t.Errorf("missing %s row on %s; rows=%+v", want.fn, want.input, report.Rows)
+			continue
+		}
+		if row.SinkKind != SinkFilesystemPath {
+			t.Errorf("%s row = %+v, want filesystem-path", want.fn, row)
+		}
+	}
+}
+
+// TestRunKeepsTemplateHolesOutOfParameterLists keeps a comma inside a hole from splitting a parameter
+// default, which used to invent the identifier after the comma as another parameter.
+func TestRunKeepsTemplateHolesOutOfParameterLists(t *testing.T) {
+	src := "const fs = require('fs');\n" +
+		"const invented = (cb = `${x, req}`) => fs.readFileSync(req.query.p);\n" +
+		"\n" +
+		"const real = (req, cb = `${x, y}`) => fs.readFileSync(req.query.q);\n"
+	report := runOn(t, map[string]string{"defaults.js": src}, diffFor("defaults.js", 4))
+	if row := rowOn(report, "invented", "req.query.p"); row != nil {
+		t.Errorf("invented row = %+v, want none: req is inside a template default, not a parameter", row)
+	}
+	if row := rowOn(report, "real", "req.query.q"); row == nil {
+		t.Errorf("missing real row on req.query.q; rows=%+v", report.Rows)
+	}
+	toks, reason := lexJS([]byte(src))
+	if reason != "" {
+		t.Fatalf("lexJS() reason = %q, want none", reason)
+	}
+	var arrow int
+	for i, tok := range toks {
+		if tok.is("=>") {
+			arrow = i
+			break
+		}
+	}
+	p := jsArrowParamListEnd(toks, arrow)
+	if p < 0 {
+		t.Fatalf("jsArrowParamListEnd() = %d, want the `)` of the parameter list", p)
+	}
+	if got := jsParamNames(toks, matchingOpen(toks, p), p); len(got) != 1 || got[0] != "cb" {
+		t.Errorf("jsParamNames() = %v, want [cb]", got)
+	}
+}
+
+// TestRunKeepsTemplateHolesOutOfDivisors keeps a comma inside a hole from cutting the divisor the
+// arithmetic sink reads.
+func TestRunKeepsTemplateHolesOutOfDivisors(t *testing.T) {
+	src := "const d = (req) => total / `${a, req.query.q}`;\n"
+	report := runOn(t, map[string]string{"div.js": src}, diffFor("div.js", 1))
+	row := rowOn(report, "d", "req.query.q")
+	if row == nil {
+		t.Fatalf("missing d row on req.query.q; rows=%+v", report.Rows)
+	}
+	if row.SinkKind != SinkArithmetic {
+		t.Errorf("d row = %+v, want arithmetic", row)
+	}
+}
+
+// TestRunNamesAnUnterminatedTemplateInterpolation keeps an unterminated hole from reading as a clean
+// file: the lexer used to return no reason, so the file was measured and produced no rows.
+func TestRunNamesAnUnterminatedTemplateInterpolation(t *testing.T) {
+	broken := "const h = (req) => `${fs.readFileSync(req.query.p) \n"
+	_, err := Run(context.Background(), Options{
+		Cwd:  "/repo",
+		Deps: fakeDeps(map[string]string{"app/broken.js": broken}, diffFor("app/broken.js", 1)),
+	})
+	if !errors.Is(err, ErrUnusable) {
+		t.Fatalf("Run() err = %v, want ErrUnusable", err)
+	}
+	if !strings.Contains(err.Error(), "app/broken.js") ||
+		!strings.Contains(err.Error(), "unterminated template interpolation") {
+		t.Errorf("Run() err = %v, want it to name the file and the unterminated interpolation", err)
+	}
+}
+
+// TestRunNamesAnUnterminatedHoleBesideAGoodFile keeps the good file measured and the broken one named.
+func TestRunNamesAnUnterminatedHoleBesideAGoodFile(t *testing.T) {
+	diff := diffFor("app/broken.js", 1) + diffFor("app/good.js", 2)
+	report := runOn(t, map[string]string{
+		"app/broken.js": "const h = (req) => `${fs.readFileSync(req.query.p) \n",
+		"app/good.js":   "const fs = require('fs');\nconst read = (req) => fs.readFileSync(req.query.p);\n",
+	}, diff)
+	if row := rowOn(report, "read", "req.query.p"); row == nil {
+		t.Errorf("missing read row on req.query.p; rows=%+v", report.Rows)
+	}
+	want := "app/broken.js: could not be read (unterminated template interpolation); not measured"
+	found := false
+	for _, note := range report.NotChecked {
+		if note == want {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("NotChecked = %v, want %q", report.NotChecked, want)
+	}
+}
+
+// TestRunReadsCallsWhoseClosingParenStandsAlone keeps a line break inside a group from ending the
+// statement: Prettier writes long calls and multi-line templates this way, and the sink was lost.
+func TestRunReadsCallsWhoseClosingParenStandsAlone(t *testing.T) {
+	src := "const fs = require('fs');\n" +
+		"\n" +
+		"function read(req) {\n" +
+		"  return fs.readFileSync(\n" +
+		"    req.query.p\n" +
+		"  );\n" +
+		"}\n" +
+		"\n" +
+		"const query = (req) => {\n" +
+		"  const sql = 'SELECT * FROM t WHERE id = ' + req.query.id;\n" +
+		"  return db.query(\n" +
+		"    sql,\n" +
+		"    [req.query.id]\n" +
+		"  );\n" +
+		"};\n" +
+		"\n" +
+		"const templated = (req) => db.query(\n" +
+		"  `SELECT * FROM t WHERE id = '${req.query.id}'`\n" +
+		");\n"
+	report := runOn(t, map[string]string{"calls.js": src}, diffFor("calls.js", 19))
+	for _, want := range []struct{ fn, input, kind string }{
+		{"read", "req.query.p", SinkFilesystemPath},
+		{"query", "req.query.id", SinkSQL},
+		{"templated", "req.query.id", SinkSQL},
+	} {
+		row := rowOn(report, want.fn, want.input)
+		if row == nil {
+			t.Errorf("missing %s row on %s; rows=%+v", want.fn, want.input, report.Rows)
+			continue
+		}
+		if row.SinkKind != want.kind {
+			t.Errorf("%s row = %+v, want %s", want.fn, row, want.kind)
+		}
+	}
+}
+
+// TestRunKeepsAGuardWhoseExitIsATemplate counts the hole in a returning template as one group: the
+// closing bracket inside it closed the statement, so the block stopped reading as one that leaves the
+// function and the guard no longer covered the sink after it.
+func TestRunKeepsAGuardWhoseExitIsATemplate(t *testing.T) {
+	src := "const fs = require('fs');\n" +
+		"\n" +
+		"function plainReturn(req) {\n" +
+		"  const p = req.query.p;\n" +
+		"  if (!p) {\n" +
+		"    return `nothing`;\n" +
+		"  }\n" +
+		"  fs.readFileSync(p);\n" +
+		"}\n" +
+		"\n" +
+		"function holeReturn(req) {\n" +
+		"  const q = req.query.q;\n" +
+		"  if (!q) {\n" +
+		"    return `${fs.readFileSync('/srv/x')}`;\n" +
+		"  }\n" +
+		"  fs.readFileSync(q);\n" +
+		"}\n"
+	report := runOn(t, map[string]string{"guard.js": src}, diffFor("guard.js", 18))
+	for _, want := range []struct{ fn, input string }{
+		{"plainReturn", "req.query.p"},
+		{"holeReturn", "req.query.q"},
+	} {
+		row := rowOn(report, want.fn, want.input)
+		if row == nil {
+			t.Errorf("missing %s row on %s; rows=%+v", want.fn, want.input, report.Rows)
+			continue
+		}
+		if !row.Guarded {
+			t.Errorf("%s row on %s = %+v, want guarded: the if body returns", want.fn, want.input, row)
+		}
+	}
+}
+
+// TestArrowParamListEndKeepsItsFallbackBesideATemplateReturnType pins both ways the `)` of a parameter
+// list is found: the walk back from a return type that ends in a template string, and the fallback an
+// untyped arrow beside it takes. A template in the type leaves a string token before `=>`, which never
+// closes a parameter list, so the walk must be the one that answers there.
+func TestArrowParamListEndKeepsItsFallbackBesideATemplateReturnType(t *testing.T) {
+	src := "const typed = (req: Req): `${string extends string ? 'a' : 'b'}` => fs.readFileSync(req.query.p);\n" +
+		"const untyped = (req) => fs.readFileSync(req.query.q);\n"
+	toks, reason := lexJS([]byte(src))
+	if reason != "" {
+		t.Fatalf("lexJS() reason = %q, want none", reason)
+	}
+	arrows := 0
+	for i, tok := range toks {
+		if !tok.is("=>") {
+			continue
+		}
+		arrows++
+		p := jsArrowParamListEnd(toks, i)
+		if p < 0 {
+			t.Fatalf("jsArrowParamListEnd(%d) = %d, want the `)` of the parameter list", i, p)
+		}
+		if got := jsParamNames(toks, matchingOpen(toks, p), p); len(got) != 1 || got[0] != "req" {
+			t.Errorf("jsParamNames() = %v, want [req]", got)
+		}
+	}
+	if arrows != 2 {
+		t.Fatalf("arrows = %d, want 2", arrows)
+	}
+}
+
+// TestStmtEndKeepsASI pins the statement boundaries a line break keeps: a call whose callee ends the
+// line is one statement, and a return whose value starts the next line is not.
+func TestStmtEndKeepsASI(t *testing.T) {
+	toks, reason := lexJS([]byte("a\n(b)\nreturn\nx\n"))
+	if reason != "" {
+		t.Fatalf("lexJS() reason = %q, want none", reason)
+	}
+	if got, want := tokText(toks, 0, stmtEnd(toks, 0, len(toks))), "a ( b )"; got != want {
+		t.Errorf("stmtEnd(a\\n(b)) = %q, want %q", got, want)
+	}
+	from := 4
+	if !toks[from].word("return") {
+		t.Fatalf("token %d = %q, want return", from, toks[from].text)
+	}
+	if got, want := tokText(toks, from, stmtEnd(toks, from, len(toks))), "return"; got != want {
+		t.Errorf("stmtEnd(return\\nx) = %q, want %q", got, want)
+	}
+}
+
+// tokText joins the text of a token span, so a statement boundary can be asserted readably.
+func tokText(toks []srcTok, from, to int) string {
+	var parts []string
+	for _, tok := range toks[from:to] {
+		if tok.kind == tokString {
+			parts = append(parts, "STRING")
+			continue
+		}
+		parts = append(parts, tok.text)
+	}
+	return strings.Join(parts, " ")
+}
+
 // rowOn returns the first row of one function whose input is input, or nil.
 func rowOn(report Report, function, input string) *Row {
 	for i := range report.Rows {

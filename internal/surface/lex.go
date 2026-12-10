@@ -110,8 +110,18 @@ var lineContinuation = map[string]bool{
 	"&": true, "|": true, "^": true, "!": true,
 }
 
-// stmtEnd returns the index where the statement starting at from ends: the first semicolon or
-// closing bracket at depth zero, or the first line break that follows a token no line continues from.
+// continuesStatement lists the tokens a line may start with and still continue the expression above it,
+// so `foo\n.bar()` and `cond\n? a : b` are one statement rather than one statement each.
+var continuesStatement = map[string]bool{
+	".": true, "?.": true, "?": true, ":": true, "+": true, "-": true, "*": true, "/": true,
+	"%": true, "**": true, "&&": true, "||": true, "??": true, "==": true, "===": true,
+	"!=": true, "!==": true, "<": true, ">": true, "<=": true, ">=": true, "&": true,
+	"|": true, "^": true, "<<": true, ">>": true,
+}
+
+// stmtEnd returns the index where the statement starting at from ends: the first semicolon or closing
+// bracket at depth zero, or the first line break that sits between statements — after a token no line
+// continues from, before a token that continues nothing.
 func stmtEnd(toks []srcTok, from, to int) int { return scanEnd(toks, from, to, false) }
 
 // arrowBodyEnd returns the index where a concise arrow body starting at from ends. The body is an
@@ -127,6 +137,7 @@ func scanEnd(toks []srcTok, from, to int, stopComma bool) int {
 	prev := toks[from]
 	for i := from; i < to; i++ {
 		t := toks[i]
+		closedGroup := false
 		if t.kind == tokPunct {
 			switch t.text {
 			case "(", "[", "{", interpOpen:
@@ -136,6 +147,7 @@ func scanEnd(toks []srcTok, from, to int, stopComma bool) int {
 					return i
 				}
 				depth--
+				closedGroup = true
 			case ";":
 				if depth == 0 {
 					return i
@@ -146,7 +158,11 @@ func scanEnd(toks []srcTok, from, to int, stopComma bool) int {
 				}
 			}
 		}
-		if i > from && depth == 0 && t.line > prev.line && !lineContinuation[prev.text] {
+		// A line break ends the statement only where it sits between statements: a bracket closed on
+		// this line leaves the group that spans the break, and a token that continues the expression
+		// above it — `foo\n.bar()`, `cond\n? a : b` — leaves one statement.
+		if i > from && depth == 0 && !closedGroup && t.line > prev.line &&
+			!lineContinuation[prev.text] && !continuesStatement[t.text] {
 			return i
 		}
 		prev = t

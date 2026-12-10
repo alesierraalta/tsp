@@ -283,6 +283,26 @@ def typed(request) -> dict[str, str]:
 	}
 }
 
+// TestRunReadsPythonCallsWhoseClosingParenStandsAlone pins the logical line a bracketed call keeps: a
+// closing paren on its own line must not end the statement the sink sits in.
+func TestRunReadsPythonCallsWhoseClosingParenStandsAlone(t *testing.T) {
+	src := `import os
+
+def read(request):
+    return open(
+        os.path.join('/data', request.args.get('name'))
+    )
+`
+	report := runOn(t, map[string]string{"calls.py": src}, diffFor("calls.py", 6))
+	row := rowOn(report, "read", "request.args")
+	if row == nil {
+		t.Fatalf("missing read row on request.args; rows=%+v", report.Rows)
+	}
+	if row.SinkKind != SinkFilesystemPath {
+		t.Errorf("read row = %+v, want filesystem-path", row)
+	}
+}
+
 // TestRunMeasuresOneLinePythonDefs reads the body written on the header's own line, and keeps the def
 // that follows it measurable.
 func TestRunMeasuresOneLinePythonDefs(t *testing.T) {
