@@ -246,7 +246,10 @@ spot. `go/ast` follows neither interface dispatch nor reflection nor aliasing th
 struct fields. The JavaScript/TypeScript tokenizer drops comments, strings and regex literals and reads
 template interpolations — `${...}` wherever it sits, a return type or a parameter default included — but
 JSX, decorators, prototype patching and aliasing through object properties are not tracked, and the file
-is read as text rather than resolved, so a sink assembled across statements is missed. Taint does not
+is read as text rather than resolved, so a sink assembled across statements is missed. Only function,
+arrow and method bodies are walked, so expressions outside a function — top-level statements, class
+field initializers (``field = `${fs.readFileSync(req.query.a)}` ``) and computed class member keys —
+yield no rows. Taint does not
 cross a function boundary either, so a nested arrow or function that reads its enclosing function's
 parameter is not followed, a template hole included: the sink in
 ``const outer = (req) => () => `${fs.readFileSync(req.query.p)}` `` sits in a function whose parameter
