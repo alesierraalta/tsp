@@ -940,9 +940,12 @@ pins it.
 
 `record --class <familia>` also remembers, for the repository rather than the branch, which class of
 defect those witnesses belong to. The classes are the bench families: `boundary`, `concurrency`,
-`contract`, `input-domain`, `numeric`, `performance`, `resilience-io`, `security`, `state-logic` and
-`time`. A name outside them is refused, and a record without `--class` remembers nothing: a class is
-declared, never guessed. The memory lives in `~/.config/tsp/memory/<repo>.json`, one file per
+`contract`, `input-domain`, `numeric`, `performance`, `resilience-io`, `security`, `state-logic`,
+`time` and `ui`. A name outside them is refused, and a record without `--class` remembers nothing: a class is
+declared, never guessed. The `ui` family covers browserless visible output — markup, labels, visible
+state, and order produced by code and asserted by the project's own suite; it does not yet cover a
+real browser, viewport profiles, accessibility, or recorded flows from a deployed environment. The
+memory lives in `~/.config/tsp/memory/<repo>.json`, one file per
 repository (worktrees of one clone share it). It is knowledge about this repository, never evidence
 about a branch: `tsp findings next` and `tsp bench` read it, and the registry never contains it.
 

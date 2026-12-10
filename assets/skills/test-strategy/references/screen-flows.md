@@ -83,3 +83,12 @@ The pin is the one part that cannot be copied from the producer. `Digest` is the
 **Unmeasured is not green (S3).** A recipe that did not run leaves its row unpinned, and `plan check` refuses a settled finding whose cited row has no `Digest` or no `Admit`, naming the cell and the one command that fills it. A change that touched a screen and left zero recipes owes a gap, recorded as open debt, and a run that could not drive a browser is reported `unavailable`/`unmeasured` rather than passed.
 
 **Neither side is required (S4).** A project with no Stage 2 keeps its recipe rows open, and Stage 2 keeps working for flows TSP did not write: a recipe that uses only the shared three checks runs under either runner, so a legacy flow needs no change to be run after a merge.
+
+## What this does not cover yet
+
+The default screen probe and the `ui` bench family assert browserless rendered output (markup, labels, visible state, and order) through the project's own suite, while `screen-flow-run.mjs` above remains opt-in against an already-running target. This does not yet cover:
+
+- **A real browser** in the default bench or browserless screen probe.
+- **Viewport profiles** (responsive breakpoints, mobile/tablet/desktop layout checks).
+- **Accessibility** (WCAG audits, keyboard focus order, screen-reader semantics beyond explicit markup assertions).
+- **Recorded flows from a deployed environment** (capturing or importing live production/staging sessions into recipes or plan rows).

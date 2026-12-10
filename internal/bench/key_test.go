@@ -131,6 +131,7 @@ func TestLoadKeyValidatesTheFamily(t *testing.T) {
 	}{
 		{"no family is a case that predates families", valid, "", ""},
 		{"a known family is read", withFamily(`"state-logic"`), "state-logic", ""},
+		{"the ui family is accepted", withFamily(`"ui"`), "ui", ""},
 		{"an unknown family is refused with the accepted list", withFamily(`"statelogic"`), "", "state-logic"},
 	}
 	for _, tc := range cases {
