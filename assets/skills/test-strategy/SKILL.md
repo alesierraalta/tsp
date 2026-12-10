@@ -4,7 +4,7 @@ description: "Trigger: haz el TSP, haz TSP, TSP, haz test stragety, haz test str
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.8.2-core.9.1"
+  version: "0.8.2"
   requires_tsp: "0.9.10"
   requires_tpp: "0.5.1"
   scope: [common]
