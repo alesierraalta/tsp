@@ -1240,6 +1240,10 @@ and is never counted as a witness; the tests that did collect are still judged. 
 on the changed files instead. Other runners, including Cargo, need `--suite`. When the tests cannot be run one
 by one, check fails instead of guessing.
 
+Production source is `.ts .tsx .js .jsx .mjs .cjs .py .go .rs .java .rb .php .cs .swift .kt .scala .ex
+.exs .sql`, outside test and spec names and outside test, fixture, vendored, build and `.claude`
+directories; a migration on its own is production source, and it owes its test like any other change.
+
 `--paths` answers the question a host asks after a run ends: does the production source this work
 touched owe a test? Pass one `--paths` per path (`tsp check --paths a.go --paths b.go`); the value
 is never split on commas, and a name that is neither a file nor a changed path is refused (exit 2)

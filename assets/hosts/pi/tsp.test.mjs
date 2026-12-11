@@ -409,6 +409,13 @@ test("a changed path carrying a comma is asked for as its own path, never folded
   assert.equal(h.asked.length, 1, "a comma in a filename must not hide the debt");
 });
 
+test("a turn whose only change is a migration asks tsp check for it (#652)", async () => {
+  const h = offerHarness();
+  await h.run("add the column", [["edit", "backend/migrations/0001_add_n.sql"]]);
+  assert.deepEqual(h.calls[0], { argv: CHECK(["backend/migrations/0001_add_n.sql"]), cwd: "/repo" }, "a migration is production source: the host has to ask the check before it can stay quiet");
+  assert.equal(h.asked.length, 1, "a migration-only turn owes the TSP question like any other source change");
+});
+
 test("a repository that requires TSP gets the isolated run without a question and is told why", async () => {
   const h = offerHarness({ check: requiredVerdict("no test was added or changed with it") });
   await h.run("add a retry limit", [["edit", "internal/retry/retry.go"]]);
@@ -1025,6 +1032,20 @@ test("pytest and Go test files never count as source to offer TSP for", () => {
 
 test("files under the test directories the Stop gate names never trigger the TSP offer", () => {
   for (const p of ["e2e/login.ts", "spec/user_spec.rb", "app/spec/models/user.rb"]) assert.equal(isSourcePath(p), false, p);
+});
+
+// The Pi host keeps its own copy of the gate's production-source vocabulary (sourceExt in internal/gate/gate.go),
+// because a host cannot import the binary's Go map. The copies are not equal on purpose: the host also offers TSP for
+// the C family and shell scripts (c|cc|cpp|h|hpp|sh), which the gate does not protect. An extra extension only costs
+// one `tsp check` call whose answer stays quiet, while a missing one keeps the check from running at all — the silence
+// #652 reports — so the pin holds one direction: everything the gate protects is offered here.
+test("every extension the gate calls production source is one the Pi host offers (#652)", () => {
+  const gate = readFileSync(new URL("../../../internal/gate/gate.go", import.meta.url), "utf8");
+  const block = gate.match(/var sourceExt = map\[string\]bool\{([\s\S]*?)\n\}/);
+  assert.ok(block, "gate.go must still declare sourceExt as a map literal this test can read");
+  const exts = [...block[1].matchAll(/"(\.[a-z0-9]+)":\s*true/g)].map((match) => match[1]);
+  assert.ok(exts.length > 0, "sourceExt must name at least one extension");
+  for (const ext of exts) assert.equal(isSourcePath(`src/change${ext}`), true, `${ext} is production source to the gate but not to the Pi host`);
 });
 
 test("/tsp check keeps a quoted argument as one word", () => {

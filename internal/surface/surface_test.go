@@ -626,9 +626,9 @@ func TestRunDoesNotListExcludedFilesAsSkipped(t *testing.T) {
 
 // TestTestSourceVocabularyMatchesTheGate pins the copy of the gate's non-production source rule. The
 // surface package may not import gate (.tsp-arch.json forbids the edge: a probe has to run outside a
-// session), so internal/gate/gate.go is read as source here: its excludedDirs (:28) is parsed out of
+// session), so internal/gate/gate.go is read as source here: its excludedDirs (:30) is parsed out of
 // the file and compared with testDirs in both directions, and the file-name rules of
-// IsProductionSource (:131) are held by the behavioural cases below. Change one side and this test
+// IsProductionSource (:133) are held by the behavioural cases below. Change one side and this test
 // fails until the other follows.
 func TestTestSourceVocabularyMatchesTheGate(t *testing.T) {
 	gateDirs := readGateExcludedDirs(t, "../gate/gate.go")

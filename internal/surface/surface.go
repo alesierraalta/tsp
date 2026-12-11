@@ -251,7 +251,7 @@ func languageOf(ext string) (string, bool) {
 }
 
 // testDirs is the directory vocabulary the gate skips, copied from internal/gate/gate.go's
-// excludedDirs (gate.go:28): test, fixture, dependency and build trees. A JS/TS/Python file under one
+// excludedDirs (gate.go:30): test, fixture, dependency and build trees. A JS/TS/Python file under one
 // is not production source, so the probe does not measure it.
 var testDirs = map[string]bool{
 	"test": true, "tests": true, "spec": true, "__tests__": true, "e2e": true,
@@ -264,8 +264,8 @@ var testDirs = map[string]bool{
 // isTestSource reports whether a changed source file is excluded from the probe. Go keeps the contract
 // it has always had — only *_test.go — while JavaScript, TypeScript and Python follow the gate's
 // non-production rule: *.test.*, *.spec.*, *.d.ts, test_*.py and *_test.py anywhere, plus anything
-// under a directory testDirs names. This is a copy of internal/gate/gate.go (excludedDirs at :28,
-// IsProductionSource at :131) because a probe may not import the gate — .tsp-arch.json forbids the
+// under a directory testDirs names. This is a copy of internal/gate/gate.go (excludedDirs at :30,
+// IsProductionSource at :133) because a probe may not import the gate — .tsp-arch.json forbids the
 // edge — so the two lists must stay in sync; TestTestSourceVocabularyMatchesTheGate pins them.
 func isTestSource(rel string) bool {
 	lower := filepath.ToSlash(strings.ToLower(rel))
