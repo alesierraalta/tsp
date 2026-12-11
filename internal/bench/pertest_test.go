@@ -726,7 +726,12 @@ func TestBuiltInRunnerSpellingsAndRealWrappers(t *testing.T) {
 		{"env X=1 cargo test --lib", "cargo test", []string{"env", "X=1", "cargo", "test", "--lib"}},
 		{"env X=1 pytest -q", "pytest", withPytestFlags("env", "X=1", "pytest", "-q")},
 		{"/usr/bin/pytest -q", "pytest", withPytestFlags("/usr/bin/pytest", "-q")},
+		{".venv/bin/pytest -q", "pytest", withPytestFlags(".venv/bin/pytest", "-q")},
+		{".venv/bin/python3 -m pytest tests", "pytest", withPytestFlags(".venv/bin/python3", "-m", "pytest", "tests")},
 		{"python3.11 -m pytest tests", "pytest", withPytestFlags("python3.11", "-m", "pytest", "tests")},
+		// A reporter the caller already chose is never duplicated: node refuses two (#657).
+		{"node --test-reporter=tap --test", "node --test", []string{"node", "--test-reporter=tap", "--test"}},
+		{"node --test --test-reporter tap", "node --test", []string{"node", "--test", "--test-reporter", "tap"}},
 	}
 	for _, tc := range builtIn {
 		if declaredWrapper(tc.suite, tc.runner) {
@@ -752,6 +757,20 @@ func TestBuiltInRunnerSpellingsAndRealWrappers(t *testing.T) {
 		{"python2 -m pytest tests", "pytest"},
 		{"node --require ./setup.js --test", "node --test"},
 		{"sh -c 'npx jest'", "npx jest"},
+		// A script in the tree named like a runner is a file the change can rewrite, so it is a wrapper (#657).
+		{"./pytest", "pytest"},
+		{"bin/pytest", "pytest"},
+		{"scripts/jest", "jest"},
+		{"./go", "go test"},
+		// npx runs the JavaScript runners it ships, and nothing else.
+		{"npx go test", "go test"},
+		{"npx pytest", "pytest"},
+		{"npx cargo test", "cargo test"},
+		{"npx node --test", "node --test"},
+		// A flag that takes a value keeps the command a wrapper: its value is not the runner's subcommand or package.
+		{"go -C pkg test", "go test"},
+		{"env -i go test", "go test"},
+		{"npx -p jest jest", "npx jest"},
 	}
 	for _, tc := range wrappers {
 		if !declaredWrapper(tc.suite, tc.runner) {

@@ -3550,6 +3550,25 @@ test("the check's detail is neutralized before it is quoted in the summary (#656
   assert.ok(summary.isWellFormed());
 });
 
+// The detail keeps rendering as it always did: controls are still deleted, so a pipe and repeated spaces in the
+// check's own words reach the reader unchanged, and only the quote and the backtick are neutralized (#657).
+test("the check's detail renders as before apart from its quotes and backticks (#657)", async () => {
+  const detail = "the new tests could not be judged: a | b   c";
+  const h = offerHarness({
+    check: {
+      stdout: JSON.stringify({ decision: "ask", debt: "d", reason: GATE_REASON, exit: 1, unjudgeable: true, detail }),
+      stderr: "",
+      code: 1,
+    },
+    redcheck: { stdout: JSON.stringify({ test_files: [], red: [], pins_nothing: [] }), stderr: "", code: 0 },
+  });
+  await h.run("change a", [["edit", "src/a.ts"]]);
+  const [summary] = h.sent;
+  const verdict = summary.split("\n").find((line) => line.startsWith("- check verdict: "));
+  assert.ok(verdict, `the verdict is one line of the summary:\n${summary}`);
+  assert.ok(verdict.includes("a | b   c"), `a pipe and repeated spaces are left as they were: ${verdict}`);
+});
+
 test("summary enforces MAX_SUMMARY_CHARS cap and stays well-formed (S3)", async () => {
   const manyTests = Array.from({ length: 200 }, (_, i) => `tests/very_long_test_file_name_${i}_${"x".repeat(20)}.test.ts`);
   const manyWitnesses = Array.from({ length: 200 }, (_, i) => `TestVeryLongWitnessName_${i}_${"😀".repeat(5)}`);

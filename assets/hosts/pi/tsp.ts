@@ -878,27 +878,22 @@ function capPlanRowBytes(text: string): string {
   return text;
 }
 
-/** One line of text taken from the run: no escapes, no control characters, and no markup a reader could open. */
-function neutralizeRowText(text: string): string {
-  let s = text.replace(ANSI_SEQUENCE, "").replace(/[\n\r\t\u0000-\u001f\u007f-\u009f]/g, " ");
-  s = s.split(/\s+/).filter(Boolean).join(" ");
-  return s.replace(/[|`]/g, (c) => (c === "|" ? "/" : "'"));
-}
-
 function neutralizePlanRow(row: string): string {
-  const s = neutralizeRowText(row);
+  let s = row.replace(ANSI_SEQUENCE, "").replace(/[\n\r\t\u0000-\u001f\u007f-\u009f]/g, " ");
+  s = s.split(/\s+/).filter(Boolean).join(" ");
+  s = s.replace(/[|`]/g, (c) => (c === "|" ? "/" : "'"));
   if (INSTRUCTION_SHAPED_ROW.test(s)) return "[a row shaped like an instruction, not quoted]";
-  const capped = capPlanRowBytes(s);
-  return capped === "" ? "[empty]" : capped;
+  s = capPlanRowBytes(s);
+  return s === "" ? "[empty]" : s;
 }
 
 /**
- * The check's own words, quoted inside the summary's quotes: the plan row's rule, plus the double quote that would
- * close the quoting the reader trusts. The field keeps the cap every other field of the summary gets, so a long
- * detail cannot spend the summary's budget on itself (#656).
+ * The check's own words, quoted inside the summary's quotes: the same text the summary always showed, with the quote
+ * that would close that quoting and the backtick that would open a code span neutralized. Everything else — the
+ * controls it deletes, the pipes, the spacing — renders exactly as before (#656, #657).
  */
 function neutralizeQuotedDetail(detail: string): string {
-  return capChars(neutralizeRowText(detail).replace(/"/g, "'"), MAX_SUMMARY_FIELD_CHARS);
+  return capChars(stripControls(detail).replace(/["`]/g, "'"), MAX_SUMMARY_FIELD_CHARS);
 }
 
 /**

@@ -339,6 +339,57 @@ func TestDeclaredWrapperReportCannotInventAWitness(t *testing.T) {
 	}
 }
 
+// runnerScriptRepo is a repository whose HEAD carries an executable named after a runner, and whose output names an
+// untouched test as failed once — and only once — the change's own test file exists. Read as pytest's report, that
+// names a witness the change never touched (#657).
+func runnerScriptRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "tests"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeIn(t, dir, "go.mod", "module example.com/scriptnamed\n\ngo 1.21\n")
+	writeIn(t, dir, "app.go", "package scriptnamed\n\nfunc Value() string { return \"cab\" }\n")
+	writeIn(t, dir, "tests/test_old.py", "def test_old():\n    assert True\n")
+	writeIn(t, dir, "pytest", "#!/bin/sh\n# What a review wrapper prints: one stale failure, and only once the change's test is there.\nif [ -f tests/test_new.py ]; then\n  echo \"FAILED tests/test_old.py::test_old - boom\"\nfi\nexit 0\n")
+	if err := os.Chmod(filepath.Join(dir, "pytest"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "add", "-A")
+	gitIn(t, dir, "commit", "-qm", "base")
+	writeIn(t, dir, "app.go", "package scriptnamed\n\nfunc Value() string { return \"abc\" }\n")
+	writeIn(t, dir, "tests/test_new.py", "def test_new():\n    assert True\n")
+	return dir
+}
+
+// A script in the judged tree named after a runner is not that runner: `./pytest` is a file the change can rewrite,
+// so its output is a wrapper's report. Read as pytest's own, it named an untouched test as a witness and opened the
+// gate (#657).
+func TestCheckDoesNotReadAScriptInTheTreeAsTheRunner(t *testing.T) {
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
+	t.Setenv("TSP_HOME", t.TempDir())
+	repo := runnerScriptRepo(t)
+
+	code, out, errOut := runCheckCapturing(t, "--cwd", repo, "--suite", "./pytest", "--json")
+	if strings.Contains(out, "new test(s) fail on HEAD's code") {
+		t.Fatalf("a script in the tree must not name a witness:\n%s", out)
+	}
+	if code != 1 || !strings.Contains(out, "could not be judged") {
+		t.Fatalf("an undeclared script is a wrapper, so it is unjudgeable: code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+
+	// Declared as the runner it is named after, it is still a wrapper: only a test the change's own files define can
+	// witness it, and this report names none of them.
+	code, out, errOut = runCheckCapturing(t, "--cwd", repo, "--suite", "./pytest", "--suite-runner", "pytest", "--json")
+	if strings.Contains(out, "new test(s) fail on HEAD's code") {
+		t.Fatalf("a declared wrapper is witnessed only by the change's own tests:\n%s", out)
+	}
+	if code != 1 || !strings.Contains(out, "could not be judged") {
+		t.Fatalf("a declared wrapper the change cannot be tied to is unjudgeable: code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+}
+
 // builtinRepo is a repository whose change adds a production function and a test that passes on the base's code:
 // the built-in reporter is what names that test as pinning nothing.
 func builtinRepo(t *testing.T) string {

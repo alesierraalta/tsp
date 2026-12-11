@@ -129,30 +129,34 @@ func contains(names []string, want string) bool {
 }
 
 // builtinSuiteCommand reads a suite whose own words are one of the runners tsp parses, adding the reporter flag
-// that runner needs, and names the declarable runners it corresponds to. A shell may reach the same runner through
-// a path to its binary, a leading `env` with assignments, or flags before its subcommand; each of those is the same
-// runner, so the command keeps the built-in path and its reporter flag (#656). A spelling the walk cannot settle is
-// left alone and stays a wrapper, which the declaration path refuses when its report names no file: ambiguity never
-// becomes the fail-open that reads a wrapper's own output as a complete report.
+// that runner needs, and names the declarable runners it corresponds to. A shell may reach the same runner through a
+// path to its binary, a leading `env` with assignments, or valueless flags before its subcommand; each of those is the
+// same runner, so the command keeps the built-in path and its reporter flag (#656). A flag that takes a value stays a
+// wrapper, because its value is a word this walk would misread as the subcommand, and so does a path into the tree: a
+// script the change can rewrite is never the runner (#657). An unsettled spelling stays a wrapper, which the
+// declaration path refuses when its report names no file: ambiguity never becomes the fail-open that reads a
+// wrapper's own output as a complete report.
 func builtinSuiteCommand(fields []string) (argv []string, parser func(string) map[string]bool, names []string) {
 	at := runnerStart(fields)
 	if at < 0 {
 		return fields, nil, nil
 	}
-	head := filepath.Base(fields[at])
+	head := runnerProgram(fields[at])
+	// npx runs the JavaScript runners it ships and nothing else: `npx go test` is a wrapper (#657).
+	if head == "npx" {
+		at = npxPackage(fields, at+1)
+		if at < 0 || at == len(fields) {
+			return fields, nil, nil
+		}
+		if head = runnerProgram(fields[at]); head != "jest" && head != "vitest" {
+			return fields, nil, nil
+		}
+	}
 	if pythonInterpreter(head) {
 		if start, ok := pythonPytestStart(fields, at); ok {
 			return insertWords(fields, start, pytestFlags()), parsePytest, []string{"pytest"}
 		}
 		return fields, nil, nil
-	}
-	// npx runs the package it names, so it is the runner spelled after its own flags.
-	if head == "npx" {
-		at = runnerWord(fields, at+1)
-		if at == len(fields) {
-			return fields, nil, nil
-		}
-		head = filepath.Base(fields[at])
 	}
 	switch head {
 	case "pytest":
@@ -172,13 +176,77 @@ func builtinSuiteCommand(fields []string) (argv []string, parser func(string) ma
 			return insertWords(fields, sub+1, []string{"-json"}), parseGoJSON, []string{"go test"}
 		}
 	case "node":
-		for i := at + 1; i < len(fields) && isFlag(fields[i]); i++ {
-			if fields[i] == "--test" {
-				return insertWords(fields, i+1, []string{"--test-reporter=tap"}), parseTAP, []string{"node --test"}
+		if test := nodeTestWord(fields, at+1); test >= 0 {
+			if hasTestReporter(fields) {
+				// The caller already chose the reporter, and node refuses a second one: keep the command as written.
+				return fields, parseTAP, []string{"node --test"}
 			}
+			return insertWords(fields, test+1, []string{"--test-reporter=tap"}), parseTAP, []string{"node --test"}
 		}
 	}
 	return fields, nil, nil
+}
+
+// npxValuelessFlags are the npx flags that take no value, so the word after them is the package npx runs. Any other
+// flag (`-p`, `--package`, `--registry`) takes a value the walk cannot tell from the package, so the command stays a
+// wrapper (#657).
+var npxValuelessFlags = map[string]bool{"-y": true, "--yes": true, "-q": true, "--quiet": true, "--no-install": true}
+
+// npxPackage is the index of the package npx runs, or -1 when a flag before it takes a value.
+func npxPackage(fields []string, i int) int {
+	for ; i < len(fields) && isFlag(fields[i]); i++ {
+		if !npxValuelessFlags[fields[i]] {
+			return -1
+		}
+	}
+	return i
+}
+
+// nodeTestWord is the index of node's `--test` word among the valueless flags before it, or -1. The walk stops at the
+// first word that is not a flag: a flag's value (`--require ./setup.js`) is not the test flag, so a node invocation
+// with one stays a wrapper (#657).
+func nodeTestWord(fields []string, i int) int {
+	for ; i < len(fields) && isFlag(fields[i]); i++ {
+		if fields[i] == "--test" {
+			return i
+		}
+	}
+	return -1
+}
+
+// hasTestReporter reports whether the command already names node's reporter, in the `=` or the separate-value form:
+// adding a second one makes node exit with ERR_INVALID_ARG_VALUE (#657).
+func hasTestReporter(fields []string) bool {
+	for _, word := range fields {
+		if word == "--test-reporter" || strings.HasPrefix(word, "--test-reporter=") {
+			return true
+		}
+	}
+	return false
+}
+
+// runnerProgram is the runner's program name when word names the runner itself, and "" when it names a file in the
+// tree: a relative path is a script the change can rewrite, so only an absolute path (the operator's own binary) or a
+// package manager's bin path is the runner (#657).
+func runnerProgram(word string) string {
+	if !strings.ContainsRune(word, '/') && !strings.ContainsRune(word, filepath.Separator) {
+		return word
+	}
+	if filepath.IsAbs(word) || packageBinPath(word) {
+		return filepath.Base(word)
+	}
+	return ""
+}
+
+// packageBinPath reports whether a relative path is a binary a package manager installed — node_modules/.bin/<runner>,
+// or a virtual environment's bin directory — rather than a file the change can rewrite.
+func packageBinPath(word string) bool {
+	dir := path.Dir(path.Clean(filepath.ToSlash(word)))
+	if strings.HasSuffix(dir, "node_modules/.bin") {
+		return true
+	}
+	parent := path.Base(path.Dir(dir))
+	return path.Base(dir) == "bin" && (parent == ".venv" || parent == "venv")
 }
 
 // pythonPytestStart is the index where the interpreter's `-m pytest` arguments begin: after the module name. -m is
@@ -189,7 +257,7 @@ func pythonPytestStart(fields []string, at int) (int, bool) {
 		if !isFlag(fields[i]) {
 			return 0, false
 		}
-		if fields[i] == "-m" && i+1 < len(fields) && filepath.Base(fields[i+1]) == "pytest" {
+		if fields[i] == "-m" && i+1 < len(fields) && runnerProgram(fields[i+1]) == "pytest" {
 			return i + 2, true
 		}
 	}
@@ -204,7 +272,7 @@ func runnerTestFiles(argv []string) (kind string, start int, ok bool) {
 	if at < 0 {
 		return "", 0, false
 	}
-	switch head := filepath.Base(argv[at]); {
+	switch head := runnerProgram(argv[at]); {
 	case head == "go":
 		if sub := runnerWord(argv, at+1); sub < len(argv) && argv[sub] == "test" {
 			return "go", sub + 1, true

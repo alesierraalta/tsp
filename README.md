@@ -1258,8 +1258,13 @@ which is how `safe.directory` arrives), `GIT_CONFIG_GLOBAL` and `GIT_CEILING_DIR
 hides which runner it uses, tsp does not guess: the suite stays one whole-suite result unless the caller declares
 it with `--suite-runner <runner>` (one of `go test`, `pytest`, `node --test`, `jest`, `npx jest`, `vitest run`,
 `npx vitest run`, `cargo test`). Declaring the runner a `--suite` command already names changes nothing: the
-command is the built-in runner for every one of those names, and keeps the reporter flag it needs. Only a wrapper
-reads the declaration differently, and only `go test` and `pytest` reports name each test together with its file,
+command is the built-in runner for every one of those names, and keeps the reporter flag it needs. A runner
+reached through `env` and its `VAR=value` words, an absolute path or a package manager's bin path
+(`node_modules/.bin/jest`, `.venv/bin/pytest`), or valueless flags before its subcommand (`npx --yes jest`,
+`node --no-warnings --test`) is the same runner; a flag that takes a value keeps the command a wrapper, and so
+does a path into the tree, because a script the change can rewrite is never the runner whose output it imitates
+— a committed `./pytest` is a wrapper, not pytest. Only a wrapper reads the declaration differently, and only
+`go test` and `pytest` reports name each test together with its file,
 so a wrapper must declare one of those two and print its per-test report itself: `go test -json`, or `go test -v`
 for the text report; `pytest -rA` (one `PASSED`/`FAILED` line per test) or `-v`. Declaring `node --test`, `jest`,
 `npx jest`, `vitest run`, `npx vitest run` or `cargo test` for a wrapper is refused at the flag, because their
