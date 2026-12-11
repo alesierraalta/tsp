@@ -35,6 +35,9 @@ function standInTruncateToWidth(text, maxWidth, ellipsis = "...") {
   if (maxWidth <= 0) return "";
   if (standInVisibleWidth(text) <= maxWidth) return text;
   const mark = [...ellipsis];
+  // The real function answers a width too narrow for its own ellipsis with the clipped ellipsis alone: at width 1
+  // that is the ellipsis and nothing else, and it is what a host drawing a 1-column frame expects.
+  if (standInVisibleWidth(ellipsis) >= maxWidth) return mark.slice(0, maxWidth).join("");
   const keep = Math.max(0, maxWidth - mark.length);
   let out = "";
   let pending = "";
@@ -52,6 +55,11 @@ const PI_TUI_STANDIN = "data:text/javascript," + encodeURIComponent(
   standInCells + "\n" + standInVisibleWidth + "\n" + standInTruncateToWidth + "\n" +
   "export { standInVisibleWidth as visibleWidth, standInTruncateToWidth as truncateToWidth };\n",
 );
+// The hook below is node:module's registerHooks, which arrived in Node 22.15: an older runtime has no way to map the
+// extension's pi-tui import, and saying so here is the difference between a version to upgrade and a bare TypeError.
+if (typeof registerHooks !== "function") {
+  throw new Error(`this suite maps the extension's @earendil-works/pi-tui import with node:module's registerHooks: run it on Node >= 22.15 (this is ${process.version})`);
+}
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === "@earendil-works/pi-tui") return { url: PI_TUI_STANDIN, shortCircuit: true, format: "module" };
@@ -2589,14 +2597,26 @@ test("isolated TSP spawn args, cwd, env, allowlist, exclusions, and brief on Sí
   }
 });
 
-test("isolated TSP spawns no child and fails closed when the test-strategy skill is not installed (S1)", async () => {
-  const h = offerHarness({ check: requiredVerdict("policy"), skillPath: () => undefined });
+// A missing skill is one command away from being installed, so it is not the same refusal as a run that ended not
+// verified: the branch is asked again on the next turn — the pi-unavailable cause has its own guard — and only the
+// sentence is said once.
+test("isolated TSP spawns no child without the test-strategy skill, and runs as soon as it is installed (S1)", async () => {
+  let installed; // what `tsp sync --hosts pi` puts back
+  const h = offerHarness({ check: requiredVerdict("policy"), skillPath: () => installed });
   await h.run("change a", [["edit", "src/a.ts"]]);
   assert.deepEqual(h.piSpawns, [], "no child is spawned without the skill it must read");
   assert.equal(h.sent.length, 1);
   assert.match(h.sent[0], /not verified/i);
   assert.match(h.sent[0], /test-strategy skill not installed/);
   assert.ok(!h.calls.some((c) => c.argv[0] === "redcheck"), "a run that never happened collects no facts");
+  await h.run("change b", [["edit", "src/b.ts"]]);
+  assert.deepEqual(h.piSpawns, [], "still nothing to run with");
+  assert.equal(h.sent.length, 1, "the missing skill is named once, not on every turn");
+  assert.equal(h.notes.filter((n) => /not installed/.test(n.message)).length, 1, "one sentence per session");
+  installed = "/pi/agent/skills/test-strategy/SKILL.md"; // the user ran `tsp sync --hosts pi`
+  await h.run("change c", [["edit", "src/c.ts"]]);
+  assert.equal(h.piSpawns.length, 1, "the run happens on the first turn the skill is there");
+  assert.match(h.sent.at(-1), /verified/i);
 });
 
 test("the test-strategy skill resolves from PI_CODING_AGENT_DIR, then ~/.pi/agent (S1)", () => {
@@ -2734,6 +2754,54 @@ test("open findings reach the parent as labelled, bounded, neutralized plan rows
   assert.ok(!summary.includes("x".repeat(117)), "each row is capped at the CLI's own bound for text taken from a plan");
   assert.match(summary, /F3: 'code span' and \/ a table pipe/, "a row cannot open a code span or a table of its own");
   assert.ok(summary.isWellFormed(), "summary does not split surrogate pairs");
+});
+
+// The rows share the summary with everything else, so the block has a budget of its own: a row must never push the
+// delimiter that ends the block out of the cap, where the parent would read plan text as if it never ended.
+test("the plan row block always closes and says how many rows it did not quote", async () => {
+  const rows = Array.from({ length: 25 }, (_, i) => `F${i + 1}: src/f${i + 1}.go:${i + 1} ${"y".repeat(90)}`);
+  const h = offerHarness({
+    redcheck: { stdout: JSON.stringify({ test_files: ["src/retry.test.ts"], red: ["TestRetry"], pins_nothing: [] }), stderr: "", code: 0 },
+    check: (n) => (n === 1 ? askVerdict("needs test") : {
+      stdout: JSON.stringify({ decision: "none", debt: "", reason: "witnesses verified", open_findings: rows, exit: 0 }),
+      stderr: "",
+      code: 0,
+    }),
+  });
+  await h.run("add retry", [["edit", "src/retry.ts"]]);
+  const summary = h.sent[0];
+  assert.ok(summary.endsWith("— end of plan rows"), `the block closes whatever the rows say:\n${summary}`);
+  const quoted = summary.split("\n").filter((line) => line.startsWith("  | ")).length;
+  assert.ok(quoted > 0 && quoted < rows.length, `some rows are quoted and the rest are counted: ${quoted}`);
+  assert.match(summary, new RegExp(`… ${rows.length - quoted} more rows omitted`), "the rows it did not quote are counted, not silently dropped");
+  assert.ok(summary.length <= MAX_SUMMARY_CHARS, "the capped summary still holds its own bound");
+  assert.ok(summary.isWellFormed());
+});
+
+// The CLI's own bound for plan text is 120 bytes (internal/plan/gaps.go MaxQuoted), and a JS string is counted in
+// UTF-16 code units: capping on those would keep more than the CLI allows, and could cut a surrogate pair in two.
+test("a plan row is capped in bytes on a code point boundary, never through a surrogate pair", async () => {
+  const astral = "\u{1D4B3}"; // 4 bytes, 2 UTF-16 code units: the character the two bounds disagree about
+  const straddling = `F9: ${"a".repeat(115)}${astral}tail`; // the astral character starts at byte 120
+  const wide = `F10: ${astral.repeat(50)}`; // 200 bytes, but only 100 code units
+  const h = offerHarness({
+    redcheck: { stdout: JSON.stringify({ test_files: ["src/retry.test.ts"], red: ["TestRetry"], pins_nothing: [] }), stderr: "", code: 0 },
+    check: (n) => (n === 1 ? askVerdict("needs test") : {
+      stdout: JSON.stringify({ decision: "none", debt: "", reason: "witnesses verified", open_findings: [straddling, wide], exit: 0 }),
+      stderr: "",
+      code: 0,
+    }),
+  });
+  await h.run("add retry", [["edit", "src/retry.ts"]]);
+  const summary = h.sent[0];
+  assert.ok(summary.isWellFormed(), "the cut never leaves half a surrogate pair behind");
+  for (const label of ["F9:", "F10:"]) {
+    const line = summary.split("\n").find((l) => l.startsWith(`  | ${label}`));
+    assert.ok(line !== undefined, `${label} reached the parent`);
+    const quoted = line.replace(/^ {2}\| /, "");
+    assert.ok(Buffer.byteLength(quoted, "utf8") <= 120 + 3, `${label}: ${Buffer.byteLength(quoted, "utf8")} bytes, over the 120 the CLI quotes plus its ellipsis`);
+  }
+  assert.ok(!summary.includes(`${"a".repeat(115)}${astral}`), "the character that would straddle the cap is dropped whole");
 });
 
 // A worktree that holds one source file and gains the test file the fake child writes while it runs: the run's own
@@ -2891,11 +2959,14 @@ test("the run screen truncates by terminal columns, never through an escape sequ
   const columns = (s) => [...s.replace(SEQUENCES, "")].length;
   const render = (width) => h.screens[0].component.render(width)[0];
   assert.equal(render(200), line, "a line that fits the width is returned whole, escapes included");
-  for (const width of [2, 3, 10, 20, 40]) {
+  for (const width of [0, 1, 2, 3, 10, 20, 40]) {
     const out = render(width);
     assert.ok(columns(out) <= width, `width ${width}: the rendered line fits the width in columns`);
     assert.ok(!out.replace(SEQUENCES, "").includes("\u001b"), `width ${width}: no partial escape sequence reaches the terminal`);
   }
+  // Width 1 is the narrowest frame a host draws: the real truncateToWidth cannot fit its own ellipsis there and
+  // answers with the ellipsis alone, which is what fits.
+  assert.equal(render(1).replace(SEQUENCES, ""), "…", "width 1 renders the ellipsis, not the whole line");
 });
 
 test("a verified isolated run clears the decision and books the branch's round (S2, S3)", async () => {
@@ -2922,13 +2993,22 @@ test("a verified isolated run clears the decision and books the branch's round (
 // `tsp findings record` refuses it (internal/findings/loop.go errDirtyRecord, exit 3). That refusal is the
 // same step the in-chat loop always handled with the one commit request (#471, #505): the run asks the
 // agent to commit exactly what it wrote, and the commit turn books the round itself.
+// A worktree the fake loop can move under the extension's feet: the child leaves its test in the tree, and a later
+// turn can write more source or commit what is there.
+function dirtyTreeProbe(files) {
+  return { state: () => ({ head: "abc123", files: new Map(files) }), committed: () => [] };
+}
+const commitRequests = (h) => h.sent.filter((s) => s.startsWith(COMMIT_LEAD));
+
 test("a verified run whose record is refused for a dirty tree gets the loop's own commit request (S2, #471)", async () => {
   const records = [
     { stdout: "", stderr: UNCOMMITTED_RECORD, code: 3 },
     { stdout: "recorded the round", stderr: "", code: 0 },
   ];
+  const files = new Map([["src/a.ts", "1"], ["src/a_test.go", "2"]]);
   const h = offerHarness({
     check: requiredVerdict("policy"),
+    probe: dirtyTreeProbe(files),
     findings: {
       get record() { return records.shift(); },
       next: { stdout: JSON.stringify({ next: "done", round: 1, max_rounds: 3, items: [], message: "", review: "review", lines: [] }), stderr: "", code: 0 },
@@ -2939,17 +3019,69 @@ test("a verified run whose record is refused for a dirty tree gets the loop's ow
   assert.ok(h.notes.some((n) => n.type === "warning" && /commit them, then record/.test(n.message)), "the refusal is said once as a warning, never as an error");
   assert.ok(!h.sent[0].startsWith(COMMIT_LEAD), "the summary is the run's report, not mixed with the commit request");
   // The commit request waits for a turn of its own: the summary is answered first, then the loop asks.
-  await h.run(h.sent[0], []);
+  files.set("src/b.ts", "3"); // the summary turn writes a second source file of its own
+  await h.run(h.sent[0], [["edit", "src/b.ts"]]);
   assert.equal(h.sent.length, 2, "the settle after the summary sends exactly one continuation");
   assert.ok(h.sent[1].startsWith(COMMIT_LEAD), h.sent[1]);
+  assert.match(h.sent[1], /src\/b\.ts/, "the request names the tree as it is when the request goes out, not when the refusal arrived");
   assert.match(h.sent[1], /Never `git add -A` or `git commit -a`/, "and it constrains the commit instead of inviting a blanket add");
-  await h.run(h.sent[1], [["bash", "git add src/a_test.go src/a.ts && git commit -qm fix"]]);
+  files.clear(); // the agent commits everything the request named
+  await h.run(h.sent[1], [["bash", "git add src/a_test.go src/a.ts src/b.ts && git commit -qm fix"]]);
   assert.deepEqual(
     h.calls.filter((c) => c.argv[0] === "findings").map((c) => c.argv[1]),
     ["record", "record", "next"],
     "the commit turn books the round the verified run could not book itself, then asks next as every commit turn does",
   );
-  assert.ok(!h.sent.slice(2).some((s) => s.startsWith(COMMIT_LEAD)), "a request the agent answered is never repeated");
+  assert.equal(commitRequests(h).length, 1, "a request the agent answered is never repeated");
+});
+
+test("a request whose tree is clean by the time it is sent books the round itself instead", async () => {
+  const records = [
+    { stdout: "", stderr: UNCOMMITTED_RECORD, code: 3 },
+    { stdout: "recorded the round", stderr: "", code: 0 },
+  ];
+  const files = new Map([["src/a.ts", "1"], ["src/a_test.go", "2"]]);
+  const h = offerHarness({
+    check: requiredVerdict("policy"),
+    probe: dirtyTreeProbe(files),
+    findings: {
+      get record() { return records.shift(); },
+      next: { stdout: JSON.stringify({ next: "done", round: 1, max_rounds: 3, items: [], message: "", review: "review", lines: [] }), stderr: "", code: 0 },
+    },
+  });
+  await h.run("change a", [["edit", "src/a.ts"], ["write", "src/a_test.go"]]);
+  assert.match(h.sent[0], /verified/i);
+  files.clear(); // the summary turn committed what the run wrote, so there is nothing to ask a commit for
+  await h.run(h.sent[0], [["bash", "git add -A && git commit -qm fix"]]);
+  assert.deepEqual(commitRequests(h), [], "a tree with nothing to commit gets no commit request");
+  assert.deepEqual(
+    h.calls.filter((c) => c.argv[0] === "findings").map((c) => c.argv[1]),
+    ["record", "record"],
+    "the round books itself once the tree is clean, and no round is asked next for a commit that never happened",
+  );
+});
+
+test("a commit request nobody answered ends the loop with its existing message, never a second request", async () => {
+  const records = [
+    { stdout: "", stderr: UNCOMMITTED_RECORD, code: 3 },
+    { stdout: "", stderr: UNCOMMITTED_RECORD, code: 3 },
+  ];
+  const files = new Map([["src/a.ts", "1"], ["src/a_test.go", "2"]]);
+  const h = offerHarness({
+    check: requiredVerdict("policy"),
+    probe: dirtyTreeProbe(files),
+    findings: {
+      get record() { return records.shift(); },
+      next: { stdout: JSON.stringify({ next: "done", round: 1, max_rounds: 3, items: [], message: "", review: "review", lines: [] }), stderr: "", code: 0 },
+    },
+  });
+  await h.run("change a", [["edit", "src/a.ts"], ["write", "src/a_test.go"]]);
+  await h.run(h.sent[0], []);
+  assert.equal(commitRequests(h).length, 1, "the loop asked once");
+  await h.run(h.sent[1], []); // the agent does not commit
+  assert.equal(commitRequests(h).length, 1, "an unanswered request is never sent again");
+  assert.equal(h.sent.length, 3);
+  assert.match(h.sent[2], /^The TSP run finished: the agent did not commit after the commit request/, h.sent[2]);
 });
 
 test("an unavailable pi is named once and never retried by the automatic path (S4)", async () => {
