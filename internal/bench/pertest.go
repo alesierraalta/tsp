@@ -150,8 +150,9 @@ func builtinSuiteCommand(fields []string) (argv []string, parser func(string) ma
 	}
 	switch {
 	case fields[0] == "node" && len(fields) > 1 && fields[1] == "--test":
-		// Node refuses a second reporter (ERR_INVALID_ARG_VALUE), so a command that already names one runs as written.
-		if hasTestReporter(fields) {
+		// Node refuses a second reporter (ERR_INVALID_ARG_VALUE), so a command that already names one of node's own runs
+		// as written; any other value is a file in the judged tree and keeps main's argv (#657).
+		if namesBuiltinTestReporter(fields) {
 			return fields, parseTAP, []string{"node --test"}
 		}
 		return append(fields[:2:2], append([]string{"--test-reporter=tap"}, fields[2:]...)...), parseTAP, []string{"node --test"}
@@ -165,15 +166,39 @@ func builtinSuiteCommand(fields []string) (argv []string, parser func(string) ma
 	return fields, nil, nil
 }
 
-// hasTestReporter reports whether the command already names node's reporter, in the `=` or the separate-value form:
-// adding a second one makes node exit with ERR_INVALID_ARG_VALUE (#657).
-func hasTestReporter(fields []string) bool {
-	for _, word := range fields {
-		if word == "--test-reporter" || strings.HasPrefix(word, "--test-reporter=") {
-			return true
+// nodeTestReporters are the reporter names node ships. Only these are the runner's own reporter: every other value is
+// a module or a path — a file the judged tree holds, so a file the change can rewrite.
+var nodeTestReporters = map[string]bool{"dot": true, "junit": true, "lcov": true, "spec": true, "tap": true}
+
+// namesBuiltinTestReporter reports whether every node reporter the command names, in the `=` or the separate-value
+// form, is one of node's own: adding a second reporter to that command would make node exit with
+// ERR_INVALID_ARG_VALUE (#657).
+//
+// A value that is not a built-in name — `--test-reporter=./tests/rep.test.mjs` — is a file the change can rewrite, so
+// the command is treated as one with no reporter: the reporter flag is injected exactly as origin/main does, node
+// refuses the duplicate, and the run is unjudgeable instead of the in-tree file rewriting the outcomes into a false
+// per-test verdict (#657).
+func namesBuiltinTestReporter(fields []string) bool {
+	found := false
+	for i := 0; i < len(fields); i++ {
+		if fields[i] == "--test-reporter" {
+			if i+1 >= len(fields) || !nodeTestReporters[fields[i+1]] {
+				return false
+			}
+			found = true
+			i++
+			continue
 		}
+		value, ok := strings.CutPrefix(fields[i], "--test-reporter=")
+		if !ok {
+			continue
+		}
+		if !nodeTestReporters[value] {
+			return false
+		}
+		found = true
 	}
-	return false
+	return found
 }
 
 // pythonInterpreter reports whether name is a Python interpreter a `-m pytest` command actually runs: python, python3,

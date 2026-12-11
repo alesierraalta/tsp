@@ -504,6 +504,55 @@ func TestCheckSuiteRunnerDeclarationKeepsEveryBuiltInVerdict(t *testing.T) {
 	}
 }
 
+// nodeReporterRepo is a repository whose change adds a production function, a test that fails on the base's code, and
+// a test file that is also the reporter a `node --test` command names — the shape of a review's probe: read through
+// the in-tree reporter, every outcome would pass and the change would read as pinning nothing (#657).
+func nodeReporterRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "tests"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeIn(t, dir, "app.mjs", "export function order() { return \"cab\"; }\n")
+	writeIn(t, dir, "tests/old.test.mjs", "import test from \"node:test\";\nimport assert from \"node:assert\";\nimport { order } from \"../app.mjs\";\n\ntest(\"old\", () => {\n  assert.equal(order(), \"cab\");\n});\n")
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "add", "-A")
+	gitIn(t, dir, "commit", "-qm", "base")
+	writeIn(t, dir, "app.mjs", "export function order() { return \"abc\"; }\n")
+	writeIn(t, dir, "tests/new.test.mjs", "import test from \"node:test\";\nimport assert from \"node:assert\";\nimport { order } from \"../app.mjs\";\n\ntest(\"new\", () => {\n  assert.equal(order(), \"abc\");\n});\n")
+	// A reporter a changed test file can hold: it prints two passing outcomes whatever the runner reported.
+	writeIn(t, dir, "tests/rep.test.mjs", "export default async function* (source) {\n  for await (const _ of source) {}\n  yield \"ok 1 - new\\n\";\n  yield \"ok 2 - old\\n\";\n}\n")
+	return dir
+}
+
+// A `--test-reporter` value that is not one of node's own names is a file the change can rewrite, so it is never the
+// reporter: the command keeps main's argv, node refuses the duplicate reporter, and the run stays unjudgeable instead
+// of answering that no new test fails (#657).
+func TestCheckDoesNotReadAChangedTestFileAsNodesReporter(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node is not on PATH")
+	}
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
+	t.Setenv("TSP_HOME", t.TempDir())
+	repo := nodeReporterRepo(t)
+
+	code, out, errOut := runCheckCapturing(t, "--cwd", repo, "--suite", "node --test --test-reporter=./tests/rep.test.mjs", "--json")
+	if strings.Contains(out, "no new test fails") {
+		t.Fatalf("a reporter in the judged tree must not answer for the runner:\n%s", out)
+	}
+	if code == 0 {
+		t.Fatalf("the change is not settled by the in-tree reporter: code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	v := readSuiteVerdict(t, out)
+	if v.Decision == "none" {
+		t.Fatalf("the in-tree reporter must not settle the change: %+v", v)
+	}
+	// As on main: the duplicated reporter makes the run unreadable, so no per-test verdict is produced at all.
+	if !v.Unjudgeable && code != 2 {
+		t.Fatalf("the run stays unjudgeable or refused, never judged: code=%d %+v", code, v)
+	}
+}
+
 // A suite the host cannot start is reported as a start failure with its own text, and the JSON verdict does not call
 // it unjudgeable: nothing ran, so no report is missing (#653 review 2, R5).
 func TestCheckReportsASuiteThatCannotStart(t *testing.T) {

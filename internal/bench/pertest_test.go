@@ -682,6 +682,11 @@ func TestBuiltInRunnerSpellingsAndRealWrappers(t *testing.T) {
 		// A reporter the caller already chose is never duplicated: node refuses two (#657).
 		{"node --test --test-reporter=tap", "node --test", []string{"node", "--test", "--test-reporter=tap"}},
 		{"node --test --test-reporter tap", "node --test", []string{"node", "--test", "--test-reporter", "tap"}},
+		{"node --test --test-reporter=spec", "node --test", []string{"node", "--test", "--test-reporter=spec"}},
+		// A reporter value that is not one of node's own names is a file the change can rewrite, so the command keeps
+		// main's argv and node refuses the duplicate instead of that file rewriting the outcomes (#657).
+		{"node --test --test-reporter=./tests/rep.test.mjs", "node --test", []string{"node", "--test", "--test-reporter=tap", "--test-reporter=./tests/rep.test.mjs"}},
+		{"node --test --test-reporter ./x.mjs", "node --test", []string{"node", "--test", "--test-reporter=tap", "--test-reporter", "./x.mjs"}},
 	}
 	for _, tc := range builtIn {
 		if declaredWrapper(tc.suite, tc.runner) {

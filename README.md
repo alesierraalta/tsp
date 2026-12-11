@@ -1262,7 +1262,12 @@ command is the built-in runner for every one of those names, and keeps the repor
 be the runner's own, as written: a prefixed, `env`-wrapped or path-qualified spelling (`env CI=1 go test`,
 `./env go test`, `./pytest`, `node_modules/.bin/jest`, `/usr/bin/pytest`, `npx --yes jest`,
 `node --no-warnings --test`) is a wrapper, because a script the change can rewrite is never the runner whose
-output it imitates. Only a wrapper reads the declaration differently, and only `go test` and `pytest` reports
+output it imitates. A node command that names one of node's own reporters — `--test-reporter` as `tap`, `spec`,
+`dot`, `junit` or `lcov`, in the `=` or the separate-value form — runs as written, because node refuses a second
+reporter; any other value names a file in the judged tree, so that command is run exactly as origin/main runs it and
+the run is unjudgeable rather than read through it. `-m pytest` counts as built-in only after a bare `python`,
+`python3` or `python3.N`: a path to an interpreter is a wrapper like any other. Only a wrapper reads the declaration
+differently, and only `go test` and `pytest` reports
 name each test together with its file,
 so a wrapper must declare one of those two and print its per-test report itself: `go test -json`, or `go test -v`
 for the text report; `pytest -rA` (one `PASSED`/`FAILED` line per test) or `-v`. Declaring `node --test`, `jest`,
