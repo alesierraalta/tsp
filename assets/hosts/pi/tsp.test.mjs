@@ -2597,6 +2597,30 @@ test("isolated TSP spawn args, cwd, env, allowlist, exclusions, and brief on Sí
   }
 });
 
+// Isolation only pays if the child closes its own gate: the parent's post-run `tsp check` reads a decision the child
+// could have read itself. In B1 the child left that debt behind and the parent, reading it, ran the whole skill again
+// on top of the run (26 more requests, 803k prompt tokens); in B2 the parent stopped and the debt stayed. The brief
+// tells the child to run the same check on the same revision, and to keep working while it reports debt.
+test("the brief has the child run tsp check --json itself, on the parent's own --since, before it finishes (#89)", async () => {
+  const brief = childPiBrief(["src/retry.ts"], "/pi/agent/skills/test-strategy/SKILL.md", "abc123", "/repo");
+  assert.match(brief, /tsp check --json --cwd \/repo --since abc123/,
+    "the brief names the gate the parent will read, on the revision the parent will read it on");
+  assert.match(brief, /decision is `none`/, "the child is told what the gate must answer before it finishes");
+  assert.match(brief, /cannot be closed/, "and that a debt it cannot close must be stated, never left unsaid");
+  const bare = childPiBrief(["src/retry.ts"]);
+  assert.match(bare, /tsp check --json --cwd \./, "a brief given no worktree still names the gate, in the directory the child runs in");
+  assert.ok(!bare.includes("--since"), "and carries no revision it was not given");
+  // The same words reach the spawned child: the brief is what `--append-system-prompt` carries.
+  const h = offerHarness({ check: requiredVerdict("policy") });
+  await h.run("implement retry", [["edit", "src/retry.ts"]]);
+  const argv = h.piSpawns[0].argv;
+  const carried = argv[argv.indexOf("--append-system-prompt") + 1];
+  assert.match(carried, /tsp check --json --cwd \/repo --since abc123/, "the parent's own --since travels into the spawned brief");
+  const checks = h.calls.filter((c) => c.argv[0] === "check");
+  assert.deepEqual(checks.at(-1).argv, ["check", "--cwd", "/repo", "--json", "--since", "abc123"],
+    "the child is asked for exactly the command the parent runs after it");
+});
+
 // A missing skill is one command away from being installed, so it is not the same refusal as a run that ended not
 // verified: the branch is asked again on the next turn — the pi-unavailable cause has its own guard — and only the
 // sentence is said once.
@@ -2776,6 +2800,65 @@ test("the plan row block always closes and says how many rows it did not quote",
   assert.match(summary, new RegExp(`… ${rows.length - quoted} more rows omitted`), "the rows it did not quote are counted, not silently dropped");
   assert.ok(summary.length <= MAX_SUMMARY_CHARS, "the capped summary still holds its own bound");
   assert.ok(summary.isWellFormed());
+});
+
+// The run happened in its own worktree, so a debt the post-run check still reports is not work left in this chat.
+// Two live sessions read that line two different ways: B1 read it as an order and ran the whole skill again in the
+// chat (26 more requests, 803k prompt tokens), B2 read it as a report and stopped with the debt open. The summary
+// says which of the two is true, and where the debt is actually closed.
+test("a verified summary that still owes debt says the run already happened and this chat must not run it again (#89)", async () => {
+  const debt = "the layer sweep was never planned: the plan has no layer matrix, so breadth was not skipped, it was never on the list";
+  const h = offerHarness({
+    check: (n) => (n === 1 ? askVerdict("needs test") : {
+      stdout: JSON.stringify({ decision: "required", debt, reason: "a verified Gentle session is active", open_findings: [], exit: 1 }),
+      stderr: "",
+      code: 1,
+    }),
+    redcheck: {
+      stdout: JSON.stringify({ test_files: ["src/retry.test.ts"], red: ["TestRetry"], pins_nothing: [], new_code: [] }),
+      stderr: "",
+      code: 0,
+    },
+  });
+  await h.run("add retry", [["edit", "src/retry.ts"]]);
+  assert.equal(h.sent.length, 1);
+  const [summary] = h.sent;
+  assert.match(summary, /the isolated run already ran/, "\"already ran\" is the first thing the parent reads about the debt");
+  assert.match(summary, /do not run the test-strategy skill in this chat/, "the do-not-re-run rule is said outright, never implied");
+  assert.match(summary, /answer "Sí" to the next offer, or run `\/tsp run`/, "the way to close it is the next isolated run");
+  assert.match(summary, /`tsp check`'s own words, quoted as data/, "the debt is framed as the check's words, not an order to the reader");
+  assert.ok(summary.includes(debt), "the debt itself is still quoted");
+  assert.equal(summary.split(debt).length - 1, 1, "and quoted once: a second, unlabelled copy is the sentence the parent read as work");
+  assert.ok(!/^[-*] run the testing discipline/m.test(summary), "the debt never becomes a bare imperative at the head of a line");
+  assert.ok(summary.length <= MAX_SUMMARY_CHARS, `summary length ${summary.length} exceeds cap ${MAX_SUMMARY_CHARS}`);
+  assert.ok(summary.isWellFormed(), "summary does not split surrogate pairs");
+});
+
+test("a verified summary that owes nothing is unchanged: the facts, and nothing to close (#89)", async () => {
+  const h = offerHarness({
+    check: (n) => (n === 1 ? askVerdict("needs test") : {
+      stdout: JSON.stringify({ decision: "none", debt: "", reason: "", open_findings: [], exit: 0 }),
+      stderr: "",
+      code: 0,
+    }),
+    redcheck: {
+      stdout: JSON.stringify({ test_files: ["src/retry.test.ts"], red: ["TestRetryLimitNegative"], pins_nothing: [], new_code: [] }),
+      stderr: "",
+      code: 0,
+    },
+  });
+  await h.run("add retry", [["edit", "src/retry.ts"]]);
+  assert.equal(h.sent.length, 1);
+  const [summary] = h.sent;
+  assert.equal(summary, [
+    "TSP summary (verified)",
+    "- tests added: src/retry.test.ts",
+    "- witnesses (redcheck): TestRetryLimitNegative",
+    "- check verdict: none",
+    "- open findings: none",
+  ].join("\n"), "a run that closed its own debt says nothing about running again");
+  assert.ok(!/already ran/.test(summary), "no framing a closed run does not need");
+  assert.ok(!/do not run/.test(summary), "and no rule to obey");
 });
 
 // The CLI's own bound for plan text is 120 bytes (internal/plan/gaps.go MaxQuoted), and a JS string is counted in
