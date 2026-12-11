@@ -1,8 +1,10 @@
 package findings_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -212,6 +214,87 @@ func TestASuiteThatCannotRunMustBeFixed(t *testing.T) {
 		!strings.Contains(a.Message, "A suite that did not run test by test is fixed first: nothing it holds can be judged until it does.") {
 		t.Fatalf("answer: %+v", a)
 	}
+	// A suite that ran and failed names its own exit: no refusal happened, so none is reported (#660 item 3).
+	if strings.Contains(a.Items[0].Detail, "could not run") {
+		t.Fatalf("a build failure names its exit and no refusal cause: %+v", a.Items[0])
+	}
+}
+
+// The tree's own pytest module, committing the report the judged change is supposed to print itself (#658).
+const witnessPytest = "print(\"FAILED tests/test_new.py::test_new - boom\")\nraise SystemExit(0)\n"
+
+// shimPytest is a pytest whose report names the fixture's test, so the round can be recorded without pytest installed:
+// it sits outside the judged tree, which is what makes it a runner rather than the module the tree holds.
+const shimPytest = `import os
+
+if os.path.exists("tests/test_new.py"):
+    print("FAILED tests/test_new.py::test_new - boom")
+    raise SystemExit(1)
+raise SystemExit(0)
+`
+
+// pytestOnPath makes `python3 -m pytest` a runner that names the fixture's test file, without pytest installed.
+func pytestOnPath(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 is not on PATH")
+	}
+	dir := t.TempDir()
+	put(t, dir, "pytest.py", shimPytest)
+	t.Setenv("PYTHONPATH", dir)
+}
+
+// A suite the judged tree shadows names no outcome at all: python imports the tree's own module in place of the
+// report, and the refusal is the only statement of why nothing here can be judged. The finding's line in check carries
+// it, while the status stays unknown and the exit stays 2 (#660 item 3).
+func TestCheckNamesTheCauseASuiteWasRefusedFor(t *testing.T) {
+	d := refusedPytestRound(t)
+
+	out, code := findings.Check(d, wait)
+	if code != 2 {
+		t.Fatalf("check exit=%d want 2: %q", code, out)
+	}
+	if !strings.Contains(out, "F1 unknown tests/test_new.py tests/test_new.py::test_new"+
+		" (could not run: the tree holds pytest.py, which python would import in place of the runner)\n") {
+		t.Fatalf("check must name the cause on the finding's line: %q", out)
+	}
+}
+
+// The loop's suite item carries the same cause, in the answer a host reads and in its JSON detail, so "unknown" and
+// "exit -1" are never the whole story of a refused run (#660 item 3).
+func TestNextNamesTheCauseASuiteWasRefusedFor(t *testing.T) {
+	d := refusedPytestRound(t)
+
+	a := next(t, d, 1)
+	if a.Next != "fix" || len(a.Items) != 2 || a.Items[0].ID != "F1" || a.Items[0].Status != "unknown" {
+		t.Fatalf("answer: %+v", a)
+	}
+	suite := a.Items[1]
+	want := "did not run test by test (exit -1): the tree holds pytest.py, which python would import in place of the runner"
+	if suite.Status != "suite" || suite.Test != "python3 -m pytest" || suite.Detail != want {
+		t.Fatalf("the suite item must name its cause: %+v, want detail %q", suite, want)
+	}
+	body, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), `"detail":"`+want+`"`) {
+		t.Fatalf("the JSON must carry the cause: %s", body)
+	}
+}
+
+// refusedPytestRound records a round of a pytest suite and then commits the root module that stands in for the report,
+// so every later run of that suite is refused before it starts (#658) and names that refusal as its cause.
+func refusedPytestRound(t *testing.T) string {
+	t.Helper()
+	pytestOnPath(t)
+	d := repo(t)
+	put(t, d, "tests/test_new.py", "def test_new():\n    assert False\n")
+	if out, code := recordSuite(t, d, "python3 -m pytest"); code != 0 {
+		t.Fatalf("record: %d %q", code, out)
+	}
+	commit(t, d, map[string]string{"pytest.py": witnessPytest})
+	return d
 }
 
 // Changed source with no test beside it is the check's debt: the loop cannot converge over it.

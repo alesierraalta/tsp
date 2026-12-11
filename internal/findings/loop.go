@@ -430,6 +430,16 @@ func failingTests(run suiteRun, witnesses map[string]bool) []string {
 // names it as not measured.
 func ranClean(run suiteRun) bool { return run.code == 0 && len(failingTests(run, nil)) == 0 }
 
+// suiteDetail says what a suite the loop cannot use owes, with the cause when the run was refused before it named
+// anything: the refusal is the only statement of why nothing it holds can be judged (#660 item 3).
+func suiteDetail(run suiteRun) string {
+	detail := fmt.Sprintf("did not run test by test (exit %d)", run.code)
+	if run.cause != "" {
+		return detail + ": " + run.cause
+	}
+	return detail
+}
+
 // ranNoTest reports a run that gave no outcome for any test of its own: its only entry, if any, is the whole suite's.
 func ranNoTest(run suiteRun) bool {
 	for name := range run.tests {
@@ -473,7 +483,7 @@ func settle(r *registry, runs map[string]suiteRun, top string) ([]Item, []string
 	for _, suite := range suites {
 		run := runs[suite]
 		if run.failed && !ranClean(run) {
-			items = append(items, Item{Status: "suite", Test: run.suite, Detail: fmt.Sprintf("did not run test by test (exit %d)", run.code)})
+			items = append(items, Item{Status: "suite", Test: run.suite, Detail: suiteDetail(run)})
 			continue
 		}
 		for name, passed := range run.tests {
