@@ -23,6 +23,8 @@ var sourceExt = map[string]bool{
 	".ts": true, ".tsx": true, ".js": true, ".jsx": true, ".mjs": true, ".cjs": true,
 	".py": true, ".go": true, ".rs": true, ".java": true, ".rb": true, ".php": true,
 	".cs": true, ".swift": true, ".kt": true, ".scala": true, ".ex": true, ".exs": true,
+	// A migration is the change, not the plan for it: .sql is source the gate protects.
+	".sql": true,
 }
 
 var excludedDirs = map[string]bool{
