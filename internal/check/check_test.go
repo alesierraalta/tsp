@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alesierraalta/tsp/internal/bench"
 	"github.com/alesierraalta/tsp/internal/plan"
 )
 
@@ -671,5 +672,42 @@ func TestRedCheckTimeoutErrorVerdict(t *testing.T) {
 	}
 	if res.ReasonCode != ReasonError {
 		t.Fatalf("unexpected reasonCode=%q reason=%q", res.ReasonCode, res.Reason)
+	}
+}
+
+// A suite tsp ran but could not read test by test is marked as unjudgeable, and the cause it carries is exactly
+// the sentence that says why — not the verdict text around it (#653 review 1, finding 7).
+func TestCheckMarksAnUnjudgeableSuite(t *testing.T) {
+	src := porcelain(" M src/app.js", " M tests/app.test.js")
+	suiteErr := bench.NoOutcome(`the changed tests could not be run test by test with "sh run-suite.sh": no usable report`)
+	repo := &fakeRepo{root: "/r", status: src, planErr: true, judgeErr: suiteErr}
+	res := Run(".", repo.deps())
+	if res.Exit != 1 || !res.Unjudgeable {
+		t.Fatalf("exit = %d unjudgeable = %v, want 1 true:\n%s", res.Exit, res.Unjudgeable, res.Text)
+	}
+	want := "the new tests could not be judged: " + suiteErr.Error()
+	if res.Cause != want {
+		t.Fatalf("cause = %q, want exactly %q", res.Cause, want)
+	}
+	if !strings.Contains(res.Text, want) {
+		t.Fatalf("the cause stays in the text:\n%s", res.Text)
+	}
+}
+
+// Only a suite that ran and named no usable outcome is unjudgeable: an error that says the tree is not a
+// repository, or that the run was cut, keeps the reporting it always had (#653 review 1, finding 7).
+func TestCheckDoesNotMarkEveryErrorUnjudgeable(t *testing.T) {
+	src := porcelain(" M src/app.js", " M tests/app.test.js")
+	failure := errors.New("not inside a git repository: /r")
+	repo := &fakeRepo{root: "/r", status: src, planErr: true, judgeErr: failure}
+	res := Run(".", repo.deps())
+	if res.Exit != 1 || res.Unjudgeable {
+		t.Fatalf("exit = %d unjudgeable = %v, want 1 false:\n%s", res.Exit, res.Unjudgeable, res.Text)
+	}
+	if res.Cause != "" {
+		t.Fatalf("cause = %q, want none for an ordinary failure", res.Cause)
+	}
+	if !strings.Contains(res.Text, "the new tests could not be judged: "+failure.Error()) {
+		t.Fatalf("the failure stays in the text:\n%s", res.Text)
 	}
 }

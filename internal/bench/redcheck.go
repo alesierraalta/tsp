@@ -39,20 +39,36 @@ type RedCheckReport struct {
 // HEAD's own tests run, which covers a new row added to an existing table test. An empty suite is inferred
 // from the repository: the Go packages or Node files that hold the changed tests.
 func RedCheck(dir, suite string, timeout time.Duration) (RedCheckReport, error) {
-	return redCheckAt(dir, suite, "HEAD", nil, timeout)
+	return redCheckAt(dir, suite, "", "HEAD", nil, timeout)
+}
+
+// RedCheckWithRunner is RedCheck with the runner a --suite wrapper executes declared, so its output is read
+// test by test instead of as one whole-suite result.
+func RedCheckWithRunner(dir, suite, runner string, timeout time.Duration) (RedCheckReport, error) {
+	return redCheckAt(dir, suite, runner, "HEAD", nil, timeout)
 }
 
 // RedCheckAt asks RedCheck's question of another revision: the code rev holds, and the tests the working tree
 // changed against it. rev may name a tree, because the TSP loop judges a later round against a snapshot of the
 // code its last fix left, which no commit holds.
 func RedCheckAt(dir, suite, rev string, timeout time.Duration) (RedCheckReport, error) {
-	return redCheckAt(dir, suite, rev, nil, timeout)
+	return redCheckAt(dir, suite, "", rev, nil, timeout)
+}
+
+// RedCheckAtWithRunner is RedCheckAt with the runner a --suite wrapper executes declared.
+func RedCheckAtWithRunner(dir, suite, runner, rev string, timeout time.Duration) (RedCheckReport, error) {
+	return redCheckAt(dir, suite, runner, rev, nil, timeout)
 }
 
 // RedCheckRange asks the same question for a commit range: the candidate is `base...HEAD`, so the code
 // the change started from is base, and the tests are the ones the range touched. Reading HEAD's tree
 // instead would compare a commit against itself and report that no test came with it.
 func RedCheckRange(dir, suite, base string, changed []string, timeout time.Duration) (RedCheckReport, error) {
+	return RedCheckRangeWithRunner(dir, suite, "", base, changed, timeout)
+}
+
+// RedCheckRangeWithRunner is RedCheckRange with the runner a --suite wrapper executes declared.
+func RedCheckRangeWithRunner(dir, suite, runner, base string, changed []string, timeout time.Duration) (RedCheckReport, error) {
 	tests := make([]string, 0, len(changed))
 	for _, p := range changed {
 		if isTestFile(p) {
@@ -62,11 +78,11 @@ func RedCheckRange(dir, suite, base string, changed []string, timeout time.Durat
 	if len(tests) == 0 {
 		return RedCheckReport{Suite: suite, TestFiles: []string{}}, nil
 	}
-	return redCheckAt(dir, suite, base, tests, timeout)
+	return redCheckAt(dir, suite, runner, base, tests, timeout)
 }
 
-func redCheckAt(dir, suite, rev string, agentFiles []string, timeout time.Duration) (RedCheckReport, error) {
-	rep, _, _, _, err := redCheckDetail(dir, suite, rev, agentFiles, timeout)
+func redCheckAt(dir, suite, runner, rev string, agentFiles []string, timeout time.Duration) (RedCheckReport, error) {
+	rep, _, _, _, err := redCheckDetailWithRunner(dir, suite, runner, rev, agentFiles, timeout)
 	return rep, err
 }
 
@@ -74,11 +90,16 @@ func redCheckAt(dir, suite, rev string, agentFiles []string, timeout time.Durati
 // same tests with the change's files. Falsify needs the first map to tell a new test from an existing one,
 // which the report alone cannot say.
 func redCheckDetail(dir, suite, rev string, agentFiles []string, timeout time.Duration) (rep RedCheckReport, before, after map[string]bool, out string, err error) {
-	root, head, files, err := redCheckTree(dir, rev, agentFiles)
+	return redCheckDetailWithRunner(dir, suite, "", rev, agentFiles, timeout)
+}
+
+// redCheckDetailWithRunner is redCheckDetail with the runner a --suite wrapper executes declared.
+func redCheckDetailWithRunner(dir, suite, runner, rev string, agentFiles []string, timeout time.Duration) (rep RedCheckReport, before, after map[string]bool, out string, err error) {
+	root, head, files, err := redCheckTree(dir, rev, agentFiles, suite != "")
 	if err != nil {
 		return rep, nil, nil, "", err
 	}
-	defer removeTree(head)
+	defer discardTree(head)
 	rep.TestFiles = files
 	if err := cargoInlineFailure(root, suite, timeout); err != nil {
 		return rep, nil, nil, "", err
@@ -98,7 +119,7 @@ func redCheckDetail(dir, suite, rev string, agentFiles []string, timeout time.Du
 	if inferred {
 		witnessSuite = scopedGoSuite(root, suite, files)
 	}
-	before, after, out, err = runSuites(head, root, run, suite, timeout, inferred)
+	before, after, out, err = runSuites(head, root, run, suite, runner, timeout, inferred)
 	if err != nil {
 		return rep, before, after, out, err
 	}
@@ -106,29 +127,51 @@ func redCheckDetail(dir, suite, rev string, agentFiles []string, timeout time.Du
 	// Without one outcome per test name (a build failure, a runner the parser cannot read) nothing is known about
 	// any single test, and a failed build must never read as a red witness.
 	if _, wholeSuite := after["suite"]; len(after) == 0 || (len(after) == 1 && wholeSuite) {
-		return rep, before, after, out, noOutcomes(&rep, root, witnessSuite, files, timeout, out)
+		return rep, before, after, out, noOutcomes(&rep, root, witnessSuite, runner, files, timeout, out)
 	}
+	if err = judgeReport(&rep, root, head, witnessSuite, runner, declaredWrapper(suite, runner), files, before, after, out, timeout); err != nil {
+		return rep, before, after, out, err
+	}
+	return rep, before, after, out, nil
+}
+
+// judgeReport names what the change's run at base settled: the new-code packages a build failure hides, or the
+// tests the change made red and the new ones that pin nothing.
+func judgeReport(rep *RedCheckReport, root, head, suite, runner string, wrapper bool, files []string, before, after map[string]bool, out string, timeout time.Duration) error {
 	// One package that does not build at base hides inside an aggregate run: its tests never report, so they cannot
 	// fail, and the other packages keep the report looking judged. A test that cannot be built at base cannot pass
 	// there either, so it is a witness when the change itself compiles and passes it.
 	if len(rep.Red) == 0 && strings.Contains(out, "[build failed]") {
-		packages, err := witness(root, witnessSuite, files, timeout, out)
+		packages, err := witness(root, suite, runner, files, timeout, out)
 		if err != nil {
-			return rep, before, after, out, err
+			return err
 		}
 		if len(packages) > 0 {
 			rep.NewCode = packages
-			return rep, before, after, out, nil
+			return nil
 		}
 	}
+	if wrapper {
+		// A declared wrapper's report is what its author chose to print, so only the change's own test files can
+		// witness it (#653 review 1, finding 2). A declaration that names the runner the command already is never
+		// takes this path: the built-in report is complete (#653 review 2, C1).
+		red, pins, err := judgeDeclaredTests(root, head, runner, files, before, after)
+		if err != nil {
+			return err
+		}
+		rep.Red, rep.PinsNothing = red, pins
+		return nil
+	}
 	rep.Red, rep.PinsNothing = judgeTests(before, after)
-	return rep, before, after, out, nil
+	return nil
 }
 
 // redCheckTree extracts the base tree a red check judges and names the change's test files, cleaning up its
-// own temporary tree when anything before the caller's defer fails.
-func redCheckTree(dir, rev string, agentFiles []string) (root, head string, files []string, err error) {
-	top, err := gitRun(dir, "rev-parse", "--show-toplevel")
+// own temporary tree when anything before the caller's defer fails. needsRepo is set only when the caller supplied
+// the suite: a built-in runner never asks git where it is, and giving the tree an identity costs a full copy of
+// the sources plus the commit that records them (#653 review 1, finding 5).
+func redCheckTree(dir, rev string, agentFiles []string, needsRepo bool) (root, head string, files []string, err error) {
+	top, err := repoGit(dir, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return "", "", nil, fmt.Errorf("not inside a git repository: %s", strings.TrimSpace(top))
 	}
@@ -137,17 +180,25 @@ func redCheckTree(dir, rev string, agentFiles []string) (root, head string, file
 		return "", "", nil, err
 	}
 	if err = extractRev(root, rev, head); err != nil {
-		removeTree(head)
+		discardTree(head)
 		return "", "", nil, err
 	}
 	if err = linkDependencies(root, head); err != nil {
-		removeTree(head)
+		discardTree(head)
 		return "", "", nil, err
+	}
+	// The suite runs in this tree, so git must answer about it when a caller-supplied suite may ask where it is:
+	// a wrapper gets the extracted tree, never the operator's checkout (#653).
+	if needsRepo {
+		if err = gitIdentity(head); err != nil {
+			discardTree(head)
+			return "", "", nil, err
+		}
 	}
 	files = agentFiles
 	if files == nil {
 		if files, err = agentTestFiles(head, root); err != nil {
-			removeTree(head)
+			discardTree(head)
 			return "", "", nil, err
 		}
 	}
@@ -193,33 +244,33 @@ func inNestedModule(root, dir string) bool {
 // runSuites runs the suite at HEAD and again with the change's test files: the two outcomes judgeTests compares.
 // Both runs of an inferred suite carry the same -run filter, which is why it is built here and not in the inferred
 // suite: the report names the whole suite the record stores and the loop replays.
-func runSuites(head, root string, files []string, suite string, timeout time.Duration, inferred bool) (before, after map[string]bool, out string, err error) {
+func runSuites(head, root string, files []string, suite, runner string, timeout time.Duration, inferred bool) (before, after map[string]bool, out string, err error) {
 	run := suite
 	if inferred {
 		run = scopedGoSuite(root, suite, files)
 	}
-	before, _, out, err = perTest(head, run, timeout)
+	before, _, out, err = perTestWithRunner(head, run, runner, timeout)
 	if err != nil {
 		return nil, nil, out, err
 	}
-	after, _, out, err = testsOn(head, "", root, files, run, timeout)
+	after, _, out, err = testsOnWithRunner(head, "", root, files, run, runner, timeout)
 	return before, after, out, err
 }
 
 // witness names the packages whose changed tests the base commit cannot build, when the change's own code
 // compiles and passes them.
-func witness(root, suite string, files []string, timeout time.Duration, out string) ([]string, error) {
+func witness(root, suite, runner string, files []string, timeout time.Duration, out string) ([]string, error) {
 	if len(files) == 0 {
 		return nil, nil
 	}
-	return newCodeWitness(root, suite, files, timeout, out)
+	return newCodeWitness(root, suite, runner, files, timeout, out)
 }
 
 // noOutcomes reports the new-code witness a build failure names, or why the suite yielded no per-test outcome.
 // A package the change creates cannot compile at base: its tests name symbols base never defined. That is a
 // witness only when the change's own code compiles the same tests.
-func noOutcomes(rep *RedCheckReport, root, suite string, files []string, timeout time.Duration, out string) error {
-	packages, err := witness(root, suite, files, timeout, out)
+func noOutcomes(rep *RedCheckReport, root, suite, runner string, files []string, timeout time.Duration, out string) error {
+	packages, err := witness(root, suite, runner, files, timeout, out)
 	if err != nil {
 		return err
 	}
@@ -241,7 +292,174 @@ func unjudgeable(suite, out string, uncollected []Uncollected) error {
 		}
 		detail = strings.Join(diagnostics, "; ") + `; select the project environment with --suite "<venv>/bin/python -m pytest ..."`
 	}
-	return fmt.Errorf("the changed tests could not be run test by test with %q: %s", suite, detail)
+	return NoOutcome(fmt.Sprintf("the changed tests could not be run test by test with %q: %s", suite, detail))
+}
+
+// noOutcomeError says a suite ran but named no usable per-test outcome for the change's tests. It is the only
+// condition a verdict calls unjudgeable: every other failure — no repository, a tree that cannot be extracted, a
+// run the cap cut — keeps the reporting it always had (#653 review 1, finding 7). It is a value type so
+// errors.As can find it.
+type noOutcomeError struct{ msg string }
+
+func (e noOutcomeError) Error() string { return e.msg }
+
+// NoOutcome is the error a suite that ran but named no usable per-test outcome returns. Only it is reported as an
+// unjudgeable verdict: an unreadable repository, an unreadable tree or a cut run are failures, not a suite the
+// check could not read (#653 review 1, finding 7).
+func NoOutcome(msg string) error { return noOutcomeError{msg: msg} }
+
+// IsNoOutcome reports whether err says the suite ran but yielded no usable per-test outcome.
+func IsNoOutcome(err error) bool {
+	var noOutcome noOutcomeError
+	return errors.As(err, &noOutcome)
+}
+
+// judgeDeclaredTests judges a wrapper's report, where the parser sees only what the wrapper chose to print. A
+// test can witness the change only if a test file the change added or modified defines it, and a changed test
+// the report does not name leaves the run unjudgeable. Inferring newness from a missing entry would read the
+// wrapper's own filtering — a `grep`, a `tail` — as a change that came with an unrelated red test (#653
+// review 1, finding 2).
+func judgeDeclaredTests(root, base, runner string, files []string, before, after map[string]bool) (red, pins []string, err error) {
+	keys, err := declaredKeys(root, base, runner, files, before, after)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, key := range keys {
+		passed := after[key]
+		if passedAtBase, seenAtBase := before[key]; seenAtBase {
+			// The same name ran at base: only a pass there turning into a failure names the change, and a test
+			// that already failed there pins nothing about it.
+			if passedAtBase && !passed {
+				red = append(red, key)
+			}
+			continue
+		}
+		if passed {
+			pins = append(pins, key)
+			continue
+		}
+		red = append(red, key)
+	}
+	sort.Strings(red)
+	sort.Strings(pins)
+	return red, pins, nil
+}
+
+// declaredKeys names the report entries the change's own test files own. A changed test the report does not name
+// cannot be judged at all, so it is an error rather than an absent witness.
+func declaredKeys(root, base, runner string, files []string, before, after map[string]bool) ([]string, error) {
+	matcher, err := reportMatcher(runner)
+	if err != nil {
+		return nil, err
+	}
+	var keys []string
+	seen := map[string]bool{}
+	add := func(key string) {
+		if !seen[key] {
+			seen[key] = true
+			keys = append(keys, key)
+		}
+	}
+	for _, file := range files {
+		defined := definedTestsIn(root, file)
+		atBase := definedTestsIn(base, file)
+		for test := range defined {
+			found := matcher(file, test, after)
+			if len(found) == 0 {
+				return nil, NoOutcome(fmt.Sprintf("the report does not name %s, which %s defines: a declared runner must print every test's outcome rather than a filtered report", test, file))
+			}
+			if atBase[test] && len(matcher(file, test, before)) == 0 {
+				return nil, NoOutcome(fmt.Sprintf("the report does not name %s at base, so whether the change made it fail is unknown: a declared runner must print every test's outcome rather than a filtered report", test))
+			}
+			for _, key := range found {
+				add(key)
+			}
+		}
+	}
+	// A subtest is named after the test that defines it, so it belongs to the same changed file.
+	for name := range after {
+		for _, key := range keys {
+			if strings.HasPrefix(name, key+"/") {
+				add(name)
+			}
+		}
+	}
+	return keys, nil
+}
+
+// reportMatcher finds the report entries a test file's test owns. A runner whose report names no file cannot
+// tie an outcome to the change's test files, so a wrapper around it stays unjudgeable instead of guessing.
+func reportMatcher(runner string) (func(file, test string, report map[string]bool) []string, error) {
+	suffix := func(file, test string, report map[string]bool) []string {
+		var found []string
+		for name := range report {
+			parts := strings.SplitN(name, "::", 2)
+			if len(parts) != 2 || (parts[0] != file && !strings.HasSuffix(parts[0], "/"+file)) {
+				continue
+			}
+			// pytest reports a parametrized test as `test_x[case]`, and a method as `Class::test_x`: the parameter
+			// part is not part of the definition the file holds.
+			last := name[strings.LastIndex(name, "::")+2:]
+			if last == test || strings.HasPrefix(last, test+"[") {
+				found = append(found, name)
+			}
+		}
+		return found
+	}
+	switch runner {
+	case "pytest":
+		return suffix, nil
+	case "go test":
+		return func(file, test string, report map[string]bool) []string {
+			dir := path.Dir(file)
+			var found []string
+			for name := range report {
+				pkg, ok := strings.CutSuffix(name, "."+test)
+				if !ok {
+					continue
+				}
+				if dir != "." && !strings.HasSuffix(pkg, "/"+dir) {
+					continue
+				}
+				found = append(found, name)
+			}
+			return found
+		}, nil
+	}
+	return nil, NoOutcome(fmt.Sprintf("a %q report names no test file, so no witness can be tied to the change's test files: declare a runner that prints each test with its file (go test or pytest)", runner))
+}
+
+var (
+	goTestDefinition     = regexp.MustCompile(`(?m)^func (Test[\p{L}\p{Nd}_]*)\s*\(`)
+	pytestTestDefinition = regexp.MustCompile(`(?m)^\s*(?:async\s+)?def\s+(test_[\p{L}\p{Nd}_]*)\s*\(`)
+)
+
+// definedTestsIn names the tests one test file defines, read from the change's own files: a wrapper's report is
+// only what the wrapper chose to print.
+func definedTestsIn(root, file string) map[string]bool {
+	// files come from git, but the path is still kept inside the tree it was named in.
+	clean := filepath.Clean(filepath.FromSlash(file))
+	if clean == ".." || filepath.IsAbs(clean) || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return nil
+	}
+	body, err := os.ReadFile(filepath.Join(root, clean))
+	if err != nil {
+		return nil
+	}
+	var definition *regexp.Regexp
+	switch {
+	case strings.HasSuffix(file, "_test.go"):
+		definition = goTestDefinition
+	case strings.HasSuffix(file, ".py"):
+		definition = pytestTestDefinition
+	default:
+		return nil
+	}
+	names := map[string]bool{}
+	for _, m := range definition.FindAllStringSubmatch(string(body), -1) {
+		names[m[1]] = true
+	}
+	return names
 }
 
 // judgeTests names the tests the change made red and the new tests that pin nothing, comparing the run at base
@@ -365,8 +583,8 @@ func inlineNameInFile(root, p string, failures map[string]bool) string {
 // newCodeWitness names the packages whose changed tests cannot be built from the base commit at all. The answer
 // needs the change's own code to compile and pass those same tests, so a test that is broken against the change
 // too stays unjudgeable instead of being excused.
-func newCodeWitness(root, suite string, files []string, timeout time.Duration, baseOut string) ([]string, error) {
-	own, _, _, err := perTest(root, suite, timeout, files...)
+func newCodeWitness(root, suite, runner string, files []string, timeout time.Duration, baseOut string) ([]string, error) {
+	own, _, _, err := perTestWithRunner(root, suite, runner, timeout, files...)
 	if errors.Is(err, errSuiteTimedOut) {
 		return nil, err
 	}
@@ -682,9 +900,92 @@ func pytestInterpreter(root string, files []string) string {
 	return "\"" + strings.ReplaceAll(strings.ReplaceAll(best, "\\", "\\\\"), "\"", "\\\"") + "\""
 }
 
+// RepoFreeEnv drops the inherited variables that name a repository's state — its directory, work tree, index,
+// object store, common directory or namespace — so a git call answers about the tree it is run in. A pre-commit hook
+// exports GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE, and with them the check would read — and the suite would write —
+// the operator's other checkout instead of the tree --cwd names (#653 review 1). Nothing that says how git behaves
+// is dropped: a CI-supplied config (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n, which is how
+// safe.directory arrives), GIT_CONFIG_GLOBAL and a ceiling the user set on purpose stay (#653 review 2, W2 and W3).
+func RepoFreeEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		if key, _, ok := strings.Cut(entry, "="); ok && namesRepoState(key) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// namesRepoState reports whether a variable names a repository or a part of one, rather than how git should behave.
+func namesRepoState(key string) bool {
+	switch key {
+	case "GIT_DIR",
+		"GIT_WORK_TREE",
+		"GIT_INDEX_FILE",
+		"GIT_OBJECT_DIRECTORY",
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+		"GIT_COMMON_DIR",
+		"GIT_NAMESPACE":
+		return true
+	}
+	return false
+}
+
+// discardTree removes a tree the check built and reports a removal it could not finish: an interrupted run leaves
+// a tree that is now a whole repository larger, and a failure nobody reads hides that (#653 review 1, finding 6).
+func discardTree(path string) {
+	if err := removeTree(path); err != nil {
+		fmt.Fprintf(os.Stderr, "tsp: removing the judged tree %s: %v\n", path, err)
+	}
+}
+
+// repoGit answers about the repository the directory is in, never about one an inherited GIT_DIR names.
+func repoGit(dir string, args ...string) (string, error) {
+	return gitCommand(dir, RepoFreeEnv(os.Environ()), args...)
+}
+
+// gitIdentity gives an extracted tree its own repository, so a suite that asks git where it runs is answered
+// about this tree instead of "not a git repository". The repository is created inside the tree and names
+// nothing of the operator's: a suite that writes through git writes here alone, never the real worktree,
+// index or branches. Its one commit records the tree as it lies, so HEAD resolves and git status reads clean.
+// Every call carries identityConfig: the operator's host config may sign commits (a pinentry prompt, or a
+// signer that fails), ship hooks through init.templateDir, or otherwise run code none of this asked for (#653
+// review 1).
+func gitIdentity(tree string) error {
+	if _, err := os.Lstat(filepath.Join(tree, ".git")); err == nil {
+		return nil
+	}
+	env := withoutGitRepoVars(os.Environ())
+	for _, args := range [][]string{
+		append(identityConfig(), "init", "-q"),
+		append(identityConfig(), "config", "--local", "user.email", "tsp@localhost"),
+		append(identityConfig(), "config", "--local", "user.name", "tsp base tree"),
+		append(identityConfig(), "add", "-A"),
+		append(identityConfig(), "commit", "-q", "--allow-empty", "-m", "base tree"),
+	} {
+		if out, err := gitCommand(tree, env, args...); err != nil {
+			return fmt.Errorf("give the base tree its own git repository: git %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(out))
+		}
+	}
+	return nil
+}
+
+// identityConfig turns off the host settings that would sign, prompt, run a hook or copy a template into a tree
+// whose repository exists only to answer a suite's `git rev-parse`.
+func identityConfig() []string {
+	return []string{
+		"-c", "commit.gpgsign=false",
+		"-c", "tag.gpgsign=false",
+		"-c", "core.hooksPath=",
+		"-c", "init.templateDir=",
+	}
+}
+
 // extractRev writes the tree rev records in the repository at root into dst, without its history.
 func extractRev(root, rev, dst string) error {
 	cmd := exec.Command("git", "-C", root, "archive", "--format=tar", rev)
+	cmd.Env = RepoFreeEnv(os.Environ())
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return err

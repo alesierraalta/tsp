@@ -240,11 +240,32 @@ func removeTree(path string) error {
 }
 
 func copyTree(src, dst string) error {
+	return walkTree(src, src, dst, false)
+}
+
+// copyTreeWithoutRepo copies src into dst as copyTree does, leaving out the repository at the top of src: a
+// staged tree is given its own identity when a caller-supplied suite may ask git where it runs, and copying .git
+// only to delete it again is a whole tree's worth of io nothing reads (#653 review 1, finding 5).
+func copyTreeWithoutRepo(src, dst string) error {
+	return walkTree(src, src, dst, true)
+}
+
+// walkTree copies src into dst, judging every symlink against root — the tree a link must stay inside — so a link
+// in a subdirectory that names a path at the top of the copy stays a link.
+func walkTree(src, root, dst string, skipRepo bool) error {
 	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		rel, _ := filepath.Rel(src, p)
+		if skipRepo && rel == ".git" {
+			// A .git directory is the repository to leave out; a .git file is a linked worktree's pointer, and
+			// skipping its directory would drop every neighbour the tree holds (#653 review 2, S1).
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
 		target := filepath.Join(dst, rel)
 		if d.Type()&fs.ModeSymlink != 0 {
 			// A link stays a link: suites that test link handling fail when the copy drops it. An overlay
@@ -253,7 +274,7 @@ func copyTree(src, dst string) error {
 			if err != nil {
 				return err
 			}
-			if !linkStaysInside(src, p, link) {
+			if !linkStaysInside(root, p, link) {
 				return nil
 			}
 			if err := os.Remove(target); err != nil && !os.IsNotExist(err) {

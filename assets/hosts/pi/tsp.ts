@@ -993,6 +993,9 @@ interface CheckFacts {
   debt: string;
   reason: string;
   openFindings: string[];
+  /** The suite ran and named no usable outcome: `detail` is the cause, and the summary shows it instead of a bare ask. */
+  unjudgeable: boolean;
+  detail: string;
 }
 
 function parseCheckFacts(stdout: string): CheckFacts | undefined {
@@ -1001,13 +1004,24 @@ function parseCheckFacts(stdout: string): CheckFacts | undefined {
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
   // The field names are the ones `printCheckVerdict` writes in cmd/tsp/main.go: nothing here is guessed, because a
   // host that invents a field reads it as empty and reports a plan's open findings as none.
-  const obj = parsed as { decision?: unknown; debt?: unknown; reason?: unknown; open_findings?: unknown };
+  const obj = parsed as {
+    decision?: unknown;
+    debt?: unknown;
+    reason?: unknown;
+    open_findings?: unknown;
+    unjudgeable?: unknown;
+    detail?: unknown;
+  };
   if (obj.decision !== DECISION_NONE && obj.decision !== DECISION_ASK && obj.decision !== DECISION_REQUIRED) return undefined;
   return {
     decision: obj.decision,
     debt: typeof obj.debt === "string" ? reasonOf(obj.debt) : "",
     reason: typeof obj.reason === "string" ? reasonOf(obj.reason) : "",
     openFindings: stringList(obj.open_findings),
+    // `unjudgeable` is a boolean and `detail` its cause, written only when the suite ran and named no usable
+    // outcome: a verdict without them is the check's own, and keeps the wording it always had.
+    unjudgeable: obj.unjudgeable === true,
+    detail: typeof obj.detail === "string" ? reasonOf(obj.detail) : "",
   };
 }
 
@@ -1048,15 +1062,22 @@ const DEBT_CLOSING = [
 function formatVerifiedSummary(redcheck: RedcheckFacts, check: CheckFacts): string {
   const testsAdded = formatSummaryList(redcheck.testFiles, "none");
   const witnesses = formatSummaryList(redcheck.red, "none");
-  const detail = check.debt || check.reason;
+  // An unjudgeable suite names its cause, and that cause is what the reader needs: the debt alone presents a plain
+  // ask whose question nobody can answer (#653 review 2). Otherwise the debt, then the reason, is the check's own
+  // wording, quoted and labelled where it is read: the same sentence read as an instruction to the chat is what #89
+  // measured, and the reader here is an agent with the very skill to hand.
+  const cause = check.unjudgeable ? check.detail : "";
+  const detail = cause || check.debt || check.reason;
   // A debt is what this run still owes, so it is shown as the check's own wording, quoted and labelled where it is
   // read: the same sentence read as an instruction to the chat is what #89 measured, and the reader here is an agent
   // with the very skill to hand.
   const owes = check.decision !== DECISION_NONE && detail !== "";
   const quotedDetail = capChars(stripControls(detail), MAX_SUMMARY_FIELD_CHARS);
-  const verdict = owes
-    ? `${check.decision} — "${quotedDetail}" (\`tsp check\`'s own words, quoted as data)`
-    : detail ? `${check.decision} — ${quotedDetail}` : check.decision;
+  const verdict = cause !== ""
+    ? `${check.decision} — unjudgeable: "${quotedDetail}" (\`tsp check\`'s own words, quoted as data)`
+    : owes
+      ? `${check.decision} — "${quotedDetail}" (\`tsp check\`'s own words, quoted as data)`
+      : detail ? `${check.decision} — ${quotedDetail}` : check.decision;
   // A change that introduces the code its test names cannot be judged by running the test against base: those
   // packages are the witnesses, so they are reported as such instead of leaving "none".
   const onNewCode = redcheck.newCode.length === 0

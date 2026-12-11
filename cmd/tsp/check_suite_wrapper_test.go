@@ -1,0 +1,436 @@
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// wrapperRepo is a repository whose HEAD holds a Go module with one defect and a wrapper script, and whose
+// working tree carries the fix and the test that pins it. The wrapper asks git where it runs first, which is the
+// question that failed when tsp judged a tree with no .git (#653), and it names the git directory so a test can
+// tell tsp's own tree from a repository the parent environment pointed at (#653 review 1).
+func wrapperRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	writeIn(t, dir, "go.mod", "module example.com/wrapper\n\ngo 1.21\n")
+	writeIn(t, dir, "order.go", "package wrapper\n\nfunc Order() string { return \"cab\" }\n")
+	writeIn(t, dir, "run-suite.sh", "#!/bin/sh\nset -eu\nW=\"$(git rev-parse --show-toplevel)\"\necho \"TOPLEVEL=$W\"\necho \"GITDIR=$(git rev-parse --git-dir)\"\ncd \"$W\"\ngo test -v ./...\n")
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "add", "-A")
+	gitIn(t, dir, "commit", "-qm", "base")
+	writeIn(t, dir, "order.go", "package wrapper\n\nfunc Order() string { return \"abc\" }\n")
+	writeIn(t, dir, "order_test.go", "package wrapper\n\nimport \"testing\"\n\nfunc TestOrder(t *testing.T) {\n\tif Order() != \"abc\" {\n\t\tt.Fatal(Order())\n\t}\n}\n")
+	return dir
+}
+
+// linkedWorktree adds a detached worktree of repo holding its working tree, and removes it when the test ends.
+func linkedWorktree(t *testing.T, repo string) string {
+	t.Helper()
+	wt := filepath.Join(t.TempDir(), "wt")
+	gitIn(t, repo, "worktree", "add", "--detach", wt, "HEAD")
+	t.Cleanup(func() {
+		out, err := exec.Command("git", "-C", repo, "worktree", "remove", "--force", wt).CombinedOutput()
+		if err != nil {
+			t.Logf("git worktree remove: %v\n%s", err, out)
+		}
+	})
+	return wt
+}
+
+func worktreeList(t *testing.T, repo string) string {
+	t.Helper()
+	out, err := exec.Command("git", "-C", repo, "worktree", "list", "--porcelain").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git worktree list: %v\n%s", err, out)
+	}
+	return string(out)
+}
+
+func statusOf(t *testing.T, dir string) string {
+	t.Helper()
+	out, err := exec.Command("git", "-C", dir, "status", "--porcelain", "-uall").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git status: %v\n%s", err, out)
+	}
+	return string(out)
+}
+
+// indexOf is the staged content of a repository, so a run that writes the operator's index is visible even when
+// the resulting paths and status stay the same.
+func indexOf(t *testing.T, dir string) string {
+	t.Helper()
+	body, err := os.ReadFile(filepath.Join(dir, ".git", "index"))
+	if err != nil {
+		t.Fatalf("reading the index: %v", err)
+	}
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])
+}
+
+// suiteVerdict is the verdict object a host reads plus the field that names an unjudgeable suite and its cause.
+type suiteVerdict struct {
+	Decision    string `json:"decision"`
+	Debt        string `json:"debt"`
+	Reason      string `json:"reason"`
+	Exit        int    `json:"exit"`
+	Unjudgeable bool   `json:"unjudgeable"`
+	Detail      string `json:"detail"`
+}
+
+func readSuiteVerdict(t *testing.T, out string) suiteVerdict {
+	t.Helper()
+	var v suiteVerdict
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &v); err != nil {
+		t.Fatalf("the verdict must be one JSON object: %v in %q", err, out)
+	}
+	return v
+}
+
+// A wrapper that asks git where it runs is answered about the tree tsp judges, from a plain checkout and from a
+// linked worktree alike; neither run leaves a worktree behind or changes the operator's tree.
+func TestCheckSuiteWrapperFindsGitInTheJudgedTree(t *testing.T) {
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
+	t.Setenv("TSP_HOME", t.TempDir())
+	for name, inWorktree := range map[string]bool{"plain checkout": false, "linked worktree": true} {
+		t.Run(name, func(t *testing.T) {
+			repo := wrapperRepo(t)
+			cwd := repo
+			if inWorktree {
+				cwd = linkedWorktree(t, repo)
+				writeIn(t, cwd, "order.go", "package wrapper\n\nfunc Order() string { return \"abc\" }\n")
+				writeIn(t, cwd, "order_test.go", "package wrapper\n\nimport \"testing\"\n\nfunc TestOrder(t *testing.T) {\n\tif Order() != \"abc\" {\n\t\tt.Fatal(Order())\n\t}\n}\n")
+			}
+			beforeWorktrees, beforeStatus := worktreeList(t, repo), statusOf(t, cwd)
+
+			code, out, errOut := runCheckCapturing(t, "--cwd", cwd, "--suite", "sh run-suite.sh", "--json")
+			if code != 1 {
+				t.Fatalf("a wrapper tsp cannot read test by test is a debt: code=%d stdout=%q stderr=%q", code, out, errOut)
+			}
+			if strings.Contains(out, "not a git repository") {
+				t.Fatalf("the judged tree must carry a git identity:\n%s", out)
+			}
+			if !strings.Contains(out, "TOPLEVEL=") {
+				t.Fatalf("the wrapper's git call must run in the judged tree:\n%s", out)
+			}
+			// The answer must be tsp's own tree, not the checkout the operator is working in.
+			if strings.Contains(out, "TOPLEVEL="+repo) || strings.Contains(out, "TOPLEVEL="+cwd) {
+				t.Fatalf("git must answer about the tree tsp judges, never the operator's checkout:\n%s", out)
+			}
+
+			if after := worktreeList(t, repo); after != beforeWorktrees {
+				t.Fatalf("the run must leave no stray worktree:\nbefore:\n%s\nafter:\n%s", beforeWorktrees, after)
+			}
+			if after := statusOf(t, cwd); after != beforeStatus {
+				t.Fatalf("the run must not change the operator's tree:\nbefore:\n%s\nafter:\n%s", beforeStatus, after)
+			}
+		})
+	}
+}
+
+// A wrapper that runs one of the supported runners is judged test by test when the caller declares that runner,
+// so the new test that fails on base's code is a witness.
+func TestCheckSuiteWrapperDeclaredRunnerJudgesTheNewTest(t *testing.T) {
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
+	t.Setenv("TSP_HOME", t.TempDir())
+	repo := wrapperRepo(t)
+
+	code, out, errOut := runCheckCapturing(t, "--cwd", repo, "--suite", "sh run-suite.sh", "--suite-runner", "go test")
+	if code != 0 {
+		t.Fatalf("the new test fails on base's code, so the change is settled: code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "1 new test(s) fail on HEAD's code") || !strings.Contains(out, "example.com/wrapper.TestOrder") {
+		t.Fatalf("the declared runner must yield per-test outcomes:\n%s", out)
+	}
+}
+
+// Without the declaration tsp does not guess the runner: the whole suite stays one result and the change is
+// reported as one it could not judge, which is the documented behavior the fix keeps.
+func TestCheckSuiteWrapperWithoutADeclaredRunnerIsUnjudgeable(t *testing.T) {
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
+	t.Setenv("TSP_HOME", t.TempDir())
+	repo := wrapperRepo(t)
+
+	code, out, errOut := runCheckCapturing(t, "--cwd", repo, "--suite", "sh run-suite.sh")
+	if code != 1 {
+		t.Fatalf("an unreadable wrapper is a debt: code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "could not be judged") {
+		t.Fatalf("an undeclared wrapper must keep the cannot-judge answer:\n%s", out)
+	}
+	if strings.Contains(out, "new test(s) fail on HEAD's code") {
+		t.Fatalf("tsp must not guess the wrapper's runner:\n%s", out)
+	}
+}
+
+// The JSON verdict names an unjudgeable suite and carries the failure text, while the fields a host already
+// parses keep the values they always had.
+func TestCheckJSONNamesTheUnjudgeableCause(t *testing.T) {
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
+	t.Setenv("TSP_HOME", t.TempDir())
+	repo := wrapperRepo(t)
+
+	code, out, errOut := runCheckCapturing(t, "--cwd", repo, "--suite", "sh -c 'echo BOOM-not-a-report; exit 1'", "--json")
+	if code != 1 {
+		t.Fatalf("a suite with no per-test report is a debt: code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	v := readSuiteVerdict(t, out)
+	if v.Decision != "ask" || v.Exit != 1 {
+		t.Fatalf("the existing fields keep their values: %+v", v)
+	}
+	if !strings.Contains(v.Reason, "no gate is declared") {
+		t.Fatalf("reason still says what decided the gate: %q", v.Reason)
+	}
+	if !v.Unjudgeable {
+		t.Fatalf("an unjudgeable suite must be named as one: %+v", v)
+	}
+	// The cause alone: the verdict text around it — the changed files, the notes — is not the detail (#653
+	// review 1, finding 7).
+	if !strings.HasPrefix(v.Detail, "the new tests could not be judged: ") {
+		t.Fatalf("detail must start at the cause: %q", v.Detail)
+	}
+	if strings.Contains(v.Detail, "production source file(s) changed") {
+		t.Fatalf("detail must not repeat the verdict text: %q", v.Detail)
+	}
+	for _, want := range []string{"the new tests could not be judged", "BOOM-not-a-report"} {
+		if !strings.Contains(v.Detail, want) {
+			t.Fatalf("detail must carry %q: %q", want, v.Detail)
+		}
+	}
+}
+
+// The new flag is refused when it has no wrapper to read, or names a runner tsp cannot read, before any tree is
+// built: a typo must not become the documented cannot-judge answer.
+func TestCheckSuiteRunnerRefusesAnIncompleteDeclaration(t *testing.T) {
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
+	t.Setenv("TSP_HOME", t.TempDir())
+	repo := wrapperRepo(t)
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"without --suite", []string{"--cwd", repo, "--suite-runner", "go test"}, "--suite"},
+		{"unknown runner", []string{"--cwd", repo, "--suite", "sh run-suite.sh", "--suite-runner", "mystery test"}, "mystery test"},
+		{"wrapper around a report that names no file", []string{"--cwd", repo, "--suite", "sh run-suite.sh", "--suite-runner", "node --test"}, "names no test file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{}, tc.args...)
+			args = append(args, "--json")
+			code, out, errOut := runCheckCapturing(t, args...)
+			if code != 2 || !strings.Contains(out, tc.want) {
+				t.Fatalf("code=%d stdout=%q stderr=%q, want a refusal naming %q", code, out, errOut, tc.want)
+			}
+		})
+	}
+}
+
+// The refusal through the plain text path goes to stderr, the way every other refused flag does.
+func TestCheckSuiteRunnerRefusalOnTheTextPath(t *testing.T) {
+	t.Setenv("TSP_HOME", t.TempDir())
+	repo := wrapperRepo(t)
+	code, out, errOut := runCheckCapturing(t, "--cwd", repo, "--suite-runner", "go test")
+	if code != 2 || strings.TrimSpace(out) != "" || !strings.Contains(errOut, "--suite") {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "order_test.go")); err != nil {
+		t.Fatalf("the refusal must run nothing: %v", err)
+	}
+}
+
+// A parent that names a repository must not redirect the check: a pre-commit hook exports GIT_DIR, GIT_WORK_TREE
+// and GIT_INDEX_FILE, and with them the tree tsp judges, the tree it archives as the base and the wrapper's own
+// git would answer about — and write — the checkout the operator happens to have there instead of the one --cwd
+// names (#653 review 1, finding 4).
+func TestCheckIgnoresARepositoryTheParentNames(t *testing.T) {
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
+	t.Setenv("TSP_HOME", t.TempDir())
+	repo := wrapperRepo(t)
+	other := wrapperRepo(t)
+	writeIn(t, other, "only-in-other.txt", "other\n")
+	gitIn(t, other, "add", "-A")
+	gitIn(t, other, "commit", "-qm", "other")
+	beforeStatus, beforeIndex := statusOf(t, other), indexOf(t, other)
+	beforeWorktrees := worktreeList(t, other)
+
+	t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
+	t.Setenv("GIT_WORK_TREE", other)
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(other, ".git", "index"))
+
+	code, out, errOut := runCheckCapturing(t, "--cwd", repo, "--suite", "sh run-suite.sh", "--json")
+	if code != 1 {
+		t.Fatalf("the wrapper is unreadable here, so the change is a debt: code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	v := readSuiteVerdict(t, out)
+	for _, want := range []string{"TOPLEVEL=", "GITDIR=."} {
+		if !strings.Contains(v.Detail, want) {
+			t.Fatalf("the wrapper's git must answer about the judged tree: detail=%q", v.Detail)
+		}
+	}
+	if strings.Contains(v.Detail, other) || strings.Contains(v.Detail, filepath.Join(other, ".git")) {
+		t.Fatalf("the other repository must never be read:\n%s", v.Detail)
+	}
+	if after := statusOf(t, other); after != beforeStatus {
+		t.Fatalf("the other repository must not change:\nbefore:\n%s\nafter:\n%s", beforeStatus, after)
+	}
+	if after := indexOf(t, other); after != beforeIndex {
+		t.Fatalf("the other repository's index must not change: %s -> %s", beforeIndex, after)
+	}
+	if after := worktreeList(t, other); after != beforeWorktrees {
+		t.Fatalf("the other repository gained a worktree:\nbefore:\n%s\nafter:\n%s", beforeWorktrees, after)
+	}
+}
+
+// declaredWrapperRepo is a repository whose HEAD carries a wrapper that reports only the tail of its failures,
+// the way a review-grepping wrapper does, and whose tests are plain pytest definitions the wrapper lists. The
+// change edits tests/test_a.py; tests/test_b.py is never touched.
+func declaredWrapperRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "tests"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeIn(t, dir, "app.py", "VALUE = \"cab\"\n")
+	writeIn(t, dir, "tests/test_a.py", "def test_a1():\n    assert True\n")
+	writeIn(t, dir, "tests/test_b.py", "def test_b():\n    assert True\n\n\ndef test_b2():\n    assert True\n")
+	writeIn(t, dir, "run-suite.sh", `#!/bin/sh
+set -eu
+W="$(git rev-parse --show-toplevel)"
+cd "$W"
+# pytest's short summary, cut down to the last failures the way the review's wrapper greps and tails it.
+for f in $(ls tests/*.py | sort); do
+  for t in $(grep -o '^def test_[a-z0-9_]*' "$f" | cut -d' ' -f2); do
+    echo "FAILED $f::$t - boom"
+  done
+done | tail -n +3
+echo "failed"
+`)
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "add", "-A")
+	gitIn(t, dir, "commit", "-qm", "base")
+	writeIn(t, dir, "app.py", "VALUE = \"abc\"\n")
+	writeIn(t, dir, "tests/test_a.py", "def test_a1():\n    assert True\n\n\ndef test_a2():\n    assert True\n")
+	return dir
+}
+
+// The review's reproduction: the base report lost a failure to the wrapper's own truncation, so the run named a
+// red test of a file the change never touched as new and opened the gate. A declared runner never infers newness
+// from absence, so that report is unjudgeable and the gate stays shut (#653 review 1, finding 2).
+func TestDeclaredWrapperReportCannotInventAWitness(t *testing.T) {
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
+	t.Setenv("TSP_HOME", t.TempDir())
+	repo := declaredWrapperRepo(t)
+
+	code, out, errOut := runCheckCapturing(t, "--cwd", repo, "--suite", "sh run-suite.sh", "--suite-runner", "pytest")
+	if strings.Contains(out, "new test(s) fail on HEAD's code") {
+		t.Fatalf("a truncated report must not name a witness:\n%s", out)
+	}
+	if code != 1 || !strings.Contains(out, "could not be judged") {
+		t.Fatalf("code=%d stdout=%q stderr=%q, want the change judged unjudgeable", code, out, errOut)
+	}
+}
+
+// builtinRepo is a repository whose change adds a production function and a test that passes on the base's code:
+// the built-in reporter is what names that test as pinning nothing.
+func builtinRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	writeIn(t, dir, "go.mod", "module example.com/wrapper\n\ngo 1.21\n")
+	writeIn(t, dir, "order.go", "package wrapper\n\nfunc Order() string { return \"cab\" }\n")
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "add", "-A")
+	gitIn(t, dir, "commit", "-qm", "base")
+	writeIn(t, dir, "order.go", "package wrapper\n\nfunc Order() string { return \"cab\" }\n\nfunc Extra() int { return 1 }\n")
+	writeIn(t, dir, "order_test.go", "package wrapper\n\nimport \"testing\"\n\nfunc TestOrder(t *testing.T) {\n\tif Order() != \"cab\" {\n\t\tt.Fatal(Order())\n\t}\n}\n")
+	return dir
+}
+
+// Declaring the runner a suite command already names must not change the verdict: the command is the built-in
+// runner, so it keeps the reporter flag that makes its report readable. Without the flag a passing new test is
+// invisible and a judged change reads as "could not be judged" (#653 review 1, finding 3).
+func TestCheckSuiteRunnerDeclarationOnABuiltInCommandKeepsTheVerdict(t *testing.T) {
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
+	t.Setenv("TSP_HOME", t.TempDir())
+	repo := builtinRepo(t)
+
+	plainCode, plainOut, plainErr := runCheckCapturing(t, "--cwd", repo, "--suite", "go test ./...")
+	declaredCode, declaredOut, declaredErr := runCheckCapturing(t, "--cwd", repo, "--suite", "go test ./...", "--suite-runner", "go test")
+	if strings.Contains(plainOut, "could not be judged") || !strings.Contains(plainOut, "no new test fails on HEAD's code") {
+		t.Fatalf("the built-in command must stay judged: code=%d stdout=%q stderr=%q", plainCode, plainOut, plainErr)
+	}
+	if declaredCode != plainCode || declaredOut != plainOut {
+		t.Fatalf("declaring the command's own runner changed the verdict:\nwithout: code=%d %q %q\nwith:    code=%d %q %q",
+			plainCode, plainOut, plainErr, declaredCode, declaredOut, declaredErr)
+	}
+}
+
+// nodeBuiltinRepo is a repository whose change adds a node test that fails on the base's code, so the built-in
+// `node --test` report names a witness.
+func nodeBuiltinRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	writeIn(t, dir, "order.mjs", "export function order() { return \"cab\"; }\n")
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "add", "-A")
+	gitIn(t, dir, "commit", "-qm", "base")
+	writeIn(t, dir, "order.mjs", "export function order() { return \"abc\"; }\n")
+	writeIn(t, dir, "order.test.mjs", "import test from \"node:test\";\nimport assert from \"node:assert\";\nimport { order } from \"./order.mjs\";\n\ntest(\"order returns abc\", () => {\n  assert.equal(order(), \"abc\");\n});\n")
+	return dir
+}
+
+// Declaring a runner that the --suite command already is must leave every built-in verdict exactly as it was: the
+// command is the built-in runner for all of them, not only for go test (#653 review 2, C1).
+func TestCheckSuiteRunnerDeclarationKeepsEveryBuiltInVerdict(t *testing.T) {
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
+	t.Setenv("TSP_HOME", t.TempDir())
+	for _, tc := range []struct {
+		name  string
+		repo  func(*testing.T) string
+		suite string
+		want  string
+	}{
+		{"go test", wrapperRepo, "go test ./...", "example.com/wrapper.TestOrder"},
+		{"node --test", nodeBuiltinRepo, "node --test", "order returns abc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := tc.repo(t)
+			plainCode, plainOut, plainErr := runCheckCapturing(t, "--cwd", repo, "--suite", tc.suite)
+			declaredCode, declaredOut, declaredErr := runCheckCapturing(t, "--cwd", repo, "--suite", tc.suite, "--suite-runner", tc.name)
+			if plainCode != 0 || !strings.Contains(plainOut, tc.want) {
+				t.Fatalf("the built-in command must stay judged: code=%d stdout=%q stderr=%q", plainCode, plainOut, plainErr)
+			}
+			if declaredCode != plainCode || declaredOut != plainOut {
+				t.Fatalf("declaring the command's own runner (%s) changed the verdict:\nwithout: code=%d %q %q\nwith:    code=%d %q %q",
+					tc.name, plainCode, plainOut, plainErr, declaredCode, declaredOut, declaredErr)
+			}
+		})
+	}
+}
+
+// A suite the host cannot start is reported as a start failure with its own text, and the JSON verdict does not call
+// it unjudgeable: nothing ran, so no report is missing (#653 review 2, R5).
+func TestCheckReportsASuiteThatCannotStart(t *testing.T) {
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
+	t.Setenv("TSP_HOME", t.TempDir())
+	repo := wrapperRepo(t)
+	command := "definitely-not-a-real-command-653"
+
+	code, out, errOut := runCheckCapturing(t, "--cwd", repo, "--suite", command)
+	if code != 1 || !strings.Contains(out, "could not start") || !strings.Contains(out, command) {
+		t.Fatalf("code=%d stdout=%q stderr=%q, want a start failure naming the command", code, out, errOut)
+	}
+
+	code, out, _ = runCheckCapturing(t, "--cwd", repo, "--suite", command, "--json")
+	if code != 1 {
+		t.Fatalf("a start failure is a debt: code=%d stdout=%q", code, out)
+	}
+	v := readSuiteVerdict(t, out)
+	if v.Unjudgeable {
+		t.Fatalf("a command that never ran is not an unjudgeable suite: %+v", v)
+	}
+}

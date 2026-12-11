@@ -501,3 +501,122 @@ func TestRunCaptureReadsAVitestReportWrittenToAFile(t *testing.T) {
 		t.Fatalf("out=%q, want no report from the run before", out)
 	}
 }
+
+// A wrapper's words are the caller's: declaring the runner it executes selects the parser and leaves the
+// command whole, because the runner's reporter flags are not flags the wrapper promised to accept.
+func TestDeclaredRunnerReadsAWrapperReport(t *testing.T) {
+	argv, parse, err := perTestCommandWithRunner("sh run-suite.sh", "go test")
+	if err != nil || !reflect.DeepEqual(argv, []string{"sh", "run-suite.sh"}) {
+		t.Fatalf("argv = %q, %v; the wrapper must run as written", argv, err)
+	}
+	report := "TOPLEVEL=/tmp/tree\n=== RUN   TestOrder\n--- FAIL: TestOrder (0.00s)\nFAIL\nFAIL\texample.com/w\t0.00s\n"
+	want := map[string]bool{"example.com/w.TestOrder": false}
+	if got := parse(report); !reflect.DeepEqual(got, want) {
+		t.Fatalf("outcomes = %v, want %v", got, want)
+	}
+
+	if _, _, err := perTestCommandWithRunner("sh run-suite.sh", "mystery test"); err == nil || !strings.Contains(err.Error(), "mystery test") {
+		t.Fatalf("an undeclared runner must be refused by name: %v", err)
+	}
+	if _, parse, err := perTestCommandWithRunner("sh run-suite.sh", ""); err != nil || parse != nil {
+		t.Fatalf("without a declaration a wrapper keeps one whole-suite result: parse=%v err=%v", parse != nil, err)
+	}
+}
+
+// go test's text report names a passing package's tests only under -v, and names their package on the block's
+// closing ok/FAIL line, so the outcomes wait for the line that says which package they belong to.
+func TestParseGoTextNamesPassesFailsAndSubtests(t *testing.T) {
+	out := "=== RUN   TestOuter\n=== RUN   TestOuter/passes\n--- PASS: TestOuter (0.00s)\n    --- PASS: TestOuter/passes (0.00s)\nok  \texample.com/w\t0.01s\n=== RUN   TestFails\n--- FAIL: TestFails (0.00s)\nFAIL\nFAIL\texample.com/w\t0.01s\n"
+	want := map[string]bool{
+		"example.com/w.TestOuter":        true,
+		"example.com/w.TestOuter/passes": true,
+		"example.com/w.TestFails":        false,
+	}
+	if got := parseGoText(out); !reflect.DeepEqual(got, want) {
+		t.Fatalf("outcomes = %v, want %v", got, want)
+	}
+}
+
+// Declaring the runner a suite command already names selects nothing: the command is the built-in runner, so it
+// keeps the reporter flag the parser needs, and the verdict cannot change because the caller spelled the runner
+// out. Only a wrapper's words are left whole (#653 review 1, finding 3).
+func TestDeclaredRunnerOnABuiltInCommandKeepsTheBuiltInPath(t *testing.T) {
+	for _, tc := range []struct{ suite, runner string }{
+		{"go test -count=1 ./...", "go test"},
+		{"pytest tests/", "pytest"},
+		{"npx jest tests/", "npx jest"},
+		{"jest tests/", "jest"},
+		{"npx vitest run", "npx vitest run"},
+		{"node --test tests/", "node --test"},
+		{"cargo test --lib", "cargo test"},
+	} {
+		wantArgv, wantParser, err := perTestCommand(tc.suite)
+		if err != nil || wantParser == nil {
+			t.Fatalf("%s: the built-in path must read it: parser=%v err=%v", tc.suite, wantParser != nil, err)
+		}
+		gotArgv, gotParser, err := perTestCommandWithRunner(tc.suite, tc.runner)
+		if err != nil {
+			t.Fatalf("%s with --suite-runner %q: %v", tc.suite, tc.runner, err)
+		}
+		if !reflect.DeepEqual(gotArgv, wantArgv) {
+			t.Fatalf("%s with --suite-runner %q: argv = %q, want the built-in %q", tc.suite, tc.runner, gotArgv, wantArgv)
+		}
+		if gotParser == nil || len(gotParser("nothing here")) != 0 {
+			t.Fatalf("%s with --suite-runner %q: the built-in parser must still read the output", tc.suite, tc.runner)
+		}
+	}
+	// A wrapper still keeps its own words: this is the case the declaration exists for.
+	argv, parser, err := perTestCommandWithRunner("sh run-suite.sh", "go test")
+	if err != nil || parser == nil || !reflect.DeepEqual(argv, []string{"sh", "run-suite.sh"}) {
+		t.Fatalf("a wrapper must run as written: argv=%q err=%v", argv, err)
+	}
+}
+
+// Declaring a runner that the command already is selects nothing; a wrapper may declare the runners whose reports
+// name each test with its file, and a wrapper around any other runner is refused instead of advertised (#653
+// review 2, C1).
+func TestDeclaredWrapperIsOnlyAWrapper(t *testing.T) {
+	for _, runner := range SuiteRunners() {
+		if _, parser, _ := builtinSuiteCommand(strings.Fields(runner)); parser == nil {
+			t.Fatalf("%q is declarable but no built-in command reads it", runner)
+		}
+		if declaredWrapper(runner, runner) {
+			t.Fatalf("a --suite that already is %q must take the built-in path", runner)
+		}
+		if err := ValidateSuiteRunner(runner, runner); err != nil {
+			t.Fatalf("%q as its own command must be accepted: %v", runner, err)
+		}
+	}
+	if !declaredWrapper("sh run-suite.sh", "go test") {
+		t.Fatal("a wrapper declares the runner it executes")
+	}
+	for _, runner := range []string{"go test", "pytest"} {
+		if err := ValidateSuiteRunner("sh run-suite.sh", runner); err != nil {
+			t.Fatalf("a wrapper declaring %q must be accepted: %v", runner, err)
+		}
+	}
+	for _, runner := range []string{"node --test", "jest", "npx jest", "vitest run", "npx vitest run", "cargo test"} {
+		if err := ValidateSuiteRunner("sh run-suite.sh", runner); err == nil || !strings.Contains(err.Error(), "names no test file") {
+			t.Fatalf("a wrapper declaring %q must be refused by name: %v", runner, err)
+		}
+	}
+	if err := ValidateSuiteRunner("sh run-suite.sh", "mystery test"); err == nil || !strings.Contains(err.Error(), "mystery test") {
+		t.Fatalf("an unknown runner must be refused by name: %v", err)
+	}
+}
+
+// A suite the host cannot even start is a failure of the check with its own error text, never a suite that ran and
+// named no outcome: nothing ran, so nothing is missing from a report (#653 review 2, R5).
+func TestPerTestReportsASuiteThatCannotStart(t *testing.T) {
+	dir := t.TempDir()
+	_, _, _, err := perTest(dir, "definitely-not-a-real-command-653", time.Minute)
+	if err == nil {
+		t.Fatal("a command that cannot start must fail")
+	}
+	if IsNoOutcome(err) {
+		t.Fatalf("a command that cannot start is not an unjudgeable suite: %v", err)
+	}
+	if !strings.Contains(err.Error(), "could not start") || !strings.Contains(err.Error(), "definitely-not-a-real-command-653") {
+		t.Fatalf("err = %v, want the start failure and the command it names", err)
+	}
+}

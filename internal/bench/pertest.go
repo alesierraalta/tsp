@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -24,6 +25,46 @@ import (
 // suite the splitter cannot read is reported instead of rewritten, for the same reason the whole-suite path
 // refuses it: the words read so far are the head of a command nobody wrote.
 func perTestCommand(suite string) (argv []string, parser func(string) map[string]bool, err error) {
+	return perTestCommandWithRunner(suite, "")
+}
+
+// suiteRunnerParsers maps the runner a wrapper executes to the parser that reads its per-test report. The
+// caller declares it, so tsp never guesses: without the declaration a wrapper stays one whole-suite result.
+var suiteRunnerParsers = map[string]func(string) map[string]bool{
+	"cargo test":     parseCargo,
+	"go test":        parseGoReport,
+	"jest":           parseJSJSON,
+	"node --test":    parseTAP,
+	"npx jest":       parseJSJSON,
+	"npx vitest run": parseJSJSON,
+	"pytest":         parsePytest,
+	"vitest run":     parseJSJSON,
+}
+
+// SuiteRunners is the closed list of runners a wrapper may declare, sorted for a stable refusal: the flag's
+// description and the refusal the parsers above never accept read it, so neither can list a runner that is not
+// read here.
+func SuiteRunners() []string {
+	names := make([]string, 0, len(suiteRunnerParsers))
+	for name := range suiteRunnerParsers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// IsSuiteRunner reports whether name is a runner a wrapper may declare, so a typo is refused at the flag
+// instead of becoming the tree's cannot-judge answer.
+func IsSuiteRunner(name string) bool {
+	_, ok := suiteRunnerParsers[strings.Join(strings.Fields(name), " ")]
+	return ok
+}
+
+// perTestCommandWithRunner reads a suite through its own words, or, when the caller declared the runner a
+// wrapper executes, keeps the wrapper's words whole and reads its output with that runner's parser. The
+// runner's reporter flags are not added: they are the runner's flags, and the wrapper need not accept them,
+// so a wrapper must already print the per-test report (go test -v or -json, pytest -rA or -v, and so on).
+func perTestCommandWithRunner(suite, declared string) (argv []string, parser func(string) map[string]bool, err error) {
 	fields, err := hookcmd.ShellWords(suite)
 	if err != nil {
 		return nil, nil, err
@@ -31,28 +72,94 @@ func perTestCommand(suite string) (argv []string, parser func(string) map[string
 	if len(fields) == 0 {
 		return nil, nil, nil
 	}
+	if declared = strings.Join(strings.Fields(declared), " "); declared != "" {
+		parser, ok := suiteRunnerParsers[declared]
+		if !ok {
+			return nil, nil, fmt.Errorf("--suite-runner %q is not a runner tsp can read; use one of: %s", declared, strings.Join(SuiteRunners(), ", "))
+		}
+		// The command's own words may already be that runner: declaring it then says what the command is, not how
+		// to read a wrapper, so the built-in path keeps its reporter flag and the verdict cannot change (#653
+		// review 1, finding 3).
+		if builtin, _, names := builtinSuiteCommand(fields); contains(names, declared) && builtin != nil {
+			return builtin, parser, nil
+		}
+		return fields, parser, nil
+	}
+	argv, parser, _ = builtinSuiteCommand(fields)
+	return argv, parser, nil
+}
+
+// declaredWrapper reports whether --suite-runner names a runner a wrapper executes, rather than the built-in runner
+// the command already is. Only a wrapper's report is what its author chose to print; when the command is the runner
+// itself, the built-in path runs it and its report is complete (#653 review 2, C1).
+func declaredWrapper(suite, runner string) bool {
+	name := strings.Join(strings.Fields(runner), " ")
+	if name == "" {
+		return false
+	}
+	fields, err := hookcmd.ShellWords(suite)
+	if err != nil || len(fields) == 0 {
+		return false
+	}
+	if _, parser, names := builtinSuiteCommand(fields); parser != nil && contains(names, name) {
+		return false
+	}
+	return true
+}
+
+// ValidateSuiteRunner refuses a declaration tsp cannot use: a runner it cannot read, or a wrapper around a runner
+// whose report names no test file, which no judge can tie to the change's test files. A declaration that names the
+// runner the command already is selects nothing and is always fine (#653 review 2, C1).
+func ValidateSuiteRunner(suite, runner string) error {
+	name := strings.Join(strings.Fields(runner), " ")
+	if _, ok := suiteRunnerParsers[name]; !ok {
+		return fmt.Errorf("--suite-runner %q is not a runner tsp can read; use one of: %s", name, strings.Join(SuiteRunners(), ", "))
+	}
+	if !declaredWrapper(suite, name) {
+		return nil
+	}
+	switch name {
+	case "go test", "pytest":
+		return nil
+	}
+	return fmt.Errorf("--suite-runner %q cannot read a wrapper: its report names no test file, so no witness can be tied to the change's test files; declare go test or pytest for a wrapper, or name %q as the whole --suite command", name, name)
+}
+
+// contains reports whether names holds want.
+func contains(names []string, want string) bool {
+	for _, name := range names {
+		if name == want {
+			return true
+		}
+	}
+	return false
+}
+
+// builtinSuiteCommand reads a suite whose own words are one of the runners tsp parses, adding the reporter flag
+// that runner needs, and names the declarable runners it corresponds to.
+func builtinSuiteCommand(fields []string) (argv []string, parser func(string) map[string]bool, names []string) {
 	runner := fields
 	if fields[0] == "npx" && len(fields) > 1 {
 		runner = fields[1:]
 	}
 	if runner[0] == "jest" {
-		return append(fields, "--json"), parseJSJSON, nil
+		return append(fields, "--json"), parseJSJSON, []string{"jest", "npx jest"}
 	}
 	if runner[0] == "vitest" && len(runner) > 1 && runner[1] == "run" {
-		return append(fields, "--reporter=json"), parseJSJSON, nil
+		return append(fields, "--reporter=json"), parseJSJSON, []string{"vitest run", "npx vitest run"}
 	}
 	if fields[0] == "cargo" && len(fields) > 1 && fields[1] == "test" {
-		return fields, parseCargo, nil
+		return fields, parseCargo, []string{"cargo test"}
 	}
 	switch {
 	case fields[0] == "node" && len(fields) > 1 && fields[1] == "--test":
-		return append(fields[:2:2], append([]string{"--test-reporter=tap"}, fields[2:]...)...), parseTAP, nil
+		return append(fields[:2:2], append([]string{"--test-reporter=tap"}, fields[2:]...)...), parseTAP, []string{"node --test"}
 	case fields[0] == "go" && len(fields) > 1 && fields[1] == "test":
-		return append(fields[:2:2], append([]string{"-json"}, fields[2:]...)...), parseGoJSON, nil
+		return append(fields[:2:2], append([]string{"-json"}, fields[2:]...)...), parseGoJSON, []string{"go test"}
 	case fields[0] == "pytest":
-		return append(fields[:1:1], append(pytestFlags(), fields[1:]...)...), parsePytest, nil
+		return append(fields[:1:1], append(pytestFlags(), fields[1:]...)...), parsePytest, []string{"pytest"}
 	case len(fields) > 2 && fields[1] == "-m" && fields[2] == "pytest":
-		return append(fields[:3:3], append(pytestFlags(), fields[3:]...)...), parsePytest, nil
+		return append(fields[:3:3], append(pytestFlags(), fields[3:]...)...), parsePytest, []string{"pytest"}
 	}
 	return fields, nil, nil
 }
@@ -64,6 +171,14 @@ func runCapture(dir string, argv []string, timeout time.Duration) (int, string) 
 }
 
 func runCaptureTimed(dir string, argv []string, timeout time.Duration) (int, string, bool) {
+	code, out, timedOut, _ := runCaptureDetail(dir, argv, timeout)
+	return code, out, timedOut
+}
+
+// runCaptureDetail is runCaptureTimed with the error that kept the command from starting at all. A command the host
+// cannot exec runs nothing, so it is a failure of the check, never a suite that ran and named no outcome (#653
+// review 2, R5).
+func runCaptureDetail(dir string, argv []string, timeout time.Duration) (code int, out string, timedOut bool, startErr error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	// A repository interpreter under /tmp must remain visible in staged runs.
@@ -76,16 +191,21 @@ func runCaptureTimed(dir string, argv []string, timeout time.Duration) (int, str
 	_ = os.Remove(report)
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = dir
-	cmd.Env = append(benchProcessEnv(dir, os.Environ()), "PYTHONDONTWRITEBYTECODE=1")
+	// benchGitEnv, not the inherited environment: a suite is run against the tree it is given, so a GIT_DIR a
+	// pre-commit hook exported must not make its git — or a wrapper's `git rev-parse` — answer about the operator's
+	// checkout (#653 review 1, finding 4).
+	cmd.Env = append(benchProcessEnv(dir, RepoFreeEnv(os.Environ())), "PYTHONDONTWRITEBYTECODE=1")
 	boundProcessTree(cmd)
 	var buf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &buf, &buf
 	err := runBounded(cmd)
-	code := 0
 	if err != nil {
 		code = -1
 		if ee := (&exec.ExitError{}); errors.As(err, &ee) {
 			code = ee.ExitCode()
+		} else if ctx.Err() == nil {
+			// Not an exit: the process never started, so nothing ran and no report is missing.
+			startErr = err
 		}
 	}
 	if data, e := os.ReadFile(report); e == nil {
@@ -93,11 +213,11 @@ func runCaptureTimed(dir string, argv []string, timeout time.Duration) (int, str
 		buf.WriteString("\n")
 		buf.Write(data)
 	}
-	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
+	timedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
 	if timedOut {
 		code = -1
 	}
-	return code, buf.String(), timedOut
+	return code, buf.String(), timedOut, startErr
 }
 
 // goValueFlags are the go test and build flags whose value may be the next word, so that word is
@@ -363,7 +483,12 @@ func runnerTimedOut(tests map[string]bool, out string) (said string, cut bool) {
 // format yields the single entry "suite". A suite the splitter cannot read is refused before it runs.
 // Go and pytest suites also run agent tests outside their scoped paths.
 func perTest(dir, suite string, timeout time.Duration, testFiles ...string) (map[string]bool, int, string, error) {
-	argv, parser, err := perTestCommand(suite)
+	return perTestWithRunner(dir, suite, "", timeout, testFiles...)
+}
+
+// perTestWithRunner is perTest with the runner a wrapper executes declared, so its output is read test by test.
+func perTestWithRunner(dir, suite, runner string, timeout time.Duration, testFiles ...string) (map[string]bool, int, string, error) {
+	argv, parser, err := perTestCommandWithRunner(suite, runner)
 	if err != nil {
 		return nil, -1, "", err
 	}
@@ -377,7 +502,10 @@ func perTest(dir, suite string, timeout time.Duration, testFiles ...string) (map
 	} else if len(argv) > 2 && argv[1] == "-m" && argv[2] == "pytest" {
 		argv = withPythonTestFiles(dir, argv, testFiles, 3)
 	}
-	code, out, timedOut := runCaptureTimed(dir, argv, timeout)
+	code, out, timedOut, startErr := runCaptureDetail(dir, argv, timeout)
+	if startErr != nil {
+		return nil, code, out, fmt.Errorf("the suite command %q could not start: %v", suite, startErr)
+	}
 	tests := map[string]bool{"suite": code == 0}
 	if parser != nil {
 		// A build failure or an empty run: the whole suite stands as one result.
@@ -520,6 +648,53 @@ func parsePytest(out string) map[string]bool {
 	for _, line := range strings.Split(out, "\n") {
 		if m := pytestLine.FindStringSubmatch(line); m != nil {
 			res[m[2]] = m[1] == "PASSED"
+		}
+	}
+	return res
+}
+
+// parseGoReport reads either report a Go wrapper may print: `go test -json` events, or the text `go test -v`
+// leaves, where each package's tests precede the package's own ok/FAIL line.
+func parseGoReport(out string) map[string]bool {
+	if res := parseGoJSON(out); len(res) > 0 {
+		return res
+	}
+	return parseGoText(out)
+}
+
+var goTextOutcome = regexp.MustCompile(`^--- (PASS|FAIL|SKIP): (\S+)`)
+
+// parseGoText reads go test's verbose text. A passing package names its tests only under -v, and the package
+// they belong to is the one the block's closing ok/FAIL line names, which is why the outcomes wait for it.
+func parseGoText(out string) map[string]bool {
+	res := map[string]bool{}
+	var pending []struct {
+		name   string
+		passed bool
+	}
+	flush := func(pkg string) {
+		for _, test := range pending {
+			res[pkg+"."+test.name] = test.passed
+		}
+		pending = nil
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if m := goTextOutcome.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+			if m[1] != "SKIP" {
+				pending = append(pending, struct {
+					name   string
+					passed bool
+				}{m[2], m[1] == "PASS"})
+			}
+			continue
+		}
+		// Only a line that starts the package status, never an indented test log that happens to read like one.
+		if line != strings.TrimLeft(line, " \t") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && (fields[0] == "ok" || (fields[0] == "FAIL" && len(fields) >= 3)) {
+			flush(fields[1])
 		}
 	}
 	return res

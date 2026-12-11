@@ -61,7 +61,10 @@ var (
 // change's own files from an ignored workspace. Nil means git could not answer, and the walk
 // stands as it did before.
 func gitKnownFiles(ws string) map[string]bool {
-	out, err := exec.Command("git", "-C", ws, "ls-files", "-co", "--exclude-standard", "-z").Output()
+	cmd := exec.Command("git", "-C", ws, "ls-files", "-co", "--exclude-standard", "-z")
+	// The repository is the one ws is in: an inherited GIT_DIR would list another checkout's files (#653 review 2, W4).
+	cmd.Env = RepoFreeEnv(os.Environ())
+	out, err := cmd.Output()
 	if err != nil {
 		return nil
 	}
@@ -338,12 +341,17 @@ func suiteOn(fixture, overlay, ws string, tests []string, suite string, timeout 
 
 // testsOn is suiteOn with one outcome per test.
 func testsOn(fixture, overlay, ws string, tests []string, suite string, timeout time.Duration) (map[string]bool, int, string, error) {
+	return testsOnWithRunner(fixture, overlay, ws, tests, suite, "", timeout)
+}
+
+// testsOnWithRunner is testsOn with the runner a wrapper executes declared, so its output is read test by test.
+func testsOnWithRunner(fixture, overlay, ws string, tests []string, suite, runner string, timeout time.Duration) (map[string]bool, int, string, error) {
 	dir, err := stage(fixture, overlay, ws, tests)
 	if err != nil {
 		return nil, -1, "", err
 	}
 	defer os.RemoveAll(dir)
-	return perTest(dir, suite, timeout, tests...)
+	return perTestWithRunner(dir, suite, runner, timeout, tests...)
 }
 
 // linkDependencies gives an extracted tree the dependency directory the worktree installed. A base tree
@@ -374,13 +382,19 @@ func stage(fixture, overlay, ws string, tests []string) (string, error) {
 		return "", err
 	}
 	fail := func(err error) (string, error) { os.RemoveAll(dir); return "", err }
-	if err := copyTree(fixture, dir); err != nil {
+	// The fixture may carry a repository of its own (#653). Copying it only to delete it with inheritRepo below
+	// costs a full tree copy, so it is left out of the copy in the first place (#653 review 1, finding 5).
+	if err := copyTreeWithoutRepo(fixture, dir); err != nil {
 		return fail(err)
 	}
 	if overlay != "" {
 		if err := copyTree(overlay, dir); err != nil {
 			return fail(err)
 		}
+	}
+	repo, err := inheritRepo(dir, fixture, overlay)
+	if err != nil {
+		return fail(err)
 	}
 	for _, rel := range tests {
 		dst := filepath.Join(dir, filepath.FromSlash(rel))
@@ -398,7 +412,37 @@ func stage(fixture, overlay, ws string, tests []string) (string, error) {
 	if err := linkDependencies(ws, dir); err != nil {
 		return fail(err)
 	}
+	if repo {
+		if err := gitIdentity(dir); err != nil {
+			return fail(err)
+		}
+	}
 	return dir, nil
+}
+
+// hasRepo reports whether src holds a repository at its top, which a copy of it would carry along.
+func hasRepo(src string) bool {
+	if src == "" {
+		return false
+	}
+	_, err := os.Lstat(filepath.Join(src, ".git"))
+	return err == nil
+}
+
+// inheritRepo drops the repository a staged tree inherited from its sources and reports whether one of them had
+// one. A source's .git is either the identity a base tree was given so a suite wrapper can ask git where it runs
+// (#653), or, in a linked worktree, a pointer at the operator's own git directory: adopting that pointer would
+// make the suite's git commands write the operator's repository, so the staged tree never keeps either and is
+// given its own identity by the caller instead.
+func inheritRepo(dir string, sources ...string) (bool, error) {
+	repo := false
+	for _, src := range sources {
+		repo = repo || hasRepo(src)
+	}
+	if !hasRepo(dir) {
+		return repo, nil
+	}
+	return repo, os.RemoveAll(filepath.Join(dir, ".git"))
 }
 
 // attemptsForDefect says how many times a defect's variant is run before concluding that no test
