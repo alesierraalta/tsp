@@ -8,7 +8,7 @@
 // UX evidence for mode selection, not authentication or security authority. Gentle review
 // authority is never called; UI writes are guarded by ctx.hasUI.
 
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -248,25 +248,149 @@ export async function runTppCommand(rawArgs: string, deps: TppDeps): Promise<voi
 }
 
 // The TSP offer. When a run ends after the agent edited source code, and the repository still owes that change
-// a test, Pi runs TSP on its own when the repository says so and asks in the chat when the repository left the
-// decision open; "Sí" sends "haz el TSP" as if the user typed it, which invokes the test-strategy skill. Only edit
-// and write results are seen, so a change made through a shell command is not noticed. `tsp check --json` is the
-// criterion and the policy: it answers for the paths this run touched AND for the commit the turn started from,
-// because a turn that commits its work unit leaves a clean tree the check alone would read as nothing changed.
-// Its verdict names the decision — required means the repository declared the run, ask means it left that to the
-// human, none or an error means the offer stays silent and Pi never asks a question whose answer is already known.
-// When a TSP run ends, the tests it left failing are recorded as findings and `tsp findings next` decides the loop:
-// fix sends the agent what to settle, tsp sends the next round, done and stop end it; the user sees the review and
-// the answer every time. After a fix run only `next` is asked. The agent is also asked to record its feedback on the
-// template `tsp feedback --template` prints, so each run leaves a report later runs can be tuned on, unless the run
-// already recorded one (a `tsp feedback --file` whose output says it was recorded), which would count it twice; the loop's
-// message waits until that feedback run ends, and an aborted turn or the user's own message drops it. The feedback
-// request is a run of its own: it reviews no findings, asks no TSP question and requests no more feedback.
-// A delegated child session (GENTLE_PI_AGENTS_CHILD=1) has nobody to answer, so it gets none of them.
+// a test, Pi runs TSP in an isolated child Pi process when the repository requires it and asks in the chat when the
+// repository left the decision open; "Sí" and the automatic `required` path both spawn `pi -p --mode json --no-session`
+// in the turn's worktree with `GENTLE_PI_AGENTS_CHILD=1`, a strict tool allowlist, and ambient extensions/MCP/skills/memory
+// excluded, then collect `tsp redcheck --json` and `tsp check --json` from the parent to deliver one bounded summary
+// (failing closed to "not verified" on timeout, non-zero exit, abort, missing `pi`, or unreadable `tsp check`).
+// `tsp check --json` is the criterion and the policy: it answers for the paths this run touched AND for the commit the
+// turn started from, because a turn that commits its work unit leaves a clean tree the check alone would read as nothing
+// changed. Its verdict names the decision — required means the repository declared the run, ask means it left that to
+// the human, none or an error means the offer stays silent and Pi never asks a question whose answer is already known.
+// When an in-chat TSP run (e.g., manual "haz el TSP" or headless continuation) ends, the tests it left failing are
+// recorded as findings and `tsp findings next` decides the loop. A delegated child session (GENTLE_PI_AGENTS_CHILD=1)
+// has nobody to answer and never offers a run of its own.
 export const OFFER_QUESTION = "¿Quieres hacer TSP?";
 export const OFFER_YES = "Sí";
 export const OFFER_NO = "No";
 export const TSP_PROMPT = "haz el TSP";
+export const CHILD_ENV_GUARD = "GENTLE_PI_AGENTS_CHILD";
+export const CHILD_TOOLS = ["read", "edit", "write", "bash"] as const;
+export const CHILD_TIMEOUT_MS = 10 * 60 * 1000;
+export const MAX_SUMMARY_CHARS = 2000;
+const MAX_SUMMARY_FIELD_CHARS = 400;
+
+export interface SpawnPiOpts {
+  argv: readonly string[];
+  cwd: string;
+  env: Record<string, string | undefined>;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}
+export interface SpawnPiResult {
+  code: number | null;
+  timedOut: boolean;
+  aborted: boolean;
+  unavailable?: boolean;
+  error?: string;
+}
+export type SpawnPi = (opts: SpawnPiOpts) => Promise<SpawnPiResult>;
+
+/** Brief appended to the isolated child's system prompt naming the test-strategy skill and the changed paths. */
+export function childPiBrief(changedPaths: readonly string[]): string {
+  const paths = changedPaths.length > 0 ? changedPaths.join(", ") : "(working tree changes)";
+  return `Run the test-strategy skill for these changed paths: ${paths}. Read and follow test-strategy/SKILL.md, add or update tests that fail on the unmodified code, verify them, and finish cleanly.`;
+}
+
+/** Argument vector for the isolated child Pi process (S1, S5). */
+export function buildChildPiArgs(brief: string): string[] {
+  return [
+    "-p",
+    "--mode", "json",
+    "--no-session",
+    "--tools", CHILD_TOOLS.join(","),
+    "--no-extensions",
+    "--no-mcp",
+    "--no-skills",
+    "--no-context-files",
+    "--append-system-prompt", brief,
+    TSP_PROMPT,
+  ];
+}
+
+/** Spawns an isolated `pi` child process with wall-clock timeout, abort handling, and drained stdio. */
+export function spawnPiChild(opts: SpawnPiOpts): Promise<SpawnPiResult> {
+  return new Promise((resolve) => {
+    if (opts.signal?.aborted) {
+      resolve({ code: null, timedOut: false, aborted: true });
+      return;
+    }
+    let settled = false;
+    let timedOut = false;
+    let aborted = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let child: ReturnType<typeof spawn>;
+
+    const cleanup = () => {
+      if (timer !== undefined) clearTimeout(timer);
+      if (killTimer !== undefined) clearTimeout(killTimer);
+      opts.signal?.removeEventListener("abort", onAbort);
+    };
+    const finish = (result: SpawnPiResult) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+    const terminate = () => {
+      try { child.kill("SIGTERM"); } catch { /* already exited */ }
+      killTimer = setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch { /* already exited */ }
+      }, 2000);
+      killTimer.unref?.();
+    };
+    const onAbort = () => {
+      aborted = true;
+      terminate();
+    };
+
+    try {
+      child = spawn("pi", [...opts.argv], {
+        cwd: opts.cwd,
+        env: opts.env as NodeJS.ProcessEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    } catch (error) {
+      const code = (error as { code?: unknown })?.code;
+      finish({
+        code: null,
+        timedOut: false,
+        aborted: false,
+        unavailable: code === "ENOENT",
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return;
+    }
+
+    // Drain child stdio without retaining prose: the parent summary is built only from redcheck/check JSON.
+    child.stdout?.resume();
+    child.stderr?.resume();
+
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(() => {
+      timedOut = true;
+      terminate();
+    }, opts.timeoutMs);
+    timer.unref?.();
+
+    child.on("error", (error) => {
+      const code = (error as { code?: unknown })?.code;
+      finish({
+        code: null,
+        timedOut,
+        aborted,
+        unavailable: code === "ENOENT",
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+
+    child.on("close", (code) => {
+      finish({ code, timedOut, aborted });
+    });
+  });
+}
 export const FEEDBACK_LEAD = "The TSP run has ended. Record honest feedback on it.";
 export const FIX_LEAD = "The TSP loop found defects to settle.";
 export const ROUND_LEAD = `${TSP_PROMPT} — `;
@@ -496,6 +620,140 @@ function paints(line: string): boolean {
   return /[\p{L}\p{N}\p{P}]/u.test(line.replace(/[\u115F\u1160\u3164\uFFA0]/g, ""));
 }
 
+const stripControls = (text: string): string => text.replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
+
+/** Code-point-safe truncation so summaries never exceed maxChars or split UTF-16 surrogate pairs. */
+function capChars(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  if (maxChars <= 1) return maxChars === 1 ? "…" : "";
+  const chars = [...text];
+  let len = 0;
+  let end = 0;
+  for (const ch of chars) {
+    if (len + ch.length > maxChars - 1) break;
+    len += ch.length;
+    end += 1;
+  }
+  return `${chars.slice(0, end).join("")}…`;
+}
+
+function formatSummaryList(items: readonly string[], emptyLabel: string): string {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of items) {
+    const cleaned = stripControls(raw).trim();
+    if (cleaned === "" || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    unique.push(cleaned);
+  }
+  if (unique.length === 0) return emptyLabel;
+  const parts: string[] = [];
+  let len = 0;
+  for (let i = 0; i < unique.length; i++) {
+    const item = capChars(unique[i], MAX_SUMMARY_FIELD_CHARS);
+    const sep = i === 0 ? 0 : 2;
+    if (len + sep + item.length > MAX_SUMMARY_FIELD_CHARS - 20 && i > 0) {
+      parts.push(`(+${unique.length - i} more)`);
+      break;
+    }
+    parts.push(item);
+    len += sep + item.length;
+  }
+  return capChars(parts.join(", "), MAX_SUMMARY_FIELD_CHARS);
+}
+
+interface RedcheckFacts {
+  testFiles: string[];
+  red: string[];
+  pinsNothing: string[];
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+}
+
+function parseRedcheckJson(stdout: string): RedcheckFacts | undefined {
+  let parsed: unknown;
+  try { parsed = JSON.parse(stdout.trim()); } catch { return undefined; }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  const obj = parsed as { test_files?: unknown; red?: unknown; witnesses?: unknown; pins_nothing?: unknown };
+  const red = Array.isArray(obj.red) ? stringList(obj.red) : stringList(obj.witnesses);
+  return {
+    testFiles: stringList(obj.test_files),
+    red,
+    pinsNothing: stringList(obj.pins_nothing),
+  };
+}
+
+interface CheckFacts {
+  decision: typeof DECISION_NONE | typeof DECISION_ASK | typeof DECISION_REQUIRED;
+  debt: string;
+  reason: string;
+  openFindings: string[];
+}
+
+function parseCheckFacts(stdout: string): CheckFacts | undefined {
+  let parsed: unknown;
+  try { parsed = JSON.parse(stdout.trim()); } catch { return undefined; }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  const obj = parsed as { decision?: unknown; debt?: unknown; reason?: unknown; open_findings?: unknown; findings?: unknown };
+  if (obj.decision !== DECISION_NONE && obj.decision !== DECISION_ASK && obj.decision !== DECISION_REQUIRED) return undefined;
+  const rawFindings = obj.open_findings ?? obj.findings;
+  const openFindings = Array.isArray(rawFindings)
+    ? stringList(rawFindings)
+    : typeof rawFindings === "number" && Number.isFinite(rawFindings) && rawFindings > 0
+      ? [`${rawFindings} open`]
+      : typeof rawFindings === "string" && rawFindings.trim() !== ""
+        ? [rawFindings.trim()]
+        : [];
+  return {
+    decision: obj.decision,
+    debt: typeof obj.debt === "string" ? reasonOf(obj.debt) : "",
+    reason: typeof obj.reason === "string" ? reasonOf(obj.reason) : "",
+    openFindings,
+  };
+}
+
+function unverifiedTestFiles(worktree: string, probe: RepoProbe): string[] {
+  try {
+    const snap = probe.state(worktree);
+    if (snap === undefined) return [];
+    return [...snap.files.keys()].filter((p) => TEST_PATH.test(p)).sort();
+  } catch {
+    return [];
+  }
+}
+
+function formatVerifiedSummary(redcheck: RedcheckFacts | undefined, check: CheckFacts): string {
+  const testsAdded = formatSummaryList(redcheck?.testFiles ?? [], "none");
+  const witnesses = redcheck === undefined
+    ? "unavailable"
+    : formatSummaryList(redcheck.red, "none");
+  const detail = check.debt || check.reason;
+  const verdict = detail ? `${check.decision} — ${capChars(stripControls(detail), MAX_SUMMARY_FIELD_CHARS)}` : check.decision;
+  const findingsList = check.openFindings.length > 0
+    ? check.openFindings
+    : check.decision !== DECISION_NONE && detail
+      ? [detail]
+      : [];
+  const openFindings = formatSummaryList(findingsList, "none");
+  return capChars([
+    "TSP summary (verified)",
+    `- tests added: ${testsAdded}`,
+    `- witnesses (redcheck): ${witnesses}`,
+    `- check verdict: ${verdict}`,
+    `- open findings: ${openFindings}`,
+  ].join("\n"), MAX_SUMMARY_CHARS);
+}
+
+function formatUnverifiedSummary(reason: string, unverifiedTests: readonly string[], unavailable = false): string {
+  const header = unavailable
+    ? "TSP summary: not verified: pi unavailable"
+    : `TSP summary: not verified (${stripControls(reason).trim() || "incomplete run"})`;
+  const lines = [header, `- test files left unverified: ${formatSummaryList(unverifiedTests, "none")}`];
+  return capChars(lines.join("\n"), MAX_SUMMARY_CHARS);
+}
+
 export interface OfferOptions {
   optedOut?: (cwd: string) => boolean; // the repo's .no-testing-gate opt-out, shared with the Stop gate
   env?: Readonly<Record<string, string | undefined>>; // defaults to process.env
@@ -503,6 +761,9 @@ export interface OfferOptions {
   head?: (cwd: string) => string; // the commit a turn starts from; defaults to asking git
   probe?: RepoProbe; // the working tree outside the edit tools; defaults to asking git
   record?: TelemetrySink; // the host_run sink; defaults to `tsp telemetry record`
+  spawnPi?: SpawnPi; // isolated child Pi runner; defaults to spawning `pi`
+  childTimeoutMs?: number; // wall-clock timeout for isolated child; defaults to CHILD_TIMEOUT_MS
+  signal?: AbortSignal; // optional abort signal for testing cancellation
 }
 
 /** One reading of the working tree: the commit at its head and a digest per source file it has changed. */
@@ -986,7 +1247,11 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   const head = opts.head ?? headAt;
   const probe = opts.probe ?? repoProbe;
   const record = opts.record ?? sendTelemetry;
-  const child = env.GENTLE_PI_AGENTS_CHILD === "1";
+  const spawnPi = opts.spawnPi ?? spawnPiChild;
+  const childTimeoutMs = opts.childTimeoutMs ?? CHILD_TIMEOUT_MS;
+  const child = env[CHILD_ENV_GUARD] === "1";
+  const shutdownAbort = new AbortController();
+  pi.on("session_shutdown", () => shutdownAbort.abort());
   // Read at each check, not at load: gentle-pi may register its tools after this extension.
   const checkEnv = () => childEnv(env, { kind: "check", rest: [] }, observesGentleSession(pi.getAllTools()));
   // The run's usage, reset on every run: absent means the host did not measure it, and a zero stays a measurement.
@@ -1521,18 +1786,108 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     }
     if (verdict.decision === DECISION_NONE) { decision = DECISION_NONE; return; }
     const question = openQuestion(lastAssistantText(event, ctx));
+    const deliverSummary = (summary: string, q: string | undefined) => {
+      if (q !== undefined) {
+        pendingReturn = { question: q, resumed: true };
+        persist();
+        const body = capChars(summary, Math.max(200, MAX_SUMMARY_CHARS - q.length - 2));
+        pi.sendUserMessage(capChars(`${body}\n\n${q}`, MAX_SUMMARY_CHARS));
+        return;
+      }
+      pi.sendUserMessage(capChars(summary, MAX_SUMMARY_CHARS));
+    };
+    const runIsolatedTsp = async (worktree: string, changedPaths: readonly string[], since: string, q: string | undefined, acceptedOffer: boolean) => {
+      runId = mintRunId();
+      offer = acceptedOffer ? "accepted" : "none";
+      const brief = childPiBrief(changedPaths);
+      const argv = buildChildPiArgs(brief);
+      const childPiEnv: Record<string, string | undefined> = { ...env, [CHILD_ENV_GUARD]: "1", [RUN_ID_ENV]: runId };
+      const signals = [ctx.signal, opts.signal, shutdownAbort.signal].filter((s): s is AbortSignal => s !== undefined);
+      const combinedSignal = signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals);
+
+      let childResult: SpawnPiResult;
+      try {
+        childResult = await spawnPi({ argv, cwd: worktree, env: childPiEnv, timeoutMs: childTimeoutMs, signal: combinedSignal });
+      } catch (error) {
+        const errCode = (error as { code?: unknown })?.code;
+        childResult = {
+          code: null,
+          timedOut: false,
+          aborted: false,
+          unavailable: errCode === "ENOENT",
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+
+      if (childResult.unavailable) {
+        const unverified = unverifiedTestFiles(worktree, probe);
+        const summary = formatUnverifiedSummary("pi unavailable", unverified, true);
+        ctx.ui.notify(notice(summary), "warning");
+        deliverSummary(summary, q);
+        return;
+      }
+
+      if (childResult.aborted || childResult.timedOut || childResult.code !== 0) {
+        if (childResult.aborted) offer = "aborted";
+        const unverified = unverifiedTestFiles(worktree, probe);
+        const failReason = childResult.aborted
+          ? "aborted"
+          : childResult.timedOut
+            ? `timeout after ${childTimeoutMs}ms`
+            : `child exited ${childResult.code ?? "unknown"}`;
+        const summary = formatUnverifiedSummary(failReason, unverified);
+        ctx.ui.notify(notice(summary), "warning");
+        deliverSummary(summary, q);
+        return;
+      }
+
+      let redcheck: RedcheckFacts | undefined;
+      try {
+        const rc = await exec(["redcheck", "--cwd", worktree, "--json"], { cwd: worktree, env: checkEnv() });
+        redcheck = parseRedcheckJson(rc.stdout);
+      } catch {
+        redcheck = undefined;
+      }
+
+      let checkFacts: CheckFacts | undefined;
+      try {
+        const checkArgv = ["check", "--cwd", worktree, "--json", ...(since === "" ? [] : ["--since", since])];
+        const chk = await exec(checkArgv, { cwd: worktree, env: checkEnv() });
+        checkFacts = parseCheckFacts(chk.stdout);
+      } catch {
+        checkFacts = undefined;
+      }
+
+      if (checkFacts === undefined) {
+        const unverified = unverifiedTestFiles(worktree, probe);
+        const summary = formatUnverifiedSummary("tsp check missing or unreadable", unverified);
+        ctx.ui.notify(notice(summary), "warning");
+        deliverSummary(summary, q);
+        return;
+      }
+
+      const summary = formatVerifiedSummary(redcheck, checkFacts);
+      ran = true;
+      decision = checkFacts.decision === DECISION_NONE ? undefined : checkFacts.decision;
+      persist();
+      ctx.ui.notify(notice(summary), checkFacts.decision === DECISION_NONE ? "info" : "warning");
+      deliverSummary(summary, q);
+    };
+    const worktree = verdict.root || loopCwd || ctx.cwd;
+    const worktreeGroup = sourceGroups.find((g) => g.root === worktree);
+    const worktreePaths = worktreeGroup?.files ?? paths;
+    const worktreeSince = worktreeGroup?.since ?? "";
     if (verdict.decision === DECISION_REQUIRED) {
       decision = DECISION_REQUIRED;
       const why = verdict.reason === "" ? "the repository requires it" : verdict.reason;
       // The verdict names the debt; the toggle decides who acts on it. Off, the human still answers: the
-      // repository is not overruled, only the automatic send is.
+      // repository is not overruled, only the automatic run is.
       if ((await readFeatures(ctx.cwd, env, exec)).autoRun) {
         // The repository decided this run happens; asking would be a question whose answer is already known.
         declined.clear();
-        if (question !== undefined) pendingReturn = { question, resumed: false };
         persist();
         ctx.ui.notify(notice(`TSP required: ${why}`), "info");
-        pi.sendUserMessage(TSP_PROMPT);
+        await runIsolatedTsp(worktree, worktreePaths, worktreeSince, question, false);
         return;
       }
       ctx.ui.notify(notice(`TSP required: ${why} · automatic run disabled (tsp feature enable auto-run)`), "warning");
@@ -1551,11 +1906,9 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     const recorded = answer === OFFER_YES ? "yes" : answer === OFFER_NO ? "no" : "dismissed";
     pi.appendEntry(OFFER_TYPE, { debt: owed, answer: recorded });
     if (answer === OFFER_YES) {
-      pendingOffer = "accepted"; // the TSP run this starts is recorded as accepted
       declined.clear();
-      if (question !== undefined) pendingReturn = { question, resumed: false };
       persist();
-      pi.sendUserMessage(TSP_PROMPT);
+      await runIsolatedTsp(worktree, worktreePaths, worktreeSince, question, true);
     } else if (answer === OFFER_NO) {
       offer = "declined";
       paths.forEach((p) => declined.add(p));
