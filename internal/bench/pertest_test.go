@@ -645,20 +645,47 @@ func TestPythonDashMPytestRequiresAnInterpreter(t *testing.T) {
 	}
 }
 
-// shadowingEntry names exactly the case a run read as pytest's report creates: the tree root is on sys.path, so
-// the judged tree's own pytest or _pytest runs in place of the runner or its internals, in whichever form CPython's
-// finder resolves for a bare module name. A module below the root is not imported by name, and a neighbour that is
-// not one of the forms the finder tries is not a module at all (#658, #660 item 1).
-func TestShadowingEntryNamesEveryFormPythonImports(t *testing.T) {
-	write := func(dir, rel string) {
-		t.Helper()
-		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, rel)), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, rel), []byte("raise SystemExit(0)\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+// refusedByTree runs the built-in python -m pytest suite in dir and returns the root entry the tree was refused
+// for, and nothing for a run the tree did not shadow. The refusal is observable through the run alone, so every
+// form python's finder resolves is checked as a run, and a refused run is asserted to have executed nothing
+// (#658, #660 item 1).
+func refusedByTree(t *testing.T, dir string) string {
+	t.Helper()
+	outcomes, code, out, err := PerTest(dir, "python3 -m pytest", time.Minute)
+	var shadow runnerShadowedError
+	if !errors.As(err, &shadow) {
+		return ""
 	}
+	refusedRun(t, outcomes, code, out)
+	return shadow.entry
+}
+
+// writeShadowingEntry places one tree entry: a file with that exact name, or, for a name ending in "/", the
+// package directory python imports it as.
+func writeShadowingEntry(t *testing.T, dir, rel string) {
+	t.Helper()
+	if name, isPackage := strings.CutSuffix(rel, "/"); isPackage {
+		if err := os.MkdirAll(filepath.Join(dir, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name, "__main__.py"), []byte("raise SystemExit(0)\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, rel)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, rel), []byte("raise SystemExit(0)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A run read as pytest's report imports from the tree root, so the judged tree's own pytest or _pytest runs in
+// place of the runner or its internals, in whichever form CPython's finder resolves for a bare module name. A
+// module below the root is not imported by name, and a neighbour that is not one of the forms the finder tries is
+// not a module at all, so neither is refused (#658, #660 item 1).
+func TestPerTestRefusesEveryRootModuleFormPythonImports(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		rel  string
@@ -686,9 +713,9 @@ func TestShadowingEntryNamesEveryFormPythonImports(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			write(dir, tc.rel)
-			if got := shadowingEntry(dir); got != tc.want {
-				t.Fatalf("shadowingEntry with %s = %q, want %q", tc.rel, got, tc.want)
+			writeShadowingEntry(t, dir, tc.rel)
+			if got := refusedByTree(t, dir); got != tc.want {
+				t.Fatalf("refusal for %s = %q, want %q", tc.rel, got, tc.want)
 			}
 		})
 	}
@@ -696,7 +723,7 @@ func TestShadowingEntryNamesEveryFormPythonImports(t *testing.T) {
 
 // A package reached through a symlink is still the directory the finder imports from, so it is refused like the
 // directory itself (#660 item 1).
-func TestShadowingEntryFollowsASymlinkedPackage(t *testing.T) {
+func TestPythonModulePytestRefusesASymlinkedPackage(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "vendor", "pytest"), 0o755); err != nil {
 		t.Fatal(err)
@@ -707,8 +734,8 @@ func TestShadowingEntryFollowsASymlinkedPackage(t *testing.T) {
 	if err := os.Symlink(filepath.Join("vendor", "pytest"), filepath.Join(dir, "pytest")); err != nil {
 		t.Skip("symlinks are unavailable: " + err.Error())
 	}
-	if got := shadowingEntry(dir); got != "pytest/" {
-		t.Fatalf("shadowingEntry with a symlinked package = %q, want %q", got, "pytest/")
+	if got := refusedByTree(t, dir); got != "pytest/" {
+		t.Fatalf("refusal for a symlinked package = %q, want %q", got, "pytest/")
 	}
 }
 
@@ -751,7 +778,7 @@ func TestPythonModulePytestRefusesASourcelessOrExtensionRootModule(t *testing.T)
 
 // The suffix list is CPython's own, not a guess: every extension suffix the interpreter on PATH reports is a form
 // its finder resolves pytest from, so each one shadows the runner (#660 item 1).
-func TestShadowingEntryCoversTheSuffixesTheInterpreterReports(t *testing.T) {
+func TestRefusalCoversTheSuffixesTheInterpreterReports(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 is not on PATH")
 	}
@@ -771,8 +798,8 @@ func TestShadowingEntryCoversTheSuffixesTheInterpreterReports(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/usr/bin/env python3\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				if got := shadowingEntry(dir); got != name {
-					t.Fatalf("shadowingEntry with %s = %q, want %q: the interpreter imports it", name, got, name)
+				if got := refusedByTree(t, dir); got != name {
+					t.Fatalf("refusal for %s = %q, want %q: the interpreter imports it", name, got, name)
 				}
 			})
 		}
@@ -827,9 +854,10 @@ func TestEveryRunReadAsPytestRefusesATreeThatShadowsTheRunner(t *testing.T) {
 	}
 }
 
-// The cause names what the entry stands in for: a pytest module replaces the runner, a _pytest module the runner's
-// own internals. A reader of the refusal can tell which seam the tree took over (#660 item 5).
-func TestRunnerShadowedCauseNamesTheRunnerOrItsInternals(t *testing.T) {
+// The cause a refused run reports names what the entry stands in for: a pytest module replaces the runner, a
+// _pytest module the runner's own internals. A reader of the refusal can tell which seam the tree took over
+// (#660 item 5).
+func TestRefusalCauseNamesTheRunnerOrItsInternals(t *testing.T) {
 	for _, tc := range []struct{ entry, want string }{
 		{"pytest.py", "the tree holds pytest.py, which python would import in place of the runner"},
 		{"pytest.pyc", "the tree holds pytest.pyc, which python would import in place of the runner"},
@@ -839,7 +867,15 @@ func TestRunnerShadowedCauseNamesTheRunnerOrItsInternals(t *testing.T) {
 		{"_pytest/", "the tree holds _pytest/, which python would import in place of the runner's internals"},
 	} {
 		t.Run(tc.entry, func(t *testing.T) {
-			if got := (runnerShadowedError{tc.entry}).Error(); got != tc.want {
+			dir := t.TempDir()
+			writeShadowingEntry(t, dir, tc.entry)
+			outcomes, code, out, err := PerTest(dir, "python3 -m pytest", time.Minute)
+			var shadow runnerShadowedError
+			if !errors.As(err, &shadow) {
+				t.Fatalf("the tree's %s must refuse the run: err = %v outcomes=%v out=%s", tc.entry, err, outcomes, out)
+			}
+			refusedRun(t, outcomes, code, out)
+			if got := err.Error(); got != tc.want {
 				t.Fatalf("cause = %q, want %q", got, tc.want)
 			}
 		})
