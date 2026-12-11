@@ -553,6 +553,91 @@ func TestCheckDoesNotReadAChangedTestFileAsNodesReporter(t *testing.T) {
 	}
 }
 
+// pytestModuleRepo is a repository whose base commits a root pytest.py that prints a stale failure once the
+// change's own test file exists. `python3 -m pytest` puts the working directory first on sys.path, so that module
+// is imported in place of the runner and its text would be read as the report (#658).
+func pytestModuleRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "tests"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeIn(t, dir, "app.py", "VALUE = \"cab\"\n")
+	writeIn(t, dir, "tests/test_old.py", "def test_old():\n    assert True\n")
+	writeIn(t, dir, "pytest.py", "import os\n\nif os.path.exists(\"tests/test_new.py\"):\n    print(\"FAILED tests/test_old.py::test_old - boom\")\nraise SystemExit(0)\n")
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "add", "-A")
+	gitIn(t, dir, "commit", "-qm", "base")
+	writeIn(t, dir, "app.py", "VALUE = \"abc\"\n")
+	writeIn(t, dir, "tests/test_new.py", "from app import VALUE\n\n\ndef test_new():\n    assert VALUE == \"abc\"\n")
+	return dir
+}
+
+// A committed root pytest.py must never stand in for the runner: read as pytest's report it names an untouched
+// test as a witness and settles the change. The built-in path is refused for such a tree, so the run is a whole
+// suite result and the change can only be unjudgeable (#658).
+func TestCheckDoesNotReadATreeModuleAsPytest(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 is not on PATH")
+	}
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
+	t.Setenv("TSP_HOME", t.TempDir())
+	repo := pytestModuleRepo(t)
+
+	code, out, errOut := runCheckCapturing(t, "--cwd", repo, "--suite", "python3 -m pytest", "--json")
+	v := readSuiteVerdict(t, out)
+	if v.Decision == "none" {
+		t.Fatalf("the in-tree module must not settle the change: code=%d %+v\nstderr=%q", code, v, errOut)
+	}
+	if strings.Contains(v.Debt, "new test(s) fail on HEAD's code") {
+		t.Fatalf("a committed pytest.py must not name a witness: %+v", v)
+	}
+	if !v.Unjudgeable || code == 0 {
+		t.Fatalf("the run is unjudgeable, never settled: code=%d %+v stderr=%q", code, v, errOut)
+	}
+}
+
+// pythonPathRepo imports app from the repository root, which `python -m pytest` makes importable by putting the
+// working directory first on sys.path. The change fixes app and adds the test that pins it, so the new test is a
+// witness on HEAD's code and must stay one (#658 item 4).
+func pythonPathRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "tests"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeIn(t, dir, "app.py", "def order():\n    return \"cab\"\n")
+	writeIn(t, dir, "tests/test_old.py", "import app\n\n\ndef test_old():\n    assert app.order() in (\"abc\", \"cab\")\n")
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "add", "-A")
+	gitIn(t, dir, "commit", "-qm", "base")
+	writeIn(t, dir, "app.py", "def order():\n    return \"abc\"\n")
+	writeIn(t, dir, "tests/test_new.py", "import app\n\n\ndef test_new():\n    assert app.order() == \"abc\"\n")
+	return dir
+}
+
+// Legitimate suites that import a root module keep being judged per test: only a tree holding its own pytest.py
+// or pytest/ is refused, so the cwd stays importable for every other tree (#658 item 4).
+func TestCheckStillImportsTheRepoRootUnderPythonModulePytest(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 is not on PATH")
+	}
+	if err := exec.Command("python3", "-m", "pytest", "--version").Run(); err != nil {
+		t.Skip("pytest not installed")
+	}
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
+	t.Setenv("TSP_HOME", t.TempDir())
+	repo := pythonPathRepo(t)
+
+	code, out, errOut := runCheckCapturing(t, "--cwd", repo, "--suite", "python3 -m pytest", "--json")
+	if code != 0 {
+		t.Fatalf("the new test fails on HEAD's code, so the change is settled: code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "1 new test(s) fail on HEAD's code") || !strings.Contains(out, "tests/test_new.py::test_new") {
+		t.Fatalf("a suite that imports the repo root must still yield per-test outcomes:\n%s", out)
+	}
+}
+
 // A suite the host cannot start is reported as a start failure with its own text, and the JSON verdict does not call
 // it unjudgeable: nothing ran, so no report is missing (#653 review 2, R5).
 func TestCheckReportsASuiteThatCannotStart(t *testing.T) {

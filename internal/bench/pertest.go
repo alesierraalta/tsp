@@ -559,6 +559,12 @@ func perTestWithRunner(dir, suite, runner string, timeout time.Duration, testFil
 	if argv == nil {
 		return nil, -1, "", nil
 	}
+	if parser != nil && shadowsTheRunner(argv, dir) {
+		// The judged tree's own pytest.py or pytest/ is imported in place of the runner by python's -m flag, so
+		// its output is a file's text, not pytest's report. The built-in path is refused: the run stays one
+		// whole-suite result, and a changed test can only leave the change unjudgeable (#658).
+		parser = nil
+	}
 	if argv[0] == "go" && len(argv) > 1 && argv[1] == "test" {
 		argv = withTestPackages(argv, testFiles)
 	} else if argv[0] == "pytest" {
@@ -664,6 +670,20 @@ func parseTAP(out string) map[string]bool {
 // pytestFlags ask pytest for one summary line per test (-rA) and keep its cache out of the tree it runs in.
 func pytestFlags() []string {
 	return []string{"-rA", "-p", "no:cacheprovider", "--continue-on-collection-errors"}
+}
+
+// shadowsTheRunner reports whether the built-in command would import the judged tree's own module in place of
+// the runner. Python's -m flag puts the working directory first on sys.path, so a pytest.py module or a pytest/
+// package at the tree root runs instead of pytest, and its text would be read as the report (#658).
+func shadowsTheRunner(argv []string, dir string) bool {
+	if len(argv) < 3 || argv[1] != "-m" || argv[2] != "pytest" {
+		return false
+	}
+	if st, err := os.Stat(filepath.Join(dir, "pytest.py")); err == nil && !st.IsDir() {
+		return true
+	}
+	st, err := os.Stat(filepath.Join(dir, "pytest"))
+	return err == nil && st.IsDir()
 }
 
 // Uncollected identifies a pytest file that never produced a test verdict.
