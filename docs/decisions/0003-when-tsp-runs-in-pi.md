@@ -17,20 +17,22 @@ No new consent surface: nothing here changes native RDD review consent.
 
 | Verdict | What happens (UI session) | What happens (headless / no-UI) | Where |
 | --- | --- | --- | --- |
-| `none` | Silence; clears pending debt | Silence | `assets/hosts/pi/tsp.ts:1522`, `:1308` |
-| `required` (`auto-run` on, default) | Notifies with the repository's reason and sends `"haz el TSP"` without asking | Returns one continuation carrying `"haz el TSP"` at `agent_before_settle` (once per turn) | `assets/hosts/pi/tsp.ts:1524-1537`, `:1308-1318` |
-| `required` (`auto-run` off) | Warns that the automatic run is disabled and falls through to the `ask` prompt | Silence (nobody to ask) | `assets/hosts/pi/tsp.ts:1538-1549`, `:1311`, `:1337` |
-| `ask` | Shows `"¿Quieres hacer TSP?"`; `"Sí"` sends `"haz el TSP"`, `"No"` is remembered for those paths | Silence | `assets/hosts/pi/tsp.ts:1540-1566`, `:1308`, `:1493` |
+| `none` | Silence; clears pending debt | Silence | `assets/hosts/pi/tsp.ts:2337`, `:1955` |
+| `required` (`auto-run` on, default) | Notifies with the repository's reason and runs TSP in the isolated child `pi`, without asking | Returns one continuation carrying `"haz el TSP"` at `agent_before_settle` (once per turn) | `assets/hosts/pi/tsp.ts:2343-2367`, `:1955-1966` |
+| `required` (`auto-run` off) | Warns that the automatic run is disabled and falls through to the `ask` prompt | Silence (nobody to ask) | `assets/hosts/pi/tsp.ts:2369-2380`, `:1958`, `:2129` |
+| `ask` | Shows `"¿Quieres hacer TSP?"`; `"Sí"` runs TSP in the isolated child `pi`, `"No"` is remembered for those paths | Silence | `assets/hosts/pi/tsp.ts:2371-2394`, `:1955`, `:2308` |
+
+Amendment (2026-12-11): #87 (PR #647) and #89 (PR #649) ended the in-chat `"haz el TSP"` send as the run on `"Sí"`, on the automatic `required` path and on `/tsp run`: when the session has a UI, those now spawn an isolated child `pi` in the turn's worktree, and only a headless session still continues in-chat.
 
 Guards applied before any offer or automatic run:
 
-- `.no-testing-gate` (`optedOut`, `assets/hosts/pi/tsp.ts:984`) disables both the offer and the run (`:1280`, `:1303`, `:1333`).
-- Delegated child sessions (`GENTLE_PI_AGENTS_CHILD=1`, `assets/hosts/pi/tsp.ts:989`) never offer or run (`:1280`, `:1303`, `:1333`).
-- Aborted turns (`event.aborted`, `assets/hosts/pi/tsp.ts:1333`) and branches that already ran TSP (`ran`, `assets/hosts/pi/tsp.ts:1303`, `:1499`) do not ask or run again.
+- `.no-testing-gate` (`optedOut`, `assets/hosts/pi/tsp.ts:1590`) disables both the offer and the run (`:1927`, `:1950`, `:2125`).
+- Delegated child sessions (`GENTLE_PI_AGENTS_CHILD=1`, `assets/hosts/pi/tsp.ts:1598`) never offer or run (`:1927`, `:1950`, `:2125`).
+- Aborted turns (`event.aborted`, `assets/hosts/pi/tsp.ts:2125`) and branches that already ran TSP (`ran`, `assets/hosts/pi/tsp.ts:1950`, `:2314`) do not ask or run again.
 
 ## Decision
 
-- **D1 — `auto-run` feature toggle, on by default (already implemented).** `internal/feature/feature.go:47-54` declares `"auto-run"` with `Default: true`. `assets/hosts/pi/tsp.ts:434-458` (`AUTO_RUN_FEATURE` and `readFeatures`) reads it from `tsp status --json` and falls back to `autoRun: true` when the answer is unreadable. With `auto-run` off (`tsp feature disable auto-run`), a `required` verdict asks the same question `ask` asks and warns that the automatic run is disabled (`assets/hosts/pi/tsp.ts:1538-1549`), and a headless session stays silent (`assets/hosts/pi/tsp.ts:1311`, `:1337`). `.no-testing-gate` remains the per-repository opt-out.
+- **D1 — `auto-run` feature toggle, on by default (already implemented).** `internal/feature/feature.go:47-54` declares `"auto-run"` with `Default: true`. `assets/hosts/pi/tsp.ts:783-806` (`AUTO_RUN_FEATURE` and `readFeatures`) reads it from `tsp status --json` and falls back to `autoRun: true` when the answer is unreadable. With `auto-run` off (`tsp feature disable auto-run`), a `required` verdict asks the same question `ask` asks and warns that the automatic run is disabled (`assets/hosts/pi/tsp.ts:2369-2380`), and a headless session stays silent (`assets/hosts/pi/tsp.ts:1958`, `:2129`). `.no-testing-gate` remains the per-repository opt-out.
 - **D2 — Ordering with native RDD stays a Gentle-side rule.** The order — implementation, then TSP, then RDD review, and TSP never mutates a frozen candidate — belongs to the Gentle verifier contract stated in `assets/skills/test-strategy-verifier/SKILL.md:17-20`. `tsp` does not enforce it, because `tsp` cannot see review-authority state.
 - **D3 — No mode.** No `offer-only` / `auto` mode is added. The verdict (`none` / `ask` / `required`) plus the single `auto-run` toggle is enough, because turning `auto-run` off already gives "offer only".
 
