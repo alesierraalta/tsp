@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -263,4 +267,349 @@ func runRedcheckArgs(t *testing.T, bin, dir string, extra ...string) (int, strin
 		t.Fatalf("redcheck %v: %v", extra, err)
 	}
 	return 0, string(out)
+}
+
+func runRedcheckCapturing(t *testing.T, bin, dir string, extra ...string) (int, string, string) {
+	t.Helper()
+	cmd := exec.Command(bin, append([]string{"redcheck", "--cwd", dir}, extra...)...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode(), stdout.String(), stderr.String()
+	}
+	if err != nil {
+		t.Fatalf("redcheck %v: %v", extra, err)
+	}
+	return 0, stdout.String(), stderr.String()
+}
+
+func parseSingleJSONObject(t *testing.T, stdout string) map[string]any {
+	t.Helper()
+	trimmed := strings.TrimSpace(stdout)
+	if !strings.HasPrefix(trimmed, "{") || !strings.HasSuffix(trimmed, "}") {
+		t.Fatalf("stdout must be a single JSON object, got %q", stdout)
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil {
+		t.Fatalf("decode JSON from stdout %q: %v", stdout, err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		t.Fatalf("stdout contained trailing content after the single JSON object: %q (err=%v)", stdout, err)
+	}
+	return obj
+}
+
+func TestRedcheckJSON(t *testing.T) {
+	testutil.CeilingGitAt(t, os.TempDir())
+	if testing.Short() {
+		t.Skip("builds the CLI and runs go test")
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go not installed")
+	}
+	bin := buildCLI(t)
+	const sorted = "func TestOrderIsSorted(t *testing.T) {\n\tif Order() != \"abc\" {\n\t\tt.Fatal(Order())\n\t}\n}\n"
+	const blind = "func TestOrderNotEmpty(t *testing.T) {\n\tif Order() == \"\" {\n\t\tt.Fatal()\n\t}\n}\n"
+	head := "package rc\n\nimport \"testing\"\n\n"
+
+	type uncollected struct {
+		File   string `json:"file"`
+		Reason string `json:"reason"`
+	}
+	type reportPayload struct {
+		TestFiles   []string      `json:"test_files"`
+		Red         []string      `json:"red"`
+		PinsNothing []string      `json:"pins_nothing"`
+		NewCode     []string      `json:"new_code"`
+		Uncollected []uncollected `json:"uncollected"`
+		Exit        int           `json:"exit"`
+	}
+
+	reportCases := []struct {
+		name      string
+		agentTest string
+		wantCode  int
+		want      reportPayload
+	}{
+		{
+			name:      "new test fails on HEAD",
+			agentTest: head + sorted,
+			wantCode:  0,
+			want: reportPayload{
+				TestFiles:   []string{"agent_test.go"},
+				Red:         []string{"example.com/rc.TestOrderIsSorted"},
+				PinsNothing: []string{},
+				NewCode:     []string{},
+				Uncollected: []uncollected{},
+				Exit:        0,
+			},
+		},
+		{
+			name:      "new test passes on HEAD",
+			agentTest: head + blind,
+			wantCode:  1,
+			want: reportPayload{
+				TestFiles:   []string{"agent_test.go"},
+				Red:         []string{},
+				PinsNothing: []string{"example.com/rc.TestOrderNotEmpty"},
+				NewCode:     []string{},
+				Uncollected: []uncollected{},
+				Exit:        1,
+			},
+		},
+	}
+
+	expectedKeys := map[string]bool{
+		"test_files":   true,
+		"red":          true,
+		"pins_nothing": true,
+		"new_code":     true,
+		"uncollected":  true,
+		"exit":         true,
+	}
+
+	for _, tc := range reportCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := redcheckRepo(t, tc.agentTest)
+			code, stdout, stderr := runRedcheckCapturing(t, bin, dir, "--json")
+			if code != tc.wantCode {
+				t.Fatalf("exit = %d, want %d\nstdout=%q\nstderr=%q", code, tc.wantCode, stdout, stderr)
+			}
+			if stderr != "" {
+				t.Fatalf("stderr = %q, want empty", stderr)
+			}
+			raw := parseSingleJSONObject(t, stdout)
+			if len(raw) != len(expectedKeys) {
+				t.Fatalf("keys = %v, want exact keys %v", raw, expectedKeys)
+			}
+			for k := range expectedKeys {
+				if _, ok := raw[k]; !ok {
+					t.Fatalf("missing key %q in %v", k, raw)
+				}
+			}
+			var got reportPayload
+			if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &got); err != nil {
+				t.Fatalf("unmarshal: %v\nstdout=%q", err, stdout)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("outside a repository", func(t *testing.T) {
+		dir := t.TempDir()
+		code, stdout, stderr := runRedcheckCapturing(t, bin, dir, "--json")
+		if code != 2 {
+			t.Fatalf("exit = %d, want 2\nstdout=%q\nstderr=%q", code, stdout, stderr)
+		}
+		if stderr != "" {
+			t.Fatalf("stderr = %q, want empty", stderr)
+		}
+		raw := parseSingleJSONObject(t, stdout)
+		if len(raw) != 2 {
+			t.Fatalf("error keys = %v, want exact keys error and exit", raw)
+		}
+		var got struct {
+			Error string `json:"error"`
+			Exit  int    `json:"exit"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &got); err != nil {
+			t.Fatalf("unmarshal error: %v\nstdout=%q", err, stdout)
+		}
+		if got.Exit != 2 || !strings.Contains(got.Error, "not inside a git repository") {
+			t.Fatalf("got %+v, want exit=2 and non-repository message", got)
+		}
+	})
+
+	t.Run("uncollected python file", func(t *testing.T) {
+		if err := exec.Command("python3", "-m", "pytest", "--version").Run(); err != nil {
+			t.Skip("pytest not installed")
+		}
+		dir := t.TempDir()
+		write := func(rel, body string) {
+			if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, rel)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, rel), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write("calc.py", "def add(a, b):\n    return a - b\n")
+		for _, args := range [][]string{
+			{"init", "-q"}, {"config", "user.email", "t@example.com"}, {"config", "user.name", "t"},
+			{"add", "-A"}, {"commit", "-qm", "base"},
+		} {
+			if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		write("tests/test_calc.py", "from calc import add\n\ndef test_add():\n    assert add(2, 2) == 4\n")
+		write("tests/test_db.py", "import tsp_missing_module\n\ndef test_db():\n    pass\n")
+		code, stdout, stderr := runRedcheckCapturing(t, bin, dir, "--json")
+		if code != 0 {
+			t.Fatalf("exit = %d, want 0\nstdout=%q\nstderr=%q", code, stdout, stderr)
+		}
+		if stderr != "" {
+			t.Fatalf("stderr = %q, want empty", stderr)
+		}
+		_ = parseSingleJSONObject(t, stdout)
+		var got reportPayload
+		if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &got); err != nil {
+			t.Fatalf("unmarshal: %v\nstdout=%q", err, stdout)
+		}
+		want := reportPayload{
+			TestFiles:   []string{"tests/test_calc.py", "tests/test_db.py"},
+			Red:         []string{"tests/test_calc.py::test_add"},
+			PinsNothing: []string{},
+			NewCode:     []string{},
+			Uncollected: []uncollected{{
+				File:   "tests/test_db.py",
+				Reason: "ModuleNotFoundError: No module named 'tsp_missing_module'",
+			}},
+			Exit: 0,
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+}
+
+// The TSP run and the check that follows it judge the same revision: `--since` names the commit the work unit
+// started from, so a test committed with its unit is judged against the code before it, exactly as `tsp check
+// --since` reads the same range. Without it the test is inside HEAD and nothing was "added or changed".
+func TestRedcheckSinceJudgesTheCommitRange(t *testing.T) {
+	testutil.CeilingGitAt(t, os.TempDir())
+	if testing.Short() {
+		t.Skip("builds the CLI and runs go test")
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go not installed")
+	}
+	bin := buildCLI(t)
+	dir := redcheckRepo(t, "")
+	const sorted = "func TestOrderIsSorted(t *testing.T) {\n\tif Order() != \"abc\" {\n\t\tt.Fatal(Order())\n\t}\n}\n"
+	if err := os.WriteFile(filepath.Join(dir, "agent_test.go"), []byte("package rc\n\nimport \"testing\"\n\n"+sorted), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "-A"}, {"commit", "-qm", "work unit"}} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+
+	code, stdout, stderr := runRedcheckCapturing(t, bin, dir, "--json")
+	if code != 1 {
+		t.Fatalf("HEAD holds the test, so nothing was added or changed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if got := parseSingleJSONObject(t, stdout)["test_files"]; len(got.([]any)) != 0 {
+		t.Fatalf("without --since the unit is inside HEAD: test_files = %v", got)
+	}
+
+	code, stdout, stderr = runRedcheckCapturing(t, bin, dir, "--json", "--since", "HEAD~1")
+	if code != 0 {
+		t.Fatalf("the unit's test fails on the code before it: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if stderr != "" {
+		t.Fatalf("stderr = %q, want empty", stderr)
+	}
+	raw := parseSingleJSONObject(t, stdout)
+	files, _ := raw["test_files"].([]any)
+	if len(files) != 1 || files[0] != "agent_test.go" {
+		t.Fatalf("test_files = %v, want the unit's test", raw["test_files"])
+	}
+	red, _ := raw["red"].([]any)
+	if len(red) != 1 || red[0] != "example.com/rc.TestOrderIsSorted" {
+		t.Fatalf("red = %v, want the witness the base code gives", raw["red"])
+	}
+
+	// A ref nobody can resolve is the caller's mistake, answered in the same object.
+	code, stdout, _ = runRedcheckCapturing(t, bin, dir, "--json", "--since", "nope")
+	if code != 2 {
+		t.Fatalf("code=%d, want 2 for a ref that does not resolve: %q", code, stdout)
+	}
+	if got := parseSingleJSONObject(t, stdout)["error"]; got == nil {
+		t.Fatalf("the refusal must carry an error: %q", stdout)
+	}
+
+	// A --since that names nothing is refused, never read as HEAD: a typo must not become a silent answer.
+	code, stdout, _ = runRedcheckCapturing(t, bin, dir, "--json", "--since", " ")
+	if code != 2 || !strings.Contains(stdout, "names no ref") {
+		t.Fatalf("a blank --since is a usage error: code=%d stdout=%q", code, stdout)
+	}
+}
+
+// --falsify judges the working tree's candidate fix against HEAD and restores the source to HEAD, so a --since
+// revision would name a base it never judges: silently judging against HEAD anyway is the typo-as-answer the
+// blank --since check refuses, so the combination is a usage error before anything is saved or restored.
+func TestRedcheckFalsifyRefusesSince(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the CLI")
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go not installed")
+	}
+	bin := buildCLI(t)
+	dir := redcheckRepo(t, "")
+	const fix = "package rc\n\nfunc Order() string { return \"abc\" }\n"
+	if err := os.WriteFile(filepath.Join(dir, "order.go"), []byte(fix), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, out := runRedcheckArgs(t, bin, dir, "--falsify", "--since", "HEAD~1")
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2 (a usage error)\n%s", code, out)
+	}
+	if !strings.Contains(out, "--falsify") || !strings.Contains(out, "--since") {
+		t.Errorf("the refusal names both flags:\n%s", out)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "order.go")); err != nil || string(got) != fix {
+		t.Errorf("a refused run saves and restores nothing: order.go = %q (%v)", got, err)
+	}
+	patches, err := filepath.Glob(filepath.Join(dir, ".git", "tsp", "falsify", "*.patch"))
+	if err != nil || len(patches) != 0 {
+		t.Errorf("patches = %v, %v; want none", patches, err)
+	}
+}
+
+// The text path names the revision it judged: with --since that commit, without it HEAD — and the flagless
+// message stays byte-identical to the one the command always printed.
+func TestRedcheckTextNamesTheJudgedRevision(t *testing.T) {
+	testutil.CeilingGitAt(t, os.TempDir())
+	if testing.Short() {
+		t.Skip("builds the CLI")
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go not installed")
+	}
+	bin := buildCLI(t)
+	dir := redcheckRepo(t, "")
+	// A second commit that changes source only: no test was added or changed against either base, so both
+	// runs end on the "no test file" line, each naming its own revision.
+	if err := os.WriteFile(filepath.Join(dir, "order.go"), []byte("package rc\n\nfunc Order() string { return \"abc\" }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "-A"}, {"commit", "-qm", "source only"}} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	code, out := runRedcheckArgs(t, bin, dir)
+	if code != 1 {
+		t.Fatalf("exit = %d, want 1 (nothing to pin)\n%s", code, out)
+	}
+	if want := "tsp redcheck: no test file was added or changed since HEAD, so no defect is pinned."; !strings.Contains(out, want) {
+		t.Errorf("without --since the message stays byte-identical:\n%s", out)
+	}
+	code, out = runRedcheckArgs(t, bin, dir, "--since", "HEAD~1")
+	if code != 1 {
+		t.Fatalf("exit = %d, want 1 (nothing to pin)\n%s", code, out)
+	}
+	if want := "tsp redcheck: no test file was added or changed since HEAD~1, so no defect is pinned."; !strings.Contains(out, want) {
+		t.Errorf("with --since the message names the revision it judged:\n%s", out)
+	}
 }
