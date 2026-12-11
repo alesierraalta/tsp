@@ -3487,11 +3487,38 @@ test("the parsers read the field names cmd/tsp/main.go writes, and no others (S2
     // A tag may carry options (`omitempty`): the name is what both shores read.
     return [...body.slice(open, end).matchAll(/json:"([a-z_]+)[^"]*"/g)].map((m) => m[1]).sort();
   };
-  assert.deepEqual(structTags("printCheckVerdict"), ["debt", "decision", "exit", "open_findings", "reason"],
+  assert.deepEqual(structTags("printCheckVerdict"), ["debt", "decision", "detail", "exit", "open_findings", "reason", "unjudgeable"],
     "the check verdict carries exactly these, and the host reads exactly these");
   assert.deepEqual(structTags("printRedcheckJSON"), ["exit", "new_code", "pins_nothing", "red", "test_files", "uncollected"],
     "the redcheck report carries exactly these, and the host reads exactly these");
   assert.deepEqual(structTags("printRedcheckError"), ["error", "exit"], "an unjudged redcheck is an error object");
+});
+
+// A check that ran the suite and could not judge it names its cause: the host shows that cause instead of a plain
+// ask without one, so a reader never sees "ask — <a debt>" and misses why nothing could be judged (#653 review 2).
+test("an unjudgeable check shows its cause in the summary (#653 B1)", async () => {
+  const cause = 'the new tests could not be judged: the changed tests could not be run test by test with "sh run-suite.sh": boom';
+  const h = offerHarness({
+    check: {
+      stdout: JSON.stringify({
+        decision: "ask",
+        debt: "this change still owes a witness",
+        reason: GATE_REASON,
+        exit: 1,
+        unjudgeable: true,
+        detail: cause,
+      }),
+      stderr: "",
+      code: 1,
+    },
+    redcheck: { stdout: JSON.stringify({ test_files: [], red: [], pins_nothing: [] }), stderr: "", code: 0 },
+  });
+  await h.run("change a", [["edit", "src/a.ts"]]);
+  assert.equal(h.sent.length, 1);
+  const [summary] = h.sent;
+  assert.match(summary, /unjudgeable/, "the summary says the check could not judge the suite");
+  assert.match(summary, /could not be run test by test with "sh run-suite\.sh"/, "the cause is the check's detail");
+  assert.match(summary, /boom/);
 });
 
 test("summary enforces MAX_SUMMARY_CHARS cap and stays well-formed (S3)", async () => {

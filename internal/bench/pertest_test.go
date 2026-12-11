@@ -571,3 +571,52 @@ func TestDeclaredRunnerOnABuiltInCommandKeepsTheBuiltInPath(t *testing.T) {
 		t.Fatalf("a wrapper must run as written: argv=%q err=%v", argv, err)
 	}
 }
+
+// Declaring a runner that the command already is selects nothing; a wrapper may declare the runners whose reports
+// name each test with its file, and a wrapper around any other runner is refused instead of advertised (#653
+// review 2, C1).
+func TestDeclaredWrapperIsOnlyAWrapper(t *testing.T) {
+	for _, runner := range SuiteRunners() {
+		if _, parser, _ := builtinSuiteCommand(strings.Fields(runner)); parser == nil {
+			t.Fatalf("%q is declarable but no built-in command reads it", runner)
+		}
+		if declaredWrapper(runner, runner) {
+			t.Fatalf("a --suite that already is %q must take the built-in path", runner)
+		}
+		if err := ValidateSuiteRunner(runner, runner); err != nil {
+			t.Fatalf("%q as its own command must be accepted: %v", runner, err)
+		}
+	}
+	if !declaredWrapper("sh run-suite.sh", "go test") {
+		t.Fatal("a wrapper declares the runner it executes")
+	}
+	for _, runner := range []string{"go test", "pytest"} {
+		if err := ValidateSuiteRunner("sh run-suite.sh", runner); err != nil {
+			t.Fatalf("a wrapper declaring %q must be accepted: %v", runner, err)
+		}
+	}
+	for _, runner := range []string{"node --test", "jest", "npx jest", "vitest run", "npx vitest run", "cargo test"} {
+		if err := ValidateSuiteRunner("sh run-suite.sh", runner); err == nil || !strings.Contains(err.Error(), "names no test file") {
+			t.Fatalf("a wrapper declaring %q must be refused by name: %v", runner, err)
+		}
+	}
+	if err := ValidateSuiteRunner("sh run-suite.sh", "mystery test"); err == nil || !strings.Contains(err.Error(), "mystery test") {
+		t.Fatalf("an unknown runner must be refused by name: %v", err)
+	}
+}
+
+// A suite the host cannot even start is a failure of the check with its own error text, never a suite that ran and
+// named no outcome: nothing ran, so nothing is missing from a report (#653 review 2, R5).
+func TestPerTestReportsASuiteThatCannotStart(t *testing.T) {
+	dir := t.TempDir()
+	_, _, _, err := perTest(dir, "definitely-not-a-real-command-653", time.Minute)
+	if err == nil {
+		t.Fatal("a command that cannot start must fail")
+	}
+	if IsNoOutcome(err) {
+		t.Fatalf("a command that cannot start is not an unjudgeable suite: %v", err)
+	}
+	if !strings.Contains(err.Error(), "could not start") || !strings.Contains(err.Error(), "definitely-not-a-real-command-653") {
+		t.Fatalf("err = %v, want the start failure and the command it names", err)
+	}
+}

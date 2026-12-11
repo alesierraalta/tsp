@@ -89,6 +89,42 @@ func perTestCommandWithRunner(suite, declared string) (argv []string, parser fun
 	return argv, parser, nil
 }
 
+// declaredWrapper reports whether --suite-runner names a runner a wrapper executes, rather than the built-in runner
+// the command already is. Only a wrapper's report is what its author chose to print; when the command is the runner
+// itself, the built-in path runs it and its report is complete (#653 review 2, C1).
+func declaredWrapper(suite, runner string) bool {
+	name := strings.Join(strings.Fields(runner), " ")
+	if name == "" {
+		return false
+	}
+	fields, err := hookcmd.ShellWords(suite)
+	if err != nil || len(fields) == 0 {
+		return false
+	}
+	if _, parser, names := builtinSuiteCommand(fields); parser != nil && contains(names, name) {
+		return false
+	}
+	return true
+}
+
+// ValidateSuiteRunner refuses a declaration tsp cannot use: a runner it cannot read, or a wrapper around a runner
+// whose report names no test file, which no judge can tie to the change's test files. A declaration that names the
+// runner the command already is selects nothing and is always fine (#653 review 2, C1).
+func ValidateSuiteRunner(suite, runner string) error {
+	name := strings.Join(strings.Fields(runner), " ")
+	if _, ok := suiteRunnerParsers[name]; !ok {
+		return fmt.Errorf("--suite-runner %q is not a runner tsp can read; use one of: %s", name, strings.Join(SuiteRunners(), ", "))
+	}
+	if !declaredWrapper(suite, name) {
+		return nil
+	}
+	switch name {
+	case "go test", "pytest":
+		return nil
+	}
+	return fmt.Errorf("--suite-runner %q cannot read a wrapper: its report names no test file, so no witness can be tied to the change's test files; declare go test or pytest for a wrapper, or name %q as the whole --suite command", name, name)
+}
+
 // contains reports whether names holds want.
 func contains(names []string, want string) bool {
 	for _, name := range names {
@@ -135,6 +171,14 @@ func runCapture(dir string, argv []string, timeout time.Duration) (int, string) 
 }
 
 func runCaptureTimed(dir string, argv []string, timeout time.Duration) (int, string, bool) {
+	code, out, timedOut, _ := runCaptureDetail(dir, argv, timeout)
+	return code, out, timedOut
+}
+
+// runCaptureDetail is runCaptureTimed with the error that kept the command from starting at all. A command the host
+// cannot exec runs nothing, so it is a failure of the check, never a suite that ran and named no outcome (#653
+// review 2, R5).
+func runCaptureDetail(dir string, argv []string, timeout time.Duration) (code int, out string, timedOut bool, startErr error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	// A repository interpreter under /tmp must remain visible in staged runs.
@@ -150,16 +194,18 @@ func runCaptureTimed(dir string, argv []string, timeout time.Duration) (int, str
 	// benchGitEnv, not the inherited environment: a suite is run against the tree it is given, so a GIT_DIR a
 	// pre-commit hook exported must not make its git — or a wrapper's `git rev-parse` — answer about the operator's
 	// checkout (#653 review 1, finding 4).
-	cmd.Env = append(benchGitEnv(dir), "PYTHONDONTWRITEBYTECODE=1")
+	cmd.Env = append(benchProcessEnv(dir, RepoFreeEnv(os.Environ())), "PYTHONDONTWRITEBYTECODE=1")
 	boundProcessTree(cmd)
 	var buf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &buf, &buf
 	err := runBounded(cmd)
-	code := 0
 	if err != nil {
 		code = -1
 		if ee := (&exec.ExitError{}); errors.As(err, &ee) {
 			code = ee.ExitCode()
+		} else if ctx.Err() == nil {
+			// Not an exit: the process never started, so nothing ran and no report is missing.
+			startErr = err
 		}
 	}
 	if data, e := os.ReadFile(report); e == nil {
@@ -167,11 +213,11 @@ func runCaptureTimed(dir string, argv []string, timeout time.Duration) (int, str
 		buf.WriteString("\n")
 		buf.Write(data)
 	}
-	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
+	timedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
 	if timedOut {
 		code = -1
 	}
-	return code, buf.String(), timedOut
+	return code, buf.String(), timedOut, startErr
 }
 
 // goValueFlags are the go test and build flags whose value may be the next word, so that word is
@@ -456,7 +502,10 @@ func perTestWithRunner(dir, suite, runner string, timeout time.Duration, testFil
 	} else if len(argv) > 2 && argv[1] == "-m" && argv[2] == "pytest" {
 		argv = withPythonTestFiles(dir, argv, testFiles, 3)
 	}
-	code, out, timedOut := runCaptureTimed(dir, argv, timeout)
+	code, out, timedOut, startErr := runCaptureDetail(dir, argv, timeout)
+	if startErr != nil {
+		return nil, code, out, fmt.Errorf("the suite command %q could not start: %v", suite, startErr)
+	}
 	tests := map[string]bool{"suite": code == 0}
 	if parser != nil {
 		// A build failure or an empty run: the whole suite stands as one result.

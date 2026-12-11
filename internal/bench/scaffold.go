@@ -259,7 +259,12 @@ func walkTree(src, root, dst string, skipRepo bool) error {
 		}
 		rel, _ := filepath.Rel(src, p)
 		if skipRepo && rel == ".git" {
-			return fs.SkipDir
+			// A .git directory is the repository to leave out; a .git file is a linked worktree's pointer, and
+			// skipping its directory would drop every neighbour the tree holds (#653 review 2, S1).
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
 		}
 		target := filepath.Join(dst, rel)
 		if d.Type()&fs.ModeSymlink != 0 {

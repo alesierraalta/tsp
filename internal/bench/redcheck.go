@@ -129,7 +129,7 @@ func redCheckDetailWithRunner(dir, suite, runner, rev string, agentFiles []strin
 	if _, wholeSuite := after["suite"]; len(after) == 0 || (len(after) == 1 && wholeSuite) {
 		return rep, before, after, out, noOutcomes(&rep, root, witnessSuite, runner, files, timeout, out)
 	}
-	if err = judgeReport(&rep, root, head, witnessSuite, runner, files, before, after, out, timeout); err != nil {
+	if err = judgeReport(&rep, root, head, witnessSuite, runner, declaredWrapper(suite, runner), files, before, after, out, timeout); err != nil {
 		return rep, before, after, out, err
 	}
 	return rep, before, after, out, nil
@@ -137,7 +137,7 @@ func redCheckDetailWithRunner(dir, suite, runner, rev string, agentFiles []strin
 
 // judgeReport names what the change's run at base settled: the new-code packages a build failure hides, or the
 // tests the change made red and the new ones that pin nothing.
-func judgeReport(rep *RedCheckReport, root, head, suite, runner string, files []string, before, after map[string]bool, out string, timeout time.Duration) error {
+func judgeReport(rep *RedCheckReport, root, head, suite, runner string, wrapper bool, files []string, before, after map[string]bool, out string, timeout time.Duration) error {
 	// One package that does not build at base hides inside an aggregate run: its tests never report, so they cannot
 	// fail, and the other packages keep the report looking judged. A test that cannot be built at base cannot pass
 	// there either, so it is a witness when the change itself compiles and passes it.
@@ -151,9 +151,10 @@ func judgeReport(rep *RedCheckReport, root, head, suite, runner string, files []
 			return nil
 		}
 	}
-	if runner != "" {
-		// A declared runner's report is what the wrapper chose to print, so only the change's own test files can
-		// witness it (#653 review 1, finding 2).
+	if wrapper {
+		// A declared wrapper's report is what its author chose to print, so only the change's own test files can
+		// witness it (#653 review 1, finding 2). A declaration that names the runner the command already is never
+		// takes this path: the built-in report is complete (#653 review 2, C1).
 		red, pins, err := judgeDeclaredTests(root, head, runner, files, before, after)
 		if err != nil {
 			return err
@@ -392,7 +393,14 @@ func reportMatcher(runner string) (func(file, test string, report map[string]boo
 	suffix := func(file, test string, report map[string]bool) []string {
 		var found []string
 		for name := range report {
-			if strings.HasSuffix(name, "::"+test) && (strings.HasPrefix(name, file+"::") || strings.HasSuffix(name, "/"+file+"::"+test)) {
+			parts := strings.SplitN(name, "::", 2)
+			if len(parts) != 2 || (parts[0] != file && !strings.HasSuffix(parts[0], "/"+file)) {
+				continue
+			}
+			// pytest reports a parametrized test as `test_x[case]`, and a method as `Class::test_x`: the parameter
+			// part is not part of the definition the file holds.
+			last := name[strings.LastIndex(name, "::")+2:]
+			if last == test || strings.HasPrefix(last, test+"[") {
 				found = append(found, name)
 			}
 		}
@@ -422,8 +430,8 @@ func reportMatcher(runner string) (func(file, test string, report map[string]boo
 }
 
 var (
-	goTestDefinition     = regexp.MustCompile(`(?m)^func (Test[A-Za-z0-9_]*)\s*\(`)
-	pytestTestDefinition = regexp.MustCompile(`(?m)^\s*(?:async\s+)?def\s+(test_[A-Za-z0-9_]*)\s*\(`)
+	goTestDefinition     = regexp.MustCompile(`(?m)^func (Test[\p{L}\p{Nd}_]*)\s*\(`)
+	pytestTestDefinition = regexp.MustCompile(`(?m)^\s*(?:async\s+)?def\s+(test_[\p{L}\p{Nd}_]*)\s*\(`)
 )
 
 // definedTestsIn names the tests one test file defines, read from the change's own files: a wrapper's report is
@@ -892,21 +900,36 @@ func pytestInterpreter(root string, files []string) string {
 	return "\"" + strings.ReplaceAll(strings.ReplaceAll(best, "\\", "\\\\"), "\"", "\\\"") + "\""
 }
 
-// RepoFreeEnv drops the inherited variables that name or bound a repository, so a git call answers about the tree
-// it is run in. A pre-commit hook exports GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE, and with them the check would
-// read — and the suite would write — the operator's other checkout instead of the tree --cwd names (#653 review 1).
-// GIT_CEILING_DIRECTORIES goes too: it is inherited discovery, and the repository is resolved from the directory
-// the caller names.
+// RepoFreeEnv drops the inherited variables that name a repository's state — its directory, work tree, index,
+// object store, common directory or namespace — so a git call answers about the tree it is run in. A pre-commit hook
+// exports GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE, and with them the check would read — and the suite would write —
+// the operator's other checkout instead of the tree --cwd names (#653 review 1). Nothing that says how git behaves
+// is dropped: a CI-supplied config (GIT_CONFIG_COUNT, GIT_CONFIG_KEY_n, GIT_CONFIG_VALUE_n, which is how
+// safe.directory arrives), GIT_CONFIG_GLOBAL and a ceiling the user set on purpose stay (#653 review 2, W2 and W3).
 func RepoFreeEnv(environ []string) []string {
-	out := withoutGitRepoVars(environ)
-	kept := out[:0]
-	for _, entry := range out {
-		if strings.HasPrefix(entry, "GIT_CEILING_DIRECTORIES=") {
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		if key, _, ok := strings.Cut(entry, "="); ok && namesRepoState(key) {
 			continue
 		}
-		kept = append(kept, entry)
+		out = append(out, entry)
 	}
-	return kept
+	return out
+}
+
+// namesRepoState reports whether a variable names a repository or a part of one, rather than how git should behave.
+func namesRepoState(key string) bool {
+	switch key {
+	case "GIT_DIR",
+		"GIT_WORK_TREE",
+		"GIT_INDEX_FILE",
+		"GIT_OBJECT_DIRECTORY",
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+		"GIT_COMMON_DIR",
+		"GIT_NAMESPACE":
+		return true
+	}
+	return false
 }
 
 // discardTree removes a tree the check built and reports a removal it could not finish: an interrupted run leaves

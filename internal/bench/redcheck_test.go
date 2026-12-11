@@ -847,3 +847,153 @@ func TestRedCheckTreeGivesTheTreeGitsOnlyForACallerSuppliedSuite(t *testing.T) {
 		t.Fatalf("a caller-supplied suite's tree must carry a repository: %v", err)
 	}
 }
+
+// A change that renames a test which already failed at base is judged the same way by both paths: the built-in
+// complete report names the old test at base and the new one after, and the declared path must not differ from it.
+// The built-in path reads the rename as a witness, so that is the documented behaviour both paths keep (#653
+// review 2, W1).
+func TestRenameOfAFailingTestIsJudgedTheSameByBothPaths(t *testing.T) {
+	root, base := t.TempDir(), t.TempDir()
+	writeFile(t, root, "tests/test_a.py", "def test_new():\n    pass\n")
+	writeFile(t, base, "tests/test_a.py", "def test_old():\n    pass\n")
+	before := map[string]bool{"tests/test_a.py::test_old": false}
+	after := map[string]bool{"tests/test_a.py::test_new": false}
+
+	redBuiltin, pinsBuiltin := judgeTests(before, after)
+	redDeclared, pinsDeclared, err := judgeDeclaredTests(root, base, "pytest", []string{"tests/test_a.py"}, before, after)
+	if err != nil {
+		t.Fatalf("the declared path must judge the rename, not refuse it: %v", err)
+	}
+	if !reflect.DeepEqual(redBuiltin, redDeclared) || !reflect.DeepEqual(pinsBuiltin, pinsDeclared) {
+		t.Fatalf("the two paths must agree: built-in red=%v pins=%v, declared red=%v pins=%v",
+			redBuiltin, pinsBuiltin, redDeclared, pinsDeclared)
+	}
+	if !reflect.DeepEqual(redBuiltin, []string{"tests/test_a.py::test_new"}) {
+		t.Fatalf("the built-in path reads a rename of a failing test as a witness (pre-existing): %v", redBuiltin)
+	}
+}
+
+// RepoFreeEnv drops what names a repository and keeps everything else: a CI-supplied `safe.directory` arrives
+// through GIT_CONFIG_COUNT/GIT_CONFIG_KEY_n/GIT_CONFIG_VALUE_n, and a ceiling the user set on purpose is theirs
+// (#653 review 2, W2 and W3).
+func TestRepoFreeEnvDropsOnlyRepositoryVariables(t *testing.T) {
+	env := []string{
+		"GIT_DIR=/other/.git",
+		"GIT_WORK_TREE=/other",
+		"GIT_INDEX_FILE=/other/.git/index",
+		"GIT_OBJECT_DIRECTORY=/other/objects",
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES=/other/alt",
+		"GIT_COMMON_DIR=/other/.git",
+		"GIT_NAMESPACE=review",
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=safe.directory",
+		"GIT_CONFIG_VALUE_0=/repo",
+		"GIT_CEILING_DIRECTORIES=/ceiling",
+		"GIT_CONFIG_GLOBAL=/home/u/.gitconfig",
+		"PATH=/usr/bin",
+	}
+	got := RepoFreeEnv(env)
+	joined := strings.Join(got, "\n")
+	for _, kept := range []string{
+		"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=safe.directory", "GIT_CONFIG_VALUE_0=/repo",
+		"GIT_CEILING_DIRECTORIES=/ceiling", "GIT_CONFIG_GLOBAL=/home/u/.gitconfig", "PATH=/usr/bin",
+	} {
+		if !strings.Contains(joined, kept) {
+			t.Fatalf("%q names no repository and must be kept:\n%s", kept, joined)
+		}
+	}
+	for _, dropped := range []string{
+		"GIT_DIR=", "GIT_WORK_TREE=", "GIT_INDEX_FILE=", "GIT_OBJECT_DIRECTORY=",
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES=", "GIT_COMMON_DIR=", "GIT_NAMESPACE=",
+	} {
+		if strings.Contains(joined, dropped) {
+			t.Fatalf("%q names a repository and must be dropped:\n%s", dropped, joined)
+		}
+	}
+	if len(got) != 6 {
+		t.Fatalf("kept %d variables, want the 6 that name no repository:\n%s", len(got), joined)
+	}
+}
+
+// gitKnownFiles answers about the repository the path is in, never about one an inherited GIT_DIR names: the files it
+// lists decide which of the change's tests are run (#653 review 2, W4).
+func TestGitKnownFilesIgnoresAnInheritedRepository(t *testing.T) {
+	ws := redCheckRepo(t)
+	other := t.TempDir()
+	writeFile(t, other, "theirs.txt", "y\n")
+	gitIn(t, other, "init", "-q")
+	gitIn(t, other, "add", "-A")
+	gitIn(t, other, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "other")
+	writeFile(t, ws, "mine.txt", "x\n")
+
+	t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
+	t.Setenv("GIT_WORK_TREE", other)
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(other, ".git", "index"))
+
+	known := gitKnownFiles(ws)
+	if known == nil {
+		t.Fatal("git must answer about the tree it was asked about")
+	}
+	if !known["mine.txt"] {
+		t.Fatalf("the tree's own file must be known: %v", known)
+	}
+	if known["theirs.txt"] {
+		t.Fatalf("the inherited repository must not answer: %v", known)
+	}
+}
+
+// A `.git` that is a file is a linked worktree's pointer, not a directory to cut out: skipping its directory would
+// drop every neighbour the tree holds (#653 review 2, S1).
+func TestCopyTreeWithoutRepoSkipsAGitFileWithoutDroppingItsNeighbours(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	writeFile(t, src, ".git", "gitdir: /elsewhere/.git/worktrees/wt\n")
+	writeFile(t, src, "a.txt", "a\n")
+	writeFile(t, src, "keep/b.txt", "b\n")
+	if err := copyTreeWithoutRepo(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(dst, ".git")); err == nil {
+		t.Fatal("a repository pointer must not be copied")
+	}
+	for _, rel := range []string{"a.txt", "keep/b.txt"} {
+		if _, err := os.Stat(filepath.Join(dst, rel)); err != nil {
+			t.Fatalf("%s must still be copied: %v", rel, err)
+		}
+	}
+}
+
+// pytest prints a parametrized test with its parameters, and a test may be named in any script: the definition is
+// what ties a report entry to the change's test file, so a red parametrized or non-ASCII test is a witness rather
+// than a silent miss (#653 review 2, S2).
+func TestDeclaredJudgeReadsParametrizedAndUnicodeTestNames(t *testing.T) {
+	root, base := t.TempDir(), t.TempDir()
+	writeFile(t, root, "tests/test_a.py", "def test_a1():\n    pass\n")
+	writeFile(t, base, "tests/test_a.py", "def test_a1():\n    pass\n")
+	writeFile(t, root, "tests/test_b.py", "def test_add(case):\n    pass\n\n\ndef test_übersicht():\n    pass\n\ndef test_日本語():\n    pass\n")
+	before := map[string]bool{"tests/test_a.py::test_a1": true}
+	after := map[string]bool{
+		"tests/test_a.py::test_a1":        true,
+		"tests/test_b.py::test_add[one]":  false,
+		"tests/test_b.py::test_add[two]":  false,
+		"tests/test_b.py::test_übersicht": false,
+		"tests/test_b.py::test_日本語":       false,
+	}
+	red, pins, err := judgeDeclaredTests(root, base, "pytest", []string{"tests/test_a.py", "tests/test_b.py"}, before, after)
+	if err != nil {
+		t.Fatalf("a parametrized or non-ASCII test must be judged, not refused: %v", err)
+	}
+	for _, name := range []string{"tests/test_b.py::test_add[one]", "tests/test_b.py::test_add[two]", "tests/test_b.py::test_übersicht", "tests/test_b.py::test_日本語"} {
+		found := false
+		for _, got := range red {
+			if got == name {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("red = %v, want %s among the witnesses", red, name)
+		}
+	}
+	if len(pins) != 0 {
+		t.Fatalf("pins = %v, want none", pins)
+	}
+}

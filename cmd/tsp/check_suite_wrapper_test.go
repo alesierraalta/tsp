@@ -217,6 +217,7 @@ func TestCheckSuiteRunnerRefusesAnIncompleteDeclaration(t *testing.T) {
 	}{
 		{"without --suite", []string{"--cwd", repo, "--suite-runner", "go test"}, "--suite"},
 		{"unknown runner", []string{"--cwd", repo, "--suite", "sh run-suite.sh", "--suite-runner", "mystery test"}, "mystery test"},
+		{"wrapper around a report that names no file", []string{"--cwd", repo, "--suite", "sh run-suite.sh", "--suite-runner", "node --test"}, "names no test file"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			args := append([]string{}, tc.args...)
@@ -365,5 +366,71 @@ func TestCheckSuiteRunnerDeclarationOnABuiltInCommandKeepsTheVerdict(t *testing.
 	if declaredCode != plainCode || declaredOut != plainOut {
 		t.Fatalf("declaring the command's own runner changed the verdict:\nwithout: code=%d %q %q\nwith:    code=%d %q %q",
 			plainCode, plainOut, plainErr, declaredCode, declaredOut, declaredErr)
+	}
+}
+
+// nodeBuiltinRepo is a repository whose change adds a node test that fails on the base's code, so the built-in
+// `node --test` report names a witness.
+func nodeBuiltinRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	writeIn(t, dir, "order.mjs", "export function order() { return \"cab\"; }\n")
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "add", "-A")
+	gitIn(t, dir, "commit", "-qm", "base")
+	writeIn(t, dir, "order.mjs", "export function order() { return \"abc\"; }\n")
+	writeIn(t, dir, "order.test.mjs", "import test from \"node:test\";\nimport assert from \"node:assert\";\nimport { order } from \"./order.mjs\";\n\ntest(\"order returns abc\", () => {\n  assert.equal(order(), \"abc\");\n});\n")
+	return dir
+}
+
+// Declaring a runner that the --suite command already is must leave every built-in verdict exactly as it was: the
+// command is the built-in runner for all of them, not only for go test (#653 review 2, C1).
+func TestCheckSuiteRunnerDeclarationKeepsEveryBuiltInVerdict(t *testing.T) {
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
+	t.Setenv("TSP_HOME", t.TempDir())
+	for _, tc := range []struct {
+		name  string
+		repo  func(*testing.T) string
+		suite string
+		want  string
+	}{
+		{"go test", wrapperRepo, "go test ./...", "example.com/wrapper.TestOrder"},
+		{"node --test", nodeBuiltinRepo, "node --test", "order returns abc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := tc.repo(t)
+			plainCode, plainOut, plainErr := runCheckCapturing(t, "--cwd", repo, "--suite", tc.suite)
+			declaredCode, declaredOut, declaredErr := runCheckCapturing(t, "--cwd", repo, "--suite", tc.suite, "--suite-runner", tc.name)
+			if plainCode != 0 || !strings.Contains(plainOut, tc.want) {
+				t.Fatalf("the built-in command must stay judged: code=%d stdout=%q stderr=%q", plainCode, plainOut, plainErr)
+			}
+			if declaredCode != plainCode || declaredOut != plainOut {
+				t.Fatalf("declaring the command's own runner (%s) changed the verdict:\nwithout: code=%d %q %q\nwith:    code=%d %q %q",
+					tc.name, plainCode, plainOut, plainErr, declaredCode, declaredOut, declaredErr)
+			}
+		})
+	}
+}
+
+// A suite the host cannot start is reported as a start failure with its own text, and the JSON verdict does not call
+// it unjudgeable: nothing ran, so no report is missing (#653 review 2, R5).
+func TestCheckReportsASuiteThatCannotStart(t *testing.T) {
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
+	t.Setenv("TSP_HOME", t.TempDir())
+	repo := wrapperRepo(t)
+	command := "definitely-not-a-real-command-653"
+
+	code, out, errOut := runCheckCapturing(t, "--cwd", repo, "--suite", command)
+	if code != 1 || !strings.Contains(out, "could not start") || !strings.Contains(out, command) {
+		t.Fatalf("code=%d stdout=%q stderr=%q, want a start failure naming the command", code, out, errOut)
+	}
+
+	code, out, _ = runCheckCapturing(t, "--cwd", repo, "--suite", command, "--json")
+	if code != 1 {
+		t.Fatalf("a start failure is a debt: code=%d stdout=%q", code, out)
+	}
+	v := readSuiteVerdict(t, out)
+	if v.Unjudgeable {
+		t.Fatalf("a command that never ran is not an unjudgeable suite: %+v", v)
 	}
 }

@@ -61,7 +61,10 @@ var (
 // change's own files from an ignored workspace. Nil means git could not answer, and the walk
 // stands as it did before.
 func gitKnownFiles(ws string) map[string]bool {
-	out, err := exec.Command("git", "-C", ws, "ls-files", "-co", "--exclude-standard", "-z").Output()
+	cmd := exec.Command("git", "-C", ws, "ls-files", "-co", "--exclude-standard", "-z")
+	// The repository is the one ws is in: an inherited GIT_DIR would list another checkout's files (#653 review 2, W4).
+	cmd.Env = RepoFreeEnv(os.Environ())
+	out, err := cmd.Output()
 	if err != nil {
 		return nil
 	}
