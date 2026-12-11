@@ -536,3 +536,38 @@ func TestParseGoTextNamesPassesFailsAndSubtests(t *testing.T) {
 		t.Fatalf("outcomes = %v, want %v", got, want)
 	}
 }
+
+// Declaring the runner a suite command already names selects nothing: the command is the built-in runner, so it
+// keeps the reporter flag the parser needs, and the verdict cannot change because the caller spelled the runner
+// out. Only a wrapper's words are left whole (#653 review 1, finding 3).
+func TestDeclaredRunnerOnABuiltInCommandKeepsTheBuiltInPath(t *testing.T) {
+	for _, tc := range []struct{ suite, runner string }{
+		{"go test -count=1 ./...", "go test"},
+		{"pytest tests/", "pytest"},
+		{"npx jest tests/", "npx jest"},
+		{"jest tests/", "jest"},
+		{"npx vitest run", "npx vitest run"},
+		{"node --test tests/", "node --test"},
+		{"cargo test --lib", "cargo test"},
+	} {
+		wantArgv, wantParser, err := perTestCommand(tc.suite)
+		if err != nil || wantParser == nil {
+			t.Fatalf("%s: the built-in path must read it: parser=%v err=%v", tc.suite, wantParser != nil, err)
+		}
+		gotArgv, gotParser, err := perTestCommandWithRunner(tc.suite, tc.runner)
+		if err != nil {
+			t.Fatalf("%s with --suite-runner %q: %v", tc.suite, tc.runner, err)
+		}
+		if !reflect.DeepEqual(gotArgv, wantArgv) {
+			t.Fatalf("%s with --suite-runner %q: argv = %q, want the built-in %q", tc.suite, tc.runner, gotArgv, wantArgv)
+		}
+		if gotParser == nil || len(gotParser("nothing here")) != 0 {
+			t.Fatalf("%s with --suite-runner %q: the built-in parser must still read the output", tc.suite, tc.runner)
+		}
+	}
+	// A wrapper still keeps its own words: this is the case the declaration exists for.
+	argv, parser, err := perTestCommandWithRunner("sh run-suite.sh", "go test")
+	if err != nil || parser == nil || !reflect.DeepEqual(argv, []string{"sh", "run-suite.sh"}) {
+		t.Fatalf("a wrapper must run as written: argv=%q err=%v", argv, err)
+	}
+}

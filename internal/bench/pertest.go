@@ -77,30 +77,53 @@ func perTestCommandWithRunner(suite, declared string) (argv []string, parser fun
 		if !ok {
 			return nil, nil, fmt.Errorf("--suite-runner %q is not a runner tsp can read; use one of: %s", declared, strings.Join(SuiteRunners(), ", "))
 		}
+		// The command's own words may already be that runner: declaring it then says what the command is, not how
+		// to read a wrapper, so the built-in path keeps its reporter flag and the verdict cannot change (#653
+		// review 1, finding 3).
+		if builtin, _, names := builtinSuiteCommand(fields); contains(names, declared) && builtin != nil {
+			return builtin, parser, nil
+		}
 		return fields, parser, nil
 	}
+	argv, parser, _ = builtinSuiteCommand(fields)
+	return argv, parser, nil
+}
+
+// contains reports whether names holds want.
+func contains(names []string, want string) bool {
+	for _, name := range names {
+		if name == want {
+			return true
+		}
+	}
+	return false
+}
+
+// builtinSuiteCommand reads a suite whose own words are one of the runners tsp parses, adding the reporter flag
+// that runner needs, and names the declarable runners it corresponds to.
+func builtinSuiteCommand(fields []string) (argv []string, parser func(string) map[string]bool, names []string) {
 	runner := fields
 	if fields[0] == "npx" && len(fields) > 1 {
 		runner = fields[1:]
 	}
 	if runner[0] == "jest" {
-		return append(fields, "--json"), parseJSJSON, nil
+		return append(fields, "--json"), parseJSJSON, []string{"jest", "npx jest"}
 	}
 	if runner[0] == "vitest" && len(runner) > 1 && runner[1] == "run" {
-		return append(fields, "--reporter=json"), parseJSJSON, nil
+		return append(fields, "--reporter=json"), parseJSJSON, []string{"vitest run", "npx vitest run"}
 	}
 	if fields[0] == "cargo" && len(fields) > 1 && fields[1] == "test" {
-		return fields, parseCargo, nil
+		return fields, parseCargo, []string{"cargo test"}
 	}
 	switch {
 	case fields[0] == "node" && len(fields) > 1 && fields[1] == "--test":
-		return append(fields[:2:2], append([]string{"--test-reporter=tap"}, fields[2:]...)...), parseTAP, nil
+		return append(fields[:2:2], append([]string{"--test-reporter=tap"}, fields[2:]...)...), parseTAP, []string{"node --test"}
 	case fields[0] == "go" && len(fields) > 1 && fields[1] == "test":
-		return append(fields[:2:2], append([]string{"-json"}, fields[2:]...)...), parseGoJSON, nil
+		return append(fields[:2:2], append([]string{"-json"}, fields[2:]...)...), parseGoJSON, []string{"go test"}
 	case fields[0] == "pytest":
-		return append(fields[:1:1], append(pytestFlags(), fields[1:]...)...), parsePytest, nil
+		return append(fields[:1:1], append(pytestFlags(), fields[1:]...)...), parsePytest, []string{"pytest"}
 	case len(fields) > 2 && fields[1] == "-m" && fields[2] == "pytest":
-		return append(fields[:3:3], append(pytestFlags(), fields[3:]...)...), parsePytest, nil
+		return append(fields[:3:3], append(pytestFlags(), fields[3:]...)...), parsePytest, []string{"pytest"}
 	}
 	return fields, nil, nil
 }
@@ -124,7 +147,10 @@ func runCaptureTimed(dir string, argv []string, timeout time.Duration) (int, str
 	_ = os.Remove(report)
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = dir
-	cmd.Env = append(benchProcessEnv(dir, os.Environ()), "PYTHONDONTWRITEBYTECODE=1")
+	// benchGitEnv, not the inherited environment: a suite is run against the tree it is given, so a GIT_DIR a
+	// pre-commit hook exported must not make its git — or a wrapper's `git rev-parse` — answer about the operator's
+	// checkout (#653 review 1, finding 4).
+	cmd.Env = append(benchGitEnv(dir), "PYTHONDONTWRITEBYTECODE=1")
 	boundProcessTree(cmd)
 	var buf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &buf, &buf

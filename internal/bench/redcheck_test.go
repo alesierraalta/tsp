@@ -2,6 +2,7 @@ package bench
 
 import (
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -327,7 +328,7 @@ func TestWitnessNeedsChangedTestsAndAPassingChange(t *testing.T) {
 func TestRedCheckTreeLeavesNoTreeBehindOnFailure(t *testing.T) {
 	dir := redCheckRepo(t)
 	before := redCheckTrees(t)
-	if _, _, _, err := redCheckTree(dir, "no-such-revision", nil); err == nil {
+	if _, _, _, err := redCheckTree(dir, "no-such-revision", nil, false); err == nil {
 		t.Fatal("an unreadable revision must fail")
 	}
 	if after := redCheckTrees(t); after != before {
@@ -674,5 +675,175 @@ func TestGitIdentityMakesTheTreeItsOwnRepository(t *testing.T) {
 	}
 	if err := gitIdentity(tree); err != nil {
 		t.Fatalf("a tree that already has an identity is left alone: %v", err)
+	}
+}
+
+// A host whose global git config signs commits, or points init at a template, must not break the identity: the
+// base tree's repository is plumbing, so a signing prompt, a failing signer or a template that ships hooks would
+// turn every suite run into "could not be judged" (#653 review 1, finding 1).
+func TestGitIdentityIgnoresHostSigningAndTemplates(t *testing.T) {
+	template := t.TempDir()
+	writeFile(t, template, "hooks/pre-commit", "#!/bin/sh\nexit 1\n")
+	cfgDir := t.TempDir()
+	writeFile(t, cfgDir, "gitconfig", "[commit]\n\tgpgsign = true\n[tag]\n\tgpgsign = true\n[gpg]\n\tprogram = /bin/false\n[init]\n\ttemplateDir = "+template+"\n")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(cfgDir, "gitconfig"))
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	tree := t.TempDir()
+	writeFile(t, tree, "a.txt", "a\n")
+	if err := gitIdentity(tree); err != nil {
+		t.Fatalf("gitIdentity under a signing host config: %v", err)
+	}
+	if head, err := gitCommand(tree, nil, "rev-parse", "--verify", "HEAD"); err != nil || strings.TrimSpace(head) == "" {
+		t.Fatalf("HEAD must resolve: %v %q", err, head)
+	}
+	if status, err := gitCommand(tree, nil, "status", "--porcelain"); err != nil || strings.TrimSpace(status) != "" {
+		t.Fatalf("the tree must read clean: %v %q", err, status)
+	}
+}
+
+// A wrapper's report is only what the wrapper chose to print, so a red test of a file the change never touched
+// must not become a witness just because the report dropped it from the base run. This is the review's
+// reproduction: 4 failing tests, the wrapper prints the tail of them, and a change that adds no test opens the
+// gate on an untouched test (#653 review 1, finding 2).
+func TestDeclaredJudgeNeverInventsAWitnessFromATruncatedReport(t *testing.T) {
+	root, base := t.TempDir(), t.TempDir()
+	testA := "def test_a1():\n    pass\n\n\ndef test_a2():\n    pass\n"
+	writeFile(t, root, "tests/test_a.py", testA)
+	writeFile(t, base, "tests/test_a.py", testA)
+	testB := "def test_b():\n    pass\n\n\ndef test_b2():\n    pass\n"
+	writeFile(t, root, "tests/test_b.py", testB)
+	writeFile(t, base, "tests/test_b.py", testB)
+	// The change edited tests/test_a.py only. The truncated reports name neither test_a1 nor test_a2, and the
+	// base run lost tests/test_b.py::test_b to the same truncation.
+	before := map[string]bool{"tests/test_b.py::test_b2": false}
+	after := map[string]bool{"tests/test_b.py::test_b": false, "tests/test_b.py::test_b2": false}
+	red, pins, err := judgeDeclaredTests(root, base, "pytest", []string{"tests/test_a.py"}, before, after)
+	if len(red) != 0 || len(pins) != 0 {
+		t.Fatalf("red = %v pins = %v, want none: tests/test_b.py is not a file the change touched", red, pins)
+	}
+	if !IsNoOutcome(err) {
+		t.Fatalf("err = %v, want the changed file's tests reported as unjudgeable", err)
+	}
+}
+
+// A report that names the change's own new test as failing on base is still a witness, even when the wrapper
+// prints only failures: the test's file says it belongs to the change (#653 review 1, finding 2).
+func TestDeclaredJudgeKeepsAWitnessTheWrappedReportNames(t *testing.T) {
+	root, base := t.TempDir(), t.TempDir()
+	writeFile(t, root, "tests/test_c.py", "def test_c():\n    pass\n")
+	writeFile(t, root, "tests/test_a.py", "def test_a1():\n    pass\n")
+	writeFile(t, base, "tests/test_a.py", "def test_a1():\n    pass\n")
+	before := map[string]bool{"tests/test_a.py::test_a1": true}
+	after := map[string]bool{"tests/test_a.py::test_a1": true, "tests/test_c.py::test_c": false}
+	red, pins, err := judgeDeclaredTests(root, base, "pytest", []string{"tests/test_a.py", "tests/test_c.py"}, before, after)
+	if err != nil || len(pins) != 0 || !reflect.DeepEqual(red, []string{"tests/test_c.py::test_c"}) {
+		t.Fatalf("red = %v pins = %v err = %v, want the new test as the only witness", red, pins, err)
+	}
+	// A new test the report does name as passing pins nothing: it cannot fail on the code it was written for.
+	after["tests/test_c.py::test_c"] = true
+	red, pins, err = judgeDeclaredTests(root, base, "pytest", []string{"tests/test_a.py", "tests/test_c.py"}, before, after)
+	if err != nil || len(red) != 0 || !reflect.DeepEqual(pins, []string{"tests/test_c.py::test_c"}) {
+		t.Fatalf("red = %v pins = %v err = %v, want the new passing test as pins_nothing", red, pins, err)
+	}
+}
+
+// A changed test the report does not name has no outcome to judge: it must never read as a witness or as
+// pinning nothing, and the run is unjudgeable instead (#653 review 1, finding 2).
+func TestDeclaredJudgeRefusesAChangedTestTheReportNeverNames(t *testing.T) {
+	root, base := t.TempDir(), t.TempDir()
+	writeFile(t, root, "tests/test_c.py", "def test_c():\n    pass\n\n\ndef test_d():\n    pass\n")
+	writeFile(t, root, "tests/test_a.py", "def test_a1():\n    pass\n")
+	writeFile(t, base, "tests/test_a.py", "def test_a1():\n    pass\n")
+	before := map[string]bool{"tests/test_a.py::test_a1": true}
+	after := map[string]bool{"tests/test_a.py::test_a1": false, "tests/test_c.py::test_c": false}
+	red, pins, err := judgeDeclaredTests(root, base, "pytest", []string{"tests/test_c.py"}, before, after)
+	if !IsNoOutcome(err) || len(red) != 0 || len(pins) != 0 {
+		t.Fatalf("red = %v pins = %v err = %v, want unjudgeable: test_d never reported", red, pins, err)
+	}
+
+	// The same when the base report is the one that lost it: a test the base file already defines must have an
+	// outcome there, or the change's effect on it is unknown.
+	writeFile(t, root, "tests/test_a.py", "def test_a1():\n    pass\n\n\ndef test_a2():\n    pass\n")
+	writeFile(t, base, "tests/test_a.py", "def test_a1():\n    pass\n\n\ndef test_a2():\n    pass\n")
+	before = map[string]bool{"tests/test_a.py::test_a1": false}
+	after = map[string]bool{"tests/test_a.py::test_a1": false, "tests/test_a.py::test_a2": false}
+	red, pins, err = judgeDeclaredTests(root, base, "pytest", []string{"tests/test_a.py"}, before, after)
+	if !IsNoOutcome(err) || len(red) != 0 || len(pins) != 0 {
+		t.Fatalf("red = %v pins = %v err = %v, want unjudgeable: the base report never named test_a2", red, pins, err)
+	}
+}
+
+// A built-in runner is judged exactly as it always was when the caller declares it: its report is complete, so
+// nothing about it is inferred (#653 review 1, findings 2 and 3).
+func TestDeclaredJudgeKeepsABuiltInReportUnchanged(t *testing.T) {
+	root, base := t.TempDir(), t.TempDir()
+	writeFile(t, root, "go.mod", "module example.com/w\n\ngo 1.21\n")
+	writeFile(t, root, "w_test.go", "package w\n\nimport \"testing\"\n\nfunc TestOld(t *testing.T) {}\n\nfunc TestNew(t *testing.T) {}\n")
+	writeFile(t, base, "w_test.go", "package w\n\nimport \"testing\"\n\nfunc TestOld(t *testing.T) {}\n")
+	before := map[string]bool{"example.com/w.TestOld": true}
+	after := map[string]bool{"example.com/w.TestOld": true, "example.com/w.TestNew": false}
+	red, pins, err := judgeDeclaredTests(root, base, "go test", []string{"w_test.go"}, before, after)
+	if err != nil || len(pins) != 0 || !reflect.DeepEqual(red, []string{"example.com/w.TestNew"}) {
+		t.Fatalf("red = %v pins = %v err = %v, want the new Go test as a witness", red, pins, err)
+	}
+}
+
+// A tree the check cannot remove is reported instead of dropped on the floor: an interrupted run leaves a tree
+// that is now a whole repository larger, and a silent failure hides it (#653 review 1, finding 6).
+func TestDiscardTreeReportsARemovalItCannotFinish(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the directory permissions this test relies on")
+	}
+	parent := t.TempDir()
+	tree := filepath.Join(parent, "tsp-redcheck-unremovable")
+	if err := os.MkdirAll(filepath.Join(tree, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := os.Stderr
+	os.Stderr = w
+	discardTree(tree)
+	os.Stderr = original
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Close()
+	if !strings.Contains(string(body), "tsp-redcheck-unremovable") {
+		t.Fatalf("a removal that could not finish must be reported, got %q", string(body))
+	}
+}
+
+// The identity exists only for a caller-supplied suite: a built-in runner never asks git where it is, and the
+// repository plus its commit is a second copy of the tree every inferred run would pay for (#653 review 1,
+// finding 5).
+func TestRedCheckTreeGivesTheTreeGitsOnlyForACallerSuppliedSuite(t *testing.T) {
+	dir := redCheckRepo(t)
+	_, inferred, _, err := redCheckTree(dir, "HEAD", nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer discardTree(inferred)
+	if _, err := os.Lstat(filepath.Join(inferred, ".git")); err == nil {
+		t.Fatalf("the inferred suite's tree must not carry a repository")
+	}
+	_, supplied, _, err := redCheckTree(dir, "HEAD", nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer discardTree(supplied)
+	if _, err := os.Lstat(filepath.Join(supplied, ".git")); err != nil {
+		t.Fatalf("a caller-supplied suite's tree must carry a repository: %v", err)
 	}
 }

@@ -379,7 +379,9 @@ func stage(fixture, overlay, ws string, tests []string) (string, error) {
 		return "", err
 	}
 	fail := func(err error) (string, error) { os.RemoveAll(dir); return "", err }
-	if err := copyTree(fixture, dir); err != nil {
+	// The fixture may carry a repository of its own (#653). Copying it only to delete it with inheritRepo below
+	// costs a full tree copy, so it is left out of the copy in the first place (#653 review 1, finding 5).
+	if err := copyTreeWithoutRepo(fixture, dir); err != nil {
 		return fail(err)
 	}
 	if overlay != "" {

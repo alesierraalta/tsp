@@ -103,9 +103,10 @@ type Result struct {
 	// as zero. They change no behavior: Run's text and exit are decided without them.
 	ReasonCode string
 	// Unjudgeable says the suite ran but named no per-test outcome, so nothing is known about any single
-	// test. The Text carries the failure that says why; it is a field of its own so a host can tell this
-	// apart from a verdict it reached.
+	// test. Cause is the sentence that says why, on its own, so a host reads the reason without the verdict
+	// text around it; it is a field of its own so a host can tell this apart from a verdict it reached.
 	Unjudgeable  bool
+	Cause        string
 	Suite        string
 	Runners      []string
 	Languages    []string
@@ -703,7 +704,13 @@ func witnessVerdict(root string, files []string, d Deps) Result {
 	}
 	w, err := d.RedCheck(root)
 	if err != nil {
-		return Result{Exit: 1, ReasonCode: ReasonError, Unjudgeable: true, Text: "the new tests could not be judged: " + err.Error()}
+		res := Result{Exit: 1, ReasonCode: ReasonError, Text: "the new tests could not be judged: " + err.Error()}
+		// A suite that ran and named no usable outcome is the one condition a host must be able to tell from its
+		// own verdict; every other failure keeps the reporting it always had (#653 review 1, finding 7).
+		if bench.IsNoOutcome(err) {
+			res.Unjudgeable, res.Cause = true, res.Text
+		}
+		return res
 	}
 	witness := WitnessCounts(w)
 	if len(w.TestFiles) == 0 {
@@ -1014,6 +1021,9 @@ func capNames(paths []string) string {
 func gitAt(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
+	// The repository is the one dir is in: a GIT_DIR a pre-commit hook exported must not make the check answer
+	// about another checkout (#653 review 1, finding 4).
+	cmd.Env = bench.RepoFreeEnv(os.Environ())
 	out, err := cmd.Output()
 	return string(out), err
 }

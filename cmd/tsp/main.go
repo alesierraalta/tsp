@@ -1414,7 +1414,8 @@ func printCheckVerdict(res check.Result) int {
 		Exit         int      `json:"exit"`
 	}{Decision: res.Gate, Reason: res.Reason, Exit: res.Exit, OpenFindings: res.OpenFindings, Unjudgeable: res.Unjudgeable}
 	if res.Unjudgeable {
-		verdict.Detail = strings.TrimSpace(res.Text)
+		// The cause alone, never the verdict text around it: a host reads why the suite could not be judged.
+		verdict.Detail = strings.TrimSpace(res.Cause)
 	}
 	if verdict.Decision == "" {
 		verdict.Decision = "error"
