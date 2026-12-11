@@ -89,15 +89,17 @@ commands:
            every other caller asks. --json prints that level for a host, with the plan's still-open
            Findings rows as open_findings when the plan is what it consulted. Exit 1 when there is
            something to do.
-  redcheck run the tests added or changed since HEAD against HEAD's code and say which new tests
-           fail there (defect witnesses) and which pass (they pin nothing). --since <rev> judges the
-           tests the working tree changed against that commit instead of HEAD, the revision
-           check --since reads, so a test committed with its work unit is still judged against the
-           code before it. --falsify also runs the same tests with the working tree's source change
-           as the candidate fix, names each test witness, wrong_reason, pins_nothing or inverted,
-           then saves that source diff to <git-dir>/tsp/falsify/<UTC timestamp>.patch and restores
-           the source files to HEAD. --json prints one JSON object {test_files, red, pins_nothing,
-           new_code, uncollected, exit} (or {error, exit} on failure) on stdout instead of text;
+  redcheck run the tests added or changed since HEAD -- or since the commit --since names -- against
+           that code and say which new tests fail there (defect witnesses) and which pass (they pin
+           nothing). --since <rev> judges the tests the working tree changed against that commit
+           instead of HEAD, the revision check --since reads, so a test committed with its work unit is
+           still judged against the code before it. --falsify also runs the same tests with the working
+           tree's source change as the candidate fix, names each test witness, wrong_reason,
+           pins_nothing or inverted, then saves that source diff to
+           <git-dir>/tsp/falsify/<UTC timestamp>.patch and restores the source files to HEAD; it judges
+           against HEAD only, so --since is refused with it. --json prints one JSON object
+           {test_files, red, pins_nothing, new_code, uncollected, exit} (or {error, exit} on failure) on
+           stdout instead of text;
            new_code names the identifiers the changed tests reference and the base commit does not
            define, which is why such a package is a witness rather than unjudgeable.
            Exit 0 when at least one new test fails on the unmodified code, 1 when none does or none
@@ -1524,14 +1526,25 @@ func runRedcheck(args []string) int {
 		if *asJSON {
 			return printRedcheckError("redcheck: --json cannot be combined with --falsify", 2)
 		}
+		// Falsify judges the working tree's candidate fix against HEAD and restores the source to HEAD, so a
+		// --since revision would name a base it never judges: silently answering about HEAD is the
+		// typo-as-answer the blank --since check above refuses, so the combination is refused the same way.
+		if strings.TrimSpace(*since) != "" {
+			fmt.Println("tsp redcheck: --falsify judges the working tree's candidate fix against HEAD and restores the source to HEAD, so it cannot take --since: drop one of the two")
+			return 2
+		}
 		return runFalsify(*cwd, *suite, *timeout)
 	}
-	// The TSP run and the check that follows it judge the same revision: --since names the base both read.
+	// The TSP run and the check that follows it judge the same revision: --since names the base both read,
+	// and the text path names that revision instead of assuming HEAD.
+	base := strings.TrimSpace(*since)
 	judge := bench.RedCheck
-	if base := strings.TrimSpace(*since); base != "" {
+	if base != "" {
 		judge = func(dir, suite string, timeout time.Duration) (bench.RedCheckReport, error) {
 			return bench.RedCheckAt(dir, suite, base, timeout)
 		}
+	} else {
+		base = "HEAD"
 	}
 	rep, err := judge(*cwd, *suite, *timeout)
 	if err != nil {
@@ -1545,7 +1558,7 @@ func runRedcheck(args []string) int {
 		return printRedcheckJSON(rep)
 	}
 	if len(rep.TestFiles) == 0 {
-		fmt.Println("tsp redcheck: no test file was added or changed since HEAD, so no defect is pinned.")
+		fmt.Printf("tsp redcheck: no test file was added or changed since %s, so no defect is pinned.\n", base)
 		return 1
 	}
 	fmt.Println("tsp redcheck:", rep.Suite)

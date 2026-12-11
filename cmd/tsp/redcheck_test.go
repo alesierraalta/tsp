@@ -543,3 +543,73 @@ func TestRedcheckSinceJudgesTheCommitRange(t *testing.T) {
 		t.Fatalf("a blank --since is a usage error: code=%d stdout=%q", code, stdout)
 	}
 }
+
+// --falsify judges the working tree's candidate fix against HEAD and restores the source to HEAD, so a --since
+// revision would name a base it never judges: silently judging against HEAD anyway is the typo-as-answer the
+// blank --since check refuses, so the combination is a usage error before anything is saved or restored.
+func TestRedcheckFalsifyRefusesSince(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the CLI")
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go not installed")
+	}
+	bin := buildCLI(t)
+	dir := redcheckRepo(t, "")
+	const fix = "package rc\n\nfunc Order() string { return \"abc\" }\n"
+	if err := os.WriteFile(filepath.Join(dir, "order.go"), []byte(fix), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, out := runRedcheckArgs(t, bin, dir, "--falsify", "--since", "HEAD~1")
+	if code != 2 {
+		t.Fatalf("exit = %d, want 2 (a usage error)\n%s", code, out)
+	}
+	if !strings.Contains(out, "--falsify") || !strings.Contains(out, "--since") {
+		t.Errorf("the refusal names both flags:\n%s", out)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "order.go")); err != nil || string(got) != fix {
+		t.Errorf("a refused run saves and restores nothing: order.go = %q (%v)", got, err)
+	}
+	patches, err := filepath.Glob(filepath.Join(dir, ".git", "tsp", "falsify", "*.patch"))
+	if err != nil || len(patches) != 0 {
+		t.Errorf("patches = %v, %v; want none", patches, err)
+	}
+}
+
+// The text path names the revision it judged: with --since that commit, without it HEAD — and the flagless
+// message stays byte-identical to the one the command always printed.
+func TestRedcheckTextNamesTheJudgedRevision(t *testing.T) {
+	testutil.CeilingGitAt(t, os.TempDir())
+	if testing.Short() {
+		t.Skip("builds the CLI")
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go not installed")
+	}
+	bin := buildCLI(t)
+	dir := redcheckRepo(t, "")
+	// A second commit that changes source only: no test was added or changed against either base, so both
+	// runs end on the "no test file" line, each naming its own revision.
+	if err := os.WriteFile(filepath.Join(dir, "order.go"), []byte("package rc\n\nfunc Order() string { return \"abc\" }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "-A"}, {"commit", "-qm", "source only"}} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	code, out := runRedcheckArgs(t, bin, dir)
+	if code != 1 {
+		t.Fatalf("exit = %d, want 1 (nothing to pin)\n%s", code, out)
+	}
+	if want := "tsp redcheck: no test file was added or changed since HEAD, so no defect is pinned."; !strings.Contains(out, want) {
+		t.Errorf("without --since the message stays byte-identical:\n%s", out)
+	}
+	code, out = runRedcheckArgs(t, bin, dir, "--since", "HEAD~1")
+	if code != 1 {
+		t.Fatalf("exit = %d, want 1 (nothing to pin)\n%s", code, out)
+	}
+	if want := "tsp redcheck: no test file was added or changed since HEAD~1, so no defect is pinned."; !strings.Contains(out, want) {
+		t.Errorf("with --since the message names the revision it judged:\n%s", out)
+	}
+}
