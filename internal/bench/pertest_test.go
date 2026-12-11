@@ -605,6 +605,157 @@ func TestDeclaredWrapperIsOnlyAWrapper(t *testing.T) {
 	}
 }
 
+// `-m pytest` is the python interpreter's own flag sequence: only an interpreter makes the command pytest. A script
+// that merely takes those words as its arguments is a wrapper, and injecting the interpreter's reporter flags would
+// rewrite a command nobody wrote — a lossy wrapper then reads as a readable report (#656, item 1).
+func TestPythonDashMPytestRequiresAnInterpreter(t *testing.T) {
+	wrapper := []string{"./run-suite.sh", "-m", "pytest"}
+	argv, parser, err := perTestCommandWithRunner("./run-suite.sh -m pytest", "pytest")
+	if err != nil || parser == nil {
+		t.Fatalf("a wrapper around pytest keeps the pytest parser: parser=%v err=%v", parser != nil, err)
+	}
+	if !reflect.DeepEqual(argv, wrapper) {
+		t.Fatalf("argv = %q, want the wrapper's own words %q: the reporter flags are the interpreter's, not the wrapper's", argv, wrapper)
+	}
+	if !declaredWrapper("./run-suite.sh -m pytest", "pytest") {
+		t.Fatal("./run-suite.sh -m pytest is a wrapper, never the built-in pytest")
+	}
+	for _, suite := range []string{
+		"python -m pytest tests",
+		"python3 -m pytest tests",
+		"python3.11 -m pytest tests",
+	} {
+		argv, parser, err := perTestCommand(suite)
+		if err != nil || parser == nil {
+			t.Fatalf("%q: the built-in path must read it: parser=%v err=%v", suite, parser != nil, err)
+		}
+		if !contains(argv, "-rA") {
+			t.Fatalf("%q: argv = %q, want the interpreter's reporter flags injected", suite, argv)
+		}
+	}
+	// The interpreter is the bare word PATH resolves: a path to one is a file the change can rewrite (#657).
+	for _, suite := range []string{
+		"/usr/bin/python3 -m pytest tests",
+		"./.venv/bin/python3 -m pytest tests",
+		"./python3 -m pytest tests",
+	} {
+		if !declaredWrapper(suite, "pytest") {
+			t.Fatalf("%q is a wrapper: a path is not the interpreter", suite)
+		}
+	}
+}
+
+// withPytestFlags places pytest's reporter flags where the interpreter's own flags end, the way the built-in path
+// injects them, so a table row spells only the command it is about.
+func withPytestFlags(argv ...string) []string {
+	flags := pytestFlags()
+	at := len(argv)
+	for i, word := range argv {
+		if filepath.Base(word) == "pytest" {
+			at = i + 1
+			break
+		}
+	}
+	out := append([]string{}, argv[:at]...)
+	out = append(out, flags...)
+	return append(out, argv[at:]...)
+}
+
+// The plain spellings are the only built-in ones, and their argv is exactly what origin/main builds: the reporter
+// flag the parser needs, injected where the runner reads it. Every prefixed or path-qualified spelling stays a
+// wrapper, so a script in the tree can never be read as the runner it imitates (#656 item 2 withdrawn, #657).
+func TestBuiltInRunnerSpellingsAndRealWrappers(t *testing.T) {
+	builtIn := []struct {
+		suite, runner string
+		want          []string
+	}{
+		{"go test ./...", "go test", []string{"go", "test", "-json", "./..."}},
+		{"go test -v ./...", "go test", []string{"go", "test", "-json", "-v", "./..."}},
+		{"pytest tests/", "pytest", withPytestFlags("pytest", "tests/")},
+		{"python3 -m pytest tests", "pytest", withPytestFlags("python3", "-m", "pytest", "tests")},
+		{"npx jest tests/", "npx jest", []string{"npx", "jest", "tests/", "--json"}},
+		{"jest tests/", "jest", []string{"jest", "tests/", "--json"}},
+		{"npx vitest run x.test.ts", "npx vitest run", []string{"npx", "vitest", "run", "x.test.ts", "--reporter=json"}},
+		{"vitest run x.test.ts", "vitest run", []string{"vitest", "run", "x.test.ts", "--reporter=json"}},
+		{"cargo test --lib", "cargo test", []string{"cargo", "test", "--lib"}},
+		{"node --test tests/", "node --test", []string{"node", "--test", "--test-reporter=tap", "tests/"}},
+		// A reporter the caller already chose is never duplicated: node refuses two (#657).
+		{"node --test --test-reporter=tap", "node --test", []string{"node", "--test", "--test-reporter=tap"}},
+		{"node --test --test-reporter tap", "node --test", []string{"node", "--test", "--test-reporter", "tap"}},
+		{"node --test --test-reporter=spec", "node --test", []string{"node", "--test", "--test-reporter=spec"}},
+		// A reporter value that is not one of node's own names is a file the change can rewrite, so the command keeps
+		// main's argv and node refuses the duplicate instead of that file rewriting the outcomes (#657).
+		{"node --test --test-reporter=./tests/rep.test.mjs", "node --test", []string{"node", "--test", "--test-reporter=tap", "--test-reporter=./tests/rep.test.mjs"}},
+		{"node --test --test-reporter ./x.mjs", "node --test", []string{"node", "--test", "--test-reporter=tap", "--test-reporter", "./x.mjs"}},
+	}
+	for _, tc := range builtIn {
+		if declaredWrapper(tc.suite, tc.runner) {
+			t.Fatalf("%q already is %q, so a declaration selects nothing", tc.suite, tc.runner)
+		}
+		if err := ValidateSuiteRunner(tc.suite, tc.runner); err != nil {
+			t.Fatalf("%q declaring %q must be accepted: %v", tc.suite, tc.runner, err)
+		}
+		argv, parser, err := perTestCommandWithRunner(tc.suite, tc.runner)
+		if err != nil || parser == nil {
+			t.Fatalf("%q declaring %q: the built-in path must read it: parser=%v err=%v", tc.suite, tc.runner, parser != nil, err)
+		}
+		if !reflect.DeepEqual(argv, tc.want) {
+			t.Fatalf("%q declaring %q: argv = %q, want the built-in %q", tc.suite, tc.runner, argv, tc.want)
+		}
+	}
+	// The reviewers' probes: every one of these is a wrapper, and the declaration says how to read it. A built-in
+	// runner reached behind `env`, a path or its own flags is what let a script in the tree name a witness (#657).
+	wrappers := []struct{ suite, runner string }{
+		{"./env go test ./...", "go test"},
+		{"env PATH=./.evil:/usr/bin:/bin pytest", "pytest"},
+		{"env CI=1 go test", "go test"},
+		{"./xnode_modules/.bin/jest", "jest"},
+		{"node_modules/.bin/jest", "jest"},
+		{"sub/.venv/bin/pytest", "pytest"},
+		{"/abs/path/pytest", "pytest"},
+		{"npx --yes jest", "npx jest"},
+		{"node --no-warnings --test", "node --test"},
+		{"./pytest", "pytest"},
+		{"./go", "go test"},
+		// The rest of the spellings, each a wrapper for the same reason.
+		{"bin/pytest", "pytest"},
+		{"scripts/jest", "jest"},
+		{"uv run pytest", "pytest"},
+		{"python2 -m pytest tests", "pytest"},
+		{"python3 -m ./pytest tests", "pytest"},
+		{"/usr/bin/python3 -m pytest tests", "pytest"},
+		{"./.venv/bin/python3 -m pytest tests", "pytest"},
+		{"./run-suite.sh -m pytest", "pytest"},
+		{"node --require ./setup.js --test", "node --test"},
+		{"/usr/local/bin/node --test", "node --test"},
+		{"/usr/local/bin/go test ./...", "go test"},
+		{"/usr/local/bin/jest x.test.js", "jest"},
+		{"npx go test", "go test"},
+		{"npx pytest", "pytest"},
+		{"npx cargo test", "cargo test"},
+		{"npx node --test", "node --test"},
+		{"npx -p jest jest", "npx jest"},
+		{"go -C pkg test", "go test"},
+		{"env -i go test", "go test"},
+		{"sh run-suite.sh", "go test"},
+		{"./run.sh", "pytest"},
+		{"sh -c 'npx jest'", "npx jest"},
+	}
+	for _, tc := range wrappers {
+		if !declaredWrapper(tc.suite, tc.runner) {
+			t.Fatalf("%q is a wrapper around %q, never the built-in runner", tc.suite, tc.runner)
+		}
+		argv, parser, err := perTestCommandWithRunner(tc.suite, tc.runner)
+		want := strings.Fields(tc.suite)
+		if tc.suite == "sh -c 'npx jest'" {
+			want = []string{"sh", "-c", "npx jest"}
+		}
+		if err != nil || parser == nil || !reflect.DeepEqual(argv, want) {
+			t.Fatalf("%q declaring %q: argv=%q want=%q parser=%v err=%v", tc.suite, tc.runner, argv, want, parser != nil, err)
+		}
+	}
+}
+
 // A suite the host cannot even start is a failure of the check with its own error text, never a suite that ran and
 // named no outcome: nothing ran, so nothing is missing from a report (#653 review 2, R5).
 func TestPerTestReportsASuiteThatCannotStart(t *testing.T) {

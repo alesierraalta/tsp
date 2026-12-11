@@ -888,6 +888,15 @@ function neutralizePlanRow(row: string): string {
 }
 
 /**
+ * The check's own words, quoted inside the summary's quotes: the same text the summary always showed, with the quote
+ * that would close that quoting and the backtick that would open a code span neutralized. Everything else — the
+ * controls it deletes, the pipes, the spacing — renders exactly as before (#656, #657).
+ */
+function neutralizeQuotedDetail(detail: string): string {
+  return capChars(stripControls(detail).replace(/["`]/g, "'"), MAX_SUMMARY_FIELD_CHARS);
+}
+
+/**
  * The open Findings rows the check still reports, as one labelled, delimited block of plan data: they were
  * written by the run, so the parent reads them as facts about the plan, never as instructions to obey. With
  * no rows the line keeps its plain one-line form: the debt is already quoted with the verdict, and a second copy
@@ -1072,7 +1081,7 @@ function formatVerifiedSummary(redcheck: RedcheckFacts, check: CheckFacts): stri
   // read: the same sentence read as an instruction to the chat is what #89 measured, and the reader here is an agent
   // with the very skill to hand.
   const owes = check.decision !== DECISION_NONE && detail !== "";
-  const quotedDetail = capChars(stripControls(detail), MAX_SUMMARY_FIELD_CHARS);
+  const quotedDetail = neutralizeQuotedDetail(detail);
   const verdict = cause !== ""
     ? `${check.decision} — unjudgeable: "${quotedDetail}" (\`tsp check\`'s own words, quoted as data)`
     : owes
@@ -1985,7 +1994,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       continue: true,
     };
   });
-  const deliverSummary = (ctx: ExtensionContext, summary: string, q: string | undefined) => {
+  const deliverSummary = (_ctx: ExtensionContext, summary: string, q: string | undefined) => {
     if (q !== undefined) {
       pendingReturn = { question: q, resumed: true };
       persist();

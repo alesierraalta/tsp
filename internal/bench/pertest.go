@@ -53,13 +53,6 @@ func SuiteRunners() []string {
 	return names
 }
 
-// IsSuiteRunner reports whether name is a runner a wrapper may declare, so a typo is refused at the flag
-// instead of becoming the tree's cannot-judge answer.
-func IsSuiteRunner(name string) bool {
-	_, ok := suiteRunnerParsers[strings.Join(strings.Fields(name), " ")]
-	return ok
-}
-
 // perTestCommandWithRunner reads a suite through its own words, or, when the caller declared the runner a
 // wrapper executes, keeps the wrapper's words whole and reads its output with that runner's parser. The
 // runner's reporter flags are not added: they are the runner's flags, and the wrapper need not accept them,
@@ -136,7 +129,11 @@ func contains(names []string, want string) bool {
 }
 
 // builtinSuiteCommand reads a suite whose own words are one of the runners tsp parses, adding the reporter flag
-// that runner needs, and names the declarable runners it corresponds to.
+// that runner needs, and names the declarable runners it corresponds to. The words must be the runner's own, as the
+// caller wrote them: a prefixed or path-qualified spelling — `env CI=1 go test`, `./pytest`, `node_modules/.bin/jest`,
+// `/usr/bin/go test` — stays a wrapper. A script inside the judged tree is a file the change can rewrite, so reading
+// its output as the runner's own would let it name an untouched test as a witness (#657). The one guard a bare word
+// cannot fake is a `-m pytest` command's first word, which must be a Python interpreter (#656).
 func builtinSuiteCommand(fields []string) (argv []string, parser func(string) map[string]bool, names []string) {
 	runner := fields
 	if fields[0] == "npx" && len(fields) > 1 {
@@ -153,15 +150,82 @@ func builtinSuiteCommand(fields []string) (argv []string, parser func(string) ma
 	}
 	switch {
 	case fields[0] == "node" && len(fields) > 1 && fields[1] == "--test":
+		// Node refuses a second reporter (ERR_INVALID_ARG_VALUE), so a command that already names one of node's own runs
+		// as written; any other value is a file in the judged tree and keeps main's argv (#657).
+		if namesBuiltinTestReporter(fields) {
+			return fields, parseTAP, []string{"node --test"}
+		}
 		return append(fields[:2:2], append([]string{"--test-reporter=tap"}, fields[2:]...)...), parseTAP, []string{"node --test"}
 	case fields[0] == "go" && len(fields) > 1 && fields[1] == "test":
 		return append(fields[:2:2], append([]string{"-json"}, fields[2:]...)...), parseGoJSON, []string{"go test"}
 	case fields[0] == "pytest":
 		return append(fields[:1:1], append(pytestFlags(), fields[1:]...)...), parsePytest, []string{"pytest"}
-	case len(fields) > 2 && fields[1] == "-m" && fields[2] == "pytest":
+	case len(fields) > 2 && pythonInterpreter(fields[0]) && fields[1] == "-m" && fields[2] == "pytest":
 		return append(fields[:3:3], append(pytestFlags(), fields[3:]...)...), parsePytest, []string{"pytest"}
 	}
 	return fields, nil, nil
+}
+
+// nodeTestReporters are the reporter names node ships. Only these are the runner's own reporter: every other value is
+// a module or a path — a file the judged tree holds, so a file the change can rewrite.
+var nodeTestReporters = map[string]bool{"dot": true, "junit": true, "lcov": true, "spec": true, "tap": true}
+
+// namesBuiltinTestReporter reports whether every node reporter the command names, in the `=` or the separate-value
+// form, is one of node's own: adding a second reporter to that command would make node exit with
+// ERR_INVALID_ARG_VALUE (#657).
+//
+// A value that is not a built-in name — `--test-reporter=./tests/rep.test.mjs` — is a file the change can rewrite, so
+// the command is treated as one with no reporter: the reporter flag is injected exactly as origin/main does, node
+// refuses the duplicate, and the run is unjudgeable instead of the in-tree file rewriting the outcomes into a false
+// per-test verdict (#657).
+func namesBuiltinTestReporter(fields []string) bool {
+	found := false
+	for i := 0; i < len(fields); i++ {
+		if fields[i] == "--test-reporter" {
+			if i+1 >= len(fields) || !nodeTestReporters[fields[i+1]] {
+				return false
+			}
+			found = true
+			i++
+			continue
+		}
+		value, ok := strings.CutPrefix(fields[i], "--test-reporter=")
+		if !ok {
+			continue
+		}
+		if !nodeTestReporters[value] {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+// pythonInterpreter reports whether name is a Python interpreter a `-m pytest` command actually runs: python, python3,
+// or a versioned python3.N. The word must be the interpreter's bare name, the way PATH resolves it — a path is a file
+// the change can rewrite, so `/usr/bin/python3 -m pytest` and `./python3 -m pytest` stay wrappers (#656, #657).
+func pythonInterpreter(name string) bool {
+	rest, ok := strings.CutPrefix(name, "python")
+	if !ok {
+		return false
+	}
+	version, ok := strings.CutPrefix(rest, "3")
+	if !ok {
+		return rest == ""
+	}
+	if version == "" {
+		return true
+	}
+	minor, ok := strings.CutPrefix(version, ".")
+	if !ok || minor == "" {
+		return false
+	}
+	for _, r := range minor {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // runCapture runs argv in dir and returns the exit code with the complete combined output.

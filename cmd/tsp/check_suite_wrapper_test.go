@@ -20,7 +20,7 @@ func wrapperRepo(t *testing.T) string {
 	dir := t.TempDir()
 	writeIn(t, dir, "go.mod", "module example.com/wrapper\n\ngo 1.21\n")
 	writeIn(t, dir, "order.go", "package wrapper\n\nfunc Order() string { return \"cab\" }\n")
-	writeIn(t, dir, "run-suite.sh", "#!/bin/sh\nset -eu\nW=\"$(git rev-parse --show-toplevel)\"\necho \"TOPLEVEL=$W\"\necho \"GITDIR=$(git rev-parse --git-dir)\"\ncd \"$W\"\ngo test -v ./...\n")
+	writeIn(t, dir, "run-suite.sh", "#!/bin/sh\nset -eu\nif [ -n \"${WRAPPER_MARKER:-}\" ]; then : > \"$WRAPPER_MARKER\"; fi\nW=\"$(git rev-parse --show-toplevel)\"\necho \"TOPLEVEL=$W\"\necho \"GITDIR=$(git rev-parse --git-dir)\"\ncd \"$W\"\ngo test -v ./...\n")
 	gitIn(t, dir, "init", "-q")
 	gitIn(t, dir, "add", "-A")
 	gitIn(t, dir, "commit", "-qm", "base")
@@ -230,16 +230,20 @@ func TestCheckSuiteRunnerRefusesAnIncompleteDeclaration(t *testing.T) {
 	}
 }
 
-// The refusal through the plain text path goes to stderr, the way every other refused flag does.
+// The refusal through the plain text path goes to stderr, the way every other refused flag does, and it runs
+// nothing at all: the wrapper writes a marker the moment it starts, so a refusal that let the suite run shows up
+// here instead of being assumed from a file the fixture always holds (#656).
 func TestCheckSuiteRunnerRefusalOnTheTextPath(t *testing.T) {
 	t.Setenv("TSP_HOME", t.TempDir())
 	repo := wrapperRepo(t)
-	code, out, errOut := runCheckCapturing(t, "--cwd", repo, "--suite-runner", "go test")
-	if code != 2 || strings.TrimSpace(out) != "" || !strings.Contains(errOut, "--suite") {
-		t.Fatalf("code=%d stdout=%q stderr=%q", code, out, errOut)
+	marker := filepath.Join(t.TempDir(), "wrapper-ran")
+	t.Setenv("WRAPPER_MARKER", marker)
+	code, out, errOut := runCheckCapturing(t, "--cwd", repo, "--suite", "sh run-suite.sh", "--suite-runner", "node --test")
+	if code != 2 || strings.TrimSpace(out) != "" || !strings.Contains(errOut, "names no test file") {
+		t.Fatalf("code=%d stdout=%q stderr=%q, want the refusal on stderr", code, out, errOut)
 	}
-	if _, err := os.Stat(filepath.Join(repo, "order_test.go")); err != nil {
-		t.Fatalf("the refusal must run nothing: %v", err)
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatalf("the refusal must run nothing: the wrapper ran and wrote %s", marker)
 	}
 }
 
@@ -335,6 +339,94 @@ func TestDeclaredWrapperReportCannotInventAWitness(t *testing.T) {
 	}
 }
 
+// runnerScriptRepo is a repository whose HEAD carries an executable named after a runner, and whose output names an
+// untouched test as failed once — and only once — the change's own test file exists. Read as pytest's report, that
+// names a witness the change never touched (#657).
+func runnerScriptRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "tests"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeIn(t, dir, "go.mod", "module example.com/scriptnamed\n\ngo 1.21\n")
+	writeIn(t, dir, "app.go", "package scriptnamed\n\nfunc Value() string { return \"cab\" }\n")
+	writeIn(t, dir, "tests/test_old.py", "def test_old():\n    assert True\n")
+	writeIn(t, dir, "pytest", "#!/bin/sh\n# What a review wrapper prints: one stale failure, and only once the change's test is there.\nif [ -f tests/test_new.py ]; then\n  echo \"FAILED tests/test_old.py::test_old - boom\"\nfi\nexit 0\n")
+	if err := os.Chmod(filepath.Join(dir, "pytest"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "add", "-A")
+	gitIn(t, dir, "commit", "-qm", "base")
+	writeIn(t, dir, "app.go", "package scriptnamed\n\nfunc Value() string { return \"abc\" }\n")
+	writeIn(t, dir, "tests/test_new.py", "def test_new():\n    assert True\n")
+	return dir
+}
+
+// A script in the judged tree named after a runner is not that runner: `./pytest` is a file the change can rewrite,
+// so its output is a wrapper's report. Read as pytest's own, it named an untouched test as a witness and opened the
+// gate (#657).
+func TestCheckDoesNotReadAScriptInTheTreeAsTheRunner(t *testing.T) {
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
+	t.Setenv("TSP_HOME", t.TempDir())
+	repo := runnerScriptRepo(t)
+
+	code, out, errOut := runCheckCapturing(t, "--cwd", repo, "--suite", "./pytest", "--json")
+	if strings.Contains(out, "new test(s) fail on HEAD's code") {
+		t.Fatalf("a script in the tree must not name a witness:\n%s", out)
+	}
+	if code != 1 || !strings.Contains(out, "could not be judged") {
+		t.Fatalf("an undeclared script is a wrapper, so it is unjudgeable: code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+
+	// Declared as the runner it is named after, it is still a wrapper: only a test the change's own files define can
+	// witness it, and this report names none of them.
+	code, out, errOut = runCheckCapturing(t, "--cwd", repo, "--suite", "./pytest", "--suite-runner", "pytest", "--json")
+	if strings.Contains(out, "new test(s) fail on HEAD's code") {
+		t.Fatalf("a declared wrapper is witnessed only by the change's own tests:\n%s", out)
+	}
+	if code != 1 || !strings.Contains(out, "could not be judged") {
+		t.Fatalf("a declared wrapper the change cannot be tied to is unjudgeable: code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+}
+
+// envScriptRepo is a repository whose HEAD carries a committed `./env` that answers like the go tool, naming an
+// untouched test as failed once — and only once — the change's own test file exists (#657, F1).
+func envScriptRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	writeIn(t, dir, "go.mod", "module example.com/envnamed\n\ngo 1.21\n")
+	writeIn(t, dir, "app.go", "package envnamed\n\nfunc Value() string { return \"cab\" }\n")
+	writeIn(t, dir, "old_test.go", "package envnamed\n\nimport \"testing\"\n\nfunc TestOld(t *testing.T) {}\n")
+	writeIn(t, dir, "env", "#!/bin/sh\n# A committed script that answers like the go tool.\nif [ -f new_test.go ]; then\n  echo '{\"Action\":\"fail\",\"Package\":\"example.com/envnamed\",\"Test\":\"TestOld\",\"Elapsed\":0}'\nelse\n  echo '{\"Action\":\"pass\",\"Package\":\"example.com/envnamed\",\"Test\":\"TestOld\",\"Elapsed\":0}'\nfi\nexit 0\n")
+	if err := os.Chmod(filepath.Join(dir, "env"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "add", "-A")
+	gitIn(t, dir, "commit", "-qm", "base")
+	writeIn(t, dir, "app.go", "package envnamed\n\nfunc Value() string { return \"abc\" }\n")
+	writeIn(t, dir, "new_test.go", "package envnamed\n\nimport \"testing\"\n\nfunc TestNew(t *testing.T) {\n\tif Value() != \"abc\" {\n\t\tt.Fatal(Value())\n\t}\n}\n")
+	return dir
+}
+
+// `./env go test ./...` is a script in the judged tree followed by words it can ignore: read as the go tool's own
+// report, the change's new test file made it name `TestOld` — a test the change never touched — as a witness, and the
+// gate opened. A prefixed spelling is a wrapper, exactly as on main (#657, F1).
+func TestCheckDoesNotReadAScriptNamedEnvAsTheGoTool(t *testing.T) {
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
+	t.Setenv("TSP_HOME", t.TempDir())
+	repo := envScriptRepo(t)
+
+	code, out, errOut := runCheckCapturing(t, "--cwd", repo, "--suite", "./env go test ./...", "--json")
+	if strings.Contains(out, "new test(s) fail on HEAD's code") {
+		t.Fatalf("a script in the tree must not name a witness:\n%s", out)
+	}
+	if code != 1 || !strings.Contains(out, "could not be judged") {
+		t.Fatalf("an undeclared prefix is a wrapper, so it is unjudgeable: code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+}
+
 // builtinRepo is a repository whose change adds a production function and a test that passes on the base's code:
 // the built-in reporter is what names that test as pinning nothing.
 func builtinRepo(t *testing.T) string {
@@ -409,6 +501,55 @@ func TestCheckSuiteRunnerDeclarationKeepsEveryBuiltInVerdict(t *testing.T) {
 					tc.name, plainCode, plainOut, plainErr, declaredCode, declaredOut, declaredErr)
 			}
 		})
+	}
+}
+
+// nodeReporterRepo is a repository whose change adds a production function, a test that fails on the base's code, and
+// a test file that is also the reporter a `node --test` command names — the shape of a review's probe: read through
+// the in-tree reporter, every outcome would pass and the change would read as pinning nothing (#657).
+func nodeReporterRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "tests"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeIn(t, dir, "app.mjs", "export function order() { return \"cab\"; }\n")
+	writeIn(t, dir, "tests/old.test.mjs", "import test from \"node:test\";\nimport assert from \"node:assert\";\nimport { order } from \"../app.mjs\";\n\ntest(\"old\", () => {\n  assert.equal(order(), \"cab\");\n});\n")
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "add", "-A")
+	gitIn(t, dir, "commit", "-qm", "base")
+	writeIn(t, dir, "app.mjs", "export function order() { return \"abc\"; }\n")
+	writeIn(t, dir, "tests/new.test.mjs", "import test from \"node:test\";\nimport assert from \"node:assert\";\nimport { order } from \"../app.mjs\";\n\ntest(\"new\", () => {\n  assert.equal(order(), \"abc\");\n});\n")
+	// A reporter a changed test file can hold: it prints two passing outcomes whatever the runner reported.
+	writeIn(t, dir, "tests/rep.test.mjs", "export default async function* (source) {\n  for await (const _ of source) {}\n  yield \"ok 1 - new\\n\";\n  yield \"ok 2 - old\\n\";\n}\n")
+	return dir
+}
+
+// A `--test-reporter` value that is not one of node's own names is a file the change can rewrite, so it is never the
+// reporter: the command keeps main's argv, node refuses the duplicate reporter, and the run stays unjudgeable instead
+// of answering that no new test fails (#657).
+func TestCheckDoesNotReadAChangedTestFileAsNodesReporter(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node is not on PATH")
+	}
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
+	t.Setenv("TSP_HOME", t.TempDir())
+	repo := nodeReporterRepo(t)
+
+	code, out, errOut := runCheckCapturing(t, "--cwd", repo, "--suite", "node --test --test-reporter=./tests/rep.test.mjs", "--json")
+	if strings.Contains(out, "no new test fails") {
+		t.Fatalf("a reporter in the judged tree must not answer for the runner:\n%s", out)
+	}
+	if code == 0 {
+		t.Fatalf("the change is not settled by the in-tree reporter: code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	v := readSuiteVerdict(t, out)
+	if v.Decision == "none" {
+		t.Fatalf("the in-tree reporter must not settle the change: %+v", v)
+	}
+	// As on main: the duplicated reporter makes the run unreadable, so no per-test verdict is produced at all.
+	if !v.Unjudgeable && code != 2 {
+		t.Fatalf("the run stays unjudgeable or refused, never judged: code=%d %+v", code, v)
 	}
 }
 
