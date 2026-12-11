@@ -3517,8 +3517,37 @@ test("an unjudgeable check shows its cause in the summary (#653 B1)", async () =
   assert.equal(h.sent.length, 1);
   const [summary] = h.sent;
   assert.match(summary, /unjudgeable/, "the summary says the check could not judge the suite");
-  assert.match(summary, /could not be run test by test with "sh run-suite\.sh"/, "the cause is the check's detail");
+  assert.match(summary, /could not be run test by test with 'sh run-suite\.sh'/, "the cause is the check's detail, with its quote neutralized like a plan row");
   assert.match(summary, /boom/);
+});
+
+// The detail is the check's own words, quoted inside the summary's quotes, so a quote or a backtick in it must not
+// close the quoting or open a code span the reader trusts, its newlines must not start a line of their own, and the
+// field keeps the cap the summary gives every field. The same rule the plan rows already get (#656).
+test("the check's detail is neutralized before it is quoted in the summary (#656)", async () => {
+  const detail = `the new tests could not be judged: "boom" and \`tail -n 3\`\nsecond line\t${"z".repeat(600)}`;
+  const h = offerHarness({
+    check: {
+      stdout: JSON.stringify({ decision: "ask", debt: "d", reason: GATE_REASON, exit: 1, unjudgeable: true, detail }),
+      stderr: "",
+      code: 1,
+    },
+    redcheck: { stdout: JSON.stringify({ test_files: [], red: [], pins_nothing: [] }), stderr: "", code: 0 },
+  });
+  await h.run("change a", [["edit", "src/a.ts"]]);
+  assert.equal(h.sent.length, 1);
+  const [summary] = h.sent;
+  const verdict = summary.split("\n").find((line) => line.startsWith("- check verdict: "));
+  assert.ok(verdict, `the verdict is one line of the summary:\n${summary}`);
+  assert.match(verdict, /unjudgeable/, "the cause is still shown as the cause");
+  assert.ok(!verdict.includes('"boom"'), `a quote in the detail never reaches the reader as one: ${verdict}`);
+  assert.match(verdict, /'boom'/);
+  assert.ok(!verdict.includes("`tail -n 3`"), `a backtick in the detail never opens a code span: ${verdict}`);
+  assert.match(verdict, /'tail -n 3'/);
+  assert.match(verdict, /second line/, "a newline in the detail stays on the line it was quoted on");
+  assert.ok(!/z{400}/.test(summary), "the quoted field keeps its own cap");
+  assert.ok(summary.length <= MAX_SUMMARY_CHARS, "and the summary keeps its cap");
+  assert.ok(summary.isWellFormed());
 });
 
 test("summary enforces MAX_SUMMARY_CHARS cap and stays well-formed (S3)", async () => {

@@ -20,7 +20,7 @@ func wrapperRepo(t *testing.T) string {
 	dir := t.TempDir()
 	writeIn(t, dir, "go.mod", "module example.com/wrapper\n\ngo 1.21\n")
 	writeIn(t, dir, "order.go", "package wrapper\n\nfunc Order() string { return \"cab\" }\n")
-	writeIn(t, dir, "run-suite.sh", "#!/bin/sh\nset -eu\nW=\"$(git rev-parse --show-toplevel)\"\necho \"TOPLEVEL=$W\"\necho \"GITDIR=$(git rev-parse --git-dir)\"\ncd \"$W\"\ngo test -v ./...\n")
+	writeIn(t, dir, "run-suite.sh", "#!/bin/sh\nset -eu\nif [ -n \"${WRAPPER_MARKER:-}\" ]; then : > \"$WRAPPER_MARKER\"; fi\nW=\"$(git rev-parse --show-toplevel)\"\necho \"TOPLEVEL=$W\"\necho \"GITDIR=$(git rev-parse --git-dir)\"\ncd \"$W\"\ngo test -v ./...\n")
 	gitIn(t, dir, "init", "-q")
 	gitIn(t, dir, "add", "-A")
 	gitIn(t, dir, "commit", "-qm", "base")
@@ -230,16 +230,20 @@ func TestCheckSuiteRunnerRefusesAnIncompleteDeclaration(t *testing.T) {
 	}
 }
 
-// The refusal through the plain text path goes to stderr, the way every other refused flag does.
+// The refusal through the plain text path goes to stderr, the way every other refused flag does, and it runs
+// nothing at all: the wrapper writes a marker the moment it starts, so a refusal that let the suite run shows up
+// here instead of being assumed from a file the fixture always holds (#656).
 func TestCheckSuiteRunnerRefusalOnTheTextPath(t *testing.T) {
 	t.Setenv("TSP_HOME", t.TempDir())
 	repo := wrapperRepo(t)
-	code, out, errOut := runCheckCapturing(t, "--cwd", repo, "--suite-runner", "go test")
-	if code != 2 || strings.TrimSpace(out) != "" || !strings.Contains(errOut, "--suite") {
-		t.Fatalf("code=%d stdout=%q stderr=%q", code, out, errOut)
+	marker := filepath.Join(t.TempDir(), "wrapper-ran")
+	t.Setenv("WRAPPER_MARKER", marker)
+	code, out, errOut := runCheckCapturing(t, "--cwd", repo, "--suite", "sh run-suite.sh", "--suite-runner", "node --test")
+	if code != 2 || strings.TrimSpace(out) != "" || !strings.Contains(errOut, "names no test file") {
+		t.Fatalf("code=%d stdout=%q stderr=%q, want the refusal on stderr", code, out, errOut)
 	}
-	if _, err := os.Stat(filepath.Join(repo, "order_test.go")); err != nil {
-		t.Fatalf("the refusal must run nothing: %v", err)
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatalf("the refusal must run nothing: the wrapper ran and wrote %s", marker)
 	}
 }
 

@@ -878,13 +878,27 @@ function capPlanRowBytes(text: string): string {
   return text;
 }
 
-function neutralizePlanRow(row: string): string {
-  let s = row.replace(ANSI_SEQUENCE, "").replace(/[\n\r\t\u0000-\u001f\u007f-\u009f]/g, " ");
+/** One line of text taken from the run: no escapes, no control characters, and no markup a reader could open. */
+function neutralizeRowText(text: string): string {
+  let s = text.replace(ANSI_SEQUENCE, "").replace(/[\n\r\t\u0000-\u001f\u007f-\u009f]/g, " ");
   s = s.split(/\s+/).filter(Boolean).join(" ");
-  s = s.replace(/[|`]/g, (c) => (c === "|" ? "/" : "'"));
+  return s.replace(/[|`]/g, (c) => (c === "|" ? "/" : "'"));
+}
+
+function neutralizePlanRow(row: string): string {
+  const s = neutralizeRowText(row);
   if (INSTRUCTION_SHAPED_ROW.test(s)) return "[a row shaped like an instruction, not quoted]";
-  s = capPlanRowBytes(s);
-  return s === "" ? "[empty]" : s;
+  const capped = capPlanRowBytes(s);
+  return capped === "" ? "[empty]" : capped;
+}
+
+/**
+ * The check's own words, quoted inside the summary's quotes: the plan row's rule, plus the double quote that would
+ * close the quoting the reader trusts. The field keeps the cap every other field of the summary gets, so a long
+ * detail cannot spend the summary's budget on itself (#656).
+ */
+function neutralizeQuotedDetail(detail: string): string {
+  return capChars(neutralizeRowText(detail).replace(/"/g, "'"), MAX_SUMMARY_FIELD_CHARS);
 }
 
 /**
@@ -1072,7 +1086,7 @@ function formatVerifiedSummary(redcheck: RedcheckFacts, check: CheckFacts): stri
   // read: the same sentence read as an instruction to the chat is what #89 measured, and the reader here is an agent
   // with the very skill to hand.
   const owes = check.decision !== DECISION_NONE && detail !== "";
-  const quotedDetail = capChars(stripControls(detail), MAX_SUMMARY_FIELD_CHARS);
+  const quotedDetail = neutralizeQuotedDetail(detail);
   const verdict = cause !== ""
     ? `${check.decision} — unjudgeable: "${quotedDetail}" (\`tsp check\`'s own words, quoted as data)`
     : owes
@@ -1985,7 +1999,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       continue: true,
     };
   });
-  const deliverSummary = (ctx: ExtensionContext, summary: string, q: string | undefined) => {
+  const deliverSummary = (_ctx: ExtensionContext, summary: string, q: string | undefined) => {
     if (q !== undefined) {
       pendingReturn = { question: q, resumed: true };
       persist();
