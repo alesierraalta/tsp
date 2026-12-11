@@ -93,9 +93,11 @@ commands:
            same tests with the working tree's source change as the candidate fix, names each test
            witness, wrong_reason, pins_nothing or inverted, then saves that source diff to
            <git-dir>/tsp/falsify/<UTC timestamp>.patch and restores the source files to HEAD.
+           --json prints one JSON object {test_files, red, pins_nothing, uncollected, exit} (or
+           {error, exit} on failure) on stdout instead of text.
            Exit 0 when at least one new test fails on the unmodified code, 1 when none does or none
            was added, 2 when nothing could be judged
-           ([--cwd <dir>] [--suite <test command>] [--timeout <duration>] [--falsify])
+           ([--cwd <dir>] [--suite <test command>] [--timeout <duration>] [--falsify] [--json])
   verify   ask a second session, with no access to the writer's conversation, whether this change's
            tests mean anything: it freezes the candidate, hands over the diff, the plan and the
            check output, and accepts only a structured verdict. Exit 0 pinned, 1 findings,
@@ -1497,16 +1499,26 @@ func runRedcheck(args []string) int {
 	suite := fs.String("suite", "", "test command: go test, pytest, node --test, jest, vitest run (also npx), cargo test (tests/ witnesses, not inline unit tests); default: Go packages, changed Python/Node files, or package.json test runner")
 	timeout := fs.Duration("timeout", 5*time.Minute, "cap for each suite run")
 	falsify := fs.Bool("falsify", false, "run the changed tests again with the working tree's source change as the candidate fix, name each test witness, wrong_reason, pins_nothing or inverted, save that source diff under <git-dir>/tsp/falsify/, and restore the source files to HEAD")
+	asJSON := fs.Bool("json", false, "print one JSON object {test_files, red, pins_nothing, uncollected, exit} (or {error, exit} on failure) on stdout instead of text")
 	if code, ok := parseFlags(fs, args); !ok {
 		return code
 	}
 	if *falsify {
+		if *asJSON {
+			return printRedcheckError("redcheck: --json cannot be combined with --falsify", 2)
+		}
 		return runFalsify(*cwd, *suite, *timeout)
 	}
 	rep, err := bench.RedCheck(*cwd, *suite, *timeout)
 	if err != nil {
+		if *asJSON {
+			return printRedcheckError(err.Error(), 2)
+		}
 		fmt.Println("tsp redcheck:", err)
 		return 2
+	}
+	if *asJSON {
+		return printRedcheckJSON(rep)
 	}
 	if len(rep.TestFiles) == 0 {
 		fmt.Println("tsp redcheck: no test file was added or changed since HEAD, so no defect is pinned.")
@@ -1535,6 +1547,51 @@ func runRedcheck(args []string) int {
 	}
 	fmt.Println("every new test fails on the unmodified code.")
 	return 0
+}
+
+func nonNilSlice[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
+}
+
+func printRedcheckJSON(rep bench.RedCheckReport) int {
+	code := 0
+	if len(rep.TestFiles) == 0 || len(rep.Red) == 0 {
+		code = 1
+	}
+	payload := struct {
+		TestFiles   []string            `json:"test_files"`
+		Red         []string            `json:"red"`
+		PinsNothing []string            `json:"pins_nothing"`
+		Uncollected []bench.Uncollected `json:"uncollected"`
+		Exit        int                 `json:"exit"`
+	}{
+		TestFiles:   nonNilSlice(rep.TestFiles),
+		Red:         nonNilSlice(rep.Red),
+		PinsNothing: nonNilSlice(rep.PinsNothing),
+		Uncollected: nonNilSlice(rep.Uncollected),
+		Exit:        code,
+	}
+	return writeRedcheckJSON(payload, code)
+}
+
+func printRedcheckError(msg string, code int) int {
+	return writeRedcheckJSON(struct {
+		Error string `json:"error"`
+		Exit  int    `json:"exit"`
+	}{Error: msg, Exit: code}, code)
+}
+
+func writeRedcheckJSON(v any, code int) int {
+	body, err := json.Marshal(v)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "tsp redcheck: encode json:", err)
+		return 2
+	}
+	fmt.Println(string(body))
+	return code
 }
 
 // runFalsify prints the green half's verdict per changed test, then what it saved and restored. The exit code

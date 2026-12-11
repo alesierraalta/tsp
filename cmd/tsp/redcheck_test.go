@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -263,4 +267,210 @@ func runRedcheckArgs(t *testing.T, bin, dir string, extra ...string) (int, strin
 		t.Fatalf("redcheck %v: %v", extra, err)
 	}
 	return 0, string(out)
+}
+
+func runRedcheckCapturing(t *testing.T, bin, dir string, extra ...string) (int, string, string) {
+	t.Helper()
+	cmd := exec.Command(bin, append([]string{"redcheck", "--cwd", dir}, extra...)...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode(), stdout.String(), stderr.String()
+	}
+	if err != nil {
+		t.Fatalf("redcheck %v: %v", extra, err)
+	}
+	return 0, stdout.String(), stderr.String()
+}
+
+func parseSingleJSONObject(t *testing.T, stdout string) map[string]any {
+	t.Helper()
+	trimmed := strings.TrimSpace(stdout)
+	if !strings.HasPrefix(trimmed, "{") || !strings.HasSuffix(trimmed, "}") {
+		t.Fatalf("stdout must be a single JSON object, got %q", stdout)
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil {
+		t.Fatalf("decode JSON from stdout %q: %v", stdout, err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		t.Fatalf("stdout contained trailing content after the single JSON object: %q (err=%v)", stdout, err)
+	}
+	return obj
+}
+
+func TestRedcheckJSON(t *testing.T) {
+	testutil.CeilingGitAt(t, os.TempDir())
+	if testing.Short() {
+		t.Skip("builds the CLI and runs go test")
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go not installed")
+	}
+	bin := buildCLI(t)
+	const sorted = "func TestOrderIsSorted(t *testing.T) {\n\tif Order() != \"abc\" {\n\t\tt.Fatal(Order())\n\t}\n}\n"
+	const blind = "func TestOrderNotEmpty(t *testing.T) {\n\tif Order() == \"\" {\n\t\tt.Fatal()\n\t}\n}\n"
+	head := "package rc\n\nimport \"testing\"\n\n"
+
+	type uncollected struct {
+		File   string `json:"file"`
+		Reason string `json:"reason"`
+	}
+	type reportPayload struct {
+		TestFiles   []string      `json:"test_files"`
+		Red         []string      `json:"red"`
+		PinsNothing []string      `json:"pins_nothing"`
+		Uncollected []uncollected `json:"uncollected"`
+		Exit        int           `json:"exit"`
+	}
+
+	reportCases := []struct {
+		name      string
+		agentTest string
+		wantCode  int
+		want      reportPayload
+	}{
+		{
+			name:      "new test fails on HEAD",
+			agentTest: head + sorted,
+			wantCode:  0,
+			want: reportPayload{
+				TestFiles:   []string{"agent_test.go"},
+				Red:         []string{"example.com/rc.TestOrderIsSorted"},
+				PinsNothing: []string{},
+				Uncollected: []uncollected{},
+				Exit:        0,
+			},
+		},
+		{
+			name:      "new test passes on HEAD",
+			agentTest: head + blind,
+			wantCode:  1,
+			want: reportPayload{
+				TestFiles:   []string{"agent_test.go"},
+				Red:         []string{},
+				PinsNothing: []string{"example.com/rc.TestOrderNotEmpty"},
+				Uncollected: []uncollected{},
+				Exit:        1,
+			},
+		},
+	}
+
+	expectedKeys := map[string]bool{
+		"test_files":   true,
+		"red":          true,
+		"pins_nothing": true,
+		"uncollected":  true,
+		"exit":         true,
+	}
+
+	for _, tc := range reportCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := redcheckRepo(t, tc.agentTest)
+			code, stdout, stderr := runRedcheckCapturing(t, bin, dir, "--json")
+			if code != tc.wantCode {
+				t.Fatalf("exit = %d, want %d\nstdout=%q\nstderr=%q", code, tc.wantCode, stdout, stderr)
+			}
+			if stderr != "" {
+				t.Fatalf("stderr = %q, want empty", stderr)
+			}
+			raw := parseSingleJSONObject(t, stdout)
+			if len(raw) != len(expectedKeys) {
+				t.Fatalf("keys = %v, want exact keys %v", raw, expectedKeys)
+			}
+			for k := range expectedKeys {
+				if _, ok := raw[k]; !ok {
+					t.Fatalf("missing key %q in %v", k, raw)
+				}
+			}
+			var got reportPayload
+			if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &got); err != nil {
+				t.Fatalf("unmarshal: %v\nstdout=%q", err, stdout)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("outside a repository", func(t *testing.T) {
+		dir := t.TempDir()
+		code, stdout, stderr := runRedcheckCapturing(t, bin, dir, "--json")
+		if code != 2 {
+			t.Fatalf("exit = %d, want 2\nstdout=%q\nstderr=%q", code, stdout, stderr)
+		}
+		if stderr != "" {
+			t.Fatalf("stderr = %q, want empty", stderr)
+		}
+		raw := parseSingleJSONObject(t, stdout)
+		if len(raw) != 2 {
+			t.Fatalf("error keys = %v, want exact keys error and exit", raw)
+		}
+		var got struct {
+			Error string `json:"error"`
+			Exit  int    `json:"exit"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &got); err != nil {
+			t.Fatalf("unmarshal error: %v\nstdout=%q", err, stdout)
+		}
+		if got.Exit != 2 || !strings.Contains(got.Error, "not inside a git repository") {
+			t.Fatalf("got %+v, want exit=2 and non-repository message", got)
+		}
+	})
+
+	t.Run("uncollected python file", func(t *testing.T) {
+		if err := exec.Command("python3", "-m", "pytest", "--version").Run(); err != nil {
+			t.Skip("pytest not installed")
+		}
+		dir := t.TempDir()
+		write := func(rel, body string) {
+			if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, rel)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, rel), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write("calc.py", "def add(a, b):\n    return a - b\n")
+		for _, args := range [][]string{
+			{"init", "-q"}, {"config", "user.email", "t@example.com"}, {"config", "user.name", "t"},
+			{"add", "-A"}, {"commit", "-qm", "base"},
+		} {
+			if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		write("tests/test_calc.py", "from calc import add\n\ndef test_add():\n    assert add(2, 2) == 4\n")
+		write("tests/test_db.py", "import tsp_missing_module\n\ndef test_db():\n    pass\n")
+		code, stdout, stderr := runRedcheckCapturing(t, bin, dir, "--json")
+		if code != 0 {
+			t.Fatalf("exit = %d, want 0\nstdout=%q\nstderr=%q", code, stdout, stderr)
+		}
+		if stderr != "" {
+			t.Fatalf("stderr = %q, want empty", stderr)
+		}
+		_ = parseSingleJSONObject(t, stdout)
+		var got reportPayload
+		if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &got); err != nil {
+			t.Fatalf("unmarshal: %v\nstdout=%q", err, stdout)
+		}
+		want := reportPayload{
+			TestFiles:   []string{"tests/test_calc.py", "tests/test_db.py"},
+			Red:         []string{"tests/test_calc.py::test_add"},
+			PinsNothing: []string{},
+			Uncollected: []uncollected{{
+				File:   "tests/test_db.py",
+				Reason: "ModuleNotFoundError: No module named 'tsp_missing_module'",
+			}},
+			Exit: 0,
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
 }
