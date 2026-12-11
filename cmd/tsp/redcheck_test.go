@@ -325,6 +325,7 @@ func TestRedcheckJSON(t *testing.T) {
 		TestFiles   []string      `json:"test_files"`
 		Red         []string      `json:"red"`
 		PinsNothing []string      `json:"pins_nothing"`
+		NewCode     []string      `json:"new_code"`
 		Uncollected []uncollected `json:"uncollected"`
 		Exit        int           `json:"exit"`
 	}
@@ -343,6 +344,7 @@ func TestRedcheckJSON(t *testing.T) {
 				TestFiles:   []string{"agent_test.go"},
 				Red:         []string{"example.com/rc.TestOrderIsSorted"},
 				PinsNothing: []string{},
+				NewCode:     []string{},
 				Uncollected: []uncollected{},
 				Exit:        0,
 			},
@@ -355,6 +357,7 @@ func TestRedcheckJSON(t *testing.T) {
 				TestFiles:   []string{"agent_test.go"},
 				Red:         []string{},
 				PinsNothing: []string{"example.com/rc.TestOrderNotEmpty"},
+				NewCode:     []string{},
 				Uncollected: []uncollected{},
 				Exit:        1,
 			},
@@ -365,6 +368,7 @@ func TestRedcheckJSON(t *testing.T) {
 		"test_files":   true,
 		"red":          true,
 		"pins_nothing": true,
+		"new_code":     true,
 		"uncollected":  true,
 		"exit":         true,
 	}
@@ -463,6 +467,7 @@ func TestRedcheckJSON(t *testing.T) {
 			TestFiles:   []string{"tests/test_calc.py", "tests/test_db.py"},
 			Red:         []string{"tests/test_calc.py::test_add"},
 			PinsNothing: []string{},
+			NewCode:     []string{},
 			Uncollected: []uncollected{{
 				File:   "tests/test_db.py",
 				Reason: "ModuleNotFoundError: No module named 'tsp_missing_module'",
@@ -473,4 +478,68 @@ func TestRedcheckJSON(t *testing.T) {
 			t.Fatalf("got %+v, want %+v", got, want)
 		}
 	})
+}
+
+// The TSP run and the check that follows it judge the same revision: `--since` names the commit the work unit
+// started from, so a test committed with its unit is judged against the code before it, exactly as `tsp check
+// --since` reads the same range. Without it the test is inside HEAD and nothing was "added or changed".
+func TestRedcheckSinceJudgesTheCommitRange(t *testing.T) {
+	testutil.CeilingGitAt(t, os.TempDir())
+	if testing.Short() {
+		t.Skip("builds the CLI and runs go test")
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go not installed")
+	}
+	bin := buildCLI(t)
+	dir := redcheckRepo(t, "")
+	const sorted = "func TestOrderIsSorted(t *testing.T) {\n\tif Order() != \"abc\" {\n\t\tt.Fatal(Order())\n\t}\n}\n"
+	if err := os.WriteFile(filepath.Join(dir, "agent_test.go"), []byte("package rc\n\nimport \"testing\"\n\n"+sorted), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "-A"}, {"commit", "-qm", "work unit"}} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+
+	code, stdout, stderr := runRedcheckCapturing(t, bin, dir, "--json")
+	if code != 1 {
+		t.Fatalf("HEAD holds the test, so nothing was added or changed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if got := parseSingleJSONObject(t, stdout)["test_files"]; len(got.([]any)) != 0 {
+		t.Fatalf("without --since the unit is inside HEAD: test_files = %v", got)
+	}
+
+	code, stdout, stderr = runRedcheckCapturing(t, bin, dir, "--json", "--since", "HEAD~1")
+	if code != 0 {
+		t.Fatalf("the unit's test fails on the code before it: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if stderr != "" {
+		t.Fatalf("stderr = %q, want empty", stderr)
+	}
+	raw := parseSingleJSONObject(t, stdout)
+	files, _ := raw["test_files"].([]any)
+	if len(files) != 1 || files[0] != "agent_test.go" {
+		t.Fatalf("test_files = %v, want the unit's test", raw["test_files"])
+	}
+	red, _ := raw["red"].([]any)
+	if len(red) != 1 || red[0] != "example.com/rc.TestOrderIsSorted" {
+		t.Fatalf("red = %v, want the witness the base code gives", raw["red"])
+	}
+
+	// A ref nobody can resolve is the caller's mistake, answered in the same object.
+	code, stdout, _ = runRedcheckCapturing(t, bin, dir, "--json", "--since", "nope")
+	if code != 2 {
+		t.Fatalf("code=%d, want 2 for a ref that does not resolve: %q", code, stdout)
+	}
+	if got := parseSingleJSONObject(t, stdout)["error"]; got == nil {
+		t.Fatalf("the refusal must carry an error: %q", stdout)
+	}
+
+	// A --since that names nothing is refused, never read as HEAD: a typo must not become a silent answer.
+	code, stdout, _ = runRedcheckCapturing(t, bin, dir, "--json", "--since", " ")
+	if code != 2 || !strings.Contains(stdout, "names no ref") {
+		t.Fatalf("a blank --since is a usage error: code=%d stdout=%q", code, stdout)
+	}
 }

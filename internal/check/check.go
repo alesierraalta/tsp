@@ -110,6 +110,10 @@ type Result struct {
 	NewCode      *int64
 	Waiver       bool
 	OptOut       bool
+	// OpenFindings names the plan's Findings rows that are still open, in table order, as `<id>: <finding>`.
+	// A host that reports "open findings" reads them here instead of re-parsing the plan, and it stays empty
+	// whenever the plan was not what this verdict consulted.
+	OpenFindings []string
 }
 
 // The closed reason categories a check event reports. They classify why the verdict is what it is;
@@ -224,11 +228,14 @@ func Run(cwd string, d Deps) (res Result) {
 	// cannot be read fails closed with an error of its own, before any debt is computed.
 	decision := Decision{}
 	root := ""
+	// The plan document, when this verdict is the plan's: the open findings a host reports are its rows.
+	planBody := ""
 	// The measurement rides the same deferred read as the gate: the verdict is final first, then its
 	// content-free shape is derived from what Run already computed. It never changes Exit or Text.
 	defer func() {
 		res = applyGate(res, decision)
 		res = measure(root, d, res)
+		res.OpenFindings = openFindingRows(planBody)
 	}()
 	rootOut, err := d.Git(cwd, "rev-parse", "--show-toplevel")
 	root = strings.TrimSpace(rootOut)
@@ -392,6 +399,7 @@ func Run(cwd string, d Deps) (res Result) {
 	// rows that run owns, so another run's pending rows are never this run's debt and another run's
 	// finished rows are never this run's proof of completion. With no run declared the run is empty
 	// and every row counts, the legacy whole-plan reading the manual command has always had.
+	planBody = body // this verdict is the plan's, so its open findings are what the caller reads too
 	gaps, err := plan.GapsForRun(body, declaredRun)
 	if err != nil {
 		return Result{Exit: 1, Files: files, ReasonCode: ReasonError, Text: warn + scope + changedLine(files) + "\nthe plan could not be read: " + err.Error()}
@@ -407,6 +415,52 @@ func Run(cwd string, d Deps) (res Result) {
 		return Result{Files: files, ReasonCode: ReasonPlanDone, Text: warn + scope + changedLine(files) + "\n" + owes + ": every assigned layer was swept and every ranked target is done"}
 	}
 	return Result{Exit: 1, Files: files, ReasonCode: ReasonPlanOpen, Text: warn + scope + changedLine(files) + "\n" + gaps.Report()}
+}
+
+// openFindingRows names the plan's Findings rows that are still open, in table order. The status cell is the
+// Findings table's own closed vocabulary (`open, confirmed, fixed, gap-closed, rejected, wontfix`), so `open` is
+// the one value that still owes a verdict; the row is reported as `<id>: <finding>` because the finding cell is
+// what a human reads and the id is what settles it. A document with no Findings table, or one without the
+// columns this reads, names nothing.
+func openFindingRows(doc string) []string {
+	if doc == "" {
+		return nil
+	}
+	header, rows := plan.Table(doc, "Findings")
+	column := func(name string) int {
+		for i, h := range header {
+			if strings.EqualFold(strings.TrimSpace(h), name) {
+				return i
+			}
+		}
+		return -1
+	}
+	idCol, findingCol, statusCol := column("Id"), column("Finding"), column("Status")
+	if statusCol < 0 {
+		return nil
+	}
+	cell := func(row []string, i int) string {
+		if i < 0 || i >= len(row) {
+			return ""
+		}
+		return strings.TrimSpace(row[i])
+	}
+	var open []string
+	for _, row := range rows {
+		if !strings.EqualFold(cell(row, statusCol), "open") {
+			continue
+		}
+		finding, id := cell(row, findingCol), cell(row, idCol)
+		switch {
+		case id != "" && finding != "":
+			open = append(open, id+": "+finding)
+		case finding != "":
+			open = append(open, finding)
+		case id != "":
+			open = append(open, id)
+		}
+	}
+	return open
 }
 
 // changedPaths reads the candidate: the commit range when Base names one, the working tree otherwise.

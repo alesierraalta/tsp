@@ -11,7 +11,7 @@
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
@@ -199,7 +199,7 @@ export interface TppDeps {
   exec: ExecTpp;
   notify: (message: string, type?: "info" | "warning" | "error") => void;
   setStatus?: (text: string | undefined) => void; // status-bar writer; called only when hasUI
-  startRun?: () => void; // `/tsp run`: the same request the offer sends when it is accepted
+  startRun?: () => void | Promise<void>; // `/tsp run`: the same isolated run the offer performs when it is accepted
   show?: (text: string | undefined) => void; // panel writer for a report a toast cannot hold
 }
 
@@ -216,7 +216,7 @@ export async function runTppCommand(rawArgs: string, deps: TppDeps): Promise<voi
   if (d.kind === "run") {
     // A delegated child has nobody to run for, and the user still deserves the reason.
     if (deps.env.GENTLE_PI_AGENTS_CHILD === "1") { deps.notify(notice("tsp run: this is a delegated subagent session, so it starts no TSP run"), "warning"); return; }
-    deps.startRun?.();
+    await deps.startRun?.();
     return;
   }
   const observed = observesGentleSession(deps.tools);
@@ -249,10 +249,12 @@ export async function runTppCommand(rawArgs: string, deps: TppDeps): Promise<voi
 
 // The TSP offer. When a run ends after the agent edited source code, and the repository still owes that change
 // a test, Pi runs TSP in an isolated child Pi process when the repository requires it and asks in the chat when the
-// repository left the decision open; "Sí" and the automatic `required` path both spawn `pi -p --mode json --no-session`
-// in the turn's worktree with `GENTLE_PI_AGENTS_CHILD=1`, a strict tool allowlist, and ambient extensions/MCP/skills/memory
-// excluded, then collect `tsp redcheck --json` and `tsp check --json` from the parent to deliver one bounded summary
-// (failing closed to "not verified" on timeout, non-zero exit, abort, missing `pi`, or unreadable `tsp check`).
+// repository left the decision open; "Sí", the automatic `required` path and `/tsp run` all spawn
+// `pi -p --mode json --no-session` in the turn's worktree with `GENTLE_PI_AGENTS_CHILD=1`, a strict tool allowlist, the
+// one installed test-strategy skill, and ambient extensions/MCP/skills/memory and this session's secrets excluded, then
+// collect `tsp redcheck --json --since` and `tsp check --json --since` from the parent — one revision for both — to
+// deliver one bounded summary (failing closed to "not verified" on timeout, non-zero exit, abort, missing `pi`, an
+// unjudged redcheck, or unreadable `tsp check`, and then booking the branch's round).
 // `tsp check --json` is the criterion and the policy: it answers for the paths this run touched AND for the commit the
 // turn started from, because a turn that commits its work unit leaves a clean tree the check alone would read as nothing
 // changed. Its verdict names the decision — required means the repository declared the run, ask means it left that to
@@ -269,6 +271,9 @@ export const CHILD_TOOLS = ["read", "edit", "write", "bash"] as const;
 export const CHILD_TIMEOUT_MS = 10 * 60 * 1000;
 export const MAX_SUMMARY_CHARS = 2000;
 const MAX_SUMMARY_FIELD_CHARS = 400;
+export const SKILL_NAME = "test-strategy";
+/** The plan a TSP run records into: the skill's own output, and what the brief points the child at. */
+export const PLAN_PATH = "docs/testing/test-plan.md";
 
 export interface SpawnPiOpts {
   argv: readonly string[];
@@ -283,17 +288,42 @@ export interface SpawnPiResult {
   aborted: boolean;
   unavailable?: boolean;
   error?: string;
+  usage?: SpawnPiUsage; // what the child's own stream reported: the run it performed, never the parent turn's
 }
 export type SpawnPi = (opts: SpawnPiOpts) => Promise<SpawnPiResult>;
 
-/** Brief appended to the isolated child's system prompt naming the test-strategy skill and the changed paths. */
-export function childPiBrief(changedPaths: readonly string[]): string {
+/**
+ * The absolute SKILL.md of the installed test-strategy skill, or undefined when it is not installed: the bare
+ * `--no-skills` child would otherwise have no skill to read, and `tsp sync --hosts pi` is what installs this one at
+ * `$PI_CODING_AGENT_DIR/skills/test-strategy` (~/.pi/agent/skills/test-strategy, internal/sync/hosts.go).
+ */
+export function testStrategySkillPath(env: Readonly<Record<string, string | undefined>>, home: string = homedir()): string | undefined {
+  const roots: string[] = [];
+  const agentDir = env.PI_CODING_AGENT_DIR;
+  if (typeof agentDir === "string" && agentDir.trim() !== "") roots.push(agentDir);
+  roots.push(join(home, ".pi", "agent"));
+  for (const root of roots) {
+    const file = join(root, "skills", SKILL_NAME, "SKILL.md");
+    if (existsSync(file)) return file;
+  }
+  return undefined;
+}
+
+/**
+ * Brief appended to the isolated child's system prompt: the spec it must read, where its output belongs, and the
+ * paths this run changed. The skill path is absolute because the child starts in the turn's worktree, which holds no
+ * copy of the installed skill.
+ */
+export function childPiBrief(changedPaths: readonly string[], skillFile: string = ""): string {
   const paths = changedPaths.length > 0 ? changedPaths.join(", ") : "(working tree changes)";
-  return `Run the test-strategy skill for these changed paths: ${paths}. Read and follow test-strategy/SKILL.md, add or update tests that fail on the unmodified code, verify them, and finish cleanly.`;
+  const spec = skillFile === "" ? `${SKILL_NAME}/SKILL.md` : skillFile;
+  return `Run the ${SKILL_NAME} skill for these changed paths: ${paths}. Read and follow the spec at ${spec}, ` +
+    `add or update tests that fail on the unmodified code, verify them, and record what ${PLAN_PATH} records. ` +
+    "Finish cleanly, and do not run `git commit`: the run that judges this work reads the commit it started from.";
 }
 
 /** Argument vector for the isolated child Pi process (S1, S5). */
-export function buildChildPiArgs(brief: string): string[] {
+export function buildChildPiArgs(brief: string, skillFile: string = ""): string[] {
   return [
     "-p",
     "--mode", "json",
@@ -302,13 +332,163 @@ export function buildChildPiArgs(brief: string): string[] {
     "--no-extensions",
     "--no-mcp",
     "--no-skills",
+    ...(skillFile === "" ? [] : ["--skill", skillFile]),
+    "--no-prompt-templates",
+    "--no-approve",
     "--no-context-files",
     "--append-system-prompt", brief,
     TSP_PROMPT,
   ];
 }
 
+/**
+ * The git variables that name a repository, its object store or its config file, so a child started from a shell
+ * that exported them writes to that shell's repository instead of the worktree it was given. The same rule as
+ * `withoutGitRepoVars` in internal/bench/scaffold.go.
+ */
+function isInheritedGitRepoVar(key: string): boolean {
+  switch (key) {
+    case "GIT_DIR":
+    case "GIT_WORK_TREE":
+    case "GIT_INDEX_FILE":
+    case "GIT_OBJECT_DIRECTORY":
+    case "GIT_ALTERNATE_OBJECT_DIRECTORIES":
+    case "GIT_COMMON_DIR":
+    case "GIT_CONFIG":
+    case "GIT_CONFIG_COUNT":
+    case "GIT_NAMESPACE":
+      return true;
+  }
+  return key.startsWith("GIT_CONFIG_KEY_") || key.startsWith("GIT_CONFIG_VALUE_");
+}
+
+// Secrets a test never needs, and the two observation variables that would make the child read as this session.
+const CHILD_ENV_DENY = new Set([
+  GENTLE_OBSERVATION_ENV, "TSP_GENTLE_OBSERVATION",
+  "GITHUB_TOKEN", "GH_TOKEN", "NPM_TOKEN", "SSH_AUTH_SOCK",
+]);
+const CHILD_ENV_DENY_PREFIX = ["ENGRAM_"];
+
+/**
+ * The child's environment: this session's, minus what a nested test run must not carry (S5). A strict allowlist
+ * would break the child's model login — the provider credential it calls its model with rides the environment — so
+ * the choice is a denylist, and PATH and HOME stay for the same reason. The guard and the run id are set here, so
+ * the caller's environment is copied, never mutated.
+ */
+export function childPiEnv(base: Readonly<Record<string, string | undefined>>, runId?: string): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(base)) {
+    if (CHILD_ENV_DENY.has(key) || CHILD_ENV_DENY_PREFIX.some((prefix) => key.startsWith(prefix))) continue;
+    if (isInheritedGitRepoVar(key)) continue;
+    env[key] = value;
+  }
+  env[CHILD_ENV_GUARD] = "1";
+  if (runId !== undefined) env[RUN_ID_ENV] = runId;
+  return env;
+}
+
 /** Spawns an isolated `pi` child process with wall-clock timeout, abort handling, and drained stdio. */
+export const CHILD_KILL_GRACE_MS = 2000; // how long a child gets to honour SIGTERM before the group is SIGKILLed
+const MAX_PI_EVENT_LINE = 1024 * 1024; // one JSON event line; a longer one is dropped instead of buffered forever
+// Every child this module spawned and has not reaped, so a shutdown can SIGKILL them without waiting for the grace.
+const activeChildren = new Set<() => void>();
+
+/** SIGKILLs every isolated child still running here: a session shutdown cannot wait for the SIGTERM grace. */
+export function killSpawnedPiChildren(): void {
+  for (const killNow of [...activeChildren]) killNow();
+}
+
+/** The screen a run shows while its child works, and the way it closes. Named once so the caller reads as one line. */
+interface RunScreen { close: () => void }
+
+/**
+ * The user's way out of a run: `agent_settled` fires with no turn active, so `ctx.signal` is undefined there and
+ * cannot cancel anything. A UI session instead gets a cancellable component whose cancel key aborts the run's own
+ * controller (docs/extensions.md, `ctx.ui.custom`); a host without it — print mode, or an RPC client that answers
+ * custom screens with a default — runs on with only the shutdown signal, which is what the README says.
+ */
+function showRunScreen(ctx: ExtensionContext, cancel: () => void): RunScreen {
+  const custom = (ctx.ui as { custom?: (factory: unknown) => unknown }).custom;
+  if (!ctx.hasUI || typeof custom !== "function") return { close: () => {} };
+  let close: (() => void) | undefined;
+  let closed = false;
+  const finish = () => {
+    if (closed) return;
+    closed = true;
+    close?.();
+  };
+  let screen: unknown;
+  try {
+    screen = ctx.ui.custom<boolean>((_tui, theme, keybindings, done) => {
+      close = () => done(true);
+      if (closed) done(true);
+      const line = theme.fg("accent", "TSP run in progress: the isolated child is working. Escape cancels it.");
+      return {
+        render: (width: number) => [width > 1 && line.length > width ? `${line.slice(0, width - 1)}…` : line],
+        handleInput: (data: string) => {
+          if (!keybindings.matches(data, "tui.select.cancel")) return;
+          cancel();
+          finish();
+        },
+        invalidate: () => {},
+      };
+    });
+  } catch {
+    // A host that cannot show a screen is not a reason to lose the run: it goes on with the shutdown signal.
+    return { close: () => {} };
+  }
+  // Nothing waits on the screen's own promise: it resolves when the component closes, and a host that never opens it
+  // leaves the run untouched.
+  void Promise.resolve(screen).catch(() => {});
+  return { close: finish };
+}
+
+/**
+ * The counters one child's `--mode json` stream reports, in the wire shape internal/bench/pi_agent.go reads
+ * (ParsePiStream): `turn_end` counts a turn, and an assistant `message_end` carries that message's usage.
+ */
+export interface SpawnPiUsage { turns: number; tokens?: TelemetryTokens; cost_usd?: number }
+
+/**
+ * Reads the child's event stream line by line, keeping only the counters (never prose) and dropping a partial line
+ * past the cap. Reading the stream is also what drains the pipe the child writes to.
+ */
+function readPiUsage(stream: NodeJS.ReadableStream | null | undefined): SpawnPiUsage {
+  const measured: SpawnPiUsage = { turns: 0 };
+  const tokens: TelemetryTokens = {};
+  let cost = 0;
+  let buffered = "";
+  const count = (line: string) => {
+    if (!line.startsWith("{")) return;
+    let event: { type?: unknown; message?: { role?: unknown; usage?: { input?: unknown; output?: unknown; cacheRead?: unknown; cacheWrite?: unknown; cost?: { total?: unknown } } } };
+    try { event = JSON.parse(line); } catch { return; }
+    if (event === null || typeof event !== "object") return;
+    if (event.type === "turn_end") { measured.turns += 1; return; }
+    if (event.type !== "message_end" || event.message?.role !== "assistant") return;
+    const usage = event.message.usage;
+    if (usage === null || typeof usage !== "object") return;
+    const input = countOf(usage.input), output = countOf(usage.output);
+    const cacheRead = countOf(usage.cacheRead), cacheWrite = countOf(usage.cacheWrite);
+    if (input !== undefined) { tokens.input = (tokens.input ?? 0) + input; measured.tokens = tokens; }
+    if (output !== undefined) { tokens.output = (tokens.output ?? 0) + output; measured.tokens = tokens; }
+    if (cacheRead !== undefined) { tokens.cache_read = (tokens.cache_read ?? 0) + cacheRead; measured.tokens = tokens; }
+    if (cacheWrite !== undefined) { tokens.cache_write = (tokens.cache_write ?? 0) + cacheWrite; measured.tokens = tokens; }
+    const total = countOf(usage.cost?.total);
+    if (total !== undefined) { cost += total; measured.cost_usd = cost; }
+  };
+  stream?.setEncoding?.("utf8");
+  stream?.on("data", (chunk: string) => {
+    buffered += chunk;
+    let end = buffered.indexOf("\n");
+    while (end >= 0) {
+      count(buffered.slice(0, end).trim());
+      buffered = buffered.slice(end + 1);
+      end = buffered.indexOf("\n");
+    }
+    if (buffered.length > MAX_PI_EVENT_LINE) buffered = "";
+  });
+  return measured;
+}
 export function spawnPiChild(opts: SpawnPiOpts): Promise<SpawnPiResult> {
   return new Promise((resolve) => {
     if (opts.signal?.aborted) {
@@ -318,14 +498,18 @@ export function spawnPiChild(opts: SpawnPiOpts): Promise<SpawnPiResult> {
     let settled = false;
     let timedOut = false;
     let aborted = false;
+    let terminated = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
     let child: ReturnType<typeof spawn>;
 
     const cleanup = () => {
       if (timer !== undefined) clearTimeout(timer);
-      if (killTimer !== undefined) clearTimeout(killTimer);
+      if (graceTimer !== undefined) clearTimeout(graceTimer);
+      if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
       opts.signal?.removeEventListener("abort", onAbort);
+      activeChildren.delete(killNow);
     };
     const finish = (result: SpawnPiResult) => {
       if (settled) return;
@@ -333,14 +517,32 @@ export function spawnPiChild(opts: SpawnPiOpts): Promise<SpawnPiResult> {
       cleanup();
       resolve(result);
     };
+    // A test process the child started can outlive it and keep the stdio pipes open, so the whole group is signalled
+    // on POSIX and the direct child elsewhere: killing the child alone leaves the run waiting on a close that never
+    // comes. The grace and the deadline are not unref'd — an unref'd timer never fires once the child is gone.
+    const signalTree = (signal: NodeJS.Signals) => {
+      const pid = child.pid;
+      if (pid !== undefined && process.platform !== "win32") {
+        try { process.kill(-pid, signal); return; } catch { /* not a group leader: signal the child itself */ }
+      }
+      try { child.kill(signal); } catch { /* already exited */ }
+    };
+    const killNow = () => { try { signalTree("SIGKILL"); } catch { /* already exited */ } };
+    // Terminates once, so the first reason — the timeout or the abort — is the one that is reported.
     const terminate = () => {
-      try { child.kill("SIGTERM"); } catch { /* already exited */ }
-      killTimer = setTimeout(() => {
-        try { child.kill("SIGKILL"); } catch { /* already exited */ }
-      }, 2000);
-      killTimer.unref?.();
+      if (terminated) return;
+      terminated = true;
+      signalTree("SIGTERM");
+      graceTimer = setTimeout(() => {
+        signalTree("SIGKILL");
+        deadlineTimer = setTimeout(() => finish({ code: null, timedOut, aborted }), CHILD_KILL_GRACE_MS);
+      }, CHILD_KILL_GRACE_MS);
+      // The pipes are this process's end: dropping them means a surviving grandchild cannot keep the run open.
+      child.stdout?.destroy();
+      child.stderr?.destroy();
     };
     const onAbort = () => {
+      if (timedOut) return; // the timeout came first and already reported itself
       aborted = true;
       terminate();
     };
@@ -350,6 +552,8 @@ export function spawnPiChild(opts: SpawnPiOpts): Promise<SpawnPiResult> {
         cwd: opts.cwd,
         env: opts.env as NodeJS.ProcessEnv,
         stdio: ["ignore", "pipe", "pipe"],
+        // Its own group, so the kill reaches every process it started.
+        detached: process.platform !== "win32",
         windowsHide: true,
       });
     } catch (error) {
@@ -364,8 +568,10 @@ export function spawnPiChild(opts: SpawnPiOpts): Promise<SpawnPiResult> {
       return;
     }
 
-    // Drain child stdio without retaining prose: the parent summary is built only from redcheck/check JSON.
-    child.stdout?.resume();
+    activeChildren.add(killNow);
+    // The child's stream is read for its own counters and nothing else: the parent summary is built only from
+    // redcheck/check JSON, never from what the child said about itself.
+    const measured = readPiUsage(child.stdout);
     child.stderr?.resume();
 
     opts.signal?.addEventListener("abort", onAbort, { once: true });
@@ -373,7 +579,6 @@ export function spawnPiChild(opts: SpawnPiOpts): Promise<SpawnPiResult> {
       timedOut = true;
       terminate();
     }, opts.timeoutMs);
-    timer.unref?.();
 
     child.on("error", (error) => {
       const code = (error as { code?: unknown })?.code;
@@ -386,8 +591,9 @@ export function spawnPiChild(opts: SpawnPiOpts): Promise<SpawnPiResult> {
       });
     });
 
-    child.on("close", (code) => {
-      finish({ code, timedOut, aborted });
+    // Resolved on exit, never on close alone: close waits for every holder of the pipes, which a grandchild can be.
+    child.on("exit", (code) => {
+      finish({ code, timedOut, aborted, usage: measured });
     });
   });
 }
@@ -401,6 +607,8 @@ export const DIRTY_TREE_REFUSAL = /the working tree has uncommitted changes: (co
 const HEADLESS_CAP_FACTOR = 2; // two continuations per round of the loop's own bound
 const HEADLESS_FALLBACK_CAP = 10; // used until an answer carries the loop's own bound
 export const COMMIT_LEAD = "The TSP loop cannot judge an uncommitted working tree.";
+/** How a question the run interrupted is handed back: the run is over, and the model's own question stands. */
+export const REASK_LEAD = "The TSP run is finished. Re-ask your pending question:";
 /** What the extension sends when the loop cannot judge the tree: commit what the run wrote, then it records. */
 export function commitRequest(refused: string, paths: readonly string[]): string {
   // A model may simply obey this, so it names only what the loop is allowed to commit: naming every changed path
@@ -478,7 +686,7 @@ const FILE_READER = /^\s*(cat|head|tail|less|more|bat|sed)\s/;
 const isTspRequest = (prompt: string | undefined): boolean =>
   SKILL_BLOCK.test(prompt ?? "") || (prompt ?? "").trim().toLowerCase() === TSP_PROMPT.toLowerCase();
 /** Which of its own messages the extension last sent: only that exact text is a feedback run, a fix run or a round. */
-type OwnMessage = { prompt: string; kind: "feedback" | "fix" | "round" | "record" | "commit" };
+type OwnMessage = { prompt: string; kind: "feedback" | "fix" | "round" | "record" | "commit" | "tsp" };
 const loopKind = (message: string): OwnMessage["kind"] => {
   if (message.startsWith(COMMIT_LEAD)) return "commit";
   return message.startsWith(FIX_LEAD) ? "fix" : "round";
@@ -666,22 +874,31 @@ interface RedcheckFacts {
   testFiles: string[];
   red: string[];
   pinsNothing: string[];
+  newCode: string[];
 }
 
 function stringList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }
 
+/**
+ * `tsp redcheck --json`, or undefined when the parent could not judge the tests: a reply carrying `error`, an
+ * `exit` of 2 (the CLI's "nothing could be judged"), or no `test_files` list is not an empty clean report, and
+ * reading it as one turns an unjudged run into "verified".
+ */
 function parseRedcheckJson(stdout: string): RedcheckFacts | undefined {
   let parsed: unknown;
   try { parsed = JSON.parse(stdout.trim()); } catch { return undefined; }
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-  const obj = parsed as { test_files?: unknown; red?: unknown; witnesses?: unknown; pins_nothing?: unknown };
-  const red = Array.isArray(obj.red) ? stringList(obj.red) : stringList(obj.witnesses);
+  const obj = parsed as { error?: unknown; exit?: unknown; test_files?: unknown; red?: unknown; pins_nothing?: unknown; new_code?: unknown };
+  if (typeof obj.error === "string") return undefined;
+  if (obj.exit === 2) return undefined;
+  if (!Array.isArray(obj.test_files)) return undefined;
   return {
     testFiles: stringList(obj.test_files),
-    red,
+    red: stringList(obj.red),
     pinsNothing: stringList(obj.pins_nothing),
+    newCode: stringList(obj.new_code),
   };
 }
 
@@ -696,39 +913,42 @@ function parseCheckFacts(stdout: string): CheckFacts | undefined {
   let parsed: unknown;
   try { parsed = JSON.parse(stdout.trim()); } catch { return undefined; }
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-  const obj = parsed as { decision?: unknown; debt?: unknown; reason?: unknown; open_findings?: unknown; findings?: unknown };
+  // The field names are the ones `printCheckVerdict` writes in cmd/tsp/main.go: nothing here is guessed, because a
+  // host that invents a field reads it as empty and reports a plan's open findings as none.
+  const obj = parsed as { decision?: unknown; debt?: unknown; reason?: unknown; open_findings?: unknown };
   if (obj.decision !== DECISION_NONE && obj.decision !== DECISION_ASK && obj.decision !== DECISION_REQUIRED) return undefined;
-  const rawFindings = obj.open_findings ?? obj.findings;
-  const openFindings = Array.isArray(rawFindings)
-    ? stringList(rawFindings)
-    : typeof rawFindings === "number" && Number.isFinite(rawFindings) && rawFindings > 0
-      ? [`${rawFindings} open`]
-      : typeof rawFindings === "string" && rawFindings.trim() !== ""
-        ? [rawFindings.trim()]
-        : [];
   return {
     decision: obj.decision,
     debt: typeof obj.debt === "string" ? reasonOf(obj.debt) : "",
     reason: typeof obj.reason === "string" ? reasonOf(obj.reason) : "",
-    openFindings,
+    openFindings: stringList(obj.open_findings),
   };
 }
 
-function unverifiedTestFiles(worktree: string, probe: RepoProbe): string[] {
+/** The test files a worktree holds, with their digests: the baseline a run's own additions are read against. */
+function testFileStates(worktree: string, probe: RepoProbe): Map<string, string> | undefined {
   try {
     const snap = probe.state(worktree);
-    if (snap === undefined) return [];
-    return [...snap.files.keys()].filter((p) => TEST_PATH.test(p)).sort();
+    if (snap === undefined) return undefined;
+    return new Map([...snap.files].filter(([path]) => TEST_PATH.test(path)));
   } catch {
-    return [];
+    return undefined;
   }
 }
 
-function formatVerifiedSummary(redcheck: RedcheckFacts | undefined, check: CheckFacts): string {
-  const testsAdded = formatSummaryList(redcheck?.testFiles ?? [], "none");
-  const witnesses = redcheck === undefined
-    ? "unavailable"
-    : formatSummaryList(redcheck.red, "none");
+/**
+ * The test files this run added or changed, never the ones the tree already held: a file that was there before the
+ * child started is not what the child left half-written, and naming it would blame the run for somebody else's test.
+ */
+function unverifiedTestFiles(worktree: string, probe: RepoProbe, before: ReadonlyMap<string, string> | undefined): string[] {
+  const now = testFileStates(worktree, probe);
+  if (now === undefined) return [];
+  return [...now.keys()].filter((path) => before === undefined || before.get(path) !== now.get(path)).sort();
+}
+
+function formatVerifiedSummary(redcheck: RedcheckFacts, check: CheckFacts): string {
+  const testsAdded = formatSummaryList(redcheck.testFiles, "none");
+  const witnesses = formatSummaryList(redcheck.red, "none");
   const detail = check.debt || check.reason;
   const verdict = detail ? `${check.decision} — ${capChars(stripControls(detail), MAX_SUMMARY_FIELD_CHARS)}` : check.decision;
   const findingsList = check.openFindings.length > 0
@@ -737,19 +957,23 @@ function formatVerifiedSummary(redcheck: RedcheckFacts | undefined, check: Check
       ? [detail]
       : [];
   const openFindings = formatSummaryList(findingsList, "none");
+  // A change that introduces the code its test names cannot be judged by running the test against base: those
+  // packages are the witnesses, so they are reported as such instead of leaving "none".
+  const onNewCode = redcheck.newCode.length === 0
+    ? []
+    : [`- witnesses on new code: ${formatSummaryList(redcheck.newCode, "none")}`];
   return capChars([
     "TSP summary (verified)",
     `- tests added: ${testsAdded}`,
     `- witnesses (redcheck): ${witnesses}`,
+    ...onNewCode,
     `- check verdict: ${verdict}`,
     `- open findings: ${openFindings}`,
   ].join("\n"), MAX_SUMMARY_CHARS);
 }
 
-function formatUnverifiedSummary(reason: string, unverifiedTests: readonly string[], unavailable = false): string {
-  const header = unavailable
-    ? "TSP summary: not verified: pi unavailable"
-    : `TSP summary: not verified (${stripControls(reason).trim() || "incomplete run"})`;
+function formatUnverifiedSummary(reason: string, unverifiedTests: readonly string[]): string {
+  const header = `TSP summary: not verified: ${stripControls(reason).trim() || "incomplete run"}`;
   const lines = [header, `- test files left unverified: ${formatSummaryList(unverifiedTests, "none")}`];
   return capChars(lines.join("\n"), MAX_SUMMARY_CHARS);
 }
@@ -762,6 +986,7 @@ export interface OfferOptions {
   probe?: RepoProbe; // the working tree outside the edit tools; defaults to asking git
   record?: TelemetrySink; // the host_run sink; defaults to `tsp telemetry record`
   spawnPi?: SpawnPi; // isolated child Pi runner; defaults to spawning `pi`
+  skillPath?: (env: Readonly<Record<string, string | undefined>>) => string | undefined; // the installed test-strategy SKILL.md; defaults to the real install
   childTimeoutMs?: number; // wall-clock timeout for isolated child; defaults to CHILD_TIMEOUT_MS
   signal?: AbortSignal; // optional abort signal for testing cancellation
 }
@@ -1085,6 +1310,22 @@ export function loopFailure(command: string, exit: number, output: string): Loop
  * shows the user the review, the answer and its notes, and returns the step the agent is sent next. A tsp without
  * `findings next` gets today's review instead and the loop stays manual.
  */
+/**
+ * Books the branch's round: `tsp findings record`, which is the record `tsp check` reads as "a run happened here".
+ * Exit 0 (witnesses recorded) and 1 (none found) both mean the round is on record; anything else — an uncommitted
+ * tree asks for a commit, exit 3 — is said in its own words, and it never turns a verified run into an unverified
+ * one, because the tests were judged and this is the plan's bookkeeping.
+ */
+async function recordRound(cwd: string, env: Readonly<Record<string, string | undefined>>, exec: ExecTpp): Promise<string> {
+  try {
+    const r = await exec(["findings", "record", "--cwd", cwd], { cwd, env: { ...env } });
+    if (r.code === 0 || r.code === 1) return "";
+    return notice(r.stderr.trim() || r.stdout.trim() || `tsp findings record: exited ${r.code}`);
+  } catch (error) {
+    return notice(`tsp: ${error instanceof Error ? error.message : String(error)} — no round was recorded for this run`);
+  }
+}
+
 /** How many Findings rows the repository's plan holds, or undefined when it cannot say. */
 export async function planFindingCount(cwd: string, env: Readonly<Record<string, string | undefined>>, exec: ExecTpp): Promise<number | undefined> {
   try {
@@ -1248,10 +1489,24 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   const probe = opts.probe ?? repoProbe;
   const record = opts.record ?? sendTelemetry;
   const spawnPi = opts.spawnPi ?? spawnPiChild;
+  const skill = opts.skillPath ?? testStrategySkillPath;
   const childTimeoutMs = opts.childTimeoutMs ?? CHILD_TIMEOUT_MS;
   const child = env[CHILD_ENV_GUARD] === "1";
   const shutdownAbort = new AbortController();
-  pi.on("session_shutdown", () => shutdownAbort.abort());
+  // Children still running: a shutdown kills their process groups at once and waits for them to be gone, instead of
+  // leaving a nested Pi writing into a session that is over (S6).
+  const inFlight = new Set<Promise<unknown>>();
+  const track = <T>(work: Promise<T>): Promise<T> => {
+    inFlight.add(work);
+    const forget = () => { inFlight.delete(work); };
+    work.then(forget, forget);
+    return work;
+  };
+  pi.on("session_shutdown", async () => {
+    shutdownAbort.abort();
+    killSpawnedPiChildren();
+    await Promise.allSettled([...inFlight]);
+  });
   // Read at each check, not at load: gentle-pi may register its tools after this extension.
   const checkEnv = () => childEnv(env, { kind: "check", rest: [] }, observesGentleSession(pi.getAllTools()));
   // The run's usage, reset on every run: absent means the host did not measure it, and a zero stays a measurement.
@@ -1294,6 +1549,22 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   });
   // A compaction is measured even when there is none: counting the events is how the extension knows.
   pi.on("session_compact", () => { usage.compactions += 1; });
+  /**
+   * Records the isolated child's own counters as this run's usage. The record is filed under the run id, and the run
+   * happened in the child: the parent turn's model calls belong to the parent, so replacing them is what keeps the
+   * ledger from billing the TSP run for the chat it was spawned from.
+   */
+  const adoptChildUsage = (measured: SpawnPiUsage | undefined) => {
+    usage.turns = measured?.turns ?? 0;
+    usage.hasTokens = measured?.tokens !== undefined;
+    usage.input = measured?.tokens?.input ?? 0;
+    usage.output = measured?.tokens?.output ?? 0;
+    usage.cacheRead = measured?.tokens?.cache_read ?? 0;
+    usage.cacheWrite = measured?.tokens?.cache_write ?? 0;
+    usage.perTurn = [];
+    usage.hasCost = measured?.cost_usd !== undefined;
+    usage.cost = measured?.cost_usd ?? 0;
+  };
   /** The run's host body: every measured count present, every unmeasured field absent. */
   const hostBody = (outcome: OfferOutcome): TelemetryHost => {
     const host: TelemetryHost = {
@@ -1343,6 +1614,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   let pending = "";
   let lastFix = ""; // the fix answer the agent was last sent: the same one again after its fix run means it changed nothing
   let ran = false; // a TSP run already happened on this branch: one run per branch, never one per turn
+  let piUnavailable = false; // this session already found no `pi` to run: said once, never retried automatically
   let continued = false;
   let recordNudged = false; // the run that pinned a test was already asked to record it: once per branch, kept in the state like ran
   let committedTests: string[] = [];
@@ -1582,6 +1854,131 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       continue: true,
     };
   });
+  const deliverSummary = (ctx: ExtensionContext, summary: string, q: string | undefined) => {
+    if (q !== undefined) {
+      pendingReturn = { question: q, resumed: true };
+      persist();
+      // The question is the model's own and is re-asked whole: only the summary body is bounded, so a long question
+      // loses nothing but its place after the facts.
+      pi.sendUserMessage(`${capChars(summary, MAX_SUMMARY_CHARS)}\n\n${REASK_LEAD} ${q}`);
+      return;
+    }
+    pi.sendUserMessage(capChars(summary, MAX_SUMMARY_CHARS));
+  };
+  const runIsolatedTsp = async (ctx: ExtensionContext, worktree: string, changedPaths: readonly string[], since: string, q: string | undefined, acceptedOffer: boolean) => {
+    runId = mintRunId();
+    offer = acceptedOffer ? "accepted" : "none";
+    // The child loads exactly one skill, so a tree without it has nothing to run: the answer is "not verified", and
+    // no child is spawned to fail on its own.
+    const skillFile = skill(env);
+    if (skillFile === undefined) {
+      const summary = formatUnverifiedSummary(`${SKILL_NAME} skill not installed: run \`tsp sync --hosts pi\``, []);
+      ctx.ui.notify(notice(summary), "warning");
+      deliverSummary(ctx, summary, q);
+      return;
+    }
+    const brief = childPiBrief(changedPaths, skillFile);
+    const argv = buildChildPiArgs(brief, skillFile);
+    const envForChild = childPiEnv(env, runId);
+    // Cancellation is the user's, and agent_settled runs with no turn active, so `ctx.signal` is not the answer
+    // here: a UI session gets a cancellable screen and the shutdown signal joins it.
+    const cancel = new AbortController();
+    const signals = [cancel.signal, opts.signal, shutdownAbort.signal].filter((s): s is AbortSignal => s !== undefined);
+    const combinedSignal = signals.length === 1 ? signals[0] : AbortSignal.any(signals);
+    const screen = showRunScreen(ctx, () => cancel.abort());
+    // What the tests looked like before the child touched them: only what it adds or changes is this run's.
+    const testsBefore = testFileStates(worktree, probe);
+
+    let childResult: SpawnPiResult;
+    try {
+      childResult = await track(spawnPi({ argv, cwd: worktree, env: envForChild, timeoutMs: childTimeoutMs, signal: combinedSignal }));
+    } catch (error) {
+      const errCode = (error as { code?: unknown })?.code;
+      childResult = {
+        code: null,
+        timedOut: false,
+        aborted: false,
+        unavailable: errCode === "ENOENT",
+        error: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      screen.close();
+    }
+    adoptChildUsage(childResult.usage);
+
+    if (childResult.unavailable) {
+      // Said once per session: an install without `pi` answers the same way on every later turn, and repeating
+      // the run would only repeat the notice.
+      piUnavailable = true;
+      const unverified = unverifiedTestFiles(worktree, probe, testsBefore);
+      const summary = formatUnverifiedSummary("pi unavailable", unverified);
+      ctx.ui.notify(notice(summary), "warning");
+      deliverSummary(ctx, summary, q);
+      return;
+    }
+
+    if (childResult.aborted || childResult.timedOut || childResult.code !== 0) {
+      if (childResult.aborted) offer = "aborted";
+      const unverified = unverifiedTestFiles(worktree, probe, testsBefore);
+      const failReason = childResult.aborted
+        ? "aborted"
+        : childResult.timedOut
+          ? `timeout after ${childTimeoutMs}ms`
+          : `child exited ${childResult.code ?? "unknown"}`;
+      const summary = formatUnverifiedSummary(failReason, unverified);
+      ctx.ui.notify(notice(summary), "warning");
+      deliverSummary(ctx, summary, q);
+      return;
+    }
+
+    let redcheck: RedcheckFacts | undefined;
+    try {
+      const rc = await exec(["redcheck", "--cwd", worktree, "--json", ...(since === "" ? [] : ["--since", since])], { cwd: worktree, env: checkEnv() });
+      redcheck = parseRedcheckJson(rc.stdout);
+    } catch {
+      redcheck = undefined;
+    }
+
+    // Redcheck is what says the new tests pin something: a reply that judged nothing is not an empty report.
+    if (redcheck === undefined) {
+      const unverified = unverifiedTestFiles(worktree, probe, testsBefore);
+      const summary = formatUnverifiedSummary("redcheck could not judge the tests", unverified);
+      ctx.ui.notify(notice(summary), "warning");
+      deliverSummary(ctx, summary, q);
+      return;
+    }
+
+    let checkFacts: CheckFacts | undefined;
+    try {
+      const checkArgv = ["check", "--cwd", worktree, "--json", ...(since === "" ? [] : ["--since", since])];
+      const chk = await exec(checkArgv, { cwd: worktree, env: checkEnv() });
+      checkFacts = parseCheckFacts(chk.stdout);
+    } catch {
+      checkFacts = undefined;
+    }
+
+    if (checkFacts === undefined) {
+      const unverified = unverifiedTestFiles(worktree, probe, testsBefore);
+      const summary = formatUnverifiedSummary("tsp check missing or unreadable", unverified);
+      ctx.ui.notify(notice(summary), "warning");
+      deliverSummary(ctx, summary, q);
+      return;
+    }
+
+    const summary = formatVerifiedSummary(redcheck, checkFacts);
+    // The run happened, so the branch is not asked again, and nothing is owed on the status line: the debt the
+    // check still reports for this branch is what `ran` answers, exactly as the in-chat settle path answered it.
+    ran = true;
+    decision = undefined;
+    persist();
+    // Booking the round is what `tsp check` reads as "a run is on record" for this branch (#342); without it every
+    // later check owes the run again. It is the one thing the in-chat settle path did for a TSP run that the
+    // isolated run has to do for itself.
+    const unbooked = await recordRound(worktree, checkEnv(), exec);
+    if (unbooked !== "") ctx.ui.notify(notice(unbooked), "warning");
+    ctx.ui.notify(notice(summary), "info");
+    deliverSummary(ctx, summary, q);
+  };
   const settleRun = async (event: { aborted: boolean }, ctx: ExtensionContext) => {
     continued = false;
     // The paths this turn changed, unfiltered and grouped by the root that holds each: what the repository requires
@@ -1786,93 +2183,6 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     }
     if (verdict.decision === DECISION_NONE) { decision = DECISION_NONE; return; }
     const question = openQuestion(lastAssistantText(event, ctx));
-    const deliverSummary = (summary: string, q: string | undefined) => {
-      if (q !== undefined) {
-        pendingReturn = { question: q, resumed: true };
-        persist();
-        const body = capChars(summary, Math.max(200, MAX_SUMMARY_CHARS - q.length - 2));
-        pi.sendUserMessage(capChars(`${body}\n\n${q}`, MAX_SUMMARY_CHARS));
-        return;
-      }
-      pi.sendUserMessage(capChars(summary, MAX_SUMMARY_CHARS));
-    };
-    const runIsolatedTsp = async (worktree: string, changedPaths: readonly string[], since: string, q: string | undefined, acceptedOffer: boolean) => {
-      runId = mintRunId();
-      offer = acceptedOffer ? "accepted" : "none";
-      const brief = childPiBrief(changedPaths);
-      const argv = buildChildPiArgs(brief);
-      const childPiEnv: Record<string, string | undefined> = { ...env, [CHILD_ENV_GUARD]: "1", [RUN_ID_ENV]: runId };
-      const signals = [ctx.signal, opts.signal, shutdownAbort.signal].filter((s): s is AbortSignal => s !== undefined);
-      const combinedSignal = signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals);
-
-      let childResult: SpawnPiResult;
-      try {
-        childResult = await spawnPi({ argv, cwd: worktree, env: childPiEnv, timeoutMs: childTimeoutMs, signal: combinedSignal });
-      } catch (error) {
-        const errCode = (error as { code?: unknown })?.code;
-        childResult = {
-          code: null,
-          timedOut: false,
-          aborted: false,
-          unavailable: errCode === "ENOENT",
-          error: error instanceof Error ? error.message : String(error),
-        };
-      }
-
-      if (childResult.unavailable) {
-        const unverified = unverifiedTestFiles(worktree, probe);
-        const summary = formatUnverifiedSummary("pi unavailable", unverified, true);
-        ctx.ui.notify(notice(summary), "warning");
-        deliverSummary(summary, q);
-        return;
-      }
-
-      if (childResult.aborted || childResult.timedOut || childResult.code !== 0) {
-        if (childResult.aborted) offer = "aborted";
-        const unverified = unverifiedTestFiles(worktree, probe);
-        const failReason = childResult.aborted
-          ? "aborted"
-          : childResult.timedOut
-            ? `timeout after ${childTimeoutMs}ms`
-            : `child exited ${childResult.code ?? "unknown"}`;
-        const summary = formatUnverifiedSummary(failReason, unverified);
-        ctx.ui.notify(notice(summary), "warning");
-        deliverSummary(summary, q);
-        return;
-      }
-
-      let redcheck: RedcheckFacts | undefined;
-      try {
-        const rc = await exec(["redcheck", "--cwd", worktree, "--json"], { cwd: worktree, env: checkEnv() });
-        redcheck = parseRedcheckJson(rc.stdout);
-      } catch {
-        redcheck = undefined;
-      }
-
-      let checkFacts: CheckFacts | undefined;
-      try {
-        const checkArgv = ["check", "--cwd", worktree, "--json", ...(since === "" ? [] : ["--since", since])];
-        const chk = await exec(checkArgv, { cwd: worktree, env: checkEnv() });
-        checkFacts = parseCheckFacts(chk.stdout);
-      } catch {
-        checkFacts = undefined;
-      }
-
-      if (checkFacts === undefined) {
-        const unverified = unverifiedTestFiles(worktree, probe);
-        const summary = formatUnverifiedSummary("tsp check missing or unreadable", unverified);
-        ctx.ui.notify(notice(summary), "warning");
-        deliverSummary(summary, q);
-        return;
-      }
-
-      const summary = formatVerifiedSummary(redcheck, checkFacts);
-      ran = true;
-      decision = checkFacts.decision === DECISION_NONE ? undefined : checkFacts.decision;
-      persist();
-      ctx.ui.notify(notice(summary), checkFacts.decision === DECISION_NONE ? "info" : "warning");
-      deliverSummary(summary, q);
-    };
     const worktree = verdict.root || loopCwd || ctx.cwd;
     const worktreeGroup = sourceGroups.find((g) => g.root === worktree);
     const worktreePaths = worktreeGroup?.files ?? paths;
@@ -1883,11 +2193,14 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       // The verdict names the debt; the toggle decides who acts on it. Off, the human still answers: the
       // repository is not overruled, only the automatic run is.
       if ((await readFeatures(ctx.cwd, env, exec)).autoRun) {
+        // A session without `pi` already said so once: retrying the automatic run would repeat a notice nobody can
+        // act on, and the debt still stands on the status line. The human's own answer still tries.
+        if (piUnavailable) return;
         // The repository decided this run happens; asking would be a question whose answer is already known.
         declined.clear();
         persist();
         ctx.ui.notify(notice(`TSP required: ${why}`), "info");
-        await runIsolatedTsp(worktree, worktreePaths, worktreeSince, question, false);
+        await runIsolatedTsp(ctx, worktree, worktreePaths, worktreeSince, question, false);
         return;
       }
       ctx.ui.notify(notice(`TSP required: ${why} · automatic run disabled (tsp feature enable auto-run)`), "warning");
@@ -1908,7 +2221,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     if (answer === OFFER_YES) {
       declined.clear();
       persist();
-      await runIsolatedTsp(worktree, worktreePaths, worktreeSince, question, true);
+      await runIsolatedTsp(ctx, worktree, worktreePaths, worktreeSince, question, true);
     } else if (answer === OFFER_NO) {
       offer = "declined";
       paths.forEach((p) => declined.add(p));
@@ -1924,7 +2237,22 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   pi.on("agent_settled", async (event, ctx) => {
     try { await settle(event, ctx); } finally { if (ctx.hasUI) paint(ctx); }
   });
-  return () => send(TSP_PROMPT, "tsp");
+  /**
+   * `/tsp run`: the run the accepted offer performs, not a message that asks the chat to perform it (#87). A command
+   * has no turn behind it, so there is no baseline to diff against and no commit to read as its start: the run reports
+   * the source the tree has changed now, and it belongs to its own run id like any other.
+   */
+  const startRun = async (ctx: ExtensionContext) => {
+    const worktree = ownRoot(ctx.cwd);
+    const snap = readState(worktree);
+    const changedPaths = snap === undefined ? [] : [...snap.files.keys()].filter(isSourcePath).sort();
+    try {
+      await runIsolatedTsp(ctx, worktree, changedPaths, "", openQuestion(lastAssistantText(undefined, ctx)), false);
+    } finally {
+      await flushHostRun(false, ctx);
+    }
+  };
+  return startRun;
 }
 
 export default function (pi: ExtensionAPI, offer: OfferOptions = {}) {
@@ -1937,7 +2265,7 @@ export default function (pi: ExtensionAPI, offer: OfferOptions = {}) {
         tools: pi.getAllTools(), cwd: ctx.cwd, env, hasUI: ctx.hasUI, exec: execTpp,
         notify: (message, type) => ctx.ui.notify(message, type),
         setStatus: (text) => ctx.ui.setStatus("tsp", text),
-        startRun,
+        startRun: () => startRun(ctx),
         show: (text) => ctx.ui.setWidget("tsp-output", text === undefined ? undefined : text.split("\n")),
       }),
   });

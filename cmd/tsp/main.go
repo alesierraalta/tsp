@@ -86,18 +86,24 @@ commands:
            counts what that range changed, so a work unit already committed is still read. The
            verdict carries a gate level: a .tsp.json "gate" of never, ask or always wins, and with
            none declared a verified Gentle session (TSP_GENTLE_OBSERVATION) requires the run while
-           every other caller asks. --json prints that level for a host. Exit 1 when there is
+           every other caller asks. --json prints that level for a host, with the plan's still-open
+           Findings rows as open_findings when the plan is what it consulted. Exit 1 when there is
            something to do.
   redcheck run the tests added or changed since HEAD against HEAD's code and say which new tests
-           fail there (defect witnesses) and which pass (they pin nothing). --falsify also runs the
-           same tests with the working tree's source change as the candidate fix, names each test
-           witness, wrong_reason, pins_nothing or inverted, then saves that source diff to
-           <git-dir>/tsp/falsify/<UTC timestamp>.patch and restores the source files to HEAD.
-           --json prints one JSON object {test_files, red, pins_nothing, uncollected, exit} (or
-           {error, exit} on failure) on stdout instead of text.
+           fail there (defect witnesses) and which pass (they pin nothing). --since <rev> judges the
+           tests the working tree changed against that commit instead of HEAD, the revision
+           check --since reads, so a test committed with its work unit is still judged against the
+           code before it. --falsify also runs the same tests with the working tree's source change
+           as the candidate fix, names each test witness, wrong_reason, pins_nothing or inverted,
+           then saves that source diff to <git-dir>/tsp/falsify/<UTC timestamp>.patch and restores
+           the source files to HEAD. --json prints one JSON object {test_files, red, pins_nothing,
+           new_code, uncollected, exit} (or {error, exit} on failure) on stdout instead of text;
+           new_code names the identifiers the changed tests reference and the base commit does not
+           define, which is why such a package is a witness rather than unjudgeable.
            Exit 0 when at least one new test fails on the unmodified code, 1 when none does or none
            was added, 2 when nothing could be judged
-           ([--cwd <dir>] [--suite <test command>] [--timeout <duration>] [--falsify] [--json])
+           ([--cwd <dir>] [--suite <test command>] [--timeout <duration>] [--since <rev>] [--falsify]
+           [--json])
   verify   ask a second session, with no access to the writer's conversation, whether this change's
            tests mean anything: it freezes the candidate, hands over the diff, the plan and the
            check output, and accepts only a structured verdict. Exit 0 pinned, 1 findings,
@@ -1386,8 +1392,11 @@ func printCheckVerdict(res check.Result) int {
 		Decision string `json:"decision"`
 		Debt     string `json:"debt"`
 		Reason   string `json:"reason"`
-		Exit     int    `json:"exit"`
-	}{Decision: res.Gate, Reason: res.Reason, Exit: res.Exit}
+		// OpenFindings is the plan's own open rows, so a host that reports "open findings" reads them from here
+		// instead of re-parsing the plan; a verdict that consulted no plan carries no field at all.
+		OpenFindings []string `json:"open_findings,omitempty"`
+		Exit         int      `json:"exit"`
+	}{Decision: res.Gate, Reason: res.Reason, Exit: res.Exit, OpenFindings: res.OpenFindings}
 	if verdict.Decision == "" {
 		verdict.Decision = "error"
 	}
@@ -1498,10 +1507,18 @@ func runRedcheck(args []string) int {
 	cwd := fs.String("cwd", ".", "directory inside the repository to check")
 	suite := fs.String("suite", "", "test command: go test, pytest, node --test, jest, vitest run (also npx), cargo test (tests/ witnesses, not inline unit tests); default: Go packages, changed Python/Node files, or package.json test runner")
 	timeout := fs.Duration("timeout", 5*time.Minute, "cap for each suite run")
+	since := fs.String("since", "", "judge the tests the working tree changed against this commit instead of HEAD: the commit the work unit started from, so a test committed with its unit is still judged against the code before it (the range `tsp check --since` reads)")
 	falsify := fs.Bool("falsify", false, "run the changed tests again with the working tree's source change as the candidate fix, name each test witness, wrong_reason, pins_nothing or inverted, save that source diff under <git-dir>/tsp/falsify/, and restore the source files to HEAD")
-	asJSON := fs.Bool("json", false, "print one JSON object {test_files, red, pins_nothing, uncollected, exit} (or {error, exit} on failure) on stdout instead of text")
+	asJSON := fs.Bool("json", false, "print one JSON object {test_files, red, pins_nothing, new_code, uncollected, exit} (or {error, exit} on failure) on stdout instead of text")
 	if code, ok := parseFlags(fs, args); !ok {
 		return code
+	}
+	if flagSet(fs, "since") && strings.TrimSpace(*since) == "" {
+		if *asJSON {
+			return printRedcheckError("redcheck: --since names no ref: pass the commit this work unit started from", 2)
+		}
+		fmt.Println("tsp redcheck: --since names no ref: pass the commit this work unit started from")
+		return 2
 	}
 	if *falsify {
 		if *asJSON {
@@ -1509,7 +1526,14 @@ func runRedcheck(args []string) int {
 		}
 		return runFalsify(*cwd, *suite, *timeout)
 	}
-	rep, err := bench.RedCheck(*cwd, *suite, *timeout)
+	// The TSP run and the check that follows it judge the same revision: --since names the base both read.
+	judge := bench.RedCheck
+	if base := strings.TrimSpace(*since); base != "" {
+		judge = func(dir, suite string, timeout time.Duration) (bench.RedCheckReport, error) {
+			return bench.RedCheckAt(dir, suite, base, timeout)
+		}
+	}
+	rep, err := judge(*cwd, *suite, *timeout)
 	if err != nil {
 		if *asJSON {
 			return printRedcheckError(err.Error(), 2)
@@ -1565,12 +1589,14 @@ func printRedcheckJSON(rep bench.RedCheckReport) int {
 		TestFiles   []string            `json:"test_files"`
 		Red         []string            `json:"red"`
 		PinsNothing []string            `json:"pins_nothing"`
+		NewCode     []string            `json:"new_code"`
 		Uncollected []bench.Uncollected `json:"uncollected"`
 		Exit        int                 `json:"exit"`
 	}{
 		TestFiles:   nonNilSlice(rep.TestFiles),
 		Red:         nonNilSlice(rep.Red),
 		PinsNothing: nonNilSlice(rep.PinsNothing),
+		NewCode:     nonNilSlice(rep.NewCode),
 		Uncollected: nonNilSlice(rep.Uncollected),
 		Exit:        code,
 	}

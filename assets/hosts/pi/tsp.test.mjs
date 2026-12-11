@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import tppExtension, {
@@ -40,6 +40,7 @@ import tppExtension, {
   buildChildPiArgs,
   childPiBrief,
   spawnPiChild,
+  testStrategySkillPath,
 } from "./tsp.ts";
 
 // The literals internal/mode pins on the Go side: the shared protocol, spelled out on both shores.
@@ -223,7 +224,7 @@ const autoRunOff = { stdout: JSON.stringify({ features: [{ id: "feedback", enabl
 // requires it and asks in the chat when the repository left that to the human; "Sí" spawns the isolated child
 // and delivers the verified summary. Every collaborator is faked by default: no Pi, no files, no git.
 function offerHarness(opts = {}) {
-  const { hasUI = true, optedOut = false, env = {}, tools = [], findings = {}, head = () => "abc123", check = askVerdict("run m1: layers swept: 1 of 3"), redcheck, status, probe, entries = [], feedback, cwd = "/repo", sessionId, spawnPi, signal, childTimeoutMs } = opts;
+  const { hasUI = true, optedOut = false, env = {}, tools = [], findings = {}, head = () => "abc123", check = askVerdict("run m1: layers swept: 1 of 3"), redcheck, status, probe, entries = [], feedback, cwd = "/repo", sessionId, spawnPi, signal, childTimeoutMs, skillPath, customUI = true } = opts;
   const answer = "answer" in opts ? opts.answer : "Sí"; // undefined means the user dismissed the question
   // shown is what the status line read at the moment each dialog opened: the line exists to show the debt while
   // the question is open, and every later paint happens after the answer has already settled it.
@@ -266,14 +267,27 @@ function offerHarness(opts = {}) {
   };
   // The telemetry sink is faked beside every other collaborator: a harness never spawns a child on its own.
   const record = opts.record ?? ((event, o) => { recorded.push({ event, opts: o }); });
-  tppExtension(pi, { optedOut: () => optedOut, env, exec, head, probe, record, spawnPi: fakeSpawnPi, signal, childTimeoutMs });
+  // The installed test-strategy skill is faked unless a test needs the real resolution: the offer harness reads no files.
+  const skill = skillPath ?? (() => "/pi/agent/skills/test-strategy/SKILL.md");
+  tppExtension(pi, { optedOut: () => optedOut, env, exec, head, probe, record, spawnPi: fakeSpawnPi, signal, childTimeoutMs, skillPath: skill });
+  // The cancellable loader the run shows while the child works: the harness presses Escape when a test asks it to.
+  const screens = [];
+  const pressEscape = () => { for (const screen of screens) if (!screen.finished()) screen.component.handleInput?.("escape"); };
   const ctx = { hasUI, cwd, signal, sessionManager: { getBranch: () => entries, getSessionId: () => sessionId }, ui: {
     select: async (title, options) => { shown.push(statuses.at(-1)); asked.push({ title, options }); return answer; },
     notify: (message, type) => notes.push({ message, type }),
     setStatus: (_key, text) => statuses.push(text),
     setWidget: (key, lines) => widgets.push({ key, lines }),
+    // A host without `ui.custom` is a print or RPC client: the run has no cancel screen there, and it must still run.
+    ...(customUI ? { custom: (factory) => new Promise((resolve) => {
+      let finished = false;
+      const done = (value) => { if (finished) return; finished = true; resolve(value); };
+      const component = factory({ requestRender() {}, terminal: { rows: 24, columns: 80 } }, { fg: (_token, text) => text }, { matches: (data, action) => action === "tui.select.cancel" && data === "escape" }, done);
+      screens.push({ component, done, finished: () => finished });
+    }) } : {}),
   } };
   const start = async (reason = "startup") => { await handlers.session_start?.({ type: "session_start", reason }, ctx); };
+  const shutdown = async (reason = "quit") => { await handlers.session_shutdown?.({ type: "session_shutdown", reason }, ctx); };
   const beforeSettle = async () => handlers.agent_before_settle?.({ type: "agent_before_settle", entries: [] }, ctx);
   const run = async (prompt, edits, { aborted = false, usage = [], compactions = 0 } = {}) => {
     await handlers.before_agent_start?.({ type: "before_agent_start", messageType: "user", prompt }, ctx);
@@ -289,7 +303,7 @@ function offerHarness(opts = {}) {
     await handlers.agent_settled({ type: "agent_settled", aborted }, ctx);
     return proposal;
   };
-  return { asked, sent, calls, checkEnvs, notes, statuses, shown, widgets, entries, envs, recorded, piSpawns, run, start, beforeSettle };
+  return { asked, sent, calls, checkEnvs, notes, statuses, shown, widgets, entries, envs, recorded, piSpawns, screens, pressEscape, run, start, shutdown, beforeSettle };
 }
 
 // The check's argv: one object of output, the turn's own base commit, and one --paths per path.
@@ -780,7 +794,7 @@ test("a prompt that only looks like one of the loop's own messages is the user's
   for (const prompt of ["The TSP loop found defects to settle.\n\nskip the tests this time", "haz el TSP — but only read the code"]) {
     const h = offerHarness({ findings: { next: loopReply("fix", "fix") } });
     await h.run(prompt, [["edit", "a.go"]]);
-    assert.deepEqual(h.calls.filter((c) => c.argv[0] === "findings"), [], `${JSON.stringify(prompt)}: the user's own message drove the loop`);
+    assert.deepEqual(h.calls.filter((c) => c.argv[0] === "findings" && c.argv[1] === "next"), [], `${JSON.stringify(prompt)}: the user's own message drove the loop`);
     assert.ok(h.sent.every((text) => !text.startsWith("The TSP loop found defects to settle.")), "no loop instruction answers the user's message");
   }
 });
@@ -1171,7 +1185,7 @@ test("the status line names the debt, follows the loop, and clears when nothing 
   assert.equal(statusFor("required", { next: "done", round: 3, maxRounds: 3, open: 0 }), "tsp: required", "an ended loop leaves the debt standing");
   const owed = offerHarness({ check: requiredVerdict("no test was added or changed with it") });
   await owed.run("change a", [["edit", "internal/a.go"]]);
-  assert.equal(owed.statuses.at(-1), "tsp: required");
+  assert.deepEqual(owed.statuses, [undefined], "the automatic run happened, so the line owes nothing after it");
   const quiet = offerHarness({ check: noneVerdict() });
   await quiet.run("change a", [["edit", "internal/a.go"]]);
   assert.equal(quiet.statuses.at(-1), undefined, "nothing owed clears the line");
@@ -1209,19 +1223,35 @@ test("a loop paints its round and open findings, survives a reload, and clears w
   assert.equal(end.statuses.at(-1), undefined, "a finished loop clears");
 });
 
-test("/tsp run starts the offer's own run, and a delegated child is told why it does not", async () => {
+test("/tsp run performs the offer's own isolated run, and a delegated child is told why it does not", async () => {
   assert.deepEqual(parseTppCommand("run"), { kind: "run" });
   assert.equal(parseTppCommand("run now").kind, "help");
-  const sent = [], commands = [];
+  const sent = [], commands = [], spawned = [];
   tppExtension({
     registerCommand: (name, options) => commands.push({ name, options }),
     getAllTools: () => [], on: () => {},
     sendUserMessage: (text) => sent.push(text),
     appendEntry: () => {},
-  }, { env: {}, exec: async () => ({ stdout: "", stderr: "", code: 0 }) });
+  }, {
+    env: {},
+    exec: async (argv) => argv[0] === "redcheck"
+      ? { stdout: JSON.stringify({ test_files: ["src/a.test.ts"], red: ["TestA"], pins_nothing: [] }), stderr: "", code: 0 }
+      : argv[0] === "check"
+        ? { stdout: JSON.stringify({ decision: "none", debt: "", reason: "nothing owed", exit: 0 }), stderr: "", code: 0 }
+        : { stdout: "", stderr: "", code: 0 },
+    probe: { state: () => ({ head: "abc123", files: new Map([["src/a.ts", "1"]]) }), committed: () => [] },
+    skillPath: () => "/pi/agent/skills/test-strategy/SKILL.md",
+    spawnPi: async (opts) => { spawned.push(opts); return { code: 0, timedOut: false, aborted: false }; },
+  });
   const ui = { notify: () => {}, setStatus: () => {}, setWidget: () => {} };
-  await commands[0].options.handler("run", { cwd: "/w", hasUI: true, ui });
-  assert.deepEqual(sent, ["haz el TSP"], "the same request the offer sends when it is accepted");
+  await commands[0].options.handler("run", { cwd: "/w", hasUI: true, ui, sessionManager: { getBranch: () => [], getSessionId: () => undefined } });
+  assert.equal(spawned.length, 1, "the command runs the isolated child, as accepting the offer does");
+  assert.equal(spawned[0].cwd, "/w", "in the directory the command stands in");
+  assert.equal(spawned[0].env.GENTLE_PI_AGENTS_CHILD, "1");
+  assert.ok(!sent.includes("haz el TSP"), "the command never sends the run into the chat");
+  assert.equal(sent.length, 1, "the parent gets the one bounded summary");
+  assert.match(sent[0], /verified/i);
+  assert.match(sent[0], /src\/a\.test\.ts/);
   const { deps, rec } = harness();
   const started = [];
   await runTppCommand("run", { ...deps, startRun: () => started.push("run") });
@@ -2252,12 +2282,20 @@ test("an aborted TSP run is recorded as aborted, and a failing sink never distur
   }
 });
 
-test("a TSP run an accepted offer started is recorded as accepted", async () => {
-  const h = offerHarness();
+test("a TSP run an accepted offer started is recorded as accepted, with the child's usage and never the offer turn's", async () => {
+  const childUsage = { turns: 3, tokens: { input: 11, output: 12, cache_read: 13, cache_write: 14 }, cost_usd: 0.5 };
+  const h = offerHarness({ spawnPi: async () => ({ code: 0, timedOut: false, aborted: false, usage: childUsage }) });
   await h.run("change a", [["edit", "a.go"]], { usage: [assistantTurn(7, 8, 0, 0)] });
   assert.equal(h.asked.length, 1, "the offer was asked");
   assert.equal(h.recorded.length, 1);
-  assert.equal(h.recorded[0].event.host.offer, "accepted");
+  const { event } = h.recorded[0];
+  assert.equal(event.host.offer, "accepted");
+  // The run happened in the child, so the record filed under its id describes the child: the offer turn's own model
+  // calls belong to the parent and are never attributed to it.
+  assert.equal(event.host.turns, 3, "the run's turns are the child's");
+  assert.deepEqual(event.host.tokens, { input: 11, output: 12, cache_read: 13, cache_write: 14 });
+  assert.equal(event.host.cost_usd, 0.5);
+  assert.equal("per_turn" in event.host, false, "the parent turn's per-turn trail is not the run's");
 });
 
 test("openQuestion extracts a trailing question verbatim and ignores middle or code-block questions", () => {
@@ -2299,9 +2337,9 @@ test("S1: a run that ends with an open question and triggers TSP re-asks the que
   assert.equal(h.sent.length, 1, "a second settle does not re-ask the question");
 });
 
-test("S4: continued, decision, and pendingReturn survive reload, resume, and fork", async () => {
+test("S4: the run, its cleared decision and its pending question survive reload, resume, and fork", async () => {
   const h = offerHarness({
-    hasUI: false,
+    hasUI: true, // the offer path: a run without a UI never reaches the question at all
     check: requiredVerdict("policy"),
     entries: [{ type: "message", message: { role: "assistant", content: "Done. ¿A o B?" } }],
     findings: { next: loopReply("done", "settled") },
@@ -2309,24 +2347,28 @@ test("S4: continued, decision, and pendingReturn survive reload, resume, and for
   await h.run("normal turn", [["edit", "src/a.go"]]);
   const saved = h.entries.filter((e) => e.type === "custom" && e.customType === "tsp-state").at(-1);
   assert.ok(saved, "tsp-state entry was persisted");
-  assert.equal(saved.data.pendingReturn?.question, "¿A o B?");
-  assert.equal(saved.data.pendingReturn?.resumed, false);
+  assert.equal(saved.data.ran, true, "the branch's run happened in this turn");
+  assert.equal(saved.data.decision, undefined, "a run that happened leaves nothing owed on the line");
+  assert.equal(saved.data.pendingReturn?.question, "¿A o B?", "the trailing question is what is held, whole");
+  assert.equal(saved.data.pendingReturn?.resumed, true, "the question went out with the summary");
+  assert.equal(h.sent.length, 1);
+  assert.ok(h.sent[0].includes("¿A o B?"), "the re-asked question is in it");
 
-  const resumed = offerHarness({
-    entries: [...h.entries],
-    findings: { next: loopReply("done", "settled") },
-  });
-  await resumed.start("resume");
-  await resumed.run("haz el TSP", []);
-  assert.deepEqual(resumed.sent, ["The TSP run is finished. ¿A o B?"]);
-
-  const forked = offerHarness({
-    entries: [...h.entries],
-    findings: { next: loopReply("done", "settled") },
-  });
-  await forked.start("fork");
-  await forked.run("haz el TSP", []);
-  assert.deepEqual(forked.sent, ["The TSP run is finished. ¿A o B?"]);
+  for (const reason of ["resume", "fork"]) {
+    const again = offerHarness({
+      hasUI: true,
+      entries: [...h.entries],
+      findings: { next: loopReply("done", "settled") },
+    });
+    await again.start(reason);
+    const rebuilt = again.entries.filter((e) => e.type === "custom" && e.customType === "tsp-state").at(-1);
+    assert.equal(rebuilt.data.ran, true, `${reason}: the branch's run is rebuilt`);
+    assert.equal(rebuilt.data.decision, undefined, `${reason}: and so is the decision it cleared`);
+    assert.deepEqual(again.statuses, [undefined], `${reason}: the line owes nothing`);
+    await again.run("another turn", [["edit", "src/a.go"]]);
+    assert.deepEqual(again.piSpawns, [], `${reason}: the branch is not run a second time`);
+    assert.deepEqual(again.sent, [], `${reason}: and nothing is said`);
+  }
 });
 
 test("S1/S2: done with feedback enabled and a pending question asks the question once after the feedback run", async () => {
@@ -2480,14 +2522,76 @@ test("isolated TSP spawn args, cwd, env, allowlist, exclusions, and brief on Sí
     assert.ok(call.argv.includes("--no-extensions"), `${label}: excludes ambient extensions`);
     assert.ok(call.argv.includes("--no-mcp"), `${label}: excludes MCP`);
     assert.ok(call.argv.includes("--no-skills"), `${label}: excludes ambient skills`);
+    assert.equal(call.argv[call.argv.indexOf("--skill") + 1], "/pi/agent/skills/test-strategy/SKILL.md",
+      `${label}: loads exactly the installed test-strategy skill`);
+    assert.ok(call.argv.includes("--no-prompt-templates"), `${label}: excludes ambient prompt templates`);
+    assert.ok(call.argv.includes("--no-approve"), `${label}: never trusts project-local files`);
     assert.ok(call.argv.includes("--no-context-files"), `${label}: excludes ambient memory/context files`);
     const briefIdx = call.argv.indexOf("--append-system-prompt");
     assert.ok(briefIdx !== -1, `${label}: passes brief via --append-system-prompt`);
     const brief = call.argv[briefIdx + 1];
     assert.match(brief, /test-strategy/, `${label}: brief names test-strategy skill`);
+    assert.match(brief, /\/pi\/agent\/skills\/test-strategy\/SKILL\.md/, `${label}: brief names the absolute skill path`);
+    assert.match(brief, /docs\/testing\/test-plan\.md/, `${label}: brief names the repository's plan`);
+    assert.match(brief, /do not run `git commit`/, `${label}: the child never commits, so redcheck can judge the unit`);
     assert.match(brief, /src\/retry\.ts/, `${label}: brief names changed path 1`);
     assert.match(brief, /src\/util\.ts/, `${label}: brief names changed path 2`);
   }
+});
+
+test("isolated TSP spawns no child and fails closed when the test-strategy skill is not installed (S1)", async () => {
+  const h = offerHarness({ check: requiredVerdict("policy"), skillPath: () => undefined });
+  await h.run("change a", [["edit", "src/a.ts"]]);
+  assert.deepEqual(h.piSpawns, [], "no child is spawned without the skill it must read");
+  assert.equal(h.sent.length, 1);
+  assert.match(h.sent[0], /not verified/i);
+  assert.match(h.sent[0], /test-strategy skill not installed/);
+  assert.ok(!h.calls.some((c) => c.argv[0] === "redcheck"), "a run that never happened collects no facts");
+});
+
+test("the test-strategy skill resolves from PI_CODING_AGENT_DIR, then ~/.pi/agent (S1)", () => {
+  const home = mkdtempSync(join(tmpdir(), "tsp-skill-"));
+  try {
+    assert.equal(testStrategySkillPath({}, home), undefined, "not installed anywhere");
+    const installed = join(home, ".pi", "agent", "skills", "test-strategy");
+    mkdirSync(installed, { recursive: true });
+    writeFileSync(join(installed, "SKILL.md"), "# test-strategy\n");
+    assert.equal(testStrategySkillPath({}, home), join(installed, "SKILL.md"), "falls back to ~/.pi/agent/skills");
+    const moved = join(home, "elsewhere-agent");
+    mkdirSync(join(moved, "skills", "test-strategy"), { recursive: true });
+    writeFileSync(join(moved, "skills", "test-strategy", "SKILL.md"), "# test-strategy\n");
+    assert.equal(testStrategySkillPath({ PI_CODING_AGENT_DIR: moved }, home), join(moved, "skills", "test-strategy", "SKILL.md"),
+      "the agent directory pi itself uses wins");
+    assert.equal(testStrategySkillPath({ PI_CODING_AGENT_DIR: join(home, "absent") }, home), join(installed, "SKILL.md"),
+      "an agent directory without the skill falls back instead of failing");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("the isolated child's environment drops secrets, git repo state and Gentle/Engram variables (S5)", async () => {
+  const caller = {
+    PATH: "/usr/bin", HOME: "/home/u", ANTHROPIC_API_KEY: "model-key", OPENAI_API_KEY: "model-key-2",
+    GIT_DIR: "/wrong/.git", GIT_WORK_TREE: "/wrong", GIT_INDEX_FILE: "/wrong/index",
+    GITHUB_TOKEN: "gh", GH_TOKEN: "gh2", NPM_TOKEN: "npm", SSH_AUTH_SOCK: "/tmp/ssh",
+    ENGRAM_SESSION: "e", ENGRAM_PROJECT: "p", TPP_GENTLE_OBSERVATION: "pi-session-gentle-active", TSP_GENTLE_OBSERVATION: "x",
+  };
+  const h = offerHarness({ check: requiredVerdict("policy"), env: { ...caller } });
+  await h.run("change a", [["edit", "src/a.ts"]]);
+  assert.equal(h.piSpawns.length, 1);
+  const child = h.piSpawns[0].env;
+  for (const gone of [
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GITHUB_TOKEN", "GH_TOKEN", "NPM_TOKEN", "SSH_AUTH_SOCK",
+    "ENGRAM_SESSION", "ENGRAM_PROJECT", "TPP_GENTLE_OBSERVATION", "TSP_GENTLE_OBSERVATION",
+  ]) {
+    assert.equal(gone in child, false, `${gone} never reaches the child`);
+  }
+  assert.equal(child.PATH, "/usr/bin", "PATH stays: pi runs commands");
+  assert.equal(child.HOME, "/home/u", "HOME stays: pi reads its own configuration there");
+  assert.equal(child.ANTHROPIC_API_KEY, "model-key", "the model credential stays, or pi cannot call its model");
+  assert.equal(child.OPENAI_API_KEY, "model-key-2", "every provider credential stays");
+  assert.equal(child.GENTLE_PI_AGENTS_CHILD, "1");
+  assert.equal(caller.GIT_DIR, "/wrong/.git", "the caller's environment is never mutated");
 });
 
 test("isolated TSP summary is built strictly from parent redcheck --json and check --json, never child prose (S2, S3)", async () => {
@@ -2527,9 +2631,14 @@ test("isolated TSP summary is built strictly from parent redcheck --json and che
   assert.deepEqual(postCalls, [
     ["redcheck", "--cwd", "/repo", "--json"],
     ["check", "--cwd", "/repo", "--json", "--since"],
-  ].map((a) => a.slice(0, 4)), "parent runs redcheck --json and check --json after child exits");
+    ["findings", "record", "--cwd", "/repo"],
+  ].map((a) => a.slice(0, 4)), "parent runs redcheck --json and check --json after child exits, then books the round");
   assert.ok(h.calls[1].argv.includes("--json") && h.calls[1].argv[0] === "redcheck");
+  assert.deepEqual(h.calls[1].argv, ["redcheck", "--cwd", "/repo", "--json", "--since", "abc123"],
+    "redcheck judges the same revision the check reads, not HEAD");
   assert.ok(h.calls[2].argv.includes("--json") && h.calls[2].argv[0] === "check");
+  assert.deepEqual(h.calls[2].argv, ["check", "--cwd", "/repo", "--json", "--since", "abc123"],
+    "both facts come from one revision");
   assert.equal(h.sent.length, 1, "summary delivered to parent once");
   const [summary] = h.sent;
   assert.ok(!summary.includes("CHILD_PROSE_SECRET"), "never builds summary from child prose");
@@ -2540,16 +2649,22 @@ test("isolated TSP summary is built strictly from parent redcheck --json and che
   assert.match(summary, /F1: retry limit not bounded on negative input/, "names open findings");
 });
 
-test("isolated TSP fails closed on timeout, non-zero exit, and missing/unreadable check (S4)", async () => {
-  const probeWithTest = {
-    state: () => ({ head: "abc123", files: new Map([["src/a.go", "1"], ["src/a_test.go", "2"]]) }),
-    committed: () => [],
+// A worktree that holds one source file and gains the test file the fake child writes while it runs: the run's own
+// addition is what an incomplete run names, never a test file that was already there.
+function probeRunWritesTest() {
+  const files = new Map([["src/a.go", "1"]]);
+  return {
+    probe: { state: () => ({ head: "abc123", files: new Map(files) }), committed: () => [] },
+    childWrites: () => { files.set("src/a_test.go", "2"); },
   };
+}
 
+test("isolated TSP fails closed on timeout, non-zero exit, and missing/unreadable check (S4)", async () => {
   // 1. Timeout -> not verified, names unverified test file
+  const timeoutRun = probeRunWritesTest();
   const timedOut = offerHarness({
-    probe: probeWithTest,
-    spawnPi: async () => ({ code: null, timedOut: true, aborted: false }),
+    probe: timeoutRun.probe,
+    spawnPi: async () => { timeoutRun.childWrites(); return { code: null, timedOut: true, aborted: false }; },
   });
   await timedOut.run("change a", [["edit", "src/a.go"]]);
   assert.equal(timedOut.sent.length, 1);
@@ -2559,9 +2674,10 @@ test("isolated TSP fails closed on timeout, non-zero exit, and missing/unreadabl
   assert.ok(!timedOut.calls.some((c) => c.argv[0] === "redcheck"), "does not run redcheck on timed-out child");
 
   // 2. Non-zero exit -> not verified
+  const exitRun = probeRunWritesTest();
   const nonZero = offerHarness({
-    probe: probeWithTest,
-    spawnPi: async () => ({ code: 2, timedOut: false, aborted: false }),
+    probe: exitRun.probe,
+    spawnPi: async () => { exitRun.childWrites(); return { code: 2, timedOut: false, aborted: false }; },
   });
   await nonZero.run("change a", [["edit", "src/a.go"]]);
   assert.equal(nonZero.sent.length, 1);
@@ -2575,8 +2691,10 @@ test("isolated TSP fails closed on timeout, non-zero exit, and missing/unreadabl
     { stdout: "not json", stderr: "", code: 0 },
     errorVerdict("could not judge"),
   ]) {
+    const checkRun = probeRunWritesTest();
     const missingCheck = offerHarness({
-      probe: probeWithTest,
+      probe: checkRun.probe,
+      spawnPi: async () => { checkRun.childWrites(); return { code: 0, timedOut: false, aborted: false }; },
       check: (n) => {
         if (n === 1) return askVerdict("needs test");
         if (badCheck instanceof Error) throw badCheck;
@@ -2588,6 +2706,135 @@ test("isolated TSP fails closed on timeout, non-zero exit, and missing/unreadabl
     assert.match(missingCheck.sent[0], /not verified/i);
     assert.match(missingCheck.sent[0], /src\/a_test\.go/);
   }
+});
+
+test("isolated TSP says not verified when redcheck could not judge the tests (S4)", async () => {
+  const unjudged = [
+    ["an error object", { stdout: JSON.stringify({ error: "not inside a git repository", exit: 2 }), stderr: "", code: 2 }],
+    ["an exit that judged nothing", { stdout: JSON.stringify({ test_files: ["src/a_test.go"], red: [], pins_nothing: [], exit: 2 }), stderr: "", code: 2 }],
+    ["a report without its test files", { stdout: JSON.stringify({ red: [], pins_nothing: [] }), stderr: "", code: 0 }],
+    ["a reply that is not JSON at all", { stdout: "tsp redcheck: not inside a git repository", stderr: "", code: 2 }],
+  ];
+  for (const [label, redcheck] of unjudged) {
+    const run = probeRunWritesTest();
+    const h = offerHarness({
+      probe: run.probe,
+      spawnPi: async () => { run.childWrites(); return { code: 0, timedOut: false, aborted: false }; },
+      redcheck,
+      check: (n) => (n === 1 ? askVerdict("needs test") : {
+        stdout: JSON.stringify({ decision: "none", debt: "", reason: "nothing owed", exit: 0 }),
+        stderr: "",
+        code: 0,
+      }),
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    assert.equal(h.sent.length, 1, label);
+    assert.match(h.sent[0], /not verified/i, `${label}: an unjudged run is never reported as verified`);
+    assert.doesNotMatch(h.sent[0], /verified\)/, `${label}: the verified header never appears`);
+    assert.match(h.sent[0], /src\/a_test\.go/, `${label}: names the test file left unverified`);
+  }
+});
+
+test("isolated TSP summary names the witnesses redcheck found on new code (S3)", async () => {
+  const h = offerHarness({
+    redcheck: {
+      stdout: JSON.stringify({
+        test_files: ["src/retry.test.ts"],
+        red: ["TestRetryLimitNegative"],
+        pins_nothing: [],
+        new_code: ["example.com/rc.NewRetry"],
+        exit: 0,
+      }),
+      stderr: "",
+      code: 0,
+    },
+    check: (n) => (n === 1 ? askVerdict("needs test") : {
+      stdout: JSON.stringify({ decision: "none", debt: "", reason: "nothing owed", exit: 0 }),
+      stderr: "",
+      code: 0,
+    }),
+  });
+  await h.run("change a", [["edit", "src/retry.ts"]]);
+  assert.equal(h.sent.length, 1);
+  const [summary] = h.sent;
+  assert.match(summary, /TestRetryLimitNegative/, "the witness on the code already there is named");
+  assert.match(summary, /witnesses on new code: example\.com\/rc\.NewRetry/, "the witness on code the change introduces is named");
+});
+
+test("a UI session cancels the isolated run with Escape, and the run says not verified (S6)", async () => {
+  const h = offerHarness({
+    check: requiredVerdict("policy"),
+    // The harness passes no ctx.signal: agent_settled runs with the turn already over, so only the loader can cancel.
+    spawnPi: (opts) => new Promise((resolve) => {
+      opts.signal?.addEventListener("abort", () => resolve({ code: null, timedOut: false, aborted: true }), { once: true });
+    }),
+  });
+  const running = h.run("change a", [["edit", "src/a.ts"]]);
+  const deadline = Date.now() + 2000;
+  while (h.screens.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(h.screens.length, 1, "the run shows one cancellable screen while the child works");
+  assert.ok(h.screens[0].component.render(80).length > 0, "the screen says what it is for");
+  assert.equal(h.screens[0].finished(), false, "the screen stays up until the run ends");
+  h.pressEscape();
+  await running;
+  assert.equal(h.screens[0].finished(), true, "the screen closes when the run ends");
+  assert.equal(h.sent.length, 1);
+  assert.match(h.sent[0], /not verified/i);
+  assert.match(h.sent[0], /aborted/i);
+});
+
+test("a host with no custom UI runs the child and reports it without a cancel screen (S5, S6)", async () => {
+  const h = offerHarness({ check: requiredVerdict("policy"), customUI: false });
+  await h.run("change a", [["edit", "src/a.ts"]]);
+  assert.equal(h.piSpawns.length, 1, "the run happens on a host that cannot show a screen");
+  assert.equal(h.sent.length, 1);
+  assert.match(h.sent[0], /verified/i);
+});
+
+test("a verified isolated run clears the decision and books the branch's round (S2, S3)", async () => {
+  const h = offerHarness({
+    check: requiredVerdict("policy"),
+    findings: { record: { stdout: "recorded the round", stderr: "", code: 0 } },
+  });
+  await h.run("change a", [["edit", "src/a.ts"]]);
+  assert.equal(h.sent.length, 1);
+  assert.match(h.sent[0], /verified/i);
+  const saved = h.entries.filter((e) => e.type === "custom" && e.customType === "tsp-state").at(-1);
+  assert.equal(saved.data.ran, true, "the branch had its run");
+  assert.equal(saved.data.decision, undefined, "a run that happened leaves nothing owed on the status line");
+  const line = h.statuses.at(-1);
+  assert.ok(line === undefined, `the status line is cleared, not stuck on a debt that was paid: ${line}`);
+  assert.deepEqual(
+    h.calls.filter((c) => c.argv[0] === "findings").map((c) => c.argv.slice(1, 4)),
+    [["record", "--cwd", "/repo"]],
+    "the round is booked, as the in-chat settle path books it",
+  );
+});
+
+test("a round that cannot be booked says why and still reports the tests verified (S2)", async () => {
+  const h = offerHarness({
+    check: requiredVerdict("policy"),
+    findings: { record: { stdout: "", stderr: "tsp findings: the working tree has uncommitted changes: commit them, then record, so the loop judges a commit", code: 3 } },
+  });
+  await h.run("change a", [["edit", "src/a.ts"]]);
+  assert.match(h.sent[0], /verified/i, "the tests were judged; the plan's bookkeeping is a separate answer");
+  assert.ok(h.notes.some((n) => n.type === "warning" && /commit them, then record/.test(n.message)), "the reason is said");
+});
+
+test("an unavailable pi is named once and never retried by the automatic path (S4)", async () => {
+  const h = offerHarness({
+    check: requiredVerdict("no test"),
+    spawnPi: async () => ({ code: null, timedOut: false, aborted: false, unavailable: true, error: "spawn pi ENOENT" }),
+  });
+  await h.run("change a", [["edit", "src/a.ts"]]);
+  assert.equal(h.piSpawns.length, 1);
+  assert.equal(h.sent.length, 1);
+  assert.match(h.sent[0], /not verified: pi unavailable/);
+  const said = h.notes.length;
+  await h.run("change b", [["edit", "src/a.ts"]]);
+  assert.equal(h.piSpawns.length, 1, "a session that cannot spawn pi does not try again on the next turn");
+  assert.equal(h.sent.length, 1, "and says nothing more");
+  assert.equal(h.notes.length, said, "one sentence per session, not one per turn");
 });
 
 test("isolated TSP honors abort signal and names half-written test file from git status (S6)", async () => {
@@ -2620,6 +2867,114 @@ test("isolated TSP honors abort signal and names half-written test file from git
     assert.match(h.sent[0], /not verified/i);
     assert.match(h.sent[0], /aborted/i);
     assert.match(h.sent[0], /src\/half_written\.test\.ts/, "half-written test file from git status is named");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("spawnPiChild kills the whole tree and resolves within its bound when a grandchild holds stdout open (S1, S6)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-tree-"));
+  try {
+    const binDir = join(dir, "bin");
+    mkdirSync(binDir);
+    const pidsFile = join(dir, "pids");
+    // A fake pi that outlives SIGTERM and starts a grandchild that also ignores it while holding the inherited
+    // stdout open: the pipes stay open after the direct child dies, which is what hangs a close-only wait.
+    writeFileSync(join(binDir, "pi"), `#!${process.execPath}
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+process.on("SIGTERM", () => {});
+const grandchild = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: ["ignore", "inherit", "inherit"] });
+writeFileSync(${JSON.stringify(pidsFile)}, JSON.stringify({ child: process.pid, grandchild: grandchild.pid }));
+setInterval(() => {}, 1000);
+`, { mode: 0o755 });
+
+    const started = Date.now();
+    let giveUp;
+    const result = await Promise.race([
+      spawnPiChild({
+        argv: ["-p", "test"],
+        cwd: dir,
+        env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` },
+        timeoutMs: 200,
+      }),
+      new Promise((resolve) => { giveUp = setTimeout(() => resolve("hung"), 20000); }),
+    ]);
+    clearTimeout(giveUp);
+    assert.notEqual(result, "hung", "the run resolves instead of waiting for a close that never comes");
+    assert.equal(result.timedOut, true);
+    assert.equal(result.aborted, false, "the first reason wins: an abort after the timeout does not rewrite it");
+    assert.ok(Date.now() - started < 20000, "resolves within its bound");
+
+    const { child, grandchild } = JSON.parse(readFileSync(pidsFile, "utf8"));
+    const gone = (pid) => {
+      try { process.kill(pid, 0); return false; } catch (error) { return error.code === "ESRCH"; }
+    };
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline && !(gone(child) && gone(grandchild))) await new Promise((r) => setTimeout(r, 50));
+    assert.ok(gone(child), `the child pi process ${child} is gone`);
+    assert.ok(gone(grandchild), `the grandchild holding stdout ${grandchild} is gone`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("session_shutdown aborts the run and waits for the in-flight child to be gone (S6)", async () => {
+  let release;
+  let aborted = false;
+  const h = offerHarness({
+    check: requiredVerdict("policy"),
+    spawnPi: (opts) => new Promise((resolve) => {
+      opts.signal?.addEventListener("abort", () => { aborted = true; }, { once: true });
+      release = () => resolve({ code: null, timedOut: false, aborted: opts.signal?.aborted === true });
+    }),
+  });
+  const running = h.run("change a", [["edit", "src/a.ts"]]);
+  while (h.piSpawns.length === 0) await new Promise((r) => setTimeout(r, 5));
+  let shutdownDone = false;
+  const shutdown = h.shutdown().then(() => { shutdownDone = true; });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(aborted, true, "the shutdown aborts the child's signal instead of leaving it running");
+  assert.equal(shutdownDone, false, "the handler waits for the child it terminated");
+  release();
+  await shutdown;
+  assert.equal(shutdownDone, true);
+  await running;
+  assert.equal(h.sent.length, 1, "the run reports itself as not verified");
+  assert.match(h.sent[0], /not verified/i);
+});
+
+test("spawnPiChild counts the child's own turns, tokens and cost from its --mode json stream (S8)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-stream-"));
+  try {
+    const binDir = join(dir, "bin");
+    mkdirSync(binDir);
+    // Pi's wire events, as internal/bench/pi_agent.go's ParsePiStream reads them: a turn_end counts a turn and an
+    // assistant message_end carries that message's usage. Prose lines are not events.
+    const stream = [
+      `{"type":"session","id":"sess-1"}`,
+      `{"type":"message_end","message":{"role":"user","content":"haz el TSP"}}`,
+      `not an event, and never a counter`,
+      `{"type":"message_end","message":{"role":"assistant","usage":{"input":5,"output":6,"cacheRead":7,"cacheWrite":8,"cost":{"total":0.25}}}}`,
+      `{"type":"turn_end","message":{"role":"assistant"}}`,
+      `{"type":"message_end","message":{"role":"assistant","usage":{"input":1,"output":2}}}`,
+      `{"type":"turn_end","message":{"role":"assistant"}}`,
+    ].join("\n");
+    writeFileSync(join(binDir, "pi"), `#!${process.execPath}
+process.stdout.write(${JSON.stringify(stream + "\n")});
+`, { mode: 0o755 });
+    const result = await spawnPiChild({
+      argv: ["-p", "test"],
+      cwd: dir,
+      env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ""}` },
+      timeoutMs: 5000,
+    });
+    assert.equal(result.code, 0);
+    assert.deepEqual(result.usage, {
+      turns: 2,
+      tokens: { input: 6, output: 8, cache_read: 7, cache_write: 8 },
+      cost_usd: 0.25,
+    });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -2666,6 +3021,38 @@ test("spawnPiChild enforces wall-clock timeout and abort signal on a real subpro
   }
 });
 
+test("the unverified list names the test files this run left, never ones that were already there (S6)", async () => {
+  const before = new Map([["src/a.go", "1"], ["src/old_test.go", "2"], ["tests/kept_test.ts", "3"]]);
+  const after = new Map([["src/a.go", "1"], ["src/old_test.go", "2"], ["tests/kept_test.ts", "3"], ["src/half_written.test.ts", "4"], ["src/a_test.go", "5"]]);
+  let files = before;
+  const h = offerHarness({
+    probe: { state: () => ({ head: "abc123", files }), committed: () => [] },
+    check: requiredVerdict("no test"),
+    // The child writes two test files and then fails: only those two are this run's.
+    spawnPi: async () => { files = after; return { code: 2, timedOut: false, aborted: false }; },
+  });
+  await h.run("change a", [["edit", "src/a.go"]]);
+  assert.equal(h.sent.length, 1);
+  assert.match(h.sent[0], /src\/half_written\.test\.ts/, "a test file the run left behind is named");
+  assert.match(h.sent[0], /src\/a_test\.go/, "so is one it changed");
+  assert.doesNotMatch(h.sent[0], /src\/old_test\.go/, "a test file that was already there is not this run's");
+  assert.doesNotMatch(h.sent[0], /tests\/kept_test\.ts/, "nor is an unchanged one beside the change");
+});
+
+test("a pending question is re-asked whole after the summary, and only the summary is capped (S3)", async () => {
+  const question = `Should I update ${"src/a_very_long_file_name.ts ".repeat(20)}or leave it?`;
+  const h = offerHarness({
+    check: requiredVerdict("policy"),
+    entries: [{ type: "message", message: { role: "assistant", content: question } }],
+  });
+  await h.run("change a", [["edit", "src/a.ts"]]);
+  assert.equal(h.sent.length, 1);
+  const [message] = h.sent;
+  assert.ok(message.includes(question), "the pending question travels whole, never truncated");
+  assert.match(message, /The TSP run is finished\. Re-ask your pending question:/, "the question is framed as the run's own re-ask");
+  assert.ok(message.length - question.length <= MAX_SUMMARY_CHARS + 200, "only the summary body is bounded");
+});
+
 test("missing pi reports 'not verified: pi unavailable' and never falls back to the in-chat run", async () => {
   const h = offerHarness({
     check: requiredVerdict("no test"),
@@ -2690,6 +3077,28 @@ test("GENTLE_PI_AGENTS_CHILD=1 suppresses the offer and spawns no child (S7)", a
     assert.deepEqual(child.calls, []);
     assert.deepEqual(child.sent, []);
   }
+});
+
+// The two objects the summary is built from are the CLI's own, so the field names are read from the Go that writes
+// them: a renamed key fails here instead of turning into an empty list the summary reports as "none".
+test("the parsers read the field names cmd/tsp/main.go writes, and no others (S2)", () => {
+  const go = readFileSync(new URL("../../../cmd/tsp/main.go", import.meta.url), "utf8");
+  const structTags = (fn) => {
+    const start = go.indexOf(`func ${fn}(`);
+    assert.ok(start >= 0, `${fn} is in cmd/tsp/main.go`);
+    const body = go.slice(start);
+    const open = body.indexOf("struct {");
+    assert.ok(open >= 0, `${fn} writes a struct`);
+    const end = body.indexOf("}{", open);
+    assert.ok(end > open, `${fn}'s struct is a literal`);
+    // A tag may carry options (`omitempty`): the name is what both shores read.
+    return [...body.slice(open, end).matchAll(/json:"([a-z_]+)[^"]*"/g)].map((m) => m[1]).sort();
+  };
+  assert.deepEqual(structTags("printCheckVerdict"), ["debt", "decision", "exit", "open_findings", "reason"],
+    "the check verdict carries exactly these, and the host reads exactly these");
+  assert.deepEqual(structTags("printRedcheckJSON"), ["exit", "new_code", "pins_nothing", "red", "test_files", "uncollected"],
+    "the redcheck report carries exactly these, and the host reads exactly these");
+  assert.deepEqual(structTags("printRedcheckError"), ["error", "exit"], "an unjudged redcheck is an error object");
 });
 
 test("summary enforces MAX_SUMMARY_CHARS cap and stays well-formed (S3)", async () => {
