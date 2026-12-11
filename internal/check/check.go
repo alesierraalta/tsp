@@ -32,6 +32,9 @@ type Deps struct {
 	PlanPath string
 	// Suite is the command that runs the changed tests; empty lets the red check infer it.
 	Suite string
+	// SuiteRunner names the runner a --suite wrapper executes, so its output is read test by test. Empty
+	// leaves the wrapper as one whole-suite result: tsp never guesses what a script runs.
+	SuiteRunner string
 	// RedCheck runs the tests changed since HEAD against HEAD's code.
 	RedCheck func(root string) (Witness, error)
 	// Waive, when not empty, records that the current change needs no new test, with this reason.
@@ -98,7 +101,11 @@ type Result struct {
 	// The fields below are the check's own content-free measurement, filled from what it already
 	// computed. A count that was not measured stays nil so a telemetry reader reads it as absent, not
 	// as zero. They change no behavior: Run's text and exit are decided without them.
-	ReasonCode   string
+	ReasonCode string
+	// Unjudgeable says the suite ran but named no per-test outcome, so nothing is known about any single
+	// test. The Text carries the failure that says why; it is a field of its own so a host can tell this
+	// apart from a verdict it reached.
+	Unjudgeable  bool
 	Suite        string
 	Runners      []string
 	Languages    []string
@@ -369,13 +376,13 @@ func Run(cwd string, d Deps) (res Result) {
 			return res
 		}
 		if d.RedCheck == nil {
-			suite, base, candidate := d.Suite, d.Base, all
+			suite, runner, base, candidate := d.Suite, d.SuiteRunner, d.Base, all
 			if base == "" {
 				// A work unit's own start commit is the tree its test must fail against: judging the test
 				// against HEAD would read the code and the test it already contains as never apart.
 				base = d.Since
 			}
-			d.RedCheck = func(root string) (Witness, error) { return redCheck(root, suite, base, candidate) }
+			d.RedCheck = func(root string) (Witness, error) { return redCheck(root, suite, runner, base, candidate) }
 		}
 		res := witnessVerdict(root, files, d)
 		res.Files = files
@@ -384,11 +391,11 @@ func Run(cwd string, d Deps) (res Result) {
 	}
 	if planErr != nil {
 		if d.RedCheck == nil {
-			suite, base, candidate := d.Suite, d.Base, all
+			suite, runner, base, candidate := d.Suite, d.SuiteRunner, d.Base, all
 			if base == "" {
 				base = d.Since
 			}
-			d.RedCheck = func(root string) (Witness, error) { return redCheck(root, suite, base, candidate) }
+			d.RedCheck = func(root string) (Witness, error) { return redCheck(root, suite, runner, base, candidate) }
 		}
 		res := witnessVerdict(root, files, d)
 		res.Files = files
@@ -696,7 +703,7 @@ func witnessVerdict(root string, files []string, d Deps) Result {
 	}
 	w, err := d.RedCheck(root)
 	if err != nil {
-		return Result{Exit: 1, ReasonCode: ReasonError, Text: "the new tests could not be judged: " + err.Error()}
+		return Result{Exit: 1, ReasonCode: ReasonError, Unjudgeable: true, Text: "the new tests could not be judged: " + err.Error()}
 	}
 	witness := WitnessCounts(w)
 	if len(w.TestFiles) == 0 {
@@ -809,13 +816,13 @@ func waived(root string, files []string, d Deps) (string, bool) {
 
 // redCheck judges the candidate's tests against the code the change started from: base's tree when the
 // caller named a range, HEAD's tree otherwise.
-func redCheck(root, suite, base string, candidate []string) (Witness, error) {
+func redCheck(root, suite, runner, base string, candidate []string) (Witness, error) {
 	var rep bench.RedCheckReport
 	var err error
 	if base != "" {
-		rep, err = bench.RedCheckRange(root, suite, base, candidate, 5*time.Minute)
+		rep, err = bench.RedCheckRangeWithRunner(root, suite, runner, base, candidate, 5*time.Minute)
 	} else {
-		rep, err = bench.RedCheck(root, suite, 5*time.Minute)
+		rep, err = bench.RedCheckWithRunner(root, suite, runner, 5*time.Minute)
 	}
 	return Witness{TestFiles: rep.TestFiles, Red: rep.Red, PinsNothing: rep.PinsNothing, NewCode: rep.NewCode, Base: base}, err
 }

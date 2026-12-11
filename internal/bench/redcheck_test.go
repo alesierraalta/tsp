@@ -313,11 +313,11 @@ func TestRangeCheckJudgesARecordedRoundWithoutTheAgentFileList(t *testing.T) {
 // whose own tests fail does not get the base tree's build failure blamed on code it lacks.
 func TestWitnessNeedsChangedTestsAndAPassingChange(t *testing.T) {
 	dir := redCheckRepo(t)
-	if got, err := witness(dir, "go test -count=1 ./...", nil, time.Minute, "undefined: x"); err != nil || got != nil {
+	if got, err := witness(dir, "go test -count=1 ./...", "", nil, time.Minute, "undefined: x"); err != nil || got != nil {
 		t.Fatalf("witness without changed tests = %v, %v, want nil", got, err)
 	}
 	writeFile(t, dir, "broken_test.go", "package rc\n\nimport \"testing\"\n\nfunc TestBroken(t *testing.T) { t.Fatal(\"red\") }\n")
-	if got, err := witness(dir, "go test -count=1 ./...", []string{"broken_test.go"}, time.Minute, "undefined: x"); err != nil || got != nil {
+	if got, err := witness(dir, "go test -count=1 ./...", "", []string{"broken_test.go"}, time.Minute, "undefined: x"); err != nil || got != nil {
 		t.Fatalf("witness with a failing change = %v, %v, want nil", got, err)
 	}
 }
@@ -645,5 +645,34 @@ func TestRangeCheckNewCodeWitnessTimeoutFailsClosed(t *testing.T) {
 	rep, err := RedCheckRange(dir, "", "HEAD~1", []string{"a/a_test.go", "quiet_test.go"}, 300*time.Millisecond)
 	if !errors.Is(err, errSuiteTimedOut) {
 		t.Fatalf("err = %v, want errSuiteTimedOut (newCode=%v, pinsNothing=%v)", err, rep.NewCode, rep.PinsNothing)
+	}
+}
+
+// The tree a suite runs in answers git about itself: the toplevel is the tree, HEAD resolves, and the tree reads
+// clean, so a wrapper that starts with `git rev-parse --show-toplevel` runs here and nowhere near the operator's
+// checkout (#653).
+func TestGitIdentityMakesTheTreeItsOwnRepository(t *testing.T) {
+	tree := t.TempDir()
+	writeFile(t, tree, "a.txt", "a\n")
+	if err := gitIdentity(tree); err != nil {
+		t.Fatal(err)
+	}
+	out, err := gitCommand(tree, nil, "rev-parse", "--show-toplevel")
+	if err != nil {
+		t.Fatalf("rev-parse --show-toplevel: %v\n%s", err, out)
+	}
+	want, _ := filepath.EvalSymlinks(tree)
+	got, _ := filepath.EvalSymlinks(strings.TrimSpace(out))
+	if got != want {
+		t.Fatalf("toplevel = %q, want %q", got, want)
+	}
+	if head, err := gitCommand(tree, nil, "rev-parse", "--verify", "HEAD"); err != nil || strings.TrimSpace(head) == "" {
+		t.Fatalf("HEAD must resolve: %v %q", err, head)
+	}
+	if status, err := gitCommand(tree, nil, "status", "--porcelain"); err != nil || strings.TrimSpace(status) != "" {
+		t.Fatalf("the tree must read clean: %v %q", err, status)
+	}
+	if err := gitIdentity(tree); err != nil {
+		t.Fatalf("a tree that already has an identity is left alone: %v", err)
 	}
 }

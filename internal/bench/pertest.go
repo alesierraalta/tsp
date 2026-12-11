@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -24,12 +25,59 @@ import (
 // suite the splitter cannot read is reported instead of rewritten, for the same reason the whole-suite path
 // refuses it: the words read so far are the head of a command nobody wrote.
 func perTestCommand(suite string) (argv []string, parser func(string) map[string]bool, err error) {
+	return perTestCommandWithRunner(suite, "")
+}
+
+// suiteRunnerParsers maps the runner a wrapper executes to the parser that reads its per-test report. The
+// caller declares it, so tsp never guesses: without the declaration a wrapper stays one whole-suite result.
+var suiteRunnerParsers = map[string]func(string) map[string]bool{
+	"cargo test":     parseCargo,
+	"go test":        parseGoReport,
+	"jest":           parseJSJSON,
+	"node --test":    parseTAP,
+	"npx jest":       parseJSJSON,
+	"npx vitest run": parseJSJSON,
+	"pytest":         parsePytest,
+	"vitest run":     parseJSJSON,
+}
+
+// SuiteRunners is the closed list of runners a wrapper may declare, sorted for a stable refusal: the flag's
+// description and the refusal the parsers above never accept read it, so neither can list a runner that is not
+// read here.
+func SuiteRunners() []string {
+	names := make([]string, 0, len(suiteRunnerParsers))
+	for name := range suiteRunnerParsers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// IsSuiteRunner reports whether name is a runner a wrapper may declare, so a typo is refused at the flag
+// instead of becoming the tree's cannot-judge answer.
+func IsSuiteRunner(name string) bool {
+	_, ok := suiteRunnerParsers[strings.Join(strings.Fields(name), " ")]
+	return ok
+}
+
+// perTestCommandWithRunner reads a suite through its own words, or, when the caller declared the runner a
+// wrapper executes, keeps the wrapper's words whole and reads its output with that runner's parser. The
+// runner's reporter flags are not added: they are the runner's flags, and the wrapper need not accept them,
+// so a wrapper must already print the per-test report (go test -v or -json, pytest -rA or -v, and so on).
+func perTestCommandWithRunner(suite, declared string) (argv []string, parser func(string) map[string]bool, err error) {
 	fields, err := hookcmd.ShellWords(suite)
 	if err != nil {
 		return nil, nil, err
 	}
 	if len(fields) == 0 {
 		return nil, nil, nil
+	}
+	if declared = strings.Join(strings.Fields(declared), " "); declared != "" {
+		parser, ok := suiteRunnerParsers[declared]
+		if !ok {
+			return nil, nil, fmt.Errorf("--suite-runner %q is not a runner tsp can read; use one of: %s", declared, strings.Join(SuiteRunners(), ", "))
+		}
+		return fields, parser, nil
 	}
 	runner := fields
 	if fields[0] == "npx" && len(fields) > 1 {
@@ -363,7 +411,12 @@ func runnerTimedOut(tests map[string]bool, out string) (said string, cut bool) {
 // format yields the single entry "suite". A suite the splitter cannot read is refused before it runs.
 // Go and pytest suites also run agent tests outside their scoped paths.
 func perTest(dir, suite string, timeout time.Duration, testFiles ...string) (map[string]bool, int, string, error) {
-	argv, parser, err := perTestCommand(suite)
+	return perTestWithRunner(dir, suite, "", timeout, testFiles...)
+}
+
+// perTestWithRunner is perTest with the runner a wrapper executes declared, so its output is read test by test.
+func perTestWithRunner(dir, suite, runner string, timeout time.Duration, testFiles ...string) (map[string]bool, int, string, error) {
+	argv, parser, err := perTestCommandWithRunner(suite, runner)
 	if err != nil {
 		return nil, -1, "", err
 	}
@@ -520,6 +573,53 @@ func parsePytest(out string) map[string]bool {
 	for _, line := range strings.Split(out, "\n") {
 		if m := pytestLine.FindStringSubmatch(line); m != nil {
 			res[m[2]] = m[1] == "PASSED"
+		}
+	}
+	return res
+}
+
+// parseGoReport reads either report a Go wrapper may print: `go test -json` events, or the text `go test -v`
+// leaves, where each package's tests precede the package's own ok/FAIL line.
+func parseGoReport(out string) map[string]bool {
+	if res := parseGoJSON(out); len(res) > 0 {
+		return res
+	}
+	return parseGoText(out)
+}
+
+var goTextOutcome = regexp.MustCompile(`^--- (PASS|FAIL|SKIP): (\S+)`)
+
+// parseGoText reads go test's verbose text. A passing package names its tests only under -v, and the package
+// they belong to is the one the block's closing ok/FAIL line names, which is why the outcomes wait for it.
+func parseGoText(out string) map[string]bool {
+	res := map[string]bool{}
+	var pending []struct {
+		name   string
+		passed bool
+	}
+	flush := func(pkg string) {
+		for _, test := range pending {
+			res[pkg+"."+test.name] = test.passed
+		}
+		pending = nil
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if m := goTextOutcome.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+			if m[1] != "SKIP" {
+				pending = append(pending, struct {
+					name   string
+					passed bool
+				}{m[2], m[1] == "PASS"})
+			}
+			continue
+		}
+		// Only a line that starts the package status, never an indented test log that happens to read like one.
+		if line != strings.TrimLeft(line, " \t") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && (fields[0] == "ok" || (fields[0] == "FAIL" && len(fields) >= 3)) {
+			flush(fields[1])
 		}
 	}
 	return res

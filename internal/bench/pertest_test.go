@@ -501,3 +501,38 @@ func TestRunCaptureReadsAVitestReportWrittenToAFile(t *testing.T) {
 		t.Fatalf("out=%q, want no report from the run before", out)
 	}
 }
+
+// A wrapper's words are the caller's: declaring the runner it executes selects the parser and leaves the
+// command whole, because the runner's reporter flags are not flags the wrapper promised to accept.
+func TestDeclaredRunnerReadsAWrapperReport(t *testing.T) {
+	argv, parse, err := perTestCommandWithRunner("sh run-suite.sh", "go test")
+	if err != nil || !reflect.DeepEqual(argv, []string{"sh", "run-suite.sh"}) {
+		t.Fatalf("argv = %q, %v; the wrapper must run as written", argv, err)
+	}
+	report := "TOPLEVEL=/tmp/tree\n=== RUN   TestOrder\n--- FAIL: TestOrder (0.00s)\nFAIL\nFAIL\texample.com/w\t0.00s\n"
+	want := map[string]bool{"example.com/w.TestOrder": false}
+	if got := parse(report); !reflect.DeepEqual(got, want) {
+		t.Fatalf("outcomes = %v, want %v", got, want)
+	}
+
+	if _, _, err := perTestCommandWithRunner("sh run-suite.sh", "mystery test"); err == nil || !strings.Contains(err.Error(), "mystery test") {
+		t.Fatalf("an undeclared runner must be refused by name: %v", err)
+	}
+	if _, parse, err := perTestCommandWithRunner("sh run-suite.sh", ""); err != nil || parse != nil {
+		t.Fatalf("without a declaration a wrapper keeps one whole-suite result: parse=%v err=%v", parse != nil, err)
+	}
+}
+
+// go test's text report names a passing package's tests only under -v, and names their package on the block's
+// closing ok/FAIL line, so the outcomes wait for the line that says which package they belong to.
+func TestParseGoTextNamesPassesFailsAndSubtests(t *testing.T) {
+	out := "=== RUN   TestOuter\n=== RUN   TestOuter/passes\n--- PASS: TestOuter (0.00s)\n    --- PASS: TestOuter/passes (0.00s)\nok  \texample.com/w\t0.01s\n=== RUN   TestFails\n--- FAIL: TestFails (0.00s)\nFAIL\nFAIL\texample.com/w\t0.01s\n"
+	want := map[string]bool{
+		"example.com/w.TestOuter":        true,
+		"example.com/w.TestOuter/passes": true,
+		"example.com/w.TestFails":        false,
+	}
+	if got := parseGoText(out); !reflect.DeepEqual(got, want) {
+		t.Fatalf("outcomes = %v, want %v", got, want)
+	}
+}

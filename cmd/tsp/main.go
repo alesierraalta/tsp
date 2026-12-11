@@ -1286,6 +1286,7 @@ func runCheck(args []string) int {
 	cwd := fs.String("cwd", ".", "directory inside the repository to check")
 	path := fs.String("path", "", "plan file relative to the repository root")
 	suite := fs.String("suite", "", "command that runs the changed tests when there is no plan (default: their Go packages, pytest on changed .py tests, or node --test on them)")
+	suiteRunner := fs.String("suite-runner", "", "runner a --suite wrapper executes, so its output is read test by test instead of as one whole-suite result: "+strings.Join(bench.SuiteRunners(), ", "))
 	waive := fs.String("no-test-needed", "", "record in "+check.WaiverName+" that the change needs no new test, with this reason; with --base it covers the range's files, otherwise the tree; editing the code again voids it")
 	base := fs.String("base", "", "check the commit range <base>...HEAD instead of the working tree: what CI does, where the tree holds HEAD and nothing looks changed; the plan document is not consulted for a range")
 	since := fs.String("since", "", "count the paths this commit range changed as part of this change, so a work unit already committed still owes what it owes; the ref must resolve to a commit")
@@ -1312,6 +1313,14 @@ func runCheck(args []string) int {
 	if flagSet(fs, "paths") && flagSet(fs, "suite") {
 		return refuseCheck(*asJSON, "check: --paths answers for one change; --suite runs the changed tests for the whole change")
 	}
+	if flagSet(fs, "suite-runner") {
+		if !flagSet(fs, "suite") {
+			return refuseCheck(*asJSON, "check: --suite-runner declares how to read the --suite wrapper's output: pass --suite too")
+		}
+		if !bench.IsSuiteRunner(*suiteRunner) {
+			return refuseCheck(*asJSON, fmt.Sprintf("check: --suite-runner %q is not a runner tsp can read; use one of: %s", strings.TrimSpace(*suiteRunner), strings.Join(bench.SuiteRunners(), ", ")))
+		}
+	}
 	if flagSet(fs, "since") && flagSet(fs, "no-test-needed") {
 		return refuseCheck(*asJSON, "check: --since reads a commit range; --no-test-needed records a waiver for the change in the tree")
 	}
@@ -1337,7 +1346,7 @@ func runCheck(args []string) int {
 	if info, err := os.Stat(*cwd); err != nil || !info.IsDir() {
 		return refuseCheck(*asJSON, fmt.Sprintf("check: --cwd %s is not a directory: name an existing directory inside the repository", *cwd))
 	}
-	res := check.Run(*cwd, check.Deps{PlanPath: *path, Suite: *suite, Waive: strings.TrimSpace(*waive), Paths: named, Base: strings.TrimSpace(*base), Since: strings.TrimSpace(*since), TSPRun: func(root string) (bool, error) {
+	res := check.Run(*cwd, check.Deps{PlanPath: *path, Suite: *suite, SuiteRunner: strings.TrimSpace(*suiteRunner), Waive: strings.TrimSpace(*waive), Paths: named, Base: strings.TrimSpace(*base), Since: strings.TrimSpace(*since), TSPRun: func(root string) (bool, error) {
 		ran, err := findings.HasRound(root)
 		if err != nil && findings.NoRecord(err) {
 			return false, fmt.Errorf("%w: %v", check.ErrNoRecord, err)
@@ -1394,11 +1403,19 @@ func printCheckVerdict(res check.Result) int {
 		Decision string `json:"decision"`
 		Debt     string `json:"debt"`
 		Reason   string `json:"reason"`
+		// Unjudgeable and Detail are additive: they name a suite that ran but yielded no per-test outcome, and
+		// carry the failure text that says why. The fields above keep the values hosts already parse, so an
+		// unjudgeable verdict is never confused with a plain ask while nothing a host reads today changes.
+		Unjudgeable bool   `json:"unjudgeable,omitempty"`
+		Detail      string `json:"detail,omitempty"`
 		// OpenFindings is the plan's own open rows, so a host that reports "open findings" reads them from here
 		// instead of re-parsing the plan; a verdict that consulted no plan carries no field at all.
 		OpenFindings []string `json:"open_findings,omitempty"`
 		Exit         int      `json:"exit"`
-	}{Decision: res.Gate, Reason: res.Reason, Exit: res.Exit, OpenFindings: res.OpenFindings}
+	}{Decision: res.Gate, Reason: res.Reason, Exit: res.Exit, OpenFindings: res.OpenFindings, Unjudgeable: res.Unjudgeable}
+	if res.Unjudgeable {
+		verdict.Detail = strings.TrimSpace(res.Text)
+	}
 	if verdict.Decision == "" {
 		verdict.Decision = "error"
 	}

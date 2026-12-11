@@ -39,20 +39,36 @@ type RedCheckReport struct {
 // HEAD's own tests run, which covers a new row added to an existing table test. An empty suite is inferred
 // from the repository: the Go packages or Node files that hold the changed tests.
 func RedCheck(dir, suite string, timeout time.Duration) (RedCheckReport, error) {
-	return redCheckAt(dir, suite, "HEAD", nil, timeout)
+	return redCheckAt(dir, suite, "", "HEAD", nil, timeout)
+}
+
+// RedCheckWithRunner is RedCheck with the runner a --suite wrapper executes declared, so its output is read
+// test by test instead of as one whole-suite result.
+func RedCheckWithRunner(dir, suite, runner string, timeout time.Duration) (RedCheckReport, error) {
+	return redCheckAt(dir, suite, runner, "HEAD", nil, timeout)
 }
 
 // RedCheckAt asks RedCheck's question of another revision: the code rev holds, and the tests the working tree
 // changed against it. rev may name a tree, because the TSP loop judges a later round against a snapshot of the
 // code its last fix left, which no commit holds.
 func RedCheckAt(dir, suite, rev string, timeout time.Duration) (RedCheckReport, error) {
-	return redCheckAt(dir, suite, rev, nil, timeout)
+	return redCheckAt(dir, suite, "", rev, nil, timeout)
+}
+
+// RedCheckAtWithRunner is RedCheckAt with the runner a --suite wrapper executes declared.
+func RedCheckAtWithRunner(dir, suite, runner, rev string, timeout time.Duration) (RedCheckReport, error) {
+	return redCheckAt(dir, suite, runner, rev, nil, timeout)
 }
 
 // RedCheckRange asks the same question for a commit range: the candidate is `base...HEAD`, so the code
 // the change started from is base, and the tests are the ones the range touched. Reading HEAD's tree
 // instead would compare a commit against itself and report that no test came with it.
 func RedCheckRange(dir, suite, base string, changed []string, timeout time.Duration) (RedCheckReport, error) {
+	return RedCheckRangeWithRunner(dir, suite, "", base, changed, timeout)
+}
+
+// RedCheckRangeWithRunner is RedCheckRange with the runner a --suite wrapper executes declared.
+func RedCheckRangeWithRunner(dir, suite, runner, base string, changed []string, timeout time.Duration) (RedCheckReport, error) {
 	tests := make([]string, 0, len(changed))
 	for _, p := range changed {
 		if isTestFile(p) {
@@ -62,11 +78,11 @@ func RedCheckRange(dir, suite, base string, changed []string, timeout time.Durat
 	if len(tests) == 0 {
 		return RedCheckReport{Suite: suite, TestFiles: []string{}}, nil
 	}
-	return redCheckAt(dir, suite, base, tests, timeout)
+	return redCheckAt(dir, suite, runner, base, tests, timeout)
 }
 
-func redCheckAt(dir, suite, rev string, agentFiles []string, timeout time.Duration) (RedCheckReport, error) {
-	rep, _, _, _, err := redCheckDetail(dir, suite, rev, agentFiles, timeout)
+func redCheckAt(dir, suite, runner, rev string, agentFiles []string, timeout time.Duration) (RedCheckReport, error) {
+	rep, _, _, _, err := redCheckDetailWithRunner(dir, suite, runner, rev, agentFiles, timeout)
 	return rep, err
 }
 
@@ -74,6 +90,11 @@ func redCheckAt(dir, suite, rev string, agentFiles []string, timeout time.Durati
 // same tests with the change's files. Falsify needs the first map to tell a new test from an existing one,
 // which the report alone cannot say.
 func redCheckDetail(dir, suite, rev string, agentFiles []string, timeout time.Duration) (rep RedCheckReport, before, after map[string]bool, out string, err error) {
+	return redCheckDetailWithRunner(dir, suite, "", rev, agentFiles, timeout)
+}
+
+// redCheckDetailWithRunner is redCheckDetail with the runner a --suite wrapper executes declared.
+func redCheckDetailWithRunner(dir, suite, runner, rev string, agentFiles []string, timeout time.Duration) (rep RedCheckReport, before, after map[string]bool, out string, err error) {
 	root, head, files, err := redCheckTree(dir, rev, agentFiles)
 	if err != nil {
 		return rep, nil, nil, "", err
@@ -98,7 +119,7 @@ func redCheckDetail(dir, suite, rev string, agentFiles []string, timeout time.Du
 	if inferred {
 		witnessSuite = scopedGoSuite(root, suite, files)
 	}
-	before, after, out, err = runSuites(head, root, run, suite, timeout, inferred)
+	before, after, out, err = runSuites(head, root, run, suite, runner, timeout, inferred)
 	if err != nil {
 		return rep, before, after, out, err
 	}
@@ -106,13 +127,13 @@ func redCheckDetail(dir, suite, rev string, agentFiles []string, timeout time.Du
 	// Without one outcome per test name (a build failure, a runner the parser cannot read) nothing is known about
 	// any single test, and a failed build must never read as a red witness.
 	if _, wholeSuite := after["suite"]; len(after) == 0 || (len(after) == 1 && wholeSuite) {
-		return rep, before, after, out, noOutcomes(&rep, root, witnessSuite, files, timeout, out)
+		return rep, before, after, out, noOutcomes(&rep, root, witnessSuite, runner, files, timeout, out)
 	}
 	// One package that does not build at base hides inside an aggregate run: its tests never report, so they cannot
 	// fail, and the other packages keep the report looking judged. A test that cannot be built at base cannot pass
 	// there either, so it is a witness when the change itself compiles and passes it.
 	if len(rep.Red) == 0 && strings.Contains(out, "[build failed]") {
-		packages, err := witness(root, witnessSuite, files, timeout, out)
+		packages, err := witness(root, witnessSuite, runner, files, timeout, out)
 		if err != nil {
 			return rep, before, after, out, err
 		}
@@ -141,6 +162,12 @@ func redCheckTree(dir, rev string, agentFiles []string) (root, head string, file
 		return "", "", nil, err
 	}
 	if err = linkDependencies(root, head); err != nil {
+		removeTree(head)
+		return "", "", nil, err
+	}
+	// The suite runs in this tree, so git must answer about it: a wrapper that asks where it is gets the
+	// extracted tree, never the operator's checkout (#653).
+	if err = gitIdentity(head); err != nil {
 		removeTree(head)
 		return "", "", nil, err
 	}
@@ -193,33 +220,33 @@ func inNestedModule(root, dir string) bool {
 // runSuites runs the suite at HEAD and again with the change's test files: the two outcomes judgeTests compares.
 // Both runs of an inferred suite carry the same -run filter, which is why it is built here and not in the inferred
 // suite: the report names the whole suite the record stores and the loop replays.
-func runSuites(head, root string, files []string, suite string, timeout time.Duration, inferred bool) (before, after map[string]bool, out string, err error) {
+func runSuites(head, root string, files []string, suite, runner string, timeout time.Duration, inferred bool) (before, after map[string]bool, out string, err error) {
 	run := suite
 	if inferred {
 		run = scopedGoSuite(root, suite, files)
 	}
-	before, _, out, err = perTest(head, run, timeout)
+	before, _, out, err = perTestWithRunner(head, run, runner, timeout)
 	if err != nil {
 		return nil, nil, out, err
 	}
-	after, _, out, err = testsOn(head, "", root, files, run, timeout)
+	after, _, out, err = testsOnWithRunner(head, "", root, files, run, runner, timeout)
 	return before, after, out, err
 }
 
 // witness names the packages whose changed tests the base commit cannot build, when the change's own code
 // compiles and passes them.
-func witness(root, suite string, files []string, timeout time.Duration, out string) ([]string, error) {
+func witness(root, suite, runner string, files []string, timeout time.Duration, out string) ([]string, error) {
 	if len(files) == 0 {
 		return nil, nil
 	}
-	return newCodeWitness(root, suite, files, timeout, out)
+	return newCodeWitness(root, suite, runner, files, timeout, out)
 }
 
 // noOutcomes reports the new-code witness a build failure names, or why the suite yielded no per-test outcome.
 // A package the change creates cannot compile at base: its tests name symbols base never defined. That is a
 // witness only when the change's own code compiles the same tests.
-func noOutcomes(rep *RedCheckReport, root, suite string, files []string, timeout time.Duration, out string) error {
-	packages, err := witness(root, suite, files, timeout, out)
+func noOutcomes(rep *RedCheckReport, root, suite, runner string, files []string, timeout time.Duration, out string) error {
+	packages, err := witness(root, suite, runner, files, timeout, out)
 	if err != nil {
 		return err
 	}
@@ -365,8 +392,8 @@ func inlineNameInFile(root, p string, failures map[string]bool) string {
 // newCodeWitness names the packages whose changed tests cannot be built from the base commit at all. The answer
 // needs the change's own code to compile and pass those same tests, so a test that is broken against the change
 // too stays unjudgeable instead of being excused.
-func newCodeWitness(root, suite string, files []string, timeout time.Duration, baseOut string) ([]string, error) {
-	own, _, _, err := perTest(root, suite, timeout, files...)
+func newCodeWitness(root, suite, runner string, files []string, timeout time.Duration, baseOut string) ([]string, error) {
+	own, _, _, err := perTestWithRunner(root, suite, runner, timeout, files...)
 	if errors.Is(err, errSuiteTimedOut) {
 		return nil, err
 	}
@@ -680,6 +707,29 @@ func pytestInterpreter(root string, files []string) string {
 		return "python3"
 	}
 	return "\"" + strings.ReplaceAll(strings.ReplaceAll(best, "\\", "\\\\"), "\"", "\\\"") + "\""
+}
+
+// gitIdentity gives an extracted tree its own repository, so a suite that asks git where it runs is answered
+// about this tree instead of "not a git repository". The repository is created inside the tree and names
+// nothing of the operator's: a suite that writes through git writes here alone, never the real worktree,
+// index or branches. Its one commit records the tree as it lies, so HEAD resolves and git status reads clean.
+func gitIdentity(tree string) error {
+	if _, err := os.Lstat(filepath.Join(tree, ".git")); err == nil {
+		return nil
+	}
+	env := withoutGitRepoVars(os.Environ())
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"config", "--local", "user.email", "tsp@localhost"},
+		{"config", "--local", "user.name", "tsp base tree"},
+		{"add", "-A"},
+		{"-c", "core.hooksPath=", "commit", "-q", "--allow-empty", "-m", "base tree"},
+	} {
+		if out, err := gitCommand(tree, env, args...); err != nil {
+			return fmt.Errorf("give the base tree its own git repository: git %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(out))
+		}
+	}
+	return nil
 }
 
 // extractRev writes the tree rev records in the repository at root into dst, without its history.

@@ -673,3 +673,17 @@ func TestRedCheckTimeoutErrorVerdict(t *testing.T) {
 		t.Fatalf("unexpected reasonCode=%q reason=%q", res.ReasonCode, res.Reason)
 	}
 }
+
+// A suite tsp ran but could not read test by test is marked as unjudgeable and keeps the failure that says why,
+// so a contract host can tell it apart from a verdict the check reached.
+func TestCheckMarksAnUnjudgeableSuite(t *testing.T) {
+	src := porcelain(" M src/app.js", " M tests/app.test.js")
+	repo := &fakeRepo{root: "/r", status: src, planErr: true, judgeErr: errors.New(`the changed tests could not be run test by test with "sh run-suite.sh": not a git repository`)}
+	res := Run(".", repo.deps())
+	if res.Exit != 1 || !res.Unjudgeable {
+		t.Fatalf("exit = %d unjudgeable = %v, want 1 true:\n%s", res.Exit, res.Unjudgeable, res.Text)
+	}
+	if !strings.Contains(res.Text, "not a git repository") && !strings.Contains(res.Text, "could not be judged") {
+		t.Fatalf("the failure stays in the text:\n%s", res.Text)
+	}
+}
