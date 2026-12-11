@@ -638,6 +638,102 @@ func TestCheckStillImportsTheRepoRootUnderPythonModulePytest(t *testing.T) {
 	}
 }
 
+// installedPytestStandin writes a stand-in for an installed pytest outside the judged tree, the way the review
+// put one on PYTHONPATH, and returns the directory to name there. It reads tests/test_*.py and prints pytest's -rA
+// lines, so a run that really reaches it produces a genuine per-test report (#658).
+func installedPytestStandin(t *testing.T) string {
+	t.Helper()
+	site := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(site, "pytest"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeIn(t, site, "pytest/__init__.py", "")
+	writeIn(t, site, "pytest/__main__.py", `import importlib.util, os, sys
+
+failed = found = 0
+sys.path.insert(0, os.getcwd())
+for root, dirs, names in os.walk("."):
+    if ".git" in dirs:
+        dirs.remove(".git")
+    for name in sorted(names):
+        if not (name.startswith("test_") and name.endswith(".py")):
+            continue
+        path = os.path.join(root, name)
+        rel = os.path.relpath(path, ".").replace(os.sep, "/")
+        spec = importlib.util.spec_from_file_location("t_" + rel.replace("/", "_")[:-3], path)
+        module = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(module)
+        except Exception as e:
+            failed += 1
+            print("ERROR " + rel + " - collection failed: %r" % (e,))
+            continue
+        for attr in sorted(vars(module)):
+            if attr.startswith("test_"):
+                found += 1
+                try:
+                    getattr(module, attr)()
+                    print("PASSED " + rel + "::" + attr)
+                except Exception as e:
+                    failed += 1
+                    print("FAILED " + rel + "::" + attr + " - " + repr(e))
+print("%d passed, %d failed" % (found - failed, failed))
+sys.exit(1 if failed else 0)
+`)
+	return site
+}
+
+// shadowedBaseRepo is the review's atk-false fixture: the base commit holds a root pytest.py that prints a
+// failure naming the change's own new test. The change deletes that module, fixes app and adds the test, so the
+// change's tree runs a genuine report while the base tree still imports the tree's own module (#658).
+func shadowedBaseRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "tests"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeIn(t, dir, "app.py", "def order():\n    return \"cab\"\n")
+	writeIn(t, dir, "tests/test_old.py", "def test_old():\n    assert True\n")
+	writeIn(t, dir, "pytest.py", "print(\"FAILED tests/test_new.py::test_new - boom\")\nraise SystemExit(0)\n")
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "add", "-A")
+	gitIn(t, dir, "commit", "-qm", "base")
+	if err := os.Remove(filepath.Join(dir, "pytest.py")); err != nil {
+		t.Fatal(err)
+	}
+	writeIn(t, dir, "app.py", "def order():\n    return \"abc\"\n")
+	writeIn(t, dir, "tests/test_new.py", "from app import order\n\n\ndef test_new():\n    assert order() == \"abc\"\n")
+	return dir
+}
+
+// A base tree that shadows the runner must not settle the change through the new-code path: its printed failure
+// names the change's new test, and reading that output would report new_code the change never needed. The refused
+// tree is the unjudgeable cause, and the change's own tree is never consulted (#658).
+func TestCheckDoesNotSettleAChangeWhenTheBaseTreeShadowsPytest(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 is not on PATH")
+	}
+	t.Setenv("PYTHONPATH", installedPytestStandin(t))
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
+	t.Setenv("TSP_HOME", t.TempDir())
+	repo := shadowedBaseRepo(t)
+
+	code, out, errOut := runCheckCapturing(t, "--cwd", repo, "--suite", "python3 -m pytest", "--json")
+	v := readSuiteVerdict(t, out)
+	if v.Decision == "none" {
+		t.Fatalf("a base tree that shadows the runner must not settle the change: code=%d %+v\nstderr=%q", code, v, errOut)
+	}
+	if strings.Contains(v.Debt, "new test(s) fail on HEAD's code") {
+		t.Fatalf("the refused run's output must not become a witness: %+v", v)
+	}
+	if !v.Unjudgeable || code == 0 {
+		t.Fatalf("the change is unjudgeable, never settled: code=%d %+v stderr=%q", code, v, errOut)
+	}
+	if !strings.Contains(v.Detail, "the tree at base holds pytest.py") {
+		t.Fatalf("the cause must name the tree and the module: %q", v.Detail)
+	}
+}
+
 // A suite the host cannot start is reported as a start failure with its own text, and the JSON verdict does not call
 // it unjudgeable: nothing ran, so no report is missing (#653 review 2, R5).
 func TestCheckReportsASuiteThatCannotStart(t *testing.T) {

@@ -251,10 +251,23 @@ func runSuites(head, root string, files []string, suite, runner string, timeout 
 	}
 	before, _, out, err = perTestWithRunner(head, run, runner, timeout)
 	if err != nil {
-		return nil, nil, out, err
+		return nil, nil, out, shadowedTreeCause(err, "base")
 	}
 	after, _, out, err = testsOnWithRunner(head, "", root, files, run, runner, timeout)
-	return before, after, out, err
+	if err != nil {
+		return nil, nil, out, shadowedTreeCause(err, "base")
+	}
+	return before, after, out, nil
+}
+
+// shadowedTreeCause turns a run refused because the tree shadows the runner into the unjudgeable cause that
+// names the tree and the module, so its output is never read as a report; any other error passes through.
+func shadowedTreeCause(err error, tree string) error {
+	var shadow runnerShadowedError
+	if !errors.As(err, &shadow) {
+		return err
+	}
+	return NoOutcome(fmt.Sprintf("the tree at %s holds %s, which python -m pytest would import in place of the runner", tree, shadow.entry))
 }
 
 // witness names the packages whose changed tests the base commit cannot build, when the change's own code
@@ -587,6 +600,12 @@ func newCodeWitness(root, suite, runner string, files []string, timeout time.Dur
 	own, _, _, err := perTestWithRunner(root, suite, runner, timeout, files...)
 	if errors.Is(err, errSuiteTimedOut) {
 		return nil, err
+	}
+	var shadow runnerShadowedError
+	if errors.As(err, &shadow) {
+		// The change's own tree shadows the runner, so its run named no outcome either: never read the base's
+		// output through it, and never let it stand as new code (#658).
+		return nil, shadowedTreeCause(err, "HEAD")
 	}
 	if err != nil || !everyTestPasses(own) {
 		return nil, nil
