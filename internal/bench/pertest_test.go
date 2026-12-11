@@ -537,57 +537,6 @@ func TestParseGoTextNamesPassesFailsAndSubtests(t *testing.T) {
 	}
 }
 
-// A built-in runner reached through `env` or a path runs the same tests the plain spelling does: the change's test
-// files are added where that runner reads them, not at a fixed offset from the first word (#656).
-func TestRunnerTestFilesFollowTheRunnerNotTheFirstWord(t *testing.T) {
-	for _, tc := range []struct {
-		suite string
-		kind  string
-		start int
-	}{
-		{"go test", "go", 2},
-		{"go test ./...", "go", 2},
-		{"env CI=1 go test", "go", 4},
-		{"/usr/local/bin/go test", "go", 2},
-		{"pytest", "pytest", 1},
-		{"env X=1 pytest -q", "pytest", 3},
-		{"python3.11 -m pytest tests", "pytest", 3},
-	} {
-		argv, _, err := perTestCommand(tc.suite)
-		if err != nil {
-			t.Fatalf("%q: %v", tc.suite, err)
-		}
-		kind, start, ok := runnerTestFiles(argv)
-		if !ok || kind != tc.kind || start != tc.start {
-			t.Fatalf("%q: kind=%q start=%d ok=%v, want %q at %d", tc.suite, kind, start, ok, tc.kind, tc.start)
-		}
-	}
-
-	// The packages of the change's test files are added to a `go test` behind `env` exactly as to the plain one.
-	argv, _, err := perTestCommand("env CI=1 go test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, start, _ := runnerTestFiles(argv)
-	got := withTestPackages(argv, []string{"pkg/a_test.go"}, start)
-	want := []string{"env", "CI=1", "go", "test", ".", "./pkg", "-json"}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("argv = %q, want %q", got, want)
-	}
-
-	// A wrapper's words are its own, and cargo test takes no file argument: nothing is added to either.
-	if _, _, ok := runnerTestFiles([]string{"sh", "run-suite.sh"}); ok {
-		t.Fatal("a wrapper is not a built-in runner, so nothing is added to its words")
-	}
-	cargo, _, err := perTestCommand("cargo test --lib")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, ok := runnerTestFiles(cargo); ok {
-		t.Fatal("cargo test takes no test file: its words stay as written")
-	}
-}
-
 // Declaring the runner a suite command already names selects nothing: the command is the built-in runner, so it
 // keeps the reporter flag the parser needs, and the verdict cannot change because the caller spelled the runner
 // out. Only a wrapper's words are left whole (#653 review 1, finding 3).
@@ -675,8 +624,6 @@ func TestPythonDashMPytestRequiresAnInterpreter(t *testing.T) {
 		"python -m pytest tests",
 		"python3 -m pytest tests",
 		"python3.11 -m pytest tests",
-		"/usr/bin/python3 -m pytest tests",
-		"./.venv/bin/python3 -m pytest tests",
 	} {
 		argv, parser, err := perTestCommand(suite)
 		if err != nil || parser == nil {
@@ -684,6 +631,16 @@ func TestPythonDashMPytestRequiresAnInterpreter(t *testing.T) {
 		}
 		if !contains(argv, "-rA") {
 			t.Fatalf("%q: argv = %q, want the interpreter's reporter flags injected", suite, argv)
+		}
+	}
+	// The interpreter is the bare word PATH resolves: a path to one is a file the change can rewrite (#657).
+	for _, suite := range []string{
+		"/usr/bin/python3 -m pytest tests",
+		"./.venv/bin/python3 -m pytest tests",
+		"./python3 -m pytest tests",
+	} {
+		if !declaredWrapper(suite, "pytest") {
+			t.Fatalf("%q is a wrapper: a path is not the interpreter", suite)
 		}
 	}
 }
@@ -704,33 +661,26 @@ func withPytestFlags(argv ...string) []string {
 	return append(out, argv[at:]...)
 }
 
-// A built-in runner reached through the spellings a shell allows — leading `env` assignments, a path to the binary,
-// the runner's own flags before its subcommand or test flag — is still that runner: declaring it selects nothing and
-// the built-in path keeps the reporter flag it needs. A real wrapper stays a wrapper, which is the fail-closed side
-// of the same rule (#656, item 2).
+// The plain spellings are the only built-in ones, and their argv is exactly what origin/main builds: the reporter
+// flag the parser needs, injected where the runner reads it. Every prefixed or path-qualified spelling stays a
+// wrapper, so a script in the tree can never be read as the runner it imitates (#656 item 2 withdrawn, #657).
 func TestBuiltInRunnerSpellingsAndRealWrappers(t *testing.T) {
 	builtIn := []struct {
 		suite, runner string
 		want          []string
 	}{
-		{"npx --yes jest x.test.js", "npx jest", []string{"npx", "--yes", "jest", "x.test.js", "--json"}},
-		{"env CI=1 npx jest x.test.js", "npx jest", []string{"env", "CI=1", "npx", "jest", "x.test.js", "--json"}},
-		{"env CI=1 npx vitest run x.test.ts", "npx vitest run", []string{"env", "CI=1", "npx", "vitest", "run", "x.test.ts", "--reporter=json"}},
-		{"/usr/local/bin/jest x.test.js", "jest", []string{"/usr/local/bin/jest", "x.test.js", "--json"}},
-		{"./node_modules/.bin/jest x.test.js", "jest", []string{"./node_modules/.bin/jest", "x.test.js", "--json"}},
-		{"node --no-warnings --test x.test.js", "node --test", []string{"node", "--no-warnings", "--test", "--test-reporter=tap", "x.test.js"}},
-		{"/usr/local/bin/node --test x.test.js", "node --test", []string{"/usr/local/bin/node", "--test", "--test-reporter=tap", "x.test.js"}},
-		{"env X=1 node --test x.test.js", "node --test", []string{"env", "X=1", "node", "--test", "--test-reporter=tap", "x.test.js"}},
-		{"env X=1 go test -count=1 ./...", "go test", []string{"env", "X=1", "go", "test", "-json", "-count=1", "./..."}},
-		{"/usr/local/bin/go test ./...", "go test", []string{"/usr/local/bin/go", "test", "-json", "./..."}},
-		{"env X=1 cargo test --lib", "cargo test", []string{"env", "X=1", "cargo", "test", "--lib"}},
-		{"env X=1 pytest -q", "pytest", withPytestFlags("env", "X=1", "pytest", "-q")},
-		{"/usr/bin/pytest -q", "pytest", withPytestFlags("/usr/bin/pytest", "-q")},
-		{".venv/bin/pytest -q", "pytest", withPytestFlags(".venv/bin/pytest", "-q")},
-		{".venv/bin/python3 -m pytest tests", "pytest", withPytestFlags(".venv/bin/python3", "-m", "pytest", "tests")},
-		{"python3.11 -m pytest tests", "pytest", withPytestFlags("python3.11", "-m", "pytest", "tests")},
+		{"go test ./...", "go test", []string{"go", "test", "-json", "./..."}},
+		{"go test -v ./...", "go test", []string{"go", "test", "-json", "-v", "./..."}},
+		{"pytest tests/", "pytest", withPytestFlags("pytest", "tests/")},
+		{"python3 -m pytest tests", "pytest", withPytestFlags("python3", "-m", "pytest", "tests")},
+		{"npx jest tests/", "npx jest", []string{"npx", "jest", "tests/", "--json"}},
+		{"jest tests/", "jest", []string{"jest", "tests/", "--json"}},
+		{"npx vitest run x.test.ts", "npx vitest run", []string{"npx", "vitest", "run", "x.test.ts", "--reporter=json"}},
+		{"vitest run x.test.ts", "vitest run", []string{"vitest", "run", "x.test.ts", "--reporter=json"}},
+		{"cargo test --lib", "cargo test", []string{"cargo", "test", "--lib"}},
+		{"node --test tests/", "node --test", []string{"node", "--test", "--test-reporter=tap", "tests/"}},
 		// A reporter the caller already chose is never duplicated: node refuses two (#657).
-		{"node --test-reporter=tap --test", "node --test", []string{"node", "--test-reporter=tap", "--test"}},
+		{"node --test --test-reporter=tap", "node --test", []string{"node", "--test", "--test-reporter=tap"}},
 		{"node --test --test-reporter tap", "node --test", []string{"node", "--test", "--test-reporter", "tap"}},
 	}
 	for _, tc := range builtIn {
@@ -748,29 +698,43 @@ func TestBuiltInRunnerSpellingsAndRealWrappers(t *testing.T) {
 			t.Fatalf("%q declaring %q: argv = %q, want the built-in %q", tc.suite, tc.runner, argv, tc.want)
 		}
 	}
-	// The other side of the same rule: a command that is not the runner keeps its own words, and the declaration
-	// says how to read it. An ambiguous spelling never becomes the built-in runner.
+	// The reviewers' probes: every one of these is a wrapper, and the declaration says how to read it. A built-in
+	// runner reached behind `env`, a path or its own flags is what let a script in the tree name a witness (#657).
 	wrappers := []struct{ suite, runner string }{
-		{"sh run-suite.sh", "go test"},
-		{"./run.sh", "pytest"},
-		{"uv run pytest", "pytest"},
-		{"python2 -m pytest tests", "pytest"},
-		{"node --require ./setup.js --test", "node --test"},
-		{"sh -c 'npx jest'", "npx jest"},
-		// A script in the tree named like a runner is a file the change can rewrite, so it is a wrapper (#657).
+		{"./env go test ./...", "go test"},
+		{"env PATH=./.evil:/usr/bin:/bin pytest", "pytest"},
+		{"env CI=1 go test", "go test"},
+		{"./xnode_modules/.bin/jest", "jest"},
+		{"node_modules/.bin/jest", "jest"},
+		{"sub/.venv/bin/pytest", "pytest"},
+		{"/abs/path/pytest", "pytest"},
+		{"npx --yes jest", "npx jest"},
+		{"node --no-warnings --test", "node --test"},
 		{"./pytest", "pytest"},
+		{"./go", "go test"},
+		// The rest of the spellings, each a wrapper for the same reason.
 		{"bin/pytest", "pytest"},
 		{"scripts/jest", "jest"},
-		{"./go", "go test"},
-		// npx runs the JavaScript runners it ships, and nothing else.
+		{"uv run pytest", "pytest"},
+		{"python2 -m pytest tests", "pytest"},
+		{"python3 -m ./pytest tests", "pytest"},
+		{"/usr/bin/python3 -m pytest tests", "pytest"},
+		{"./.venv/bin/python3 -m pytest tests", "pytest"},
+		{"./run-suite.sh -m pytest", "pytest"},
+		{"node --require ./setup.js --test", "node --test"},
+		{"/usr/local/bin/node --test", "node --test"},
+		{"/usr/local/bin/go test ./...", "go test"},
+		{"/usr/local/bin/jest x.test.js", "jest"},
 		{"npx go test", "go test"},
 		{"npx pytest", "pytest"},
 		{"npx cargo test", "cargo test"},
 		{"npx node --test", "node --test"},
-		// A flag that takes a value keeps the command a wrapper: its value is not the runner's subcommand or package.
+		{"npx -p jest jest", "npx jest"},
 		{"go -C pkg test", "go test"},
 		{"env -i go test", "go test"},
-		{"npx -p jest jest", "npx jest"},
+		{"sh run-suite.sh", "go test"},
+		{"./run.sh", "pytest"},
+		{"sh -c 'npx jest'", "npx jest"},
 	}
 	for _, tc := range wrappers {
 		if !declaredWrapper(tc.suite, tc.runner) {

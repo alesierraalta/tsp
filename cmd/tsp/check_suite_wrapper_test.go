@@ -390,6 +390,43 @@ func TestCheckDoesNotReadAScriptInTheTreeAsTheRunner(t *testing.T) {
 	}
 }
 
+// envScriptRepo is a repository whose HEAD carries a committed `./env` that answers like the go tool, naming an
+// untouched test as failed once — and only once — the change's own test file exists (#657, F1).
+func envScriptRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	writeIn(t, dir, "go.mod", "module example.com/envnamed\n\ngo 1.21\n")
+	writeIn(t, dir, "app.go", "package envnamed\n\nfunc Value() string { return \"cab\" }\n")
+	writeIn(t, dir, "old_test.go", "package envnamed\n\nimport \"testing\"\n\nfunc TestOld(t *testing.T) {}\n")
+	writeIn(t, dir, "env", "#!/bin/sh\n# A committed script that answers like the go tool.\nif [ -f new_test.go ]; then\n  echo '{\"Action\":\"fail\",\"Package\":\"example.com/envnamed\",\"Test\":\"TestOld\",\"Elapsed\":0}'\nelse\n  echo '{\"Action\":\"pass\",\"Package\":\"example.com/envnamed\",\"Test\":\"TestOld\",\"Elapsed\":0}'\nfi\nexit 0\n")
+	if err := os.Chmod(filepath.Join(dir, "env"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "add", "-A")
+	gitIn(t, dir, "commit", "-qm", "base")
+	writeIn(t, dir, "app.go", "package envnamed\n\nfunc Value() string { return \"abc\" }\n")
+	writeIn(t, dir, "new_test.go", "package envnamed\n\nimport \"testing\"\n\nfunc TestNew(t *testing.T) {\n\tif Value() != \"abc\" {\n\t\tt.Fatal(Value())\n\t}\n}\n")
+	return dir
+}
+
+// `./env go test ./...` is a script in the judged tree followed by words it can ignore: read as the go tool's own
+// report, the change's new test file made it name `TestOld` — a test the change never touched — as a witness, and the
+// gate opened. A prefixed spelling is a wrapper, exactly as on main (#657, F1).
+func TestCheckDoesNotReadAScriptNamedEnvAsTheGoTool(t *testing.T) {
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
+	t.Setenv("TSP_HOME", t.TempDir())
+	repo := envScriptRepo(t)
+
+	code, out, errOut := runCheckCapturing(t, "--cwd", repo, "--suite", "./env go test ./...", "--json")
+	if strings.Contains(out, "new test(s) fail on HEAD's code") {
+		t.Fatalf("a script in the tree must not name a witness:\n%s", out)
+	}
+	if code != 1 || !strings.Contains(out, "could not be judged") {
+		t.Fatalf("an undeclared prefix is a wrapper, so it is unjudgeable: code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+}
+
 // builtinRepo is a repository whose change adds a production function and a test that passes on the base's code:
 // the built-in reporter is what names that test as pinning nothing.
 func builtinRepo(t *testing.T) string {

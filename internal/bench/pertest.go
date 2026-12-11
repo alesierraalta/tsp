@@ -129,89 +129,40 @@ func contains(names []string, want string) bool {
 }
 
 // builtinSuiteCommand reads a suite whose own words are one of the runners tsp parses, adding the reporter flag
-// that runner needs, and names the declarable runners it corresponds to. A shell may reach the same runner through a
-// path to its binary, a leading `env` with assignments, or valueless flags before its subcommand; each of those is the
-// same runner, so the command keeps the built-in path and its reporter flag (#656). A flag that takes a value stays a
-// wrapper, because its value is a word this walk would misread as the subcommand, and so does a path into the tree: a
-// script the change can rewrite is never the runner (#657). An unsettled spelling stays a wrapper, which the
-// declaration path refuses when its report names no file: ambiguity never becomes the fail-open that reads a
-// wrapper's own output as a complete report.
+// that runner needs, and names the declarable runners it corresponds to. The words must be the runner's own, as the
+// caller wrote them: a prefixed or path-qualified spelling — `env CI=1 go test`, `./pytest`, `node_modules/.bin/jest`,
+// `/usr/bin/go test` — stays a wrapper. A script inside the judged tree is a file the change can rewrite, so reading
+// its output as the runner's own would let it name an untouched test as a witness (#657). The one guard a bare word
+// cannot fake is a `-m pytest` command's first word, which must be a Python interpreter (#656).
 func builtinSuiteCommand(fields []string) (argv []string, parser func(string) map[string]bool, names []string) {
-	at := runnerStart(fields)
-	if at < 0 {
-		return fields, nil, nil
+	runner := fields
+	if fields[0] == "npx" && len(fields) > 1 {
+		runner = fields[1:]
 	}
-	head := runnerProgram(fields[at])
-	// npx runs the JavaScript runners it ships and nothing else: `npx go test` is a wrapper (#657).
-	if head == "npx" {
-		at = npxPackage(fields, at+1)
-		if at < 0 || at == len(fields) {
-			return fields, nil, nil
-		}
-		if head = runnerProgram(fields[at]); head != "jest" && head != "vitest" {
-			return fields, nil, nil
-		}
+	if runner[0] == "jest" {
+		return append(fields, "--json"), parseJSJSON, []string{"jest", "npx jest"}
 	}
-	if pythonInterpreter(head) {
-		if start, ok := pythonPytestStart(fields, at); ok {
-			return insertWords(fields, start, pytestFlags()), parsePytest, []string{"pytest"}
-		}
-		return fields, nil, nil
+	if runner[0] == "vitest" && len(runner) > 1 && runner[1] == "run" {
+		return append(fields, "--reporter=json"), parseJSJSON, []string{"vitest run", "npx vitest run"}
 	}
-	switch head {
-	case "pytest":
-		return insertWords(fields, at+1, pytestFlags()), parsePytest, []string{"pytest"}
-	case "jest":
-		return appendWords(fields, "--json"), parseJSJSON, []string{"jest", "npx jest"}
-	case "vitest":
-		if sub := runnerWord(fields, at+1); sub < len(fields) && fields[sub] == "run" {
-			return appendWords(fields, "--reporter=json"), parseJSJSON, []string{"vitest run", "npx vitest run"}
+	if fields[0] == "cargo" && len(fields) > 1 && fields[1] == "test" {
+		return fields, parseCargo, []string{"cargo test"}
+	}
+	switch {
+	case fields[0] == "node" && len(fields) > 1 && fields[1] == "--test":
+		// Node refuses a second reporter (ERR_INVALID_ARG_VALUE), so a command that already names one runs as written.
+		if hasTestReporter(fields) {
+			return fields, parseTAP, []string{"node --test"}
 		}
-	case "cargo":
-		if sub := runnerWord(fields, at+1); sub < len(fields) && fields[sub] == "test" {
-			return fields, parseCargo, []string{"cargo test"}
-		}
-	case "go":
-		if sub := runnerWord(fields, at+1); sub < len(fields) && fields[sub] == "test" {
-			return insertWords(fields, sub+1, []string{"-json"}), parseGoJSON, []string{"go test"}
-		}
-	case "node":
-		if test := nodeTestWord(fields, at+1); test >= 0 {
-			if hasTestReporter(fields) {
-				// The caller already chose the reporter, and node refuses a second one: keep the command as written.
-				return fields, parseTAP, []string{"node --test"}
-			}
-			return insertWords(fields, test+1, []string{"--test-reporter=tap"}), parseTAP, []string{"node --test"}
-		}
+		return append(fields[:2:2], append([]string{"--test-reporter=tap"}, fields[2:]...)...), parseTAP, []string{"node --test"}
+	case fields[0] == "go" && len(fields) > 1 && fields[1] == "test":
+		return append(fields[:2:2], append([]string{"-json"}, fields[2:]...)...), parseGoJSON, []string{"go test"}
+	case fields[0] == "pytest":
+		return append(fields[:1:1], append(pytestFlags(), fields[1:]...)...), parsePytest, []string{"pytest"}
+	case len(fields) > 2 && pythonInterpreter(fields[0]) && fields[1] == "-m" && fields[2] == "pytest":
+		return append(fields[:3:3], append(pytestFlags(), fields[3:]...)...), parsePytest, []string{"pytest"}
 	}
 	return fields, nil, nil
-}
-
-// npxValuelessFlags are the npx flags that take no value, so the word after them is the package npx runs. Any other
-// flag (`-p`, `--package`, `--registry`) takes a value the walk cannot tell from the package, so the command stays a
-// wrapper (#657).
-var npxValuelessFlags = map[string]bool{"-y": true, "--yes": true, "-q": true, "--quiet": true, "--no-install": true}
-
-// npxPackage is the index of the package npx runs, or -1 when a flag before it takes a value.
-func npxPackage(fields []string, i int) int {
-	for ; i < len(fields) && isFlag(fields[i]); i++ {
-		if !npxValuelessFlags[fields[i]] {
-			return -1
-		}
-	}
-	return i
-}
-
-// nodeTestWord is the index of node's `--test` word among the valueless flags before it, or -1. The walk stops at the
-// first word that is not a flag: a flag's value (`--require ./setup.js`) is not the test flag, so a node invocation
-// with one stays a wrapper (#657).
-func nodeTestWord(fields []string, i int) int {
-	for ; i < len(fields) && isFlag(fields[i]); i++ {
-		if fields[i] == "--test" {
-			return i
-		}
-	}
-	return -1
 }
 
 // hasTestReporter reports whether the command already names node's reporter, in the `=` or the separate-value form:
@@ -225,102 +176,9 @@ func hasTestReporter(fields []string) bool {
 	return false
 }
 
-// runnerProgram is the runner's program name when word names the runner itself, and "" when it names a file in the
-// tree: a relative path is a script the change can rewrite, so only an absolute path (the operator's own binary) or a
-// package manager's bin path is the runner (#657).
-func runnerProgram(word string) string {
-	if !strings.ContainsRune(word, '/') && !strings.ContainsRune(word, filepath.Separator) {
-		return word
-	}
-	if filepath.IsAbs(word) || packageBinPath(word) {
-		return filepath.Base(word)
-	}
-	return ""
-}
-
-// packageBinPath reports whether a relative path is a binary a package manager installed — node_modules/.bin/<runner>,
-// or a virtual environment's bin directory — rather than a file the change can rewrite.
-func packageBinPath(word string) bool {
-	dir := path.Dir(path.Clean(filepath.ToSlash(word)))
-	if strings.HasSuffix(dir, "node_modules/.bin") {
-		return true
-	}
-	parent := path.Base(path.Dir(dir))
-	return path.Base(dir) == "bin" && (parent == ".venv" || parent == "venv")
-}
-
-// pythonPytestStart is the index where the interpreter's `-m pytest` arguments begin: after the module name. -m is
-// the interpreter's own flag and pytest its value, so the words before it are the interpreter's flags and any other
-// word is a script, not this runner, which is why only an interpreter reaches it (#656).
-func pythonPytestStart(fields []string, at int) (int, bool) {
-	for i := at + 1; i < len(fields); i++ {
-		if !isFlag(fields[i]) {
-			return 0, false
-		}
-		if fields[i] == "-m" && i+1 < len(fields) && runnerProgram(fields[i+1]) == "pytest" {
-			return i + 2, true
-		}
-	}
-	return 0, false
-}
-
-// runnerTestFiles names where a built-in runner reads the test files a change adds, and how they are added there:
-// a go test takes packages, pytest takes paths. It answers false for a wrapper, and for a runner that reads neither
-// (cargo test takes no file argument), whose words stay exactly as the caller wrote them (#656).
-func runnerTestFiles(argv []string) (kind string, start int, ok bool) {
-	at := runnerStart(argv)
-	if at < 0 {
-		return "", 0, false
-	}
-	switch head := runnerProgram(argv[at]); {
-	case head == "go":
-		if sub := runnerWord(argv, at+1); sub < len(argv) && argv[sub] == "test" {
-			return "go", sub + 1, true
-		}
-	case head == "pytest":
-		return "pytest", at + 1, true
-	case pythonInterpreter(head):
-		if start, ok := pythonPytestStart(argv, at); ok {
-			return "pytest", start, true
-		}
-	}
-	return "", 0, false
-}
-
-// runnerStart is the index of the word that runs the suite: past a leading `env` and its VAR=value assignments,
-// since those set the environment the runner reads instead of naming another command. -1 means the words do not
-// settle what runs (an `env` flag takes a value the walk does not follow), so the command stays a wrapper.
-func runnerStart(fields []string) int {
-	if len(fields) == 0 {
-		return -1
-	}
-	if filepath.Base(fields[0]) != "env" {
-		return 0
-	}
-	i := 1
-	for i < len(fields) && envAssignment.MatchString(fields[i]) {
-		i++
-	}
-	if i == len(fields) || isFlag(fields[i]) {
-		return -1
-	}
-	return i
-}
-
-// isFlag reports whether a word is one of a command's own flags rather than a name it acts on.
-func isFlag(word string) bool { return strings.HasPrefix(word, "-") }
-
-// runnerWord is the index of the first word at or after i that is not one of the runner's own flags.
-func runnerWord(fields []string, i int) int {
-	for i < len(fields) && isFlag(fields[i]) {
-		i++
-	}
-	return i
-}
-
-// pythonInterpreter reports whether name is a Python interpreter a `-m pytest` command actually runs: python,
-// python3, or a versioned python3.N. A path's base name is what is compared, so an interpreter in a virtual
-// environment is the same interpreter (#656).
+// pythonInterpreter reports whether name is a Python interpreter a `-m pytest` command actually runs: python, python3,
+// or a versioned python3.N. The word must be the interpreter's bare name, the way PATH resolves it — a path is a file
+// the change can rewrite, so `/usr/bin/python3 -m pytest` and `./python3 -m pytest` stay wrappers (#656, #657).
 func pythonInterpreter(name string) bool {
 	rest, ok := strings.CutPrefix(name, "python")
 	if !ok {
@@ -343,19 +201,6 @@ func pythonInterpreter(name string) bool {
 		}
 	}
 	return true
-}
-
-// insertWords is fields with words placed at index i, leaving the caller's slice untouched.
-func insertWords(fields []string, i int, words []string) []string {
-	out := make([]string, 0, len(fields)+len(words))
-	out = append(out, fields[:i]...)
-	out = append(out, words...)
-	return append(out, fields[i:]...)
-}
-
-// appendWords is fields with words after its last, leaving the caller's slice untouched.
-func appendWords(fields []string, words ...string) []string {
-	return insertWords(fields, len(fields), words)
 }
 
 // runCapture runs argv in dir and returns the exit code with the complete combined output.
@@ -437,12 +282,11 @@ func goFlagName(word string) string {
 // withTestPackages adds to a go test argv the directory of every Go test file its package patterns do
 // not already cover, so a test placed outside a scoped suite runs instead of being scored without ever
 // executing. The packages go right after the suite's own: go test reads a package named after a flag
-// as an argument for the test binary and silently skips it. start is where the runner reads its own
-// arguments, so a `go test` reached through `env` or a path runs the same packages the plain spelling does (#656).
-func withTestPackages(argv, testFiles []string, start int) []string {
+// as an argument for the test binary and silently skips it.
+func withTestPackages(argv, testFiles []string) []string {
 	var patterns []string
-	at := start
-	for i := start; i < len(argv); i++ {
+	at := 2
+	for i := 2; i < len(argv); i++ {
 		if argv[i] == "-args" || argv[i] == "--args" {
 			break // everything after -args belongs to the test binary
 		}
@@ -690,14 +534,12 @@ func perTestWithRunner(dir, suite, runner string, timeout time.Duration, testFil
 	if argv == nil {
 		return nil, -1, "", nil
 	}
-	// The changed test files are added where the runner reads them, past any leading `env` assignment or a path to
-	// the binary: the same command covers the same tests whichever spelling reached it (#656).
-	if kind, start, ok := runnerTestFiles(argv); ok {
-		if kind == "go" {
-			argv = withTestPackages(argv, testFiles, start)
-		} else {
-			argv = withPythonTestFiles(dir, argv, testFiles, start)
-		}
+	if argv[0] == "go" && len(argv) > 1 && argv[1] == "test" {
+		argv = withTestPackages(argv, testFiles)
+	} else if argv[0] == "pytest" {
+		argv = withPythonTestFiles(dir, argv, testFiles, 1)
+	} else if len(argv) > 2 && argv[1] == "-m" && argv[2] == "pytest" {
+		argv = withPythonTestFiles(dir, argv, testFiles, 3)
 	}
 	code, out, timedOut, startErr := runCaptureDetail(dir, argv, timeout)
 	if startErr != nil {
