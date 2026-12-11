@@ -267,7 +267,7 @@ func shadowedTreeCause(err error, tree string) error {
 	if !errors.As(err, &shadow) {
 		return err
 	}
-	return NoOutcome(fmt.Sprintf("the tree at %s holds %s, which python -m pytest would import in place of the runner", tree, shadow.entry))
+	return NoOutcome(fmt.Sprintf("the tree at %s %s", tree, shadow.refusal()))
 }
 
 // witness names the packages whose changed tests the base commit cannot build, when the change's own code
