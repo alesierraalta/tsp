@@ -559,6 +559,12 @@ func perTestWithRunner(dir, suite, runner string, timeout time.Duration, testFil
 	if argv == nil {
 		return nil, -1, "", nil
 	}
+	if parser != nil && shadowsTheRunner(argv, dir) {
+		// The tree's own module would be imported in place of the runner by python's -m flag, so no output of
+		// this command can be read as pytest's report. Refusing before it starts keeps that text out of every
+		// witness path, and the caller names the tree as the reason the change is unjudgeable (#658).
+		return nil, -1, "", runnerShadowedError{shadowingEntry(argv, dir)}
+	}
 	if argv[0] == "go" && len(argv) > 1 && argv[1] == "test" {
 		argv = withTestPackages(argv, testFiles)
 	} else if argv[0] == "pytest" {
@@ -664,6 +670,42 @@ func parseTAP(out string) map[string]bool {
 // pytestFlags ask pytest for one summary line per test (-rA) and keep its cache out of the tree it runs in.
 func pytestFlags() []string {
 	return []string{"-rA", "-p", "no:cacheprovider", "--continue-on-collection-errors"}
+}
+
+// shadowsTheRunner reports whether the built-in command would import the judged tree's own module in place of
+// the runner (#658).
+func shadowsTheRunner(argv []string, dir string) bool {
+	return shadowingEntry(argv, dir) != ""
+}
+
+// shadowingEntry names the module Python's -m flag imports in place of the runner: a pytest.py module or a
+// pytest/ package at the tree root, and the runner's own _pytest module or package, which a committed file of the
+// same name takes over the same way. A directory is refused even without __init__.py: refusing it can only make the
+// change unjudgeable, never settle it.
+func shadowingEntry(argv []string, dir string) string {
+	if len(argv) < 3 || argv[1] != "-m" || argv[2] != "pytest" {
+		return ""
+	}
+	for _, name := range []string{"pytest.py", "_pytest.py"} {
+		if st, err := os.Stat(filepath.Join(dir, name)); err == nil && !st.IsDir() {
+			return name
+		}
+	}
+	for _, name := range []string{"pytest", "_pytest"} {
+		if st, err := os.Stat(filepath.Join(dir, name)); err == nil && st.IsDir() {
+			return name + "/"
+		}
+	}
+	return ""
+}
+
+// runnerShadowedError says the built-in python -m pytest path was refused because the judged tree holds a
+// module Python imports in place of the runner, so the command's output can never be read as pytest's report.
+// It is a value type so a caller can tell a refused run from a suite that ran and named no outcome (#658).
+type runnerShadowedError struct{ entry string }
+
+func (e runnerShadowedError) Error() string {
+	return fmt.Sprintf("the tree holds %s, which python -m pytest would import in place of the runner", e.entry)
 }
 
 // Uncollected identifies a pytest file that never produced a test verdict.

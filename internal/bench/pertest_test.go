@@ -645,6 +645,71 @@ func TestPythonDashMPytestRequiresAnInterpreter(t *testing.T) {
 	}
 }
 
+// shadowsTheRunner names exactly the case Python's -m flag creates: the working directory goes first on
+// sys.path, so the judged tree's own pytest.py, pytest/, _pytest.py or _pytest/ runs in place of the runner or
+// its internals. The console script `pytest` starts with its own directory there instead, and a module below the
+// root is not imported by -m (#658).
+func TestShadowedPythonRunnerOnlyAtTheTreeRootOfTheModulePath(t *testing.T) {
+	shadowFile := func(dir, rel string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, rel)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, rel), []byte("raise SystemExit(0)\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	modulePath := []string{"python3", "-m", "pytest", "-rA"}
+	for _, tc := range []struct {
+		name  string
+		argv  []string
+		setup func(dir string)
+		want  bool
+	}{
+		{"module path with a root pytest.py", modulePath, func(dir string) { shadowFile(dir, "pytest.py") }, true},
+		{"module path with a root pytest/ package", modulePath, func(dir string) { shadowFile(dir, filepath.Join("pytest", "__main__.py")) }, true},
+		{"module path with a root _pytest.py", modulePath, func(dir string) { shadowFile(dir, "_pytest.py") }, true},
+		{"module path with a root _pytest/ package", modulePath, func(dir string) { shadowFile(dir, filepath.Join("_pytest", "__init__.py")) }, true},
+		{"module path with no root module", modulePath, func(string) {}, false},
+		{"module path with a nested pytest.py", modulePath, func(dir string) { shadowFile(dir, filepath.Join("tests", "pytest.py")) }, false},
+		// The console script's sys.path starts at its own directory, so the tree's pytest.py never stands in for it.
+		{"console script with a root pytest.py", []string{"pytest", "-rA"}, func(dir string) { shadowFile(dir, "pytest.py") }, false},
+		{"a wrapper with a root pytest.py", []string{"sh", "run-suite.sh"}, func(dir string) { shadowFile(dir, "pytest.py") }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			tc.setup(dir)
+			if got := shadowsTheRunner(tc.argv, dir); got != tc.want {
+				t.Fatalf("shadowsTheRunner(%q) = %v, want %v", tc.argv, got, tc.want)
+			}
+		})
+	}
+}
+
+// A root pytest.py is imported by `python -m pytest` and prints a stale failure. Its text is a file's output,
+// never pytest's report, so the run is refused before it starts and the caller can name the tree as the reason
+// the change is unjudgeable (#658).
+func TestPythonModulePytestRefusesATreeThatShadowsTheRunner(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 is not on PATH")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "test_old.py"), []byte("def test_old():\n    assert True\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pytest.py"), []byte("print(\"FAILED test_old.py::test_old - boom\")\nraise SystemExit(0)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outcomes, _, out, err := perTest(dir, "python3 -m pytest", time.Minute)
+	var shadow runnerShadowedError
+	if !errors.As(err, &shadow) || shadow.entry != "pytest.py" {
+		t.Fatalf("err = %v, want the root module named as the refused cause: outcomes=%v out=%s", err, outcomes, out)
+	}
+	if len(outcomes) != 0 || out != "" {
+		t.Fatalf("a refused run must not execute or report: outcomes=%v out=%s", outcomes, out)
+	}
+}
+
 // withPytestFlags places pytest's reporter flags where the interpreter's own flags end, the way the built-in path
 // injects them, so a table row spells only the command it is about.
 func withPytestFlags(argv ...string) []string {

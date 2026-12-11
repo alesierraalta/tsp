@@ -1266,7 +1266,15 @@ output it imitates. A node command that names one of node's own reporters — `-
 `dot`, `junit` or `lcov`, in the `=` or the separate-value form — runs as written, because node refuses a second
 reporter; any other value names a file in the judged tree, so that command is run exactly as origin/main runs it and
 the run is unjudgeable rather than read through it. `-m pytest` counts as built-in only after a bare `python`,
-`python3` or `python3.N`: a path to an interpreter is a wrapper like any other. Only a wrapper reads the declaration
+`python3` or `python3.N`: a path to an interpreter is a wrapper like any other. Python's `-m` puts the working
+directory first on `sys.path`, so a committed `pytest.py`/`_pytest.py` module or a `pytest/`/`_pytest/` package at
+the root of a judged tree would be imported in place of the runner or its internals and its text read as the
+report; a tree that holds one is refused the built-in path before the command runs, so its output is never read as
+pytest's report and the change is unjudgeable, with the tree and the module named as the cause. A directory is
+refused even without `__init__.py`: that is conservative, and refusing it can only make the change unjudgeable,
+never settle it. The console script `pytest` is not affected, because its `sys.path` starts at the script's own
+directory rather than the tree root.
+Only a wrapper reads the declaration
 differently, and only `go test` and `pytest` reports
 name each test together with its file,
 so a wrapper must declare one of those two and print its per-test report itself: `go test -json`, or `go test -v`
