@@ -1276,9 +1276,12 @@ the run is unjudgeable rather than read through it. `-m pytest` counts as built-
 module in place of pytest or its internals, so a tree whose root holds a shadowing entry is refused before the
 command runs: `python3 -m pytest` puts the working directory first on `sys.path`, and a wrapper's pytest and the
 tests it collects import from that same root. The guard follows the report rather than the spelling, so every run
-whose output is read as pytest's takes it — the built-in `-m pytest`, the console script `pytest`, and a declared
-`--suite-runner pytest` wrapper alike. A `pytest` or `_pytest` entry is refused in every form CPython's finder
-resolves for that name — the source module (`pytest.py`), sourceless bytecode (`pytest.pyc`), an extension module
+whose output is read as pytest's from that root takes it — the built-in `-m pytest` and a declared
+`--suite-runner pytest` wrapper alike. The bare `pytest` console script is read as the report without the guard:
+python puts the script's own directory, not the tree root, first on `sys.path`, so the tree's module never stands in
+for it, and its own words run as written, a repeated `--suite-runner pytest` included. A `pytest` or `_pytest`
+entry is refused in every form CPython's finder resolves for that name — the source module (`pytest.py`),
+sourceless bytecode (`pytest.pyc`), an extension module
 (`pytest.so`, `pytest.pyd`, and a build's tagged forms such as `pytest.cpython-314-x86_64-linux-gnu.so` or
 `pytest.abi3.so`), and a `pytest/` or `_pytest/` package, even without `__init__.py`, which is conservative and
 can only make the change unjudgeable, never settle it. Its text is then never read as pytest's report, and the

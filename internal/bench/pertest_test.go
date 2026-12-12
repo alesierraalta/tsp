@@ -807,12 +807,11 @@ func TestRefusalCoversTheSuffixesTheInterpreterReports(t *testing.T) {
 }
 
 // Every run whose output is read as pytest's report takes the guard, whether it is the built-in runner or a wrapper
-// the caller declared: -m in either spelling, the interpreter's own flags, and the console script all import from the
-// tree root, so the tree's own module stands in for the report nobody can then trust (#660 item 2).
+// the caller declared: -m in either spelling and the interpreter's own flags import pytest from the tree root, so the
+// tree's own module stands in for the report nobody can then trust (#660 item 2).
 func TestEveryRunReadAsPytestRefusesATreeThatShadowsTheRunner(t *testing.T) {
 	refused := []struct{ suite, runner string }{
 		{"python3 -m pytest", ""},
-		{"pytest", ""},
 		// The compact spelling and the interpreter's own flags reach the same interpreter; as wrapper spellings they
 		// normally keep their words, and the guard is what keeps the tree's module out of the witness path.
 		{"python3 -mpytest", "pytest"},
@@ -850,6 +849,26 @@ func TestEveryRunReadAsPytestRefusesATreeThatShadowsTheRunner(t *testing.T) {
 			return errors.As(err, &shadow)
 		}() {
 			t.Fatalf("%q declaring %q is not read as pytest's report, so it is never refused for a pytest module: %v", tc.suite, tc.runner, err)
+		}
+	}
+	// The bare `pytest` console script is not refused: python puts the script's own directory first on sys.path, not
+	// the tree root, so the tree's module never stands in for the runner, and its own words run as written — with the
+	// reporter flags the built-in path adds, and whether the caller repeats the declaration (#660 R3).
+	shim := t.TempDir()
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/argv\"\necho \"PASSED tests/test_old.py::test_old\"\n"
+	if err := os.WriteFile(filepath.Join(shim, "pytest"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH"))
+	wantArgs := "-rA\n-p\nno:cacheprovider\n--continue-on-collection-errors\ntests/test_old.py\n"
+	for _, runner := range []string{"", "pytest"} {
+		outcomes, code, out, err := perTestWithRunner(dir, "pytest tests/test_old.py", runner, time.Minute)
+		var shadow runnerShadowedError
+		if errors.As(err, &shadow) || code != 0 || !outcomes["tests/test_old.py::test_old"] {
+			t.Fatalf("the console script declaring %q must run, never refuse the tree: outcomes=%v code=%d out=%s err=%v", runner, outcomes, code, out, err)
+		}
+		if args, _ := os.ReadFile(filepath.Join(shim, "argv")); string(args) != wantArgs {
+			t.Fatalf("console script ran with %q, want %q: the reporter flags stay the built-in path's", args, wantArgs)
 		}
 	}
 }

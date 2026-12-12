@@ -670,11 +670,11 @@ func pytestFlags() []string {
 }
 
 // shadowedPytestReport names the tree root's entry that a run read as pytest's report imports in place of the
-// runner, and names nothing for a run read as another runner's report. A run read as pytest's imports modules from
-// the tree's root — python's -m flag puts it first on sys.path, and a wrapper's pytest and the tests it collects
-// import from that same root — so no output of that command can be read as pytest's report. Refusing it before it
-// starts keeps the tree's text out of every witness path, and the caller names the tree as the reason the change is
-// unjudgeable (#658, #660).
+// runner, and names nothing for a run read as another runner's report or for the console script, which python runs
+// with its own directory first on sys.path. The guarded run imports modules from the tree's root — python's -m flag
+// puts it first on sys.path, and a wrapper's pytest and the tests it collects import from that same root — so no
+// output of that command can be read as pytest's report. Refusing it before it starts keeps the tree's text out of
+// every witness path, and the caller names the tree as the reason the change is unjudgeable (#658, #660).
 func shadowedPytestReport(dir, suite, declared string) string {
 	if !readsPytestReport(suite, declared) {
 		return ""
@@ -682,14 +682,18 @@ func shadowedPytestReport(dir, suite, declared string) string {
 	return shadowingEntry(dir)
 }
 
-// readsPytestReport reports whether a run's output is read as pytest's report: the runner the caller declared,
-// or the pytest the command itself is (#660). Both spellings reach the same interpreter and import from the same
-// tree root, so the shadow guard asks this rather than how the command was written.
+// readsPytestReport reports whether a run's output is read as pytest's report from a python that imports pytest from
+// the tree root: the runner the caller declared, or the built-in `-m pytest`, which puts the tree root first on
+// sys.path. The bare `pytest` console script is neither — python puts the script's own directory first — so its
+// output is read as pytest's report without the guard (#660 item 2, R3).
 func readsPytestReport(suite, declared string) bool {
+	fields, err := hookcmd.ShellWords(suite)
+	if err == nil && len(fields) > 0 && fields[0] == "pytest" {
+		return false
+	}
 	if strings.Join(strings.Fields(declared), " ") == "pytest" {
 		return true
 	}
-	fields, err := hookcmd.ShellWords(suite)
 	if err != nil {
 		return false
 	}
