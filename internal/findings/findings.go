@@ -507,128 +507,19 @@ func reviewAll(dir string, timeout time.Duration, extra []string, amend func(lat
 	if e != nil {
 		return judged{}, e
 	}
-	runs := map[string]suiteRun{}
-	runExtra := func() {
-		for _, suite := range extra {
-			// Runs are keyed by the command as recorded: two commands one finding shares, say -count=1 and
-			// -count=3, are still two runs, so a failure only a later iteration shows is never skipped.
-			if _, done := runs[suite]; !done && suite != "" {
-				runs[suite] = runSuite(top, suite, timeout)
-			}
-		}
-	}
+	p := &reviewPass{top: top, timeout: timeout, runs: map[string]suiteRun{}}
 	if len(r.Findings) == 0 {
 		if amend != nil {
-			runExtra()
-			e = saveAmended(dir, path, func(latest *registry) error { return amend(latest, runs, judged{branch: r.Branch}) })
+			p.runExtras(extra)
+			e = saveAmended(dir, path, func(latest *registry) error { return amend(latest, p.runs, judged{branch: r.Branch}) })
 		}
 		return judged{branch: r.Branch, findings: len(r.Findings)}, e
 	}
 	original := append([]Finding(nil), r.Findings...)
-	fixed, open, newCount, regressed, need := 0, 0, 0, 0, 0
-	cannotJudge := false
-	var dropped []Finding // witnesses whose path git ignores: pruned from the registry, never reported as debt
-	var lines strings.Builder
-	writeLine := func(f Finding, promise, suffix string) {
-		fmt.Fprintf(&lines, "%s %s %s %s", f.ID, f.Status, f.File, f.Test)
-		if promise != "" {
-			fmt.Fprintf(&lines, " — %s", promise)
-		}
-		fmt.Fprintln(&lines, suffix)
-	}
 	for i := range r.Findings {
-		f := &r.Findings[i]
-		// Pruning needs both: git refuses the path AND the file is gone under the repository root, so a
-		// transient .gitignore line never deletes a witness a review could still judge.
-		if ignored(top, f.File) {
-			if _, e := os.Stat(filepath.Join(top, f.File)); errors.Is(e, os.ErrNotExist) {
-				dropped = append(dropped, *f)
-				continue
-			}
-		}
-		file, fingerprint, _ := locate(top, f.Test, []string{f.File})
-		if file == "" {
-			want := ""
-			if f.Verdict != nil {
-				want = f.Verdict.Fingerprint
-			}
-			file, fingerprint, _ = relocate(top, *f, want)
-		}
-		suffix := ""
-		if f.Verdict != nil {
-			// A verdict holds while its test is unchanged, and once the test is gone: removing an invented test is
-			// how a rejection ends, whichever of the two came first.
-			if fingerprint == f.Verdict.Fingerprint || file == "" {
-				if file != "" {
-					// The rejection names where the test lives now, not where it was recorded.
-					f.File = file
-				}
-				f.Status, f.Reviewed = f.Verdict.Decision, true
-				writeLine(*f, f.Verdict.Reason, "")
-				continue
-			}
-			f.Verdict = nil
-			suffix = " (verdict dropped: test changed)"
-		}
-		result, ok := runs[f.Suite]
-		if !ok {
-			result = runSuite(top, f.Suite, timeout)
-			runs[f.Suite] = result
-		}
-		previous := f.Status
-		passed, ran := result.tests[f.Test]
-		if file == "" && ran {
-			file, fingerprint, _ = relocate(top, *f, "")
-			if file != "" {
-				f.File = file
-			}
-		}
-		switch {
-		case !ran && !result.failed:
-			f.Status = "missing"
-			need++
-		case result.failed && result.code != 0:
-			f.Status = "unknown"
-			need++
-		case file == "":
-			f.Status = "missing"
-			need++
-		case result.failed:
-			f.Status = "unknown"
-			need++
-		case !ran:
-			f.Status = "unknown"
-			need++
-		case !passed:
-			if f.WasFixed {
-				if previous == "fixed" {
-					f.Regressions++
-				}
-				f.Status = "regressed"
-				regressed++
-			} else {
-				f.Status = "open"
-				if f.Reviewed {
-					open++
-				} else {
-					newCount++
-				}
-			}
-		case fingerprint == "" || f.Fingerprint == "" || fingerprint != f.Fingerprint:
-			f.Status = "test-changed"
-			need++
-		default:
-			f.Status = "fixed"
-			f.WasFixed = true
-			if previous != "fixed" {
-				fixed++
-			}
-		}
-		cannotJudge = cannotJudge || f.Status == "unknown"
-		f.Reviewed = true
-		writeLine(*f, f.Promise, suffix+unjudgedSuffix(f.Status, result.cause))
+		p.judge(&r.Findings[i])
 	}
-	runExtra()
+	p.runExtras(extra)
 	unlock, e := lockRegistry(path)
 	if e != nil {
 		return judged{}, e
@@ -638,53 +529,14 @@ func reviewAll(dir string, timeout time.Duration, extra []string, amend func(lat
 	if e != nil {
 		return judged{}, e
 	}
-	for i := range latest.Findings {
-		for j, computed := range r.Findings {
-			if latest.Findings[i].ID == computed.ID && reflect.DeepEqual(latest.Findings[i], original[j]) {
-				latest.Findings[i] = computed
-				break
-			}
-		}
-	}
-	var removed []Finding
-	if len(dropped) > 0 {
-		kept := latest.Findings[:0]
-		for _, f := range latest.Findings {
-			gone := false
-			for _, want := range dropped {
-				if f.ID == want.ID && reflect.DeepEqual(f, want) {
-					gone = true
-					break
-				}
-			}
-			if gone {
-				removed = append(removed, f)
-				continue
-			}
-			kept = append(kept, f)
-		}
-		latest.Findings = kept
-	}
+	keepComputed(latest, r.Findings, original)
+	removed := dropWitnesses(latest, p.dropped)
 	r = latest
-	// Only what the registry really lost is announced, so the report never claims a drop the registry kept.
-	for _, f := range removed {
-		fmt.Fprintf(&lines, "%s dropped %s %s: witness under a git-ignored path\n", f.ID, f.File, f.Test)
-	}
+	p.announceDropped(removed)
 	r.Review++
-	report := fmt.Sprintf("review %d on %s: %d fixed, %d open, %d new, %d regressed", r.Review, r.Branch, fixed, open, newCount, regressed)
-	if need > 0 {
-		report += fmt.Sprintf(", %d need review", need)
-	}
-	code := 0
-	if open+newCount+regressed+need > 0 {
-		code = 1
-	}
-	if cannotJudge {
-		code = 2
-	}
-	j := judged{branch: r.Branch, summary: report, lines: lines.String(), code: code, findings: len(r.Findings)}
+	j := judged{branch: r.Branch, summary: p.summary(r), lines: p.lines.String(), code: p.exitCode(), findings: len(r.Findings)}
 	if amend != nil {
-		if e = amend(r, runs, j); e != nil {
+		if e = amend(r, p.runs, j); e != nil {
 			return judged{}, e
 		}
 	}
@@ -692,6 +544,261 @@ func reviewAll(dir string, timeout time.Duration, extra []string, amend func(lat
 		return judged{}, e
 	}
 	return j, nil
+}
+
+// reviewPass is one review in progress: the suites it has run, the witnesses it drops, the lines it writes, and what
+// it counted for the report.
+type reviewPass struct {
+	top         string
+	timeout     time.Duration
+	runs        map[string]suiteRun
+	dropped     []Finding // witnesses whose path git ignores: pruned from the registry, never reported as debt
+	lines       strings.Builder
+	fixed       int
+	open        int
+	added       int
+	regressed   int
+	need        int
+	cannotJudge bool
+}
+
+// judge sets one finding's status and writes its line, or drops it when its witness is gone from an ignored path.
+func (p *reviewPass) judge(f *Finding) {
+	if p.pruned(f) {
+		return
+	}
+	file, fingerprint := p.witness(f)
+	suffix, settled := p.verdict(f, file, fingerprint)
+	if settled {
+		return
+	}
+	p.apply(f, file, fingerprint, suffix)
+}
+
+// pruned reports a witness under a git-ignored path whose file is gone. Pruning needs both: git refuses the path AND
+// the file is gone under the repository root, so a transient .gitignore line never deletes a witness a review could
+// still judge.
+func (p *reviewPass) pruned(f *Finding) bool {
+	if !ignored(p.top, f.File) {
+		return false
+	}
+	if _, e := os.Stat(filepath.Join(p.top, f.File)); !errors.Is(e, os.ErrNotExist) {
+		return false
+	}
+	p.dropped = append(p.dropped, *f)
+	return true
+}
+
+// witness names where a finding's test lives now, relocating it against its recorded file when that file no longer
+// holds the test.
+func (p *reviewPass) witness(f *Finding) (string, string) {
+	file, fingerprint, _ := locate(p.top, f.Test, []string{f.File})
+	if file != "" {
+		return file, fingerprint
+	}
+	want := ""
+	if f.Verdict != nil {
+		want = f.Verdict.Fingerprint
+	}
+	file, fingerprint, _ = relocate(p.top, *f, want)
+	return file, fingerprint
+}
+
+// verdict settles a finding whose verdict still holds, without running its suite: a verdict holds while its test is
+// unchanged, and once the test is gone. When it no longer holds, the verdict is dropped and the suffix says why.
+func (p *reviewPass) verdict(f *Finding, file, fingerprint string) (string, bool) {
+	if f.Verdict == nil {
+		return "", false
+	}
+	// Removing an invented test is how a rejection ends, whichever of the two came first.
+	if fingerprint == f.Verdict.Fingerprint || file == "" {
+		if file != "" {
+			// The rejection names where the test lives now, not where it was recorded.
+			f.File = file
+		}
+		f.Status, f.Reviewed = f.Verdict.Decision, true
+		p.writeLine(*f, f.Verdict.Reason, "")
+		return "", true
+	}
+	f.Verdict = nil
+	return " (verdict dropped: test changed)", false
+}
+
+// apply runs a finding's suite, sets the status that run proves, and counts what that status owes.
+func (p *reviewPass) apply(f *Finding, file, fingerprint, suffix string) {
+	result := p.run(f.Suite)
+	previous := f.Status
+	passed, ran := result.tests[f.Test]
+	if file == "" && ran {
+		file, fingerprint, _ = relocate(p.top, *f, "")
+		if file != "" {
+			f.File = file
+		}
+	}
+	status := reviewStatus(f, result, file, fingerprint, passed, ran)
+	f.Status = status
+	p.count(f, status, previous)
+	f.Reviewed = true
+	p.writeLine(*f, f.Promise, suffix+unjudgedSuffix(status, result.cause))
+}
+
+// run runs one suite once and reuses its result from then on.
+func (p *reviewPass) run(suite string) suiteRun {
+	if result, ok := p.runs[suite]; ok {
+		return result
+	}
+	result := runSuite(p.top, suite, p.timeout)
+	p.runs[suite] = result
+	return result
+}
+
+// runExtras runs every extra suite the loop recorded. Runs are keyed by the command as recorded: two commands one
+// finding shares, say -count=1 and -count=3, are still two runs, so a failure only a later iteration shows is never
+// skipped.
+func (p *reviewPass) runExtras(extra []string) {
+	for _, suite := range extra {
+		if suite != "" {
+			p.run(suite)
+		}
+	}
+}
+
+// count books a finding's status: what the review reports under it, and the state the next review reads.
+func (p *reviewPass) count(f *Finding, status, previous string) {
+	switch status {
+	case "fixed":
+		f.WasFixed = true
+		if previous != "fixed" {
+			p.fixed++
+		}
+	case "open":
+		if f.Reviewed {
+			p.open++
+		} else {
+			p.added++
+		}
+	case "regressed":
+		if previous == "fixed" {
+			f.Regressions++
+		}
+		p.regressed++
+	case "unknown":
+		p.cannotJudge = true
+		p.need++
+	case "missing", "test-changed":
+		p.need++
+	}
+}
+
+// writeLine writes what the review prints for one finding: its identity, the promise or reason it carries, then any
+// suffix the review adds.
+func (p *reviewPass) writeLine(f Finding, promise, suffix string) {
+	fmt.Fprintf(&p.lines, "%s %s %s %s", f.ID, f.Status, f.File, f.Test)
+	if promise != "" {
+		fmt.Fprintf(&p.lines, " — %s", promise)
+	}
+	fmt.Fprintln(&p.lines, suffix)
+}
+
+// announceDropped names every witness the registry really lost, so the report never claims a drop the registry kept.
+func (p *reviewPass) announceDropped(removed []Finding) {
+	for _, f := range removed {
+		fmt.Fprintf(&p.lines, "%s dropped %s %s: witness under a git-ignored path\n", f.ID, f.File, f.Test)
+	}
+}
+
+// summary is the one line the review reports after its per-finding lines.
+func (p *reviewPass) summary(r *registry) string {
+	report := fmt.Sprintf("review %d on %s: %d fixed, %d open, %d new, %d regressed", r.Review, r.Branch, p.fixed, p.open, p.added, p.regressed)
+	if p.need > 0 {
+		report += fmt.Sprintf(", %d need review", p.need)
+	}
+	return report
+}
+
+// exitCode is what the review owes the caller: 2 when nothing could judge it, 1 when anything is left, 0 when not.
+func (p *reviewPass) exitCode() int {
+	switch {
+	case p.cannotJudge:
+		return 2
+	case p.open+p.added+p.regressed+p.need > 0:
+		return 1
+	}
+	return 0
+}
+
+// reviewStatus says what a run proves about one finding, before anything is counted.
+func reviewStatus(f *Finding, result suiteRun, file, fingerprint string, passed, ran bool) string {
+	if status := unjudgedStatus(result, file, ran); status != "" {
+		return status
+	}
+	switch {
+	case !passed && !f.WasFixed:
+		return "open"
+	case !passed:
+		return "regressed"
+	case fingerprint == "" || f.Fingerprint == "" || fingerprint != f.Fingerprint:
+		return "test-changed"
+	}
+	return "fixed"
+}
+
+// unjudgedStatus names the status a run that cannot judge its finding earns it, or "" when the run does say something
+// about it. The case order is the precedence of the proof, so a suite that failed without a per-test report is unknown
+// on its exit code before a missing file can make its finding missing.
+func unjudgedStatus(result suiteRun, file string, ran bool) string {
+	switch {
+	case !ran && !result.failed:
+		return "missing"
+	case result.failed && result.code != 0:
+		return "unknown"
+	case file == "":
+		return "missing"
+	case result.failed:
+		return "unknown"
+	}
+	return ""
+}
+
+// keepComputed writes the computed review into the registry saved under the lock, for every finding nobody changed
+// meanwhile.
+func keepComputed(latest *registry, computed, original []Finding) {
+	for i := range latest.Findings {
+		for j, c := range computed {
+			if latest.Findings[i].ID == c.ID && reflect.DeepEqual(latest.Findings[i], original[j]) {
+				latest.Findings[i] = c
+				break
+			}
+		}
+	}
+}
+
+// dropWitnesses removes from the registry every dropped witness it still holds, and returns what it really lost.
+func dropWitnesses(latest *registry, dropped []Finding) []Finding {
+	if len(dropped) == 0 {
+		return nil
+	}
+	var removed []Finding
+	kept := latest.Findings[:0]
+	for _, f := range latest.Findings {
+		if holdsDropped(dropped, f) {
+			removed = append(removed, f)
+			continue
+		}
+		kept = append(kept, f)
+	}
+	latest.Findings = kept
+	return removed
+}
+
+// holdsDropped reports the row a dropped witness names, unchanged since the review read it.
+func holdsDropped(dropped []Finding, f Finding) bool {
+	for _, want := range dropped {
+		if f.ID == want.ID && reflect.DeepEqual(f, want) {
+			return true
+		}
+	}
+	return false
 }
 
 // saveAmended applies amend to the registry under its lock and saves the result.

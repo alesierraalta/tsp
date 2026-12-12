@@ -327,11 +327,20 @@ type registry struct {
 	Review     int                `json:"review"`
 	NextID     int                `json:"next_id"`
 	Findings   []findings.Finding `json:"findings"`
+	// Loop rides through unchanged: a test that edits a finding seeds an older run, it does not end the loop.
+	Loop json.RawMessage `json:"loop,omitempty"`
 }
 
 // seedIgnoredFinding appends the witness a bench workspace leaves behind: a red test under a path git ignores, recorded
 // by an older run, and returns the registry file so a test can read it back.
 func seedIgnoredFinding(t *testing.T) string {
+	t.Helper()
+	return seedIgnoredWitness(t, "F2", 3, false)
+}
+
+// seedIgnoredWitness seeds that witness with the given id, before every recorded finding when first is set: an older
+// run leaves it wherever the registry stored it, and the review announces the drop in its own place either way.
+func seedIgnoredWitness(t *testing.T, id string, nextID int, first bool) string {
 	t.Helper()
 	files, _ := filepath.Glob(filepath.Join(os.Getenv("TSP_HOME"), "findings", "*", "topic.json"))
 	if len(files) != 1 {
@@ -346,12 +355,16 @@ func seedIgnoredFinding(t *testing.T) string {
 		t.Fatal(e)
 	}
 	legacy := stored.Findings[0]
-	legacy.ID = "F2"
+	legacy.ID = id
 	legacy.Test = "example.invalid/sample/results/run/ws/cmd/asdf.TestBats"
 	legacy.File = "results/run/ws/cmd/asdf/main_test.go"
 	legacy.Status = "missing"
-	stored.Findings = append(stored.Findings, legacy)
-	stored.NextID = 3
+	stored.NextID = nextID
+	if first {
+		stored.Findings = append([]findings.Finding{legacy}, stored.Findings...)
+	} else {
+		stored.Findings = append(stored.Findings, legacy)
+	}
 	body, e := json.MarshalIndent(stored, "", "  ")
 	if e != nil {
 		t.Fatal(e)
@@ -500,5 +513,69 @@ func TestOutsideTempDirUnderEnclosingRepositoryIsNotARepository(t *testing.T) {
 	testutil.CeilingGitAt(t, root)
 	if out, c := findings.Check(outside, wait); c != 2 {
 		t.Fatalf("outside a repository: exit=%d %q", c, out)
+	}
+}
+
+// mixedRepo is two rounds, one suite each: the loop settles the b fix before it opens the round that records a, so
+// each finding is judged by the suite its own round ran. Each source comes a commit before its test, which is the base
+// a record overlays its witness on.
+func mixedRepo(t *testing.T) string {
+	t.Helper()
+	d := ignoredRepo(t)
+	put(t, d, "a/a.go", "package a\n\nfunc A() int { return 0 }\n")
+	put(t, d, "b/b.go", "package b\n\nfunc B() int { return 0 }\n")
+	command(t, d, "git", "add", ".")
+	command(t, d, "git", "commit", "-qm", "two sources")
+	put(t, d, "b/b_test.go", "package b\n\nimport \"testing\"\n\nfunc TestB(t *testing.T) { if B() != 1 { t.Fatal(\"B\") } }\n")
+	command(t, d, "git", "add", ".")
+	command(t, d, "git", "commit", "-qm", "the b witness")
+	if out, code := recordSuite(t, d, "go test -count=1 ./b"); code != 0 {
+		t.Fatalf("record b: exit=%d %q", code, out)
+	}
+	put(t, d, "b/b.go", "package b\n\nfunc B() int { return 1 }\n")
+	commitPending(t, d)
+	if answer, code := findings.Next(d, wait); code != 1 || answer.Next != "tsp" {
+		t.Fatalf("the settled fix opens the next round: exit=%d %+v", code, answer)
+	}
+	put(t, d, "a/a_test.go", "package a\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) { if A() != 1 { t.Fatal(\"A\") } }\n")
+	command(t, d, "git", "add", ".")
+	command(t, d, "git", "commit", "-qm", "the a witness")
+	if out, code := recordSuite(t, d, "go test -count=1 ./a"); code != 0 {
+		t.Fatalf("record a: exit=%d %q", code, out)
+	}
+	return d
+}
+
+// A review whose findings disagree keeps one order and one precedence: each finding is judged by the suite its own
+// round ran, the lines follow the registry, a witness git ignores is announced last even when the registry lists it
+// first, an unjudgeable suite counts once as needing review, exit 2 outranks the debt of 1, and next names the suites
+// that did not run test by test after the findings rather than before them.
+func TestAMixedReviewKeepsItsOrderAndPrecedence(t *testing.T) {
+	d := mixedRepo(t)
+	put(t, d, "b/b.go", "package b\n\nfunc B() int { return 0 }\n")
+	put(t, d, "a/a.go", "package a\n\nfunc A() int { return }\n")
+	seedIgnoredWitness(t, "F3", 4, true)
+	if e := os.RemoveAll(filepath.Join(d, "results", "run")); e != nil {
+		t.Fatal(e)
+	}
+	commitPending(t, d)
+	out, code := findings.Check(d, wait)
+	want := "review 2 on topic: 0 fixed, 0 open, 0 new, 1 regressed, 1 need review\n" +
+		"F1 regressed b/b_test.go example.invalid/sample/b.TestB\n" +
+		"F2 unknown a/a_test.go example.invalid/sample/a.TestA\n" +
+		"F3 dropped results/run/ws/cmd/asdf/main_test.go example.invalid/sample/results/run/ws/cmd/asdf.TestBats: witness under a git-ignored path\n"
+	if code != 2 || out != want {
+		t.Fatalf("mixed check: exit=%d\n got %q\nwant %q", code, out, want)
+	}
+	answer, nextCode := findings.Next(d, wait)
+	if nextCode != 1 || answer.Next != "fix" {
+		t.Fatalf("next: exit=%d %+v", nextCode, answer)
+	}
+	if len(answer.Items) != 3 ||
+		answer.Items[0].ID != "F1" || answer.Items[0].Status != "regressed" ||
+		answer.Items[1].ID != "F2" || answer.Items[1].Status != "unknown" ||
+		answer.Items[2].Status != "suite" || answer.Items[2].Test != "go test -count=1 ./a" ||
+		!strings.HasPrefix(answer.Items[2].Detail, "did not run test by test") {
+		t.Fatalf("items: %+v", answer.Items)
 	}
 }

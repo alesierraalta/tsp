@@ -457,10 +457,18 @@ func ranNoTest(run suiteRun) bool {
 // The notes name the witnesses the user kept failing with wontfix, so the end never reads as every test passing.
 func settle(r *registry, runs map[string]suiteRun, top string) ([]Item, []string) {
 	items := unsettled(r.Findings, top)
-	l := r.Loop
+	witnesses, notes := witnessSet(r.Findings, runs, top)
+	suiteItems, suiteNotes := settleSuites(r.Loop, runs, witnesses)
+	return append(items, suiteItems...), append(notes, suiteNotes...)
+}
+
+// witnessSet names the tests settle never reports as unrelated failures: every finding's own test, and a rejected
+// one's while its test is still there. It also writes the note a witness the user kept failing with wontfix leaves, so
+// the end never reads as every test passing.
+func witnessSet(findings []Finding, runs map[string]suiteRun, top string) (map[string]map[string]bool, []string) {
 	witnesses := map[string]map[string]bool{}
 	var notes []string
-	for _, f := range r.Findings {
+	for _, f := range findings {
 		key := suiteKey(f.Suite)
 		if witnesses[key] == nil {
 			witnesses[key] = map[string]bool{}
@@ -471,29 +479,34 @@ func settle(r *registry, runs map[string]suiteRun, top string) ([]Item, []string
 			// Its explicit removal item already holds the loop; do not also call it an unrelated failure.
 			witnesses[key][f.Test] = true
 		}
-		if passed, ran := runs[f.Suite].tests[f.Test]; f.Status == "wontfix" && ran && !passed && f.Verdict != nil {
-			notes = append(notes, fmt.Sprintf("kept failing by the user's wontfix: %s %s %s — %s", f.ID, f.File, f.Test, f.Verdict.Reason))
+		if note, ok := wontfixNote(f, runs[f.Suite]); ok {
+			notes = append(notes, note)
 		}
 	}
-	suites := make([]string, 0, len(runs))
-	for suite := range runs {
-		suites = append(suites, suite)
+	return witnesses, notes
+}
+
+// wontfixNote names a witness the user kept failing with wontfix, with the reason they gave.
+func wontfixNote(f Finding, run suiteRun) (string, bool) {
+	passed, ran := run.tests[f.Test]
+	if f.Status != "wontfix" || !ran || passed || f.Verdict == nil {
+		return "", false
 	}
-	sort.Strings(suites)
-	for _, suite := range suites {
+	return fmt.Sprintf("kept failing by the user's wontfix: %s %s %s — %s", f.ID, f.File, f.Test, f.Verdict.Reason), true
+}
+
+// settleSuites lists what the suites the loop ran still owe: the ones that did not run test by test, and the failures
+// that are nobody's finding. It marks the tests seen passing again for the loop's stop rules.
+func settleSuites(l *Loop, runs map[string]suiteRun, witnesses map[string]map[string]bool) ([]Item, []string) {
+	var items []Item
+	var notes []string
+	for _, suite := range sortedSuites(runs) {
 		run := runs[suite]
 		if run.failed && !ranClean(run) {
 			items = append(items, Item{Status: "suite", Test: run.suite, Detail: suiteDetail(run)})
 			continue
 		}
-		for name, passed := range run.tests {
-			if key := itemKey(Item{Status: "failing", Suite: suite, Test: name}); passed && l.StartedFailing[key] > 0 {
-				if l.Recovered == nil {
-					l.Recovered = map[string]bool{}
-				}
-				l.Recovered[key] = true
-			}
-		}
+		markRecovered(l, suite, run)
 		if ranNoTest(run) {
 			notes = append(notes, fmt.Sprintf("not measured: `%s` ran no test", run.suite))
 		}
@@ -502,6 +515,28 @@ func settle(r *registry, runs map[string]suiteRun, top string) ([]Item, []string
 		}
 	}
 	return items, notes
+}
+
+// sortedSuites orders the suites a review ran, so two runs over the same registry report them in the same order.
+func sortedSuites(runs map[string]suiteRun) []string {
+	suites := make([]string, 0, len(runs))
+	for suite := range runs {
+		suites = append(suites, suite)
+	}
+	sort.Strings(suites)
+	return suites
+}
+
+// markRecovered marks the tests the loop saw fail before and pass now.
+func markRecovered(l *Loop, suite string, run suiteRun) {
+	for name, passed := range run.tests {
+		if key := itemKey(Item{Status: "failing", Suite: suite, Test: name}); passed && l.StartedFailing[key] > 0 {
+			if l.Recovered == nil {
+				l.Recovered = map[string]bool{}
+			}
+			l.Recovered[key] = true
+		}
+	}
 }
 
 // witnessUnrecorded reports a failing test that lives in a file changed after the commit the round was recorded on:
