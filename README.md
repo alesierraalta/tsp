@@ -660,6 +660,12 @@ and `repair` are documented in the Commands table below.
 
 ## Commands
 
+Every command in this table also has a caller that is not a human — a host hook, a CI step, a script,
+or a later release. What that caller may rely on, and what changing it costs, is the contract in
+[docs/compatibility.md](docs/compatibility.md): the stable command and flag names, the exit codes, the
+`--json` documents and their additive-only rule, the repository declaration, the environment variables,
+the legacy aliases and durable payloads, and the deprecation schedule that protects them.
+
 | Command | What it does |
 |---|---|
 | `tsp gate` | The Stop hook. Reads the hook payload on stdin, logs one line, and audits the plan and run named by this session's binding — stays silent without an exact binding. Always exits 0. |
