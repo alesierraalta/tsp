@@ -575,6 +575,11 @@ func suiteCommand(dir, suite, runner string) ([]string, func(string) map[string]
 	if err != nil {
 		return nil, nil, err
 	}
+	// An empty suite names no command, so there is nothing to refuse: answering it before the shadow check keeps the
+	// check from reading words nobody wrote, and leaves the empty suite as the run's own answer.
+	if argv == nil {
+		return nil, nil, nil
+	}
 	if entry := shadowedPytestReport(dir, suite, runner); entry != "" {
 		return nil, nil, runnerShadowedError{entry}
 	}

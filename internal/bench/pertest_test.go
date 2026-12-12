@@ -125,6 +125,30 @@ func TestPerTestCommand(t *testing.T) {
 	}
 }
 
+// An empty suite names no command, so a run has nothing to execute: it answers no outcome, no exit, no output, and no
+// error. A tree holding the runner's module is present in half the cases, so the answer is the empty suite's and never
+// the shadow refusal's (#660 review: the shadow check read the split words before the empty suite was answered).
+func TestPerTestWithAnEmptySuiteAnswersNoOutcome(t *testing.T) {
+	cases := []struct{ name, suite, shadow string }{
+		{name: "empty", suite: ""},
+		{name: "whitespace", suite: " \t\n "},
+		{name: "empty in a shadowed tree", suite: "", shadow: "pytest.py"},
+		{name: "whitespace in a shadowed tree", suite: "  \n\t", shadow: "pytest.py"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.shadow != "" {
+				writeShadowingEntry(t, dir, tc.shadow)
+			}
+			outcomes, code, out, err := PerTest(dir, tc.suite, time.Minute)
+			if outcomes != nil || code != -1 || out != "" || err != nil {
+				t.Fatalf("PerTest(%q) = outcomes %v, code %d, out %q, err %v; want nil, -1, \"\", nil", tc.suite, outcomes, code, out, err)
+			}
+		})
+	}
+}
+
 // go test ends a run on its own -timeout by panicking the test binary, and `go test -json` records that panic
 // without any event for the test that hung: the report keeps the tests that finished, which read as a full pass
 // (#610). A run the runner ended on its own timer stopped exactly where the cap would have stopped it, so the
