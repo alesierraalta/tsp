@@ -4,7 +4,7 @@ description: "Trigger: versionar, version bump, release, subir versión, install
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "1.8"
+  version: "1.9"
 ---
 
 ## Product naming and compatibility
@@ -35,7 +35,8 @@ to ship; when the operator asks to version, tag or release; or to install the la
   tags; when the two disagree the proxy wins, because an unpushed local tag is not a release.
 - Public surface is what a host, script or agent may depend on: CLI commands, flags, exit codes and
   their text/`--json` fields; config keys and paths; the Go module path and exported packages; the Pi
-  `/tsp` surface; and what the embedded skills instruct, name and require.
+  `/tsp` surface; what the embedded skills instruct, name and require; and `install.sh`, the installer
+  a new machine runs.
 - TSP convention — this project's rule, not a SemVer mandate: on the 0.x line a new public capability
   and a breaking change take the same bump, the next `0.(Y+1).0`, and neither promises compatibility;
   only compatible fixes ride a patch. From `1.0.0` on the same three classes map to patch, minor and
@@ -48,6 +49,11 @@ to ship; when the operator asks to version, tag or release; or to install the la
   asserted, not remembered: `TestSkillRequiresTheTspReleaseItShipsWith` and
   `TestSkillNamesTheTppVersionItRequires`. Other skills move their requirement only when they rely on
   behaviour the new version introduced.
+- This skill is local (`.claude/skills/`, not embedded under `assets/skills/`), so it ships in no
+  release and its own `metadata.version` tracks this document alone, by the same three classes: patch
+  for wording that leaves every rule intact, minor for a changed or added rule (a new gate, row or
+  reclassified case), major for a replaced rule that would make a reader bump the same diff
+  differently. It moves in the same commit as the edit and owes no binary release.
 - Skill behaviour is not skill identity. Changing what a skill instructs is a change to the surface;
   a metadata-only rename (name, folder, component ID) is compatible only while the old name still
   resolves as an alias, and is a breaking change the day it stops.
@@ -88,8 +94,10 @@ Measured with `git diff --stat <tag>..<tag>`, and released as shown — facts, n
 - `v0.9.11..v0.9.12`, 39 insertions in 4 files: `assets/skills/test-strategy/SKILL.md` gained a probe
   step, plus a measurement doc and the two version strings. Released as patch `0.9.12`.
 - `v0.9.10..v0.9.11`, 11 009 insertions in 84 files, 21 `fix` + 12 `feat` + 6 `docs` + 5 `ci` commits:
-  new `internal/surface` parsers and `scripts/ci-shard.sh`, with no new command, flag or field in the
-  CLI. Released as patch `0.9.11`.
+  a new `tsp probe surface` subcommand, the Pi extension (`assets/hosts/pi/tsp.ts` +76, with
+  `tsp.test.mjs` +87), a rewrite of `assets/skills/test-strategy/SKILL.md` (46+/52-, `0.8.1` →
+  `0.8.2`, a new record step), new `internal/surface` parsers and `scripts/ci-shard.sh`. Released as
+  patch `0.9.11`.
 - `v0.8.1..v0.9.0` (1 407 insertions) and `v0.6.9..v0.7.0` (6 151) opened `0.Y` lines with additive
   packages. At 0.x the minor marked the line, never the size.
 
@@ -101,7 +109,10 @@ Not retroactive: the tags above stay where they are. Read against the table, the
   fields: capability additions, so each opens the next `0.Y` line — `0.10.0` against its preceding
   published tag — instead of riding a patch.
 - `0.9.12` adds a probe step to test-strategy: a capability in the shipped skill, so it is not a patch.
-- `0.9.11` adds no surface to the CLI: a patch, unchanged by the size of the diff.
+- `0.9.11` adds `tsp probe surface`, Pi-extension behaviour, and test-strategy instructions with a new
+  record step: a capability on three surfaces at once, so `0.10.0`. Calling it a patch because its
+  headline work was internal parsers is the mistake this table forbids — the CLI, the extension and the
+  skill are all surface, whatever the diff size says.
 
 ### 1.0 stability gate
 
@@ -119,7 +130,8 @@ While either is unmet the line stays 0.x and the 0.x column decides every releas
 1. Fetch the baseline and the net diff:
    `curl -fsSL https://proxy.golang.org/github.com/alesierraalta/tsp/@latest` answers
    `{"Version":"vX.Y.Z",…}`; cross-check `git describe --tags --abbrev=0 --match 'v*'`; then
-   `git diff --stat vX.Y.Z..HEAD -- cmd internal assets README.md go.mod` and read the diff itself.
+   `git diff --stat vX.Y.Z..HEAD -- cmd internal assets README.md go.mod install.sh` and read the diff
+   itself — `install.sh` is user-facing surface, so a change there can never be read as internal.
 2. Classify: list every public-surface change in that diff as added, kept or removed. Confirm each
    removal instead of reading it off a `-` line or a subject: an identifier that vanished is still there
    when `tgrep -- '<name>' cmd internal` finds it, and a line that only rewrote a flag's description is
