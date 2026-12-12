@@ -386,3 +386,63 @@ func TestDeclaredGateRefusesAValueOutsideTheThreeStates(t *testing.T) {
 		})
 	}
 }
+
+// S2 (#669): .tsp.json is one contract. The CLI reference documents "recording" for tsp replay and
+// "environments" for tsp matrix, so the shared reader accepts them beside the keys it resolves itself;
+// a repository that declares what the reference documents is not refused as carrying an unknown field.
+func TestDeclarationAcceptsTheDocumentedRecordingAndEnvironmentsKeys(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "recording", body: `{"recording":"recording.jsonl"}`},
+		{name: "environments", body: `{"environments":{"newest":"path:/usr/local/bin"}}`},
+		{name: "both beside the resolved keys", body: `{"planPath":"docs/testing/custom-plan.md","run":"redis-stream-pool","sandboxImage":"golang:1.26","gate":"never","recording":"recording.jsonl","environments":{"newest":"path:/usr/local/bin"}}`},
+	}
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			path, run, err := Resolve(root, declares(tc.body))
+			if err != nil {
+				t.Fatalf("a declaration with the documented keys is readable: %v", err)
+			}
+			if tc.name == "both beside the resolved keys" {
+				if path != "docs/testing/custom-plan.md" || run != "redis-stream-pool" {
+					t.Fatalf("resolved %q, %q", path, run)
+				}
+				if gate, err := DeclaredGate(root, declares(tc.body)); err != nil || gate != GateNever {
+					t.Fatalf("gate = %q, %v", gate, err)
+				}
+			}
+		})
+	}
+}
+
+// The documented keys are matched exactly like the rest: Go's decoder matches field names
+// case-insensitively, so a differently cased or extended name must still fail closed as a typo.
+func TestDeclarationRefusesANearMissOfADocumentedKey(t *testing.T) {
+	for _, body := range []string{`{"Recording":"recording.jsonl"}`, `{"Environments":{"newest":"path:/usr/local/bin"}}`, `{"environmentsx":{"newest":"path:/usr/local/bin"}}`} {
+		t.Run(body, func(t *testing.T) {
+			_, err := DeclaredPath(t.TempDir(), declares(body))
+			if err == nil || !strings.Contains(err.Error(), "unknown field") {
+				t.Fatalf("error = %v, want the fail-closed unknown-field refusal", err)
+			}
+		})
+	}
+}
+
+// A documented key is declared once like every other: two answers to one question have none.
+func TestDeclarationRefusesADocumentedKeyDeclaredTwice(t *testing.T) {
+	for _, body := range []string{
+		`{"recording":"first.jsonl","recording":"second.jsonl"}`,
+		`{"environments":{"newest":"path:/bin"},"environments":{"minimum":"path:/bin"}}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			_, err := DeclaredPath(t.TempDir(), declares(body))
+			if err == nil || !strings.Contains(err.Error(), "twice") {
+				t.Fatalf("error = %v, want the fail-closed repeated-key refusal", err)
+			}
+		})
+	}
+}

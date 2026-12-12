@@ -37,6 +37,20 @@ type declaration struct {
 
 var runSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,63}$`)
 
+// declarationKeys are the keys a repository declaration may carry. The first four are resolved here;
+// recording and environments are read by the commands that consume them (tsp replay, tsp matrix), and
+// they are documented in .tsp.json, so the shared reader must accept them: a repository that declares
+// what the CLI reference documents would otherwise be refused as unknown by every command that reads
+// the declaration. Their values stay each command's business, where they are already validated.
+var declarationKeys = map[string]bool{
+	"planPath":     true,
+	"run":          true,
+	"sandboxImage": true,
+	"gate":         true,
+	"recording":    true,
+	"environments": true,
+}
+
 // readDeclaration reads the repository declaration once and resolves both keys. A declaration that
 // cannot be read, does not parse, or carries an unusable value is an error: a typo must never read as
 // "nothing declared".
@@ -66,7 +80,7 @@ func readDeclaration(root string, read Reader) (declaration, error) {
 	// so {"planpath": ...} would decode into the field and DisallowUnknownFields would not refuse it.
 	// Checking the exact key is what makes a typo fail closed.
 	for key := range fields {
-		if key != "planPath" && key != "run" && key != "sandboxImage" && key != "gate" {
+		if !declarationKeys[key] {
 			return declaration{}, fmt.Errorf("%s: unknown field %q", name, key)
 		}
 	}
