@@ -1,4 +1,4 @@
-.PHONY: build test mutants vet skill-selftest
+.PHONY: build test mutants vet verify-upgrade skill-selftest
 
 # The commit git reports for this tree, stamped into the binary because Go's own stamp misses a
 # linked worktree and, nested in another repository, names that repository's commit (#157).
@@ -21,6 +21,13 @@ vet:
 	@# gofmt over the module's packages, not the whole tree: a bench run leaves Go workspaces under
 	@# bench/results (gitignored) whose formatting is the corpus's business, and "gofmt -l ." fails on them.
 	test -z "$$(gofmt -l $$(go list -f '{{.Dir}}' ./...))" && go vet ./...
+
+# Upgrade smoke check (#668): OLD is a binary built from v0.9.15, NEW the candidate build.
+verify-upgrade:
+	@if [ -z "$(OLD)" ] || [ -z "$(NEW)" ]; then \
+		echo 'usage: make verify-upgrade OLD=<0.9.15 tsp> NEW=<candidate tsp>' >&2; exit 2; \
+	fi
+	@./scripts/verify-upgrade.sh "$(OLD)" "$(NEW)"
 
 # The measure-change skill ships a shell runner whose contract is its exit codes (0 identical,
 # 1 differ, 2 setup failure, 3 both sides failed the same way). Nothing else executes it, so it is
