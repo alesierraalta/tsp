@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"path/filepath"
 	"testing"
 )
 
@@ -56,6 +57,52 @@ func TestScoreFixesTheE63Rule(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := scoreSource(t, tc.src); got != tc.want {
 				t.Errorf("score = %d, want %d for %s", got, tc.want, tc.src)
+			}
+		})
+	}
+}
+
+// maxSeparatedScore is the E63 threshold issue #662 holds the separated entry points to.
+const maxSeparatedScore = 15
+
+// scoreFileFunc parses one real repository file and returns the E63 score of the named function. The path
+// is resolved from this package, so the test reads the same bytes without a .git directory.
+func scoreFileFunc(t *testing.T, path, name string) int {
+	t.Helper()
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	for _, decl := range f.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil || fn.Name.Name != name {
+			continue
+		}
+		return scoreFunc(fn)
+	}
+	t.Fatalf("%s declares no function %s", path, name)
+	return 0
+}
+
+// TestRefactor662SeparatesTheOriginalEntryPoints is a characterization test for issue #662: the three
+// entry points the refactor started from must stay at or below the E63 threshold once their phases are
+// separate. It pins those three functions, not the repository.
+func TestRefactor662SeparatesTheOriginalEntryPoints(t *testing.T) {
+	cases := []struct {
+		file string
+		name string
+	}{
+		{"internal/bench/pertest.go", "perTestWithRunner"},
+		{"internal/findings/findings.go", "reviewAll"},
+		{"internal/findings/loop.go", "settle"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			score := scoreFileFunc(t, filepath.Join("..", "..", tc.file), tc.name)
+			t.Logf("%s %s score = %d", tc.file, tc.name, score)
+			if score > maxSeparatedScore {
+				t.Errorf("%s %s score = %d, want <= %d: keep the phases in their own functions", tc.file, tc.name, score, maxSeparatedScore)
 			}
 		})
 	}

@@ -552,47 +552,81 @@ func perTest(dir, suite string, timeout time.Duration, testFiles ...string) (map
 
 // perTestWithRunner is perTest with the runner a wrapper executes declared, so its output is read test by test.
 func perTestWithRunner(dir, suite, runner string, timeout time.Duration, testFiles ...string) (map[string]bool, int, string, error) {
-	argv, parser, err := perTestCommandWithRunner(suite, runner)
-	if err != nil {
+	argv, parser, err := suiteCommand(dir, suite, runner)
+	if err != nil || argv == nil {
 		return nil, -1, "", err
 	}
-	if argv == nil {
-		return nil, -1, "", nil
-	}
-	if parser != nil && shadowsTheRunner(argv, dir) {
-		// The tree's own module would be imported in place of the runner by python's -m flag, so no output of
-		// this command can be read as pytest's report. Refusing before it starts keeps that text out of every
-		// witness path, and the caller names the tree as the reason the change is unjudgeable (#658).
-		return nil, -1, "", runnerShadowedError{shadowingEntry(argv, dir)}
-	}
-	if argv[0] == "go" && len(argv) > 1 && argv[1] == "test" {
-		argv = withTestPackages(argv, testFiles)
-	} else if argv[0] == "pytest" {
-		argv = withPythonTestFiles(dir, argv, testFiles, 1)
-	} else if len(argv) > 2 && argv[1] == "-m" && argv[2] == "pytest" {
-		argv = withPythonTestFiles(dir, argv, testFiles, 3)
-	}
-	code, out, timedOut, startErr := runCaptureDetail(dir, argv, timeout)
+	code, out, timedOut, startErr := runCaptureDetail(dir, withAgentTestFiles(dir, argv, testFiles), timeout)
 	if startErr != nil {
 		return nil, code, out, fmt.Errorf("the suite command %q could not start: %v", suite, startErr)
 	}
-	tests := map[string]bool{"suite": code == 0}
-	if parser != nil {
-		// A build failure or an empty run: the whole suite stands as one result.
-		if parsed := parser(out); len(parsed) > 0 {
-			tests = parsed
-		}
-	}
-	if timedOut {
-		// A cut run keeps the outcomes that completed and carries the error, so no caller reads it as complete.
-		return tests, code, out, fmt.Errorf("%w after %s", errSuiteTimedOut, timeout)
-	}
-	if said, cut := runnerTimedOut(tests, out); cut {
-		// The runner's own timer ends a run the same way the cap does, and the report it leaves is just as
-		// incomplete: the tests it did not name never ran.
-		return tests, code, out, fmt.Errorf("%w: the runner ended the run on its own timeout: %s", errSuiteTimedOut, said)
+	tests := perTestOutcomes(parser, out, code)
+	if err := runCut(tests, out, timedOut, timeout); err != nil {
+		return tests, code, out, err
 	}
 	return tests, code, out, nil
+}
+
+// suiteCommand is the command a run executes and the parser that reads its report. An empty suite answers no argv,
+// and a tree that would be imported in place of the runner is refused before it starts, so that text never reaches a
+// witness path and the caller names the tree as the reason the change is unjudgeable (#658).
+func suiteCommand(dir, suite, runner string) ([]string, func(string) map[string]bool, error) {
+	argv, parser, err := perTestCommandWithRunner(suite, runner)
+	if err != nil {
+		return nil, nil, err
+	}
+	if parser != nil && shadowsTheRunner(argv, dir) {
+		return nil, nil, runnerShadowedError{shadowingEntry(argv, dir)}
+	}
+	return argv, parser, nil
+}
+
+// withAgentTestFiles adds the agent's own test files to a scoped suite, for the two runners whose selection tsp can
+// widen without changing what the suite already runs: every other runner keeps its own reading of the files it is
+// given.
+func withAgentTestFiles(dir string, argv, testFiles []string) []string {
+	switch start := pytestStart(argv); {
+	case start > 0:
+		return withPythonTestFiles(dir, argv, testFiles, start)
+	case len(argv) > 1 && argv[0] == "go" && argv[1] == "test":
+		return withTestPackages(argv, testFiles)
+	}
+	return argv
+}
+
+// pytestStart is the index where a pytest command's own arguments begin, or 0 when the command is not pytest.
+func pytestStart(argv []string) int {
+	switch {
+	case argv[0] == "pytest":
+		return 1
+	case len(argv) > 2 && argv[1] == "-m" && argv[2] == "pytest":
+		return 3
+	}
+	return 0
+}
+
+// perTestOutcomes reads the report test by test; a build failure or an empty report leaves the whole suite as the one
+// result its exit code settles.
+func perTestOutcomes(parser func(string) map[string]bool, out string, code int) map[string]bool {
+	if parser != nil {
+		if parsed := parser(out); len(parsed) > 0 {
+			return parsed
+		}
+	}
+	return map[string]bool{"suite": code == 0}
+}
+
+// runCut names the reason a run stopped short of the end of the suite: tsp's own cap, or the runner's own timer, whose
+// report names only the tests that finished, every one of them passing (#610). The outcomes it leaves stay with the
+// error, so no caller reads the cut run as complete.
+func runCut(tests map[string]bool, out string, timedOut bool, timeout time.Duration) error {
+	if timedOut {
+		return fmt.Errorf("%w after %s", errSuiteTimedOut, timeout)
+	}
+	if said, cut := runnerTimedOut(tests, out); cut {
+		return fmt.Errorf("%w: the runner ended the run on its own timeout: %s", errSuiteTimedOut, said)
+	}
+	return nil
 }
 
 // Jest and Vitest share assertionResults. Combined output can include diagnostics.
