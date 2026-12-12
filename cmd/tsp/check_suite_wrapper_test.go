@@ -204,6 +204,30 @@ func TestCheckJSONNamesTheUnjudgeableCause(t *testing.T) {
 	}
 }
 
+// A repository that declares never does not block on a debt it could not judge, and the debt it does not block is
+// still named as unjudgeable with its cause: the exit is the gate's answer, the cause is the verdict's, and never
+// reads as "nothing happened" only because the detail still says what could not be judged (#660 item 4).
+func TestCheckGateNeverStillNamesAnUnjudgeableSuite(t *testing.T) {
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
+	t.Setenv("TSP_HOME", t.TempDir())
+	repo := wrapperRepo(t)
+	writeIn(t, repo, ".tsp.json", `{"gate":"never"}`)
+	gitIn(t, repo, "add", ".tsp.json")
+	gitIn(t, repo, "commit", "-qm", "gate never")
+
+	code, out, errOut := runCheckCapturing(t, "--cwd", repo, "--suite", "sh -c 'echo BOOM-not-a-report; exit 1'", "--json")
+	v := readSuiteVerdict(t, out)
+	if code != 0 || v.Decision != "none" || v.Exit != 0 {
+		t.Fatalf("never is the repository's own answer: code=%d %+v\nstderr=%q", code, v, errOut)
+	}
+	if !strings.Contains(v.Reason, "gate never") {
+		t.Fatalf("the reason must name the declaration that decided it: %q", v.Reason)
+	}
+	if !v.Unjudgeable || !strings.Contains(v.Detail, "the new tests could not be judged: ") || !strings.Contains(v.Detail, "BOOM-not-a-report") {
+		t.Fatalf("the debt it does not block must keep its cause: %+v", v)
+	}
+}
+
 // The new flag is refused when it has no wrapper to read, or names a runner tsp cannot read, before any tree is
 // built: a typo must not become the documented cannot-judge answer.
 func TestCheckSuiteRunnerRefusesAnIncompleteDeclaration(t *testing.T) {
@@ -594,6 +618,122 @@ func TestCheckDoesNotReadATreeModuleAsPytest(t *testing.T) {
 	}
 	if !v.Unjudgeable || code == 0 {
 		t.Fatalf("the run is unjudgeable, never settled: code=%d %+v stderr=%q", code, v, errOut)
+	}
+}
+
+// A committed root pytest.pyc needs no source beside it: python imports sourceless bytecode exactly like the source
+// module, so its text was read as pytest's report and named the change's own new test as a witness. The tree is
+// refused, so the change stays unjudgeable (#660 item 1).
+func TestCheckDoesNotReadASourcelessPytestModuleAsPytest(t *testing.T) {
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
+	t.Setenv("TSP_HOME", t.TempDir())
+	repo := pytestBytecodeRepo(t)
+
+	code, out, errOut := runCheckCapturing(t, "--cwd", repo, "--suite", "python3 -m pytest", "--json")
+	v := readSuiteVerdict(t, out)
+	if v.Decision == "none" {
+		t.Fatalf("a sourceless module must not settle the change: code=%d %+v\nstderr=%q", code, v, errOut)
+	}
+	if strings.Contains(v.Debt, "new test(s) fail on HEAD's code") {
+		t.Fatalf("a committed pytest.pyc must not name a witness: %+v", v)
+	}
+	if !v.Unjudgeable || code == 0 {
+		t.Fatalf("the run is unjudgeable, never settled: code=%d %+v stderr=%q", code, v, errOut)
+	}
+	if !strings.Contains(v.Detail, "pytest.pyc") || !strings.Contains(v.Detail, "in place of the runner") {
+		t.Fatalf("the cause must name the sourceless module and what it stands in for: %q", v.Detail)
+	}
+}
+
+// pytestBytecodeRepo is pytestWitnessModuleRepo with its root module committed as sourceless bytecode: the source
+// is compiled before the base commit and never committed, so pytest.pyc is the only form the tree holds.
+func pytestBytecodeRepo(t *testing.T) string {
+	t.Helper()
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 is not on PATH")
+	}
+	dir := pytestWitnessBaseRepo(t)
+	compile := exec.Command("python3", "-c", "import py_compile\npy_compile.compile('pytest.py', cfile='pytest.pyc', doraise=True)\n")
+	compile.Dir = dir
+	if out, err := compile.CombinedOutput(); err != nil {
+		t.Fatalf("compiling the tree's module to bytecode: %v\n%s", err, out)
+	}
+	if err := os.Remove(filepath.Join(dir, "pytest.py")); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, dir, "add", "-A")
+	gitIn(t, dir, "commit", "-qm", "base")
+	return pytestChange(t, dir)
+}
+
+// pytestWitnessModule is the tree's own root pytest module: it prints a failure naming the change's new test once
+// that test exists, exactly as a committed module reads when pytest's report is what it imitates (#660).
+const pytestWitnessModule = `import os
+
+if os.path.exists("tests/test_new.py"):
+    print("FAILED tests/test_new.py::test_new - boom")
+raise SystemExit(0)
+`
+
+// pytestWitnessModuleRepo is a repository whose base commits a root pytest.py that prints a failure naming the
+// change's own new test, and whose working tree holds the fix and that test.
+func pytestWitnessModuleRepo(t *testing.T) string {
+	t.Helper()
+	return pytestChange(t, pytestWitnessBaseRepo(t))
+}
+
+// pytestWitnessBaseRepo commits the defect and the tree's own root pytest module, and returns the repository.
+func pytestWitnessBaseRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "tests"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeIn(t, dir, "app.py", "def order():\n    return \"cab\"\n")
+	writeIn(t, dir, "tests/test_old.py", "def test_old():\n    assert True\n")
+	writeIn(t, dir, "pytest.py", pytestWitnessModule)
+	gitIn(t, dir, "init", "-q")
+	gitIn(t, dir, "add", "-A")
+	gitIn(t, dir, "commit", "-qm", "base")
+	return dir
+}
+
+// pytestChange leaves the change in the working tree: app's fix and the test that pins it.
+func pytestChange(t *testing.T, dir string) string {
+	t.Helper()
+	writeIn(t, dir, "app.py", "def order():\n    return \"abc\"\n")
+	writeIn(t, dir, "tests/test_new.py", "from app import order\n\n\ndef test_new():\n    assert order() == \"abc\"\n")
+	return dir
+}
+
+// The other -m spellings reach python through the declared-wrapper path, where the tree's own root pytest.py was
+// still read as the report: `python3 -mpytest` and `python3 -B -m pytest` each fabricated a witness the change never
+// produced. Every run read as pytest's report takes the shadow guard, wrapper or not. The spellings that count as
+// built-in are not widened: a wrapper stays a wrapper, only its output stops being trusted (#660 item 2).
+func TestCheckDoesNotReadAWrapperSpellingOfPythonModulePytest(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 is not on PATH")
+	}
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
+	t.Setenv("TSP_HOME", t.TempDir())
+	for _, spelling := range []string{"python3 -mpytest", "python3 -B -m pytest"} {
+		t.Run(spelling, func(t *testing.T) {
+			repo := pytestWitnessModuleRepo(t)
+			code, out, errOut := runCheckCapturing(t, "--cwd", repo, "--suite", spelling, "--suite-runner", "pytest", "--json")
+			v := readSuiteVerdict(t, out)
+			if v.Decision == "none" {
+				t.Fatalf("%q must not settle the change through the tree's own module: code=%d %+v\nstderr=%q", spelling, code, v, errOut)
+			}
+			if strings.Contains(v.Debt, "new test(s) fail on HEAD's code") {
+				t.Fatalf("%q read a committed pytest.py as a witness: %+v", spelling, v)
+			}
+			if !v.Unjudgeable || code == 0 {
+				t.Fatalf("%q: the run is unjudgeable, never settled: code=%d %+v stderr=%q", spelling, code, v, errOut)
+			}
+			if !strings.Contains(v.Detail, "pytest.py") || !strings.Contains(v.Detail, "in place of the runner") {
+				t.Fatalf("%q: the cause must name the tree module and what it stands in for: %q", spelling, v.Detail)
+			}
+		})
 	}
 }
 

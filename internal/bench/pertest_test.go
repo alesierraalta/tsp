@@ -125,6 +125,30 @@ func TestPerTestCommand(t *testing.T) {
 	}
 }
 
+// An empty suite names no command, so a run has nothing to execute: it answers no outcome, no exit, no output, and no
+// error. A tree holding the runner's module is present in half the cases, so the answer is the empty suite's and never
+// the shadow refusal's (#660 review: the shadow check read the split words before the empty suite was answered).
+func TestPerTestWithAnEmptySuiteAnswersNoOutcome(t *testing.T) {
+	cases := []struct{ name, suite, shadow string }{
+		{name: "empty", suite: ""},
+		{name: "whitespace", suite: " \t\n "},
+		{name: "empty in a shadowed tree", suite: "", shadow: "pytest.py"},
+		{name: "whitespace in a shadowed tree", suite: "  \n\t", shadow: "pytest.py"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.shadow != "" {
+				writeShadowingEntry(t, dir, tc.shadow)
+			}
+			outcomes, code, out, err := PerTest(dir, tc.suite, time.Minute)
+			if outcomes != nil || code != -1 || out != "" || err != nil {
+				t.Fatalf("PerTest(%q) = outcomes %v, code %d, out %q, err %v; want nil, -1, \"\", nil", tc.suite, outcomes, code, out, err)
+			}
+		})
+	}
+}
+
 // go test ends a run on its own -timeout by panicking the test binary, and `go test -json` records that panic
 // without any event for the test that hung: the report keeps the tests that finished, which read as a full pass
 // (#610). A run the runner ended on its own timer stopped exactly where the cap would have stopped it, so the
@@ -645,42 +669,257 @@ func TestPythonDashMPytestRequiresAnInterpreter(t *testing.T) {
 	}
 }
 
-// shadowsTheRunner names exactly the case Python's -m flag creates: the working directory goes first on
-// sys.path, so the judged tree's own pytest.py, pytest/, _pytest.py or _pytest/ runs in place of the runner or
-// its internals. The console script `pytest` starts with its own directory there instead, and a module below the
-// root is not imported by -m (#658).
-func TestShadowedPythonRunnerOnlyAtTheTreeRootOfTheModulePath(t *testing.T) {
-	shadowFile := func(dir, rel string) {
-		t.Helper()
-		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, rel)), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, rel), []byte("raise SystemExit(0)\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+// refusedByTree runs the built-in python -m pytest suite in dir and returns the root entry the tree was refused
+// for, and nothing for a run the tree did not shadow. The refusal is observable through the run alone, so every
+// form python's finder resolves is checked as a run, and a refused run is asserted to have executed nothing
+// (#658, #660 item 1).
+func refusedByTree(t *testing.T, dir string) string {
+	t.Helper()
+	outcomes, code, out, err := PerTest(dir, "python3 -m pytest", time.Minute)
+	var shadow runnerShadowedError
+	if !errors.As(err, &shadow) {
+		return ""
 	}
-	modulePath := []string{"python3", "-m", "pytest", "-rA"}
+	refusedRun(t, outcomes, code, out)
+	return shadow.entry
+}
+
+// writeShadowingEntry places one tree entry: a file with that exact name, or, for a name ending in "/", the
+// package directory python imports it as.
+func writeShadowingEntry(t *testing.T, dir, rel string) {
+	t.Helper()
+	if name, isPackage := strings.CutSuffix(rel, "/"); isPackage {
+		if err := os.MkdirAll(filepath.Join(dir, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name, "__main__.py"), []byte("raise SystemExit(0)\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, rel)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, rel), []byte("raise SystemExit(0)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A run read as pytest's report imports from the tree root, so the judged tree's own pytest or _pytest runs in
+// place of the runner or its internals, in whichever form CPython's finder resolves for a bare module name. A
+// module below the root is not imported by name, and a neighbour that is not one of the forms the finder tries is
+// not a module at all, so neither is refused (#658, #660 item 1).
+func TestPerTestRefusesEveryRootModuleFormPythonImports(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		argv  []string
-		setup func(dir string)
-		want  bool
+		name string
+		rel  string
+		want string
 	}{
-		{"module path with a root pytest.py", modulePath, func(dir string) { shadowFile(dir, "pytest.py") }, true},
-		{"module path with a root pytest/ package", modulePath, func(dir string) { shadowFile(dir, filepath.Join("pytest", "__main__.py")) }, true},
-		{"module path with a root _pytest.py", modulePath, func(dir string) { shadowFile(dir, "_pytest.py") }, true},
-		{"module path with a root _pytest/ package", modulePath, func(dir string) { shadowFile(dir, filepath.Join("_pytest", "__init__.py")) }, true},
-		{"module path with no root module", modulePath, func(string) {}, false},
-		{"module path with a nested pytest.py", modulePath, func(dir string) { shadowFile(dir, filepath.Join("tests", "pytest.py")) }, false},
-		// The console script's sys.path starts at its own directory, so the tree's pytest.py never stands in for it.
-		{"console script with a root pytest.py", []string{"pytest", "-rA"}, func(dir string) { shadowFile(dir, "pytest.py") }, false},
-		{"a wrapper with a root pytest.py", []string{"sh", "run-suite.sh"}, func(dir string) { shadowFile(dir, "pytest.py") }, false},
+		{"root pytest.py", "pytest.py", "pytest.py"},
+		// A pyc needs no source: python imports the sourceless module the same way (#660 item 1).
+		{"root pytest.pyc", "pytest.pyc", "pytest.pyc"},
+		{"root _pytest.pyc", "_pytest.pyc", "_pytest.pyc"},
+		{"root pytest.so", "pytest.so", "pytest.so"},
+		{"root pytest.pyd", "pytest.pyd", "pytest.pyd"},
+		{"root pytest tagged extension", "pytest.cpython-314-x86_64-linux-gnu.so", "pytest.cpython-314-x86_64-linux-gnu.so"},
+		{"root pytest abi3 extension", "pytest.abi3.so", "pytest.abi3.so"},
+		{"root _pytest tagged abi3 extension", "_pytest.abi3-x86_64-linux-gnu.so", "_pytest.abi3-x86_64-linux-gnu.so"},
+		{"root pytest/ package", filepath.Join("pytest", "__main__.py"), "pytest/"},
+		{"root _pytest/ package", filepath.Join("_pytest", "__init__.py"), "_pytest/"},
+		{"no root module", "tests/test_old.py", ""},
+		{"nested pytest.py", filepath.Join("tests", "pytest.py"), ""},
+		{"nested pytest.pyc", filepath.Join("tests", "pytest.pyc"), ""},
+		// Names a module finder never resolves pytest from: its config, a test file about it, a neighbour.
+		{"root pytest.ini", "pytest.ini", ""},
+		{"root test_pytest.py", "test_pytest.py", ""},
+		{"root pytest_backup.py", "pytest_backup.py", ""},
+		{"root pytest.py.orig", "pytest.py.orig", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			tc.setup(dir)
-			if got := shadowsTheRunner(tc.argv, dir); got != tc.want {
-				t.Fatalf("shadowsTheRunner(%q) = %v, want %v", tc.argv, got, tc.want)
+			writeShadowingEntry(t, dir, tc.rel)
+			if got := refusedByTree(t, dir); got != tc.want {
+				t.Fatalf("refusal for %s = %q, want %q", tc.rel, got, tc.want)
+			}
+		})
+	}
+}
+
+// A package reached through a symlink is still the directory the finder imports from, so it is refused like the
+// directory itself (#660 item 1).
+func TestPythonModulePytestRefusesASymlinkedPackage(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "vendor", "pytest"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "vendor", "pytest", "__main__.py"), []byte("raise SystemExit(0)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("vendor", "pytest"), filepath.Join(dir, "pytest")); err != nil {
+		t.Skip("symlinks are unavailable: " + err.Error())
+	}
+	if got := refusedByTree(t, dir); got != "pytest/" {
+		t.Fatalf("refusal for a symlinked package = %q, want %q", got, "pytest/")
+	}
+}
+
+// refusedRun asserts that a run the tree shadowed executed nothing and reported nothing: the refusal happens before
+// the command starts, so no outcome, no exit and no output of it can be read as the report (#658, #660).
+func refusedRun(t *testing.T, outcomes map[string]bool, code int, out string) {
+	t.Helper()
+	if len(outcomes) != 0 || code != -1 || out != "" {
+		t.Fatalf("a refused run must not execute or report: outcomes=%v code=%d out=%s", outcomes, code, out)
+	}
+}
+
+// Python imports a sourceless module and an extension module exactly as it imports a source module: the finder
+// resolves the bare name against every loader it supports, so each form at the tree root stands in for the runner
+// and is refused for the same reason (#660 item 1).
+func TestPythonModulePytestRefusesASourcelessOrExtensionRootModule(t *testing.T) {
+	for _, name := range []string{
+		"pytest.pyc",
+		"_pytest.pyc",
+		"pytest.so",
+		"pytest.pyd",
+		"pytest.cpython-314-x86_64-linux-gnu.so",
+		"pytest.abi3.so",
+		"_pytest.abi3-x86_64-linux-gnu.so",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("import nothing from here\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			outcomes, code, out, err := perTest(dir, "python3 -m pytest", time.Minute)
+			var shadow runnerShadowedError
+			if !errors.As(err, &shadow) || shadow.entry != name {
+				t.Fatalf("err = %v, want %s named as the refused cause: outcomes=%v out=%s", err, name, outcomes, out)
+			}
+			refusedRun(t, outcomes, code, out)
+		})
+	}
+}
+
+// The suffix list is CPython's own, not a guess: every extension suffix the interpreter on PATH reports is a form
+// its finder resolves pytest from, so each one shadows the runner (#660 item 1).
+func TestRefusalCoversTheSuffixesTheInterpreterReports(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 is not on PATH")
+	}
+	out, err := exec.Command("python3", "-c", "import importlib.machinery as m; print('\\n'.join(m.EXTENSION_SUFFIXES + m.SOURCE_SUFFIXES + m.BYTECODE_SUFFIXES))").CombinedOutput()
+	if err != nil {
+		t.Fatalf("reading the interpreter's import suffixes: %v: %s", err, out)
+	}
+	suffixes := strings.Fields(string(out))
+	if len(suffixes) < 2 {
+		t.Fatalf("the interpreter reported no import suffixes: %q", out)
+	}
+	for _, suffix := range suffixes {
+		for _, module := range []string{"pytest", "_pytest"} {
+			t.Run(module+suffix, func(t *testing.T) {
+				dir := t.TempDir()
+				name := module + suffix
+				if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/usr/bin/env python3\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if got := refusedByTree(t, dir); got != name {
+					t.Fatalf("refusal for %s = %q, want %q: the interpreter imports it", name, got, name)
+				}
+			})
+		}
+	}
+}
+
+// Every run whose output is read as pytest's report takes the guard, whether it is the built-in runner or a wrapper
+// the caller declared: -m in either spelling and the interpreter's own flags import pytest from the tree root, so the
+// tree's own module stands in for the report nobody can then trust (#660 item 2).
+func TestEveryRunReadAsPytestRefusesATreeThatShadowsTheRunner(t *testing.T) {
+	refused := []struct{ suite, runner string }{
+		{"python3 -m pytest", ""},
+		// The compact spelling and the interpreter's own flags reach the same interpreter; as wrapper spellings they
+		// normally keep their words, and the guard is what keeps the tree's module out of the witness path.
+		{"python3 -mpytest", "pytest"},
+		{"python3 -B -m pytest", "pytest"},
+		{"sh run-suite.sh", "pytest"},
+		{"./run-suite.sh -m pytest", "pytest"},
+	}
+	for _, tc := range refused {
+		t.Run(tc.suite+" declaring "+tc.runner, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "pytest.py"), []byte("print(\"FAILED test_old.py::test_old - boom\")\nraise SystemExit(0)\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			outcomes, code, out, err := perTestWithRunner(dir, tc.suite, tc.runner, time.Minute)
+			var shadow runnerShadowedError
+			if !errors.As(err, &shadow) || shadow.entry != "pytest.py" {
+				t.Fatalf("%q declaring %q: err = %v, want the root module named as the refused cause: outcomes=%v out=%s", tc.suite, tc.runner, err, outcomes, out)
+			}
+			refusedRun(t, outcomes, code, out)
+		})
+	}
+	// A run read as another runner's report is untouched: only pytest imports the tree's pytest module by name.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "pytest.py"), []byte("raise SystemExit(0)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ suite, runner string }{
+		{"go test ./...", ""},
+		{"go test ./...", "go test"},
+		{"sh run-suite.sh", "go test"},
+		{"node --test", ""},
+	} {
+		if _, _, _, err := perTestWithRunner(dir, tc.suite, tc.runner, time.Minute); func() bool {
+			var shadow runnerShadowedError
+			return errors.As(err, &shadow)
+		}() {
+			t.Fatalf("%q declaring %q is not read as pytest's report, so it is never refused for a pytest module: %v", tc.suite, tc.runner, err)
+		}
+	}
+	// The bare `pytest` console script is not refused: python puts the script's own directory first on sys.path, not
+	// the tree root, so the tree's module never stands in for the runner, and its own words run as written — with the
+	// reporter flags the built-in path adds, and whether the caller repeats the declaration (#660 R3).
+	shim := t.TempDir()
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/argv\"\necho \"PASSED tests/test_old.py::test_old\"\n"
+	if err := os.WriteFile(filepath.Join(shim, "pytest"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH"))
+	wantArgs := "-rA\n-p\nno:cacheprovider\n--continue-on-collection-errors\ntests/test_old.py\n"
+	for _, runner := range []string{"", "pytest"} {
+		outcomes, code, out, err := perTestWithRunner(dir, "pytest tests/test_old.py", runner, time.Minute)
+		var shadow runnerShadowedError
+		if errors.As(err, &shadow) || code != 0 || !outcomes["tests/test_old.py::test_old"] {
+			t.Fatalf("the console script declaring %q must run, never refuse the tree: outcomes=%v code=%d out=%s err=%v", runner, outcomes, code, out, err)
+		}
+		if args, _ := os.ReadFile(filepath.Join(shim, "argv")); string(args) != wantArgs {
+			t.Fatalf("console script ran with %q, want %q: the reporter flags stay the built-in path's", args, wantArgs)
+		}
+	}
+}
+
+// The cause a refused run reports names what the entry stands in for: a pytest module replaces the runner, a
+// _pytest module the runner's own internals. A reader of the refusal can tell which seam the tree took over
+// (#660 item 5).
+func TestRefusalCauseNamesTheRunnerOrItsInternals(t *testing.T) {
+	for _, tc := range []struct{ entry, want string }{
+		{"pytest.py", "the tree holds pytest.py, which python would import in place of the runner"},
+		{"pytest.pyc", "the tree holds pytest.pyc, which python would import in place of the runner"},
+		{"pytest/", "the tree holds pytest/, which python would import in place of the runner"},
+		{"_pytest.py", "the tree holds _pytest.py, which python would import in place of the runner's internals"},
+		{"_pytest.pyc", "the tree holds _pytest.pyc, which python would import in place of the runner's internals"},
+		{"_pytest/", "the tree holds _pytest/, which python would import in place of the runner's internals"},
+	} {
+		t.Run(tc.entry, func(t *testing.T) {
+			dir := t.TempDir()
+			writeShadowingEntry(t, dir, tc.entry)
+			outcomes, code, out, err := PerTest(dir, "python3 -m pytest", time.Minute)
+			var shadow runnerShadowedError
+			if !errors.As(err, &shadow) {
+				t.Fatalf("the tree's %s must refuse the run: err = %v outcomes=%v out=%s", tc.entry, err, outcomes, out)
+			}
+			refusedRun(t, outcomes, code, out)
+			if got := err.Error(); got != tc.want {
+				t.Fatalf("cause = %q, want %q", got, tc.want)
 			}
 		})
 	}
@@ -700,14 +939,15 @@ func TestPythonModulePytestRefusesATreeThatShadowsTheRunner(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "pytest.py"), []byte("print(\"FAILED test_old.py::test_old - boom\")\nraise SystemExit(0)\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	outcomes, _, out, err := perTest(dir, "python3 -m pytest", time.Minute)
+	outcomes, code, out, err := perTest(dir, "python3 -m pytest", time.Minute)
 	var shadow runnerShadowedError
 	if !errors.As(err, &shadow) || shadow.entry != "pytest.py" {
 		t.Fatalf("err = %v, want the root module named as the refused cause: outcomes=%v out=%s", err, outcomes, out)
 	}
-	if len(outcomes) != 0 || out != "" {
-		t.Fatalf("a refused run must not execute or report: outcomes=%v out=%s", outcomes, out)
+	if want := "the tree holds pytest.py, which python would import in place of the runner"; err.Error() != want {
+		t.Fatalf("refusal = %q, want %q", err.Error(), want)
 	}
+	refusedRun(t, outcomes, code, out)
 }
 
 // withPytestFlags places pytest's reporter flags where the interpreter's own flags end, the way the built-in path

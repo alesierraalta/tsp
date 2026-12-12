@@ -727,6 +727,12 @@ as a debt.
 for the older Stop gate and the offer. `always` is the repository saying it does, which is what a
 harness already spends its turns on.
 
+`never` turns every debt into exit 0, and one the check could not judge is a debt like any other: `--json`
+still prints `"unjudgeable": true` with the cause alone in `detail`, and `debt` reads the line `ask` would
+print. What changes is the gate's answer, not the cause: `decision` is `none`, `exit` is 0, and `reason`
+names the declaration that decided it (`gate never is declared in .tsp.json`), so a host that reports what
+could not be judged still reads it from the verdict rather than from the exit.
+
 ## How the gate decides
 
 At the end of every turn the gate audits only when all of these hold:
@@ -1266,14 +1272,22 @@ output it imitates. A node command that names one of node's own reporters — `-
 `dot`, `junit` or `lcov`, in the `=` or the separate-value form — runs as written, because node refuses a second
 reporter; any other value names a file in the judged tree, so that command is run exactly as origin/main runs it and
 the run is unjudgeable rather than read through it. `-m pytest` counts as built-in only after a bare `python`,
-`python3` or `python3.N`: a path to an interpreter is a wrapper like any other. Python's `-m` puts the working
-directory first on `sys.path`, so a committed `pytest.py`/`_pytest.py` module or a `pytest/`/`_pytest/` package at
-the root of a judged tree would be imported in place of the runner or its internals and its text read as the
-report; a tree that holds one is refused the built-in path before the command runs, so its output is never read as
-pytest's report and the change is unjudgeable, with the tree and the module named as the cause. A directory is
-refused even without `__init__.py`: that is conservative, and refusing it can only make the change unjudgeable,
-never settle it. The console script `pytest` is not affected, because its `sys.path` starts at the script's own
-directory rather than the tree root.
+`python3` or `python3.N`: a path to an interpreter is a wrapper like any other. Python may import a tree's own
+module in place of pytest or its internals, so a tree whose root holds a shadowing entry is refused before the
+command runs: `python3 -m pytest` puts the working directory first on `sys.path`, and a wrapper's pytest and the
+tests it collects import from that same root. The guard follows the report rather than the spelling, so every run
+whose output is read as pytest's from that root takes it — the built-in `-m pytest` and a declared
+`--suite-runner pytest` wrapper alike. The bare `pytest` console script is read as the report without the guard:
+python puts the script's own directory, not the tree root, first on `sys.path`, so the tree's module never stands in
+for it, and its own words run as written, a repeated `--suite-runner pytest` included. A `pytest` or `_pytest`
+entry is refused in every form CPython's finder resolves for that name — the source module (`pytest.py`),
+sourceless bytecode (`pytest.pyc`), an extension module
+(`pytest.so`, `pytest.pyd`, and a build's tagged forms such as `pytest.cpython-314-x86_64-linux-gnu.so` or
+`pytest.abi3.so`), and a `pytest/` or `_pytest/` package, even without `__init__.py`, which is conservative and
+can only make the change unjudgeable, never settle it. Its text is then never read as pytest's report, and the
+cause names the tree and the entry: a `_pytest` entry takes over the runner's internals, a `pytest` entry the
+runner itself. Which spellings count as built-in does not change: `python3 -mpytest` and `python3 -B -m pytest`
+are still wrappers.
 Only a wrapper reads the declaration
 differently, and only `go test` and `pytest` reports
 name each test together with its file,

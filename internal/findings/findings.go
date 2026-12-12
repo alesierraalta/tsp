@@ -458,12 +458,14 @@ type judged struct {
 	findings int    // how many findings the review read
 }
 
-// suiteRun is one run of a suite: each test's outcome, and whether the run could be judged at all.
+// suiteRun is one run of a suite: each test's outcome, whether the run could be judged at all, and the cause a run
+// that named no outcome was refused for.
 type suiteRun struct {
 	suite  string
 	tests  map[string]bool
 	failed bool
 	code   int
+	cause  string
 }
 
 // runSuite runs one suite test by test.
@@ -474,7 +476,27 @@ func runSuite(top, suite string, timeout time.Duration) suiteRun {
 	// parsed per-test report makes that exit code judgeable.
 	argv, _ := hookcmd.ShellWords(suite)
 	cargoFailure := code == 101 && len(argv) > 1 && argv[0] == "cargo" && argv[1] == "test"
-	return suiteRun{suite: suite, tests: tests, failed: err != nil || whole || len(tests) == 0 || code < 0 || (code > 1 && !cargoFailure), code: code}
+	return suiteRun{suite: suite, tests: tests, failed: err != nil || whole || len(tests) == 0 || code < 0 || (code > 1 && !cargoFailure), code: code, cause: refusalCause(err)}
+}
+
+// unjudgedSuffix names why a finding could not be judged, and nothing for one that was: a run refused before it
+// produced an outcome says so in the error it returns, and the status and the exit are the same whether or not that
+// refusal is stated. The run's own output is never reprinted here, only the error about the run (#660 item 3).
+func unjudgedSuffix(status, cause string) string {
+	if status != "unknown" || cause == "" {
+		return ""
+	}
+	return " (could not run: " + cause + ")"
+}
+
+// refusalCause is what a run that named no outcome said about itself, and nothing for a run that completed: the error
+// is a statement about the run — the tree's own module in place of the report, a command that could not start, a
+// timeout — never the run's output, which is not reprinted here (#660 item 3).
+func refusalCause(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 // reviewAll runs each recorded suite once, and every extra suite, and saves the computed review. amend, when
@@ -617,7 +639,7 @@ func (p *reviewPass) apply(f *Finding, file, fingerprint, suffix string) {
 	f.Status = status
 	p.count(f, status, previous)
 	f.Reviewed = true
-	p.writeLine(*f, f.Promise, suffix)
+	p.writeLine(*f, f.Promise, suffix+unjudgedSuffix(status, result.cause))
 }
 
 // run runs one suite once and reuses its result from then on.

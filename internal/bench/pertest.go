@@ -575,8 +575,13 @@ func suiteCommand(dir, suite, runner string) ([]string, func(string) map[string]
 	if err != nil {
 		return nil, nil, err
 	}
-	if parser != nil && shadowsTheRunner(argv, dir) {
-		return nil, nil, runnerShadowedError{shadowingEntry(argv, dir)}
+	// An empty suite names no command, so there is nothing to refuse: answering it before the shadow check keeps the
+	// check from reading words nobody wrote, and leaves the empty suite as the run's own answer.
+	if argv == nil {
+		return nil, nil, nil
+	}
+	if entry := shadowedPytestReport(dir, suite, runner); entry != "" {
+		return nil, nil, runnerShadowedError{entry}
 	}
 	return argv, parser, nil
 }
@@ -706,40 +711,122 @@ func pytestFlags() []string {
 	return []string{"-rA", "-p", "no:cacheprovider", "--continue-on-collection-errors"}
 }
 
-// shadowsTheRunner reports whether the built-in command would import the judged tree's own module in place of
-// the runner (#658).
-func shadowsTheRunner(argv []string, dir string) bool {
-	return shadowingEntry(argv, dir) != ""
-}
-
-// shadowingEntry names the module Python's -m flag imports in place of the runner: a pytest.py module or a
-// pytest/ package at the tree root, and the runner's own _pytest module or package, which a committed file of the
-// same name takes over the same way. A directory is refused even without __init__.py: refusing it can only make the
-// change unjudgeable, never settle it.
-func shadowingEntry(argv []string, dir string) string {
-	if len(argv) < 3 || argv[1] != "-m" || argv[2] != "pytest" {
+// shadowedPytestReport names the tree root's entry that a run read as pytest's report imports in place of the
+// runner, and names nothing for a run read as another runner's report or for the console script, which python runs
+// with its own directory first on sys.path. The guarded run imports modules from the tree's root — python's -m flag
+// puts it first on sys.path, and a wrapper's pytest and the tests it collects import from that same root — so no
+// output of that command can be read as pytest's report. Refusing it before it starts keeps the tree's text out of
+// every witness path, and the caller names the tree as the reason the change is unjudgeable (#658, #660).
+func shadowedPytestReport(dir, suite, declared string) string {
+	if !readsPytestReport(suite, declared) {
 		return ""
 	}
-	for _, name := range []string{"pytest.py", "_pytest.py"} {
-		if st, err := os.Stat(filepath.Join(dir, name)); err == nil && !st.IsDir() {
-			return name
-		}
+	return shadowingEntry(dir)
+}
+
+// readsPytestReport reports whether a run's output is read as pytest's report from a python that imports pytest from
+// the tree root: the runner the caller declared, or the built-in `-m pytest`, which puts the tree root first on
+// sys.path. The bare `pytest` console script is neither — python puts the script's own directory first — so its
+// output is read as pytest's report without the guard (#660 item 2, R3).
+func readsPytestReport(suite, declared string) bool {
+	fields, err := hookcmd.ShellWords(suite)
+	if err == nil && len(fields) > 0 && fields[0] == "pytest" {
+		return false
 	}
-	for _, name := range []string{"pytest", "_pytest"} {
-		if st, err := os.Stat(filepath.Join(dir, name)); err == nil && st.IsDir() {
-			return name + "/"
+	if strings.Join(strings.Fields(declared), " ") == "pytest" {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	_, parser, names := builtinSuiteCommand(fields)
+	return parser != nil && contains(names, "pytest")
+}
+
+// shadowingEntry names the tree root's own module that a run read as pytest's report imports in place of the
+// runner: a pytest module or a pytest/ package, and the runner's own _pytest module or package, which a committed
+// entry of the same name takes over the same way.
+//
+// Every form CPython's finder resolves for a bare module name at a sys.path entry is refused, not only the source
+// module — importlib._bootstrap_external._get_supported_file_loaders loads an extension module, then source, then
+// sourceless bytecode, and a directory is a package (#660).
+func shadowingEntry(dir string) string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	for _, module := range []string{"pytest", "_pytest"} {
+		for _, entry := range entries {
+			if found := shadowingForm(dir, entry, module); found != "" {
+				return found
+			}
 		}
 	}
 	return ""
 }
 
-// runnerShadowedError says the built-in python -m pytest path was refused because the judged tree holds a
-// module Python imports in place of the runner, so the command's output can never be read as pytest's report.
-// It is a value type so a caller can tell a refused run from a suite that ran and named no outcome (#658).
+// shadowingForm names the entry that stands in for module when python imports that bare name, and nothing for an
+// entry the finder never resolves it from: the package is the directory named for the module, and the module is a
+// file beside it whose suffix the finder loads, so a config file or an unrelated neighbour is neither (#660).
+func shadowingForm(dir string, entry os.DirEntry, module string) string {
+	suffix, ok := strings.CutPrefix(entry.Name(), module)
+	if !ok {
+		return ""
+	}
+	if suffix == "" {
+		return shadowingPackage(dir, entry.Name(), module)
+	}
+	if entry.IsDir() || !pythonImportsSuffix(suffix) {
+		return ""
+	}
+	return entry.Name()
+}
+
+// shadowingPackage names the package that stands in for module: the root directory named for it, which the finder
+// imports as that package, and a symlink to one is followed the way the finder follows it. The directory is refused
+// even without __init__.py: refusing it can only make the change unjudgeable, never settle it.
+func shadowingPackage(dir, name, module string) string {
+	st, err := os.Stat(filepath.Join(dir, name))
+	if err != nil || !st.IsDir() {
+		return ""
+	}
+	return module + "/"
+}
+
+// pythonImportsSuffix reports whether suffix is one CPython's finder resolves a bare module name with, so that a
+// file named for the module plus this suffix is a module the run could import: the source module (.py, and .pyw
+// where CPython itself is a Windows build), its sourceless bytecode (.pyc), and an extension module, whose suffix a
+// build composes from the platform's .so/.pyd and the ABI tags it supports (#660).
+func pythonImportsSuffix(suffix string) bool {
+	switch suffix {
+	case ".py", ".pyw", ".pyc":
+		// importlib._bootstrap_external's SOURCE_SUFFIXES and BYTECODE_SUFFIXES.
+		return true
+	}
+	return pythonExtensionSuffix.MatchString(suffix)
+}
+
+// pythonExtensionSuffix is the shape of an entry in _imp.extension_suffixes(), the list CPython's finder tries
+// after its source and bytecode loaders: the bare '.so' (or '.pyd' in a Windows build) and the same with the tags a
+// build supports in front of it — '.cpython-314-x86_64-linux-gnu.so', '.abi3.so', '.abi3-x86_64-linux-gnu.so',
+// '.cp311-win_amd64.pyd'. A tag is a dot-prefixed run of name and version characters, never empty, so an
+// unrelated neighbour like pytest.ini or pytest_backup.py is not read as a module.
+var pythonExtensionSuffix = regexp.MustCompile(`^(?:\.[0-9A-Za-z_-]+)*\.(?:so|pyd)$`)
+
+// runnerShadowedError says the run was refused because the judged tree holds a module Python imports in place of
+// the runner, so the command's output can never be read as pytest's report. It is a value type so a caller can
+// tell a refused run from a suite that ran and named no outcome (#658).
 type runnerShadowedError struct{ entry string }
 
-func (e runnerShadowedError) Error() string {
-	return fmt.Sprintf("the tree holds %s, which python -m pytest would import in place of the runner", e.entry)
+func (e runnerShadowedError) Error() string { return "the tree " + e.refusal() }
+
+// refusal names the entry and what it stands in for: a pytest module replaces the runner itself, while a _pytest
+// module takes over the runner's own internals (#660 item 5).
+func (e runnerShadowedError) refusal() string {
+	if strings.HasPrefix(e.entry, "_pytest") {
+		return fmt.Sprintf("holds %s, which python would import in place of the runner's internals", e.entry)
+	}
+	return fmt.Sprintf("holds %s, which python would import in place of the runner", e.entry)
 }
 
 // Uncollected identifies a pytest file that never produced a test verdict.
