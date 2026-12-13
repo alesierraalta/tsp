@@ -1326,8 +1326,16 @@ test("every deploy manifest the gate protects is source to the Pi host too (#684
   for (const dir of [...read(/var deployYAMLDirs = map\[string\]bool\{([\s\S]*?)\n\}/, "deployYAMLDirs").matchAll(/"([^"]+)":\s*true/g)]) paths.push(`${dir[1]}/manifest.yaml`);
   for (const name of [...read(/var deployYAMLNames = \[\]string\{([^}]*)\}/, "deployYAMLNames").matchAll(/"([^"]+)"/g)]) paths.push(`${name[1]}.yml`);
   assert.ok(paths.length > 0, "gate.go must name at least one deploy manifest");
+  // The gate lowercases the path it matches (IsProductionSource), so the host has to read its YAML rule the same way: a
+  // caller that spells the tree or the file in capitals names the same manifest.
+  paths.push(".github/WORKFLOWS/CI.YML", "DEPLOY/MANIFEST.YAML", "DOCKER-COMPOSE.TEST.YML");
   for (const path of paths) assert.equal(isSourcePath(path), true, `${path} is production source to the gate but not to the Pi host`);
-  for (const path of ["testdata/x.yml", "tests/fixtures/x.yaml", "data/report.yml", "config/settings.yaml", ".github/ISSUE_TEMPLATE/bug.yml", "docs/deployment.yaml"]) assert.equal(isSourcePath(path), false, `${path} ships nothing, so the host must not offer a run for it`);
+  // A compose file that runs for tests is the change, not a test, on both sides; a manifest quoted in a documentation,
+  // example or sample tree ships nothing, and neither does data or a template. The host's directory exclusions are the
+  // narrower set TEST_PATH names (test, tests, spec, __tests__, testdata, e2e): a vendored or fixture manifest it still
+  // offers costs one `tsp check` call whose answer stays quiet, which is the direction the pin allows.
+  for (const path of ["docker-compose.test.yml", "compose.spec.yaml", "helm/app/values.test.yaml", "k8s/a.test.yml"]) assert.equal(isSourcePath(path), true, `${path} runs, so the host must offer a run for it`);
+  for (const path of ["testdata/x.yml", "tests/fixtures/x.yaml", "tests/k8s/deployment.yaml", "data/report.yml", "config/settings.yaml", ".github/ISSUE_TEMPLATE/bug.yml", "docs/deployment.yaml", "docs/k8s/x.yaml", "examples/helm/values.yaml", "samples/deploy/x.yml"]) assert.equal(isSourcePath(path), false, `${path} ships nothing, so the host must not offer a run for it`);
 });
 
 test("a shell script or a deploy manifest counts as source, and data YAML does not (#684)", () => {

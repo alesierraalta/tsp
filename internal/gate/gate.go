@@ -7,6 +7,7 @@ import (
 	"github.com/alesierraalta/tsp/internal/plan"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -43,6 +44,13 @@ var deployYAMLDirs = map[string]bool{
 	"ansible": true, "playbooks": true, ".circleci": true, ".buildkite": true,
 }
 
+// deployYAMLNeverDirs are the trees whose YAML is a document or a sample of one, whatever it is spelled
+// inside: a manifest quoted under docs/, examples/ or samples/ ships nothing, so the deploy tree's name
+// inside it does not make it production source.
+var deployYAMLNeverDirs = map[string]bool{
+	"doc": true, "docs": true, "example": true, "examples": true, "sample": true, "samples": true,
+}
+
 var deployYAMLPrefixes = []string{".github/workflows/", ".github/actions/"}
 
 // isDeployYAML reports whether a lowercase path is a manifest that ships or runs something: a compose
@@ -53,12 +61,17 @@ func isDeployYAML(lower string) bool {
 	default:
 		return false
 	}
+	segments := strings.Split(lower, "/")
+	for _, dir := range segments[:len(segments)-1] {
+		if deployYAMLNeverDirs[dir] {
+			return false
+		}
+	}
 	for _, prefix := range deployYAMLPrefixes {
 		if strings.HasPrefix(lower, prefix) {
 			return true
 		}
 	}
-	segments := strings.Split(lower, "/")
 	for _, dir := range segments[:len(segments)-1] {
 		if deployYAMLDirs[dir] {
 			return true
@@ -177,12 +190,19 @@ type Result struct {
 
 // IsProductionSource decides what the gate protects: source by extension — plus the YAML that decides
 // what ships (isDeployYAML) — outside test, fixture, vendored, build, and Claude configuration trees.
-func IsProductionSource(path string) bool {
-	lower := strings.ToLower(path)
-	if !sourceExt[filepath.Ext(lower)] && !isDeployYAML(lower) {
+func IsProductionSource(file string) bool {
+	// A path arrives in the spelling git reported or the caller typed: "./deploy/x.sh" from a host that
+	// built the name from a directory, "k8s//a.yaml" from a hand-typed argument. The deploy rule is
+	// anchored to the first segment, so the path is cleaned before any rule reads it.
+	lower := strings.ToLower(path.Clean(filepath.ToSlash(file)))
+	manifest := isDeployYAML(lower)
+	if !sourceExt[filepath.Ext(lower)] && !manifest {
 		return false
 	}
-	if strings.HasSuffix(lower, ".d.ts") || strings.Contains(lower, ".test.") || strings.Contains(lower, ".spec.") {
+	// The `.test.`/`.spec.` veto names a test file, and `docker-compose.test.yml` is not one: a manifest
+	// is what it does, so a name that would mark a source file as a test does not shadow it. The
+	// directory exclusions below still win, which is what keeps tests/k8s and vendor/helm out.
+	if !manifest && (strings.HasSuffix(lower, ".d.ts") || strings.Contains(lower, ".test.") || strings.Contains(lower, ".spec.")) {
 		return false
 	}
 	// Go and pytest name tests by file, not by directory: x_test.go, test_x.py, x_test.py.

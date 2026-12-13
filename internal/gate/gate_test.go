@@ -164,13 +164,19 @@ func TestIsProductionSource(t *testing.T) {
 		"deploy/ec2/render-backend-env.sh", "scripts/lint.bash",
 		// YAML counts where it decides what ships or runs, and only there.
 		".github/workflows/ci.yml", ".gitlab-ci.yml", "docker-compose.override.yml",
-		"deploy/backend.yaml", "k8s/api/deployment.yaml", "helm/app/values.yaml"}
+		"deploy/backend.yaml", "k8s/api/deployment.yaml", "helm/app/values.yaml",
+		// A compose file that runs for tests is the change, not a test: the manifest rule is about what
+		// the file does, so the .test./.spec. filename veto must not shadow it.
+		"docker-compose.test.yml", "compose.test.yml", "compose.spec.yaml", "helm/app/values.test.yaml", "k8s/a.test.yml",
+		// A caller's spelling is not a different file: the deploy rule is anchored to the first segment.
+		"./.github/workflows/ci.yml", ".//deploy/backend.yaml", "k8s//api/deployment.yaml"}
 	negatives := []string{"tests/a.test.ts", "src/a.spec.js", "src/__tests__/x.ts", "e2e/x.ts", "fixtures/f.ts", "types.d.ts",
 		// YAML that ships and runs nothing: data, fixtures, samples and documents, and a manifest that
-		// only looks like one because of its extension.
+		// only looks like one because of its extension or the tree it is quoted in.
 		"testdata/x.yml", "tests/fixtures/x.yaml", "tests/k8s/deployment.yaml", "data/report.yml",
 		"config/settings.yaml", ".github/ISSUE_TEMPLATE/bug.yml", "docs/deployment.yaml",
-		"deploy/notes.md", "vendor/k8s/deploy.yaml",
+		"deploy/notes.md", "vendor/k8s/deploy.yaml", "fixtures/deploy/deploy.yaml",
+		"docs/k8s/x.yaml", "examples/helm/values.yaml", "samples/deploy/x.yml",
 		// .sql keeps every exclusion the other extensions have: a test or fixture tree, and a dependency tree.
 		"tests/seed.sql", "fixtures/schema.sql", "vendor/db/migration.sql",
 		"README.md", ".claude/hooks/x.mjs", "evals/cases/x.js", "node_modules/p/i.js", "vendor/v.go", "dist/b.js", "src/.venv/lib.py",

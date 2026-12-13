@@ -800,11 +800,17 @@ export function shellQuote(path: string): string {
 const SOURCE_EXT = /\.(go|ts|tsx|js|jsx|mjs|cjs|py|rs|java|kt|rb|php|cs|c|cc|cpp|h|hpp|swift|scala|ex|exs|sh|bash|sql)$/;
 // The YAML that decides what ships or runs, which the gate protects too (#684): a CI workflow, a compose file,
 // and any manifest under a deploy, k8s, helm, ansible or other CI tree. Anything else spelled .yml/.yaml — data,
-// fixtures, documents — changes nothing that runs, so it is not a source path and never offers a run.
+// fixtures, documents — changes nothing that runs, so it is not a source path and never offers a run. Both rules
+// are case-insensitive because the gate lowercases the path it matches, and a document tree is never a manifest
+// even when a deploy tree's name sits inside it.
 const DEPLOY_YAML =
-  /(^|\/)\.github\/(workflows|actions)\/|(^|\/)(deploy|deployment|deployments|k8s|kubernetes|helm|charts|ansible|playbooks|\.circleci|\.buildkite)\//;
-const DEPLOY_YAML_NAME = /(^|\/)(\.gitlab-ci|docker-compose|compose)(\.[^/]+)?\.ya?ml$/;
+  /(^|\/)\.github\/(workflows|actions)\/|(^|\/)(deploy|deployment|deployments|k8s|kubernetes|helm|charts|ansible|playbooks|\.circleci|\.buildkite)\//i;
+const DEPLOY_YAML_NAME = /(^|\/)(\.gitlab-ci|docker-compose|compose)(\.[^/]+)?\.ya?ml$/i;
+const DOCS_DIR = /(^|\/)(docs?|examples?|samples?)\//i;
 const TEST_PATH = /(^|\/)(tests?|__tests__|testdata|e2e|spec)\/|_test\.(go|py)$|\.(test|spec)\.[^/]+$|(^|\/)test_[^/]+\.py$/;
+// TEST_PATH's directory half, for the one rule that skips its file-name half: the exclusions a directory names apply
+// to every path, a `.test.` or `.spec.` name only to source.
+const TEST_DIR = /(^|\/)(tests?|__tests__|testdata|e2e|spec)\//;
 
 /**
  * What a TSP run owes the plan when it wrote tests and recorded no finding (#398). The plan is the only thing a
@@ -820,8 +826,11 @@ export function unrecordedRunNotice(findings: number, changed: readonly string[]
 /** True for a source file the agent may have changed behaviour in; tests, docs and data config are not. */
 export function isSourcePath(path: string): boolean {
   const p = path.replace(/\\/g, "/");
-  if (TEST_PATH.test(p)) return false;
-  return SOURCE_EXT.test(p) || DEPLOY_YAML.test(p) || DEPLOY_YAML_NAME.test(p);
+  // A manifest is what it does, so a name that would mark source as a test does not shadow it —
+  // `docker-compose.test.yml` is the file compose runs for tests, not a test. A document or a sample tree still
+  // ships nothing, and the directory exclusions still apply to every path.
+  if (!DOCS_DIR.test(p) && (DEPLOY_YAML.test(p) || DEPLOY_YAML_NAME.test(p))) return !TEST_DIR.test(p);
+  return SOURCE_EXT.test(p) && !TEST_PATH.test(p);
 }
 
 /**
