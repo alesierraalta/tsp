@@ -10,7 +10,7 @@
 
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -309,6 +309,89 @@ export function testStrategySkillPath(env: Readonly<Record<string, string | unde
   for (const root of roots) {
     const file = join(root, "skills", SKILL_NAME, "SKILL.md");
     if (existsSync(file)) return file;
+  }
+  return undefined;
+}
+
+// --- Feedback for a delegated run (#681) -------------------------------------------------------
+// A delegated child Pi (a subagent, GENTLE_PI_AGENTS_CHILD=1) has nobody to answer, so it never asks for feedback
+// itself (#87). The session that owns the chat can ask, but the two are separate processes with separate session
+// branches, so the child leaves one durable record for its parent instead. How the child knows which session that is:
+// the parent puts its own session id in this variable, and a process it spawns inherits it — the same way the guard
+// GENTLE_PI_AGENTS_CHILD reaches the child — because Pi overwrites only its own PI_* variables. Nothing else rides it.
+export const PARENT_SESSION_ENV = "GENTLE_PI_TSP_PARENT_SESSION";
+/** Where those records wait, under the Pi agent dir: never inside the repository, never in a session branch. */
+const DELEGATED_RUN_DIR: readonly string[] = ["tsp", "delegated-runs"];
+const DELEGATED_RUN_TAIL = ".json";
+/** How many delegated runs a branch remembers as already answered: a bound on the state entry, not a history. */
+export const MAX_DELEGATED_RUNS = 64;
+
+/** Remembers one answered delegated run, keeping the newest: the state entry must not grow with every delegation. */
+export function rememberDelegatedRun(seen: readonly string[], child: string): string[] {
+  const next = [...seen, child];
+  return next.length > MAX_DELEGATED_RUNS ? next.slice(-MAX_DELEGATED_RUNS) : next;
+}
+
+/** The Pi agent dir: `$PI_CODING_AGENT_DIR`, else ~/.pi/agent — the root `tsp sync --hosts pi` installs into. */
+function agentDirOf(env: Readonly<Record<string, string | undefined>>, home: string = homedir()): string {
+  const dir = env.PI_CODING_AGENT_DIR;
+  return typeof dir === "string" && dir.trim() !== "" ? dir : join(home, ".pi", "agent");
+}
+
+/**
+ * The file one delegated run leaves for its parent, named after both sessions in the one id shape Pi hands over (the
+ * same shape the ledger accepts, which carries no path separator): no other session pair can read it, and another
+ * directory's run can never be mistaken for this turn's.
+ */
+function delegatedRunFile(env: Readonly<Record<string, string | undefined>>, parent: unknown, child: unknown): string | undefined {
+  const p = telemetrySession(parent);
+  const c = telemetrySession(child);
+  if (p === undefined || c === undefined) return undefined;
+  return join(agentDirOf(env), ...DELEGATED_RUN_DIR, `${p}.${c}${DELEGATED_RUN_TAIL}`);
+}
+
+/**
+ * Leaves the record that says this delegated child ran TSP, for the session that owns the chat to answer. Written
+ * beside the record and renamed onto it, so a parent reading while the child writes never sees half a file, and
+ * rewritten in place, so repeated settles of one child still leave one record. A record that cannot be written never
+ * fails a turn: the offer is simply not made.
+ */
+export function recordDelegatedRun(env: Readonly<Record<string, string | undefined>>, child: unknown, cwd: string): boolean {
+  const file = delegatedRunFile(env, env[PARENT_SESSION_ENV], child);
+  if (file === undefined) return false;
+  try {
+    mkdirSync(dirname(file), { recursive: true });
+    const scratch = `${file}.${process.pid}.tmp`;
+    writeFileSync(scratch, JSON.stringify({ cwd }), { encoding: "utf8", mode: 0o600 });
+    renameSync(scratch, file);
+    return true;
+  } catch { return false; }
+}
+
+/**
+ * Consumes at most one record a child of this session left, and answers which child ran. The record is removed before
+ * it is answered, and an id already answered (`seen`) is skipped, so exactly one settle of exactly one session offers
+ * the feedback: a record from another session, or from a run in another directory, is never this turn's run.
+ */
+export function consumeDelegatedRun(env: Readonly<Record<string, string | undefined>>, parent: unknown, cwd: string, seen: readonly string[] = []): string | undefined {
+  const owner = telemetrySession(parent);
+  if (owner === undefined) return undefined;
+  const dir = join(agentDirOf(env), ...DELEGATED_RUN_DIR);
+  let names: string[];
+  try { names = readdirSync(dir).filter((name) => name.startsWith(`${owner}.`) && name.endsWith(DELEGATED_RUN_TAIL)).sort(); } catch { return undefined; }
+  for (const name of names) {
+    const child = name.slice(owner.length + 1, -DELEGATED_RUN_TAIL.length);
+    if (child === "") continue;
+    const file = join(dir, name);
+    let record: unknown;
+    try { record = JSON.parse(readFileSync(file, "utf8")); } catch { continue; }
+    // A record from another directory is another turn's run: it stays for the session that will settle there.
+    if ((record as { cwd?: unknown } | null)?.cwd !== cwd) continue;
+    try { unlinkSync(file); } catch { /* a record that cannot be removed is still answered once, by `seen` */ }
+    // A child this branch already answered is never answered again: a later settle of that child leaves another
+    // copy of the one record, and it is consumed here without asking a second time.
+    if (seen.includes(child)) continue;
+    return child;
   }
   return undefined;
 }
@@ -778,13 +861,14 @@ async function checkVerdict(cwd: string, env: Readonly<Record<string, string | u
 const STALE_CHECK = /flag provided but not defined|unknown flag|invalid option/i;
 
 // The features are toggles, not verdicts: `required` names the debt, and these say who may act on it. An unreadable
-// answer keeps each shipped default: auto-run acts (as it always has) and the headless loop stays off, because it is
-// opt-in and spends the session's turns (#471).
+// answer keeps each shipped default: auto-run acts (as it always has), the headless loop stays off because it is
+// opt-in and spends the session's turns (#471), and feedback is off because it is opt-in too.
 const AUTO_RUN_FEATURE = "auto-run";
 const HEADLESS_LOOP_FEATURE = "headless-loop";
-interface Features { autoRun: boolean; headlessLoop: boolean }
+const FEEDBACK_FEATURE = "feedback";
+interface Features { autoRun: boolean; headlessLoop: boolean; feedback: boolean }
 async function readFeatures(cwd: string, env: Readonly<Record<string, string | undefined>>, exec: ExecTpp): Promise<Features> {
-  const shipped: Features = { autoRun: true, headlessLoop: false };
+  const shipped: Features = { autoRun: true, headlessLoop: false, feedback: false };
   let result: ExecResult;
   try {
     result = await exec(["status", "--json"], { cwd, env: { ...env } });
@@ -803,7 +887,7 @@ async function readFeatures(cwd: string, env: Readonly<Record<string, string | u
     const entry = report.features.find((item) => (item as { id?: unknown }).id === id) as { enabled?: unknown } | undefined;
     return entry === undefined ? fallback : entry.enabled === true;
   };
-  return { autoRun: on(AUTO_RUN_FEATURE, shipped.autoRun), headlessLoop: on(HEADLESS_LOOP_FEATURE, shipped.headlessLoop) };
+  return { autoRun: on(AUTO_RUN_FEATURE, shipped.autoRun), headlessLoop: on(HEADLESS_LOOP_FEATURE, shipped.headlessLoop), feedback: on(FEEDBACK_FEATURE, shipped.feedback) };
 }
 
 export interface Verdict {
@@ -1410,6 +1494,7 @@ interface OfferState {
   continues?: number; cap?: number; commitPending?: boolean; committedTests?: string[]; // the headless loop's own brake, kept with the loop
   continued?: boolean; decision?: string; pendingReturn?: PendingReturn; pendingClosing?: string;
   pendingCommit?: string; // the refusal a verified run's record answered, whose commit request waits for a turn of its own
+  delegated?: string[]; // the delegated children whose TSP run this branch already offered feedback for (#681)
 }
 const STATE_TYPE = "tsp-state";
 
@@ -1713,6 +1798,10 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     if (usage.tools.size > 0) host.tools = Object.fromEntries(usage.tools);
     return host;
   };
+  /** This session's id in the one shape an id may travel in, or undefined: a host id outside it is omitted, never refused. */
+  const sessionIdOf = (ctx: { sessionManager?: { getSessionId?: () => string } }): string | undefined => {
+    try { return telemetrySession(ctx.sessionManager?.getSessionId?.()); } catch { return undefined; }
+  };
   /** One host_run on settle, and only when a TSP run happened or an offer was declined. Silence on every failure. */
   const flushHostRun = async (aborted: boolean, ctx: { cwd: string; sessionManager?: { getSessionId?: () => string } }) => {
     const offered = offer === "declined" || offer === "aborted";
@@ -1720,8 +1809,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     const outcome: OfferOutcome = aborted && runId !== undefined ? "aborted" : offer;
     const event: TelemetryRecord = { source: "pi", host: hostBody(outcome) };
     if (runId !== undefined) event.run_id = runId;
-    let session: string | undefined;
-    try { session = telemetrySession(ctx.sessionManager?.getSessionId?.()); } catch { session = undefined; }
+    const session = sessionIdOf(ctx);
     if (session !== undefined) event.session = session;
     const activeRun = runId;
     resetUsage();
@@ -1757,6 +1845,8 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   let recordNudged = false; // the run that pinned a test was already asked to record it: once per branch, kept in the state like ran
   let committedTests: string[] = [];
   let pendingRecord = ""; // the recording notice waiting for a turn of its own (#398)
+  let delegated: string[] = []; // the delegated children whose TSP run this branch already answered (#681)
+  let delegatedSaid = false; // a child already left its record for this run: one record per run, not one per settle (#681)
   let decision: string | undefined; // the debt the last check named, for the status line
   let loop: LoopStatus | undefined; // the loop the branch is in, for the status line
   let pendingReturn: PendingReturn | undefined;
@@ -1764,11 +1854,11 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   // A user's message that merely starts like one of the extension's own is the user's: it never runs the loop.
   let own: OwnMessage | undefined;
   // The decisions live on the session branch, so a reload, a resume and a fork rebuild them instead of forgetting them.
-  const persist = () => pi.appendEntry(STATE_TYPE, { declined: [...declined], lastFix, pending, ran, recordNudged, own, loop, continues, cap: loopCap, commitPending, committedTests, continued, decision, pendingReturn, pendingClosing, pendingCommit } satisfies OfferState);
+  const persist = () => pi.appendEntry(STATE_TYPE, { declined: [...declined], lastFix, pending, ran, recordNudged, own, loop, continues, cap: loopCap, commitPending, committedTests, continued, decision, pendingReturn, pendingClosing, pendingCommit, delegated } satisfies OfferState);
   const restore = (ctx: { sessionManager?: { getBranch?: () => readonly unknown[] } }) => {
     declined.clear(); lastFix = ""; pending = ""; ran = false; recordNudged = false; own = undefined; loop = undefined; decision = undefined;
     continues = 0; loopCap = 0; commitPending = false; committedTests = []; pendingOffer = undefined; continued = false; pendingReturn = undefined; pendingClosing = undefined;
-    unverifiedAutoRun = false; unverifiedSaid = false; pendingCommit = "";
+    unverifiedAutoRun = false; unverifiedSaid = false; pendingCommit = ""; delegated = [];
     try {
       let data: unknown;
       for (const entry of (ctx.sessionManager?.getBranch?.() ?? []) as { type?: unknown; customType?: unknown; data?: unknown }[]) {
@@ -1790,6 +1880,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       if (typeof s.cap === "number" && Number.isFinite(s.cap) && s.cap >= 0) loopCap = s.cap;
       if (s.commitPending === true) commitPending = true;
       if (Array.isArray(s.committedTests)) committedTests = s.committedTests.filter((p): p is string => typeof p === "string");
+      if (Array.isArray(s.delegated)) delegated = s.delegated.filter((p): p is string => typeof p === "string").slice(-MAX_DELEGATED_RUNS);
       const saved = s.loop as Partial<LoopStatus> | undefined;
       loop = saved !== null && typeof saved === "object" && typeof saved.next === "string" && ["fix", "tsp", "done", "stop", "error"].includes(saved.next)
         && [saved.round, saved.maxRounds, saved.open].every((n) => typeof n === "number" && Number.isFinite(n) && n >= 0)
@@ -1810,6 +1901,13 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   };
   pi.on("session_start", (event, ctx) => {
     restore(ctx);
+    // The session that owns a chat tells every process it spawns which session they belong to (#681): a delegated
+    // subagent inherits this environment — the guard GENTLE_PI_AGENTS_CHILD arrives the same way — and Pi overwrites
+    // only its own PI_* variables. A child never claims one: its runs belong to the session above it.
+    if (!child) {
+      const own = sessionIdOf(ctx);
+      if (own !== undefined) { try { process.env[PARENT_SESSION_ENV] = own; } catch { /* an unwritable env never fails a session */ } }
+    }
     // A loop that was waiting on a run when the session was reloaded resumes here, once, instead of stalling.
     // A new session has nothing to resume, and a fork is an alternative history: it keeps the state, not the send.
     const reason = (event as { reason?: unknown }).reason;
@@ -2152,7 +2250,17 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     const loopCwd = reviewRoot(tree, groups, ctx.cwd);
     edited.clear();
     turn = undefined;
+    // A delegated child has nobody to answer, so it never asks for feedback itself (#87): it leaves the one record
+    // that lets the session which owns the chat ask instead (#681). Only a run that actually started here is worth
+    // one — never an aborted turn, and never a repository that opted out — and only one per run, however often the
+    // turn settles.
+    if (child && tspRun && !delegatedSaid && !event.aborted && !optedOut(ctx.cwd)) delegatedSaid = recordDelegatedRun(env, sessionIdOf(ctx), ctx.cwd);
     if (event.aborted || child || optedOut(ctx.cwd)) { pending = ""; return; }
+    // A run this session delegated to a child Pi is not this session's run — the child ran and booked it in its own
+    // worktree — but the human still owes it one feedback report, so it leaves one record and this settle consumes it:
+    // one record, one answer, ever (#681).
+    const delegatedChild = consumeDelegatedRun(env, sessionIdOf(ctx), ctx.cwd, delegated);
+    if (delegatedChild !== undefined) { delegated = rememberDelegatedRun(delegated, delegatedChild); persist(); }
     // Without a UI the loop runs itself, on the same answers and bounds, and only when the automatic run is on:
     // off there is nobody to ask, so nothing is driven. With a UI the same loop runs as it always has (#471).
     const owedWork = pendingRecord !== "" || pendingCommit !== "" || feedbackRun || tspRun || fixRun || pendingClosing !== undefined;
@@ -2215,8 +2323,8 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       send(prompt, kind);
       return true;
     };
-    const queueFeedback = async (next: string, closingOutcome?: string) => {
-      if (!tspRun || commitRun || feedbackGiven) return false;
+    const queueFeedback = async (next: string, closingOutcome?: string, owed: boolean = tspRun) => {
+      if (!owed || commitRun || feedbackGiven) return false;
       const request = await feedbackRequest(loopCwd, env, exec, notify);
       if (request === "") return false;
       pending = next;
@@ -2225,6 +2333,10 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       continueLoop(request, "feedback");
       return true;
     };
+    // A run this session delegated asks for feedback and for nothing else (#681): `owed` is true because the run
+    // happened, and `next` is empty because the child answered its own loop in its own worktree — the parent is never
+    // sent a review, a fix, a round, a commit request or a closing line for work it did not do.
+    if (delegatedChild !== undefined && (await readFeatures(ctx.cwd, env, exec)).feedback && await queueFeedback("", undefined, true)) return;
     if (pendingCommit !== "" && !tspRun && !fixRun && !feedbackRun) {
       // The commit request a verified run's refused record asked for goes out on a turn of its own: sent beside
       // the summary it would read as one instruction, and it must reach the agent as the loop's own "commit"
