@@ -10,7 +10,7 @@
 
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -323,6 +323,13 @@ export const PARENT_SESSION_ENV = "GENTLE_PI_TSP_PARENT_SESSION";
 /** Where those records wait, under the Pi agent dir: never inside the repository, never in a session branch. */
 const DELEGATED_RUN_DIR: readonly string[] = ["tsp", "delegated-runs"];
 const DELEGATED_RUN_TAIL = ".json";
+const DELEGATED_TMP_TAIL = ".tmp";
+/** A record is its owner, its key and `{"cwd":…}`: a few dozen bytes. Anything larger is not one, and is never read. */
+const DELEGATED_RUN_MAX_BYTES = 4096;
+/** How long a half-written record (the `.tmp` a rename replaces) may sit before it is swept. */
+const DELEGATED_TMP_TTL_MS = 60 * 60 * 1000;
+/** How long another directory's record may sit before it is swept: until then it belongs to the settle there. */
+const DELEGATED_MISMATCH_TTL_MS = 24 * 60 * 60 * 1000;
 /** How many delegated runs a branch remembers as already answered: a bound on the state entry, not a history. */
 export const MAX_DELEGATED_RUNS = 64;
 
@@ -339,61 +346,102 @@ function agentDirOf(env: Readonly<Record<string, string | undefined>>, home: str
 }
 
 /**
- * The file one delegated run leaves for its parent, named after both sessions in the one id shape Pi hands over (the
- * same shape the ledger accepts, which carries no path separator): no other session pair can read it, and another
- * directory's run can never be mistaken for this turn's.
+ * The key one record is filed under: the child session and, when it has one, the run inside it. A child that runs TSP
+ * twice files two records, and a rewrite of the same run still lands on the one key — so a run is answered once.
  */
-function delegatedRunFile(env: Readonly<Record<string, string | undefined>>, parent: unknown, child: unknown): string | undefined {
-  const p = telemetrySession(parent);
+function recordKey(child: unknown, run?: unknown): string | undefined {
   const c = telemetrySession(child);
-  if (p === undefined || c === undefined) return undefined;
-  return join(agentDirOf(env), ...DELEGATED_RUN_DIR, `${p}.${c}${DELEGATED_RUN_TAIL}`);
+  if (c === undefined) return undefined;
+  if (run === undefined || run === null || run === "") return c;
+  const r = telemetrySession(run);
+  return r === undefined ? undefined : `${c}.${r}`;
+}
+
+/**
+ * The file one record lives in, named after the session that owns the chat and the key of the run it answers. Both
+ * halves are in the one id shape Pi hands over (the same shape the ledger accepts, which carries no path separator):
+ * no other session pair can read it, and another directory's run can never be mistaken for this turn's.
+ */
+function recordFile(env: Readonly<Record<string, string | undefined>>, owner: unknown, key: unknown): string | undefined {
+  const p = telemetrySession(owner);
+  const k = telemetrySession(key);
+  if (p === undefined || k === undefined) return undefined;
+  return join(agentDirOf(env), ...DELEGATED_RUN_DIR, `${p}.${k}${DELEGATED_RUN_TAIL}`);
+}
+
+/** Removes one spool entry by its own name: `unlink` never follows a link, so the link goes and its target stays. */
+function dropSpoolFile(file: string): void {
+  try { unlinkSync(file); } catch { /* nothing to remove, or nothing this may remove */ }
+}
+
+/** True when a spool entry is older than `ttl`: an entry nobody can date is never swept. */
+function spooledLongerThan(file: string, now: number, ttl: number): boolean {
+  try { return now - lstatSync(file).mtimeMs > ttl; } catch { return false; }
 }
 
 /**
  * Leaves the record that says this delegated child ran TSP, for the session that owns the chat to answer. Written
  * beside the record and renamed onto it, so a parent reading while the child writes never sees half a file, and
- * rewritten in place, so repeated settles of one child still leave one record. A record that cannot be written never
+ * rewritten in place, so repeated settles of one run still leave one record. A record that cannot be written never
  * fails a turn: the offer is simply not made.
  */
-export function recordDelegatedRun(env: Readonly<Record<string, string | undefined>>, child: unknown, cwd: string): boolean {
-  const file = delegatedRunFile(env, env[PARENT_SESSION_ENV], child);
+export function recordDelegatedRun(env: Readonly<Record<string, string | undefined>>, child: unknown, cwd: string, runId?: unknown): boolean {
+  const file = recordFile(env, env[PARENT_SESSION_ENV], recordKey(child, runId));
   if (file === undefined) return false;
   try {
     mkdirSync(dirname(file), { recursive: true });
-    const scratch = `${file}.${process.pid}.tmp`;
+    const scratch = `${file}.${process.pid}${DELEGATED_TMP_TAIL}`;
     writeFileSync(scratch, JSON.stringify({ cwd }), { encoding: "utf8", mode: 0o600 });
     renameSync(scratch, file);
     return true;
   } catch { return false; }
 }
 
+/** Drops the record of one run this session answered, by its own name; nothing else in the spool is touched. */
+export function dropDelegatedRun(env: Readonly<Record<string, string | undefined>>, owner: unknown, key: string): void {
+  const file = recordFile(env, owner, key);
+  if (file !== undefined) dropSpoolFile(file);
+}
+
 /**
- * Consumes at most one record a child of this session left, and answers which child ran. The record is removed before
- * it is answered, and an id already answered (`seen`) is skipped, so exactly one settle of exactly one session offers
- * the feedback: a record from another session, or from a run in another directory, is never this turn's run.
+ * The delegated run this settle may answer, if there is one: a record a child of this session left, for a run this
+ * branch has not answered yet, in this directory. Nothing is removed here — a record is dropped only once its request
+ * has actually been attempted — but what can never be answered is swept as it is found: an entry that is not a plain
+ * file (a symlink, a FIFO, a device: never opened, so a pipe cannot block the settle and a link cannot read or delete
+ * what it points at), a record too large to be one, one that does not parse, one left half-written, and another
+ * directory's record once it is old enough that no settle is coming for it.
  */
-export function consumeDelegatedRun(env: Readonly<Record<string, string | undefined>>, parent: unknown, cwd: string, seen: readonly string[] = []): string | undefined {
-  const owner = telemetrySession(parent);
-  if (owner === undefined) return undefined;
+export function pendingDelegatedRun(env: Readonly<Record<string, string | undefined>>, owner: unknown, cwd: string, seen: readonly string[] = []): string | undefined {
+  const session = telemetrySession(owner);
+  if (session === undefined) return undefined;
   const dir = join(agentDirOf(env), ...DELEGATED_RUN_DIR);
   let names: string[];
-  try { names = readdirSync(dir).filter((name) => name.startsWith(`${owner}.`) && name.endsWith(DELEGATED_RUN_TAIL)).sort(); } catch { return undefined; }
+  try { names = readdirSync(dir).sort(); } catch { return undefined; }
+  const now = Date.now();
+  let found: string | undefined;
   for (const name of names) {
-    const child = name.slice(owner.length + 1, -DELEGATED_RUN_TAIL.length);
-    if (child === "") continue;
     const file = join(dir, name);
+    if (name.endsWith(DELEGATED_TMP_TAIL)) { if (spooledLongerThan(file, now, DELEGATED_TMP_TTL_MS)) dropSpoolFile(file); continue; }
+    if (!name.startsWith(`${session}.`) || !name.endsWith(DELEGATED_RUN_TAIL)) continue;
+    const key = name.slice(session.length + 1, -DELEGATED_RUN_TAIL.length);
+    if (telemetrySession(key) === undefined) { dropSpoolFile(file); continue; }
+    let stat: ReturnType<typeof lstatSync>;
+    try { stat = lstatSync(file); } catch { continue; }
+    if (!stat.isFile() || stat.size > DELEGATED_RUN_MAX_BYTES) { dropSpoolFile(file); continue; }
     let record: unknown;
-    try { record = JSON.parse(readFileSync(file, "utf8")); } catch { continue; }
-    // A record from another directory is another turn's run: it stays for the session that will settle there.
-    if ((record as { cwd?: unknown } | null)?.cwd !== cwd) continue;
-    try { unlinkSync(file); } catch { /* a record that cannot be removed is still answered once, by `seen` */ }
-    // A child this branch already answered is never answered again: a later settle of that child leaves another
-    // copy of the one record, and it is consumed here without asking a second time.
-    if (seen.includes(child)) continue;
-    return child;
+    try { record = JSON.parse(readFileSync(file, "utf8")); } catch { dropSpoolFile(file); continue; }
+    const said = (record !== null && typeof record === "object" ? record : {}) as { cwd?: unknown };
+    if (typeof said.cwd !== "string") { dropSpoolFile(file); continue; }
+    if (said.cwd !== cwd) {
+      // Another directory's run is that directory's to answer; it is swept only once no settle is coming for it.
+      if (now - stat.mtimeMs > DELEGATED_MISMATCH_TTL_MS) dropSpoolFile(file);
+      continue;
+    }
+    // A run this branch already answered leaves no request behind, and a second valid record waits for its own settle.
+    if (seen.includes(key)) { dropSpoolFile(file); continue; }
+    if (found === undefined) found = key;
   }
-  return undefined;
+  return found;
 }
 
 /**
@@ -2048,7 +2096,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     // The run id belongs to the TSP run, so it is minted here and reset by the next run; an accepted offer is how
     // this run came to be, and it is consumed now so a later run never inherits it.
     offer = "none";
-    if (tspRun) { runId = mintRunId(); offer = pendingOffer ?? "none"; }
+    if (tspRun) { runId = mintRunId(); offer = pendingOffer ?? "none"; delegatedSaid = false; }
     pendingOffer = undefined;
     // A run that can never ask, or that is the TSP itself, needs no snapshot: reading git costs a process.
     // A headless session still needs it: the repository's requirement reaches the agent through the boundary.
@@ -2254,13 +2302,13 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     // that lets the session which owns the chat ask instead (#681). Only a run that actually started here is worth
     // one — never an aborted turn, and never a repository that opted out — and only one per run, however often the
     // turn settles.
-    if (child && tspRun && !delegatedSaid && !event.aborted && !optedOut(ctx.cwd)) delegatedSaid = recordDelegatedRun(env, sessionIdOf(ctx), ctx.cwd);
+    if (child && tspRun && !delegatedSaid && !event.aborted && !optedOut(ctx.cwd)) delegatedSaid = recordDelegatedRun(env, sessionIdOf(ctx), ctx.cwd, runId);
     if (event.aborted || child || optedOut(ctx.cwd)) { pending = ""; return; }
     // A run this session delegated to a child Pi is not this session's run — the child ran and booked it in its own
-    // worktree — but the human still owes it one feedback report, so it leaves one record and this settle consumes it:
-    // one record, one answer, ever (#681).
-    const delegatedChild = consumeDelegatedRun(env, sessionIdOf(ctx), ctx.cwd, delegated);
-    if (delegatedChild !== undefined) { delegated = rememberDelegatedRun(delegated, delegatedChild); persist(); }
+    // worktree — but the human still owes it one feedback report, and the child left one record saying so. Looking for
+    // it consumes nothing: the record is dropped only once the request has actually gone out, so a headless settle
+    // leaves it for the interactive settle of the same session.
+    const delegatedRun = pendingDelegatedRun(env, sessionIdOf(ctx), ctx.cwd, delegated);
     // Without a UI the loop runs itself, on the same answers and bounds, and only when the automatic run is on:
     // off there is nobody to ask, so nothing is driven. With a UI the same loop runs as it always has (#471).
     const owedWork = pendingRecord !== "" || pendingCommit !== "" || feedbackRun || tspRun || fixRun || pendingClosing !== undefined;
@@ -2336,7 +2384,25 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     // A run this session delegated asks for feedback and for nothing else (#681): `owed` is true because the run
     // happened, and `next` is empty because the child answered its own loop in its own worktree — the parent is never
     // sent a review, a fix, a round, a commit request or a closing line for work it did not do.
-    if (delegatedChild !== undefined && (await readFeatures(ctx.cwd, env, exec)).feedback && await queueFeedback("", undefined, true)) return;
+    if (delegatedRun !== undefined) {
+      if (!(await readFeatures(ctx.cwd, env, exec)).feedback) {
+        // Feedback switched off is a decision about this offer, not a debt: the record goes without being remembered,
+        // so switching it back on offers the runs that follow instead of back-filling an old one.
+        dropDelegatedRun(env, sessionIdOf(ctx), delegatedRun);
+      } else {
+        // A closing value an earlier loop left behind belongs to that loop: this run is somebody else's, and its
+        // request is the last thing this session is sent for it.
+        pendingClosing = undefined;
+        // A template that cannot be printed leaves the record where it is and remembers nothing, so a later settle
+        // with a working tsp asks for that run instead of losing it.
+        if (await queueFeedback("", undefined, true)) {
+          delegated = rememberDelegatedRun(delegated, delegatedRun);
+          dropDelegatedRun(env, sessionIdOf(ctx), delegatedRun);
+          persist();
+          return;
+        }
+      }
+    }
     if (pendingCommit !== "" && !tspRun && !fixRun && !feedbackRun) {
       // The commit request a verified run's refused record asked for goes out on a turn of its own: sent beside
       // the summary it would read as one instruction, and it must reach the agent as the loop's own "commit"
