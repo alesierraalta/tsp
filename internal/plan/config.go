@@ -38,10 +38,10 @@ type declaration struct {
 var runSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,63}$`)
 
 // declarationKeys are the keys a repository declaration may carry. The first four are resolved here;
-// recording and environments are read by the commands that consume them (tsp replay, tsp matrix), and
-// they are documented in .tsp.json, so the shared reader must accept them: a repository that declares
-// what the CLI reference documents would otherwise be refused as unknown by every command that reads
-// the declaration. Their values stay each command's business, where they are already validated.
+// recording and environments are read by the commands that consume them (tsp replay, tsp matrix) through
+// DeclaredValue, and they are documented in .tsp.json, so the shared reader must accept them: a repository
+// that declares what the CLI reference documents would otherwise be refused as unknown by every command
+// that reads the declaration. Their values stay each command's business, behind one shape check.
 var declarationKeys = map[string]bool{
 	"planPath":     true,
 	"run":          true,
@@ -51,10 +51,10 @@ var declarationKeys = map[string]bool{
 	"environments": true,
 }
 
-// readDeclaration reads the repository declaration once and resolves both keys. A declaration that
-// cannot be read, does not parse, or carries an unusable value is an error: a typo must never read as
-// "nothing declared".
-func readDeclaration(root string, read Reader) (declaration, error) {
+// readDeclarationObject answers the declaration's name and its raw values once the shape every command
+// shares is settled: one file at the root, one value per key, no unknown key. Parsing a value stays each
+// command's business, so a key this package does not resolve itself is still declared once and spelled right.
+func readDeclarationObject(root string, read Reader) (string, map[string]json.RawMessage, error) {
 	if read == nil {
 		read = func(path string) (string, error) {
 			body, err := os.ReadFile(path)
@@ -63,26 +63,37 @@ func readDeclaration(root string, read Reader) (declaration, error) {
 	}
 	name, body, err := readDeclarationFile(root, read)
 	if err != nil || name == "" {
-		return declaration{}, err
+		return "", nil, err
 	}
 
 	var fields map[string]json.RawMessage
 	if key, twice := duplicateKey(body); twice {
-		return declaration{}, fmt.Errorf("%s: %s is declared twice: one key, one value", name, key)
+		return "", nil, fmt.Errorf("%s: %s is declared twice: one key, one value", name, key)
 	}
 	if err := json.Unmarshal([]byte(body), &fields); err != nil {
-		return declaration{}, fmt.Errorf("%s: %w", name, err)
+		return "", nil, fmt.Errorf("%s: %w", name, err)
 	}
 	if fields == nil {
-		return declaration{}, fmt.Errorf("%s: declaration must be a JSON object", name)
+		return "", nil, fmt.Errorf("%s: declaration must be a JSON object", name)
 	}
 	// The key check must be a map check: Go's decoder matches struct field names case-insensitively,
 	// so {"planpath": ...} would decode into the field and DisallowUnknownFields would not refuse it.
 	// Checking the exact key is what makes a typo fail closed.
 	for key := range fields {
 		if !declarationKeys[key] {
-			return declaration{}, fmt.Errorf("%s: unknown field %q", name, key)
+			return "", nil, fmt.Errorf("%s: unknown field %q", name, key)
 		}
+	}
+	return name, fields, nil
+}
+
+// readDeclaration reads the repository declaration once and resolves both keys. A declaration that
+// cannot be read, does not parse, or carries an unusable value is an error: a typo must never read as
+// "nothing declared".
+func readDeclaration(root string, read Reader) (declaration, error) {
+	name, fields, err := readDeclarationObject(root, read)
+	if err != nil || name == "" {
+		return declaration{}, err
 	}
 
 	var d declaration
@@ -158,6 +169,27 @@ func readDeclarationFile(root string, read Reader) (string, string, error) {
 	default:
 		return "", "", fmt.Errorf("multiple declarations are present at the worktree root: %s", strings.Join(found, ", "))
 	}
+}
+
+// DeclaredValue decodes the declaration's value for key into dest, naming the file and the shape the key
+// must have when it cannot. recording and environments are documented keys this package accepts but does
+// not parse itself: their owners read them here, so one declaration keeps one contract — the accepted file
+// names, the precedence, the one-declaration rule, the unknown and repeated keys — and a value of the wrong
+// shape is refused by name instead of reading as "nothing declared". present is false when the root
+// declares nothing or omits the key.
+func DeclaredValue(root, key, shape string, read Reader, dest any) (bool, error) {
+	name, fields, err := readDeclarationObject(root, read)
+	if err != nil || name == "" {
+		return false, err
+	}
+	value, present := fields[key]
+	if !present {
+		return false, nil
+	}
+	if err := json.Unmarshal(value, dest); err != nil {
+		return false, fmt.Errorf("%s: %s must be %s: %w", name, key, shape, err)
+	}
+	return true, nil
 }
 
 // DeclaredPath returns the repository-relative plan the root declares, or "" when the root declares

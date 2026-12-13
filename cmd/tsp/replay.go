@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alesierraalta/tsp/internal/plan"
 	"github.com/alesierraalta/tsp/internal/replay"
 )
 
@@ -48,7 +49,10 @@ func runReplay(args []string) int {
 	source := *recording
 	if source != "" {
 		source = resolveFrom(dir, source)
-	} else if declared := declaredRecording(dir); declared != "" {
+	} else if declared, err := declaredRecording(dir); err != nil {
+		fmt.Fprintln(os.Stderr, "replay:", err)
+		return 2
+	} else if declared != "" {
 		// The project declares its own recording, so it is read from the project and nowhere else.
 		source = declared
 		if !filepath.IsAbs(source) {
@@ -123,19 +127,16 @@ func resolveFrom(dir, path string) string {
 	return joined
 }
 
-// declaredRecording is the recording source the project declares in .tsp.json, or "" when it declares none.
-func declaredRecording(dir string) string {
-	raw, err := os.ReadFile(filepath.Join(dir, ".tsp.json"))
-	if err != nil {
-		return ""
+// declaredRecording is the recording source the project declares, or "" when it declares none. It is read
+// through the shared declaration reader, so the accepted names, the one-declaration rule and the unknown and
+// repeated keys are the contract every other command obeys, and a recording that is not a string is refused
+// by name instead of reading as "nothing declared".
+func declaredRecording(dir string) (string, error) {
+	var recording string
+	if _, err := plan.DeclaredValue(dir, "recording", "a string", nil, &recording); err != nil {
+		return "", err
 	}
-	var decl struct {
-		Recording string `json:"recording"`
-	}
-	if json.Unmarshal(raw, &decl) != nil {
-		return ""
-	}
-	return decl.Recording
+	return recording, nil
 }
 
 // runVersion runs one version's command on one recorded input through sh, the input's args passed as positional
