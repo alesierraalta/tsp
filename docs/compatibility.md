@@ -80,7 +80,7 @@ are stable for that command:
 | 1 | something was found and is owed: debt, findings, survivors, a broken combination, unchecked dependants, an unrequested difference, a failed environment, a refused row | `check`, `redcheck`, `probe`, `verify`, `rehearse`, `mutate`, `replay`, `matrix`, `impact`, `scan`, `killmatrix`, `findings record`, `plan add-finding`, `plan add-evidence`, `plan admit`, `doctor` |
 | 2 | usage error, or nothing could be judged or measured | dispatch, and the commands above for their unjudgeable arm |
 | 3 | the human decides: `stop`, or a commit is required first | `findings next` (stop), `findings record` (commit required), `killmatrix` (the matrix did not finish) |
-| 4 | the run finished but its record could not be written | `bench run` only |
+| 4 | a document the command owed could not be written | any command that writes one: `probe env --json`, `doctor --json`, `bench score`, `bench adjudicate`, and `bench run`'s own record |
 
 `tsp gate` always exits 0: a hook that failed a host's turn would be worse than a missed audit.
 
@@ -107,8 +107,9 @@ documents:
 | `probe arch`, `probe quality`, `probe surface`, `impact`, `matrix`, `scan`, `replay`, `verify`, `rehearse`, `mutate`, `killmatrix --json` | one document | the shape that command's usage text and its own report describe |
 
 `--json` output is one JSON document on stdout with nothing else on stdout; diagnostics go to stderr.
-`mutate --json` and `killmatrix --json` take a path and write the document there instead, which is the
-same document at the same shape.
+`mutate --json` is a boolean like the others and prints that object on stdout. `killmatrix --json
+<path>` is the exception: it takes a file path and writes the same document there instead of printing
+it.
 
 ### Additive JSON
 
@@ -128,28 +129,33 @@ Within a major version a JSON document may only grow:
 
 ### The repository declaration
 
-`.tsp.json` at the worktree root is the canonical declaration, and one reader serves every command
-that consults it. The loader fails closed: a key it does not know, a duplicated key, a non-object, or
-a value the declaring command cannot use is an error naming the file, never a silent default.
+`.tsp.json` at the worktree root is the canonical declaration. One reader serves every command that
+consults it — among them `check`, the plan commands, `matrix` and `replay` — so the file is judged the
+same way wherever it is read. It fails closed: a key it does not know, a key declared twice, a
+non-object, a value of the wrong type, a value out of range, or a second declaration beside it is an
+error naming the file, never a silent default.
 
-| Key | Type | Read and validated by |
+| Key | Type | Value judged by |
 | --- | --- | --- |
-| `planPath` | string, repo-relative | the plan commands, when `--path` is omitted |
-| `run` | lowercase slug `[a-z0-9][a-z0-9-]{1,63}` | `plan gaps` |
-| `sandboxImage` | one image reference, no whitespace | `plan admit --sandbox` |
-| `gate` | `ask`, `always` or `never` | `check` and the gate, to decide who decides |
-| `environments` | object: name to `path:<bin dir>` or `docker:<image>` | `matrix`, as the environments to run |
-| `recording` | string, repo-relative path | `replay`, as its recorded inputs |
+| `planPath` | string, repo-relative, inside the worktree | the reader, for every command |
+| `run` | lowercase slug `[a-z0-9][a-z0-9-]{1,63}` | the reader, for every command |
+| `sandboxImage` | one image reference, no whitespace | the reader, for every command |
+| `gate` | `ask`, `always` or `never` | the reader, for every command |
+| `environments` | object: name to `path:<bin dir>` or `docker:<image>` | `matrix`, when it runs |
+| `recording` | string, repo-relative path | `replay`, when it runs |
 
-Each command accepts all six keys and judges the value of the ones it uses; the others pass through
-untouched. A seventh key is refused by the reader, so a typo fails closed instead of reading as
-"nothing declared".
+The reader validates the four keys it resolves even for a command that never consults them: a `run`
+that is not a slug refuses `check` as surely as it refuses `plan gaps`, and a `planPath` that escapes
+the worktree refuses both. A declaration a command cannot fully read is not one it will act on.
 
 Additive rule for the declaration: a new optional key is a minor change; a new required key, a removed
-key, or a narrowed value set is breaking. The file names are part of the contract:
+key, or a narrowed value set is breaking. The file names belong to the same contract, for the same
+reason:
 
-- `.tpp.json` and `.rdd-plus.json` are read-only legacy names, tried after `.tsp.json`.
-- Two or more declaration files present at the root are refused, even when their contents match.
+- `.tpp.json` and `.rdd-plus.json` are read-only legacy names, tried after `.tsp.json`; every command
+  that reads the declaration accepts them, `matrix` and `replay` included.
+- Two or more declaration files present at the root are refused, even when their contents match, by
+  every command that reads the declaration.
 - tsp never renames, deletes, merges or rewrites a declaration file.
 
 Other files at the worktree root are declarations too, each read by one command:
@@ -166,12 +172,36 @@ Other files at the worktree root are declarations too, each read by one command:
 | --- | --- |
 | `TSP_HOME` | the state root, before `TPP_HOME`, before `RDD_PLUS_HOME`; default `<XDG config>/tsp` |
 | `TSP_UPDATE_BASE_URL` | the update check's base URL, before `TPP_UPDATE_BASE_URL`, before `RDD_PLUS_UPDATE_BASE_URL` |
-| `TSP_GENTLE_OBSERVATION` | set only by a verified Gentle session; makes an undeclared gate `required` |
+| `TSP_GENTLE_OBSERVATION` | a mode signal the Pi extension passes to the one child process it spawns, read before its pre-rename name `TPP_GENTLE_OBSERVATION`; with no declared gate it decides which mode that process reports. It is not authentication: any process that can set an environment variable can set it |
 
-Names beginning `TSP_BENCH_`, `TSP_RELEASE_`, `TSP_VERIFY_`, and the handshake the shipped Pi extension
-sets (`TSP_RUN_ID`, `TSP_PROMPT`, `TSP_BIN`, `TSP_NO_SETUP`, `TSP_KILL_MATRIX`) belong to the release
+Names beginning `TSP_BENCH_`, `TSP_RELEASE_` and `TSP_VERIFY_`, and the handshake the shipped Pi
+extension sets (`TSP_RUN_ID`, `TSP_PROMPT`, `TSP_BIN`, `TSP_KILL_MATRIX`) belong to the release
 tooling, the bench and the extension that ships with the same binary. They are not a public surface;
 the extension and the CLI are one unit and move together.
+
+### The installer
+
+`install.sh` at the repository root is surface too: it is what a new machine runs first, so a change to
+it can never be read as internal. It is Linux only, on `amd64` or `arm64`, and it needs `curl` or
+`wget` plus `sha256sum` or `shasum`. What it reads:
+
+| Variable | Meaning |
+| --- | --- |
+| `TSP_VERSION` | the release to install; default: whatever `releases/latest` redirects to. A value that is not `v<digits…>` is refused |
+| `TSP_INSTALL_DIR` | where the binary lands; default `$HOME/.local/bin` |
+| `TSP_NO_SETUP` | `1` installs and stops; anything else runs `tsp setup` at the end |
+| `TSP_RELEASE_BASE_URL` | where the assets are fetched from; default `https://github.com/alesierraalta/tsp/releases/download` |
+
+It downloads `tsp_<version>_linux_<arch>.tar.gz` and `checksums.txt` from `<base>/<version>/`, requires
+exactly one checksum line for that archive, verifies SHA-256, and refuses a mismatch, a missing or
+duplicate checksum, or an archive without a regular `tsp`. It then installs to `TSP_INSTALL_DIR`
+through a staged file and prints the `PATH` line when that directory is not on it, runs `tsp version`,
+and runs `tsp setup` unless `TSP_NO_SETUP=1`.
+
+Stable here: the four variable names, the asset names the release workflow ships, the checksum
+verification, the default install directory and the final `tsp version` / `tsp setup` steps. Renaming
+an asset or dropping the checksum breaks every first install, which makes it a major change, not a
+cleanup.
 
 ### Embedded skills
 
@@ -213,12 +243,13 @@ A payload written by one release and read by another moves under the same rules.
 | `<state root>/telemetry/events.jsonl` | `schema`, currently 1 per line, documented in [docs/telemetry.md](telemetry.md) | an unknown schema line is counted as malformed and reported, never dropped silently |
 | the plan Markdown (`docs/testing/test-plan.md` by default) | its structure is a contract | `tsp plan upgrade` rewrites an older plan, and `plan check` names the row that does not hold |
 | `.tsp-waiver.json` | unversioned object: `fingerprint`, `files`, `reason`, `recorded` | a reader ignores a key it does not know; a waiver covers only exactly the files it names, otherwise it is inert |
-| `.tsp-verify.json` | unversioned object, read strictly | the verifier session writes it and tsp refuses an unknown key as malformed, so a new key is a change to both sides at once |
+| `.tsp-verify.json` | unversioned object, written and never read by tsp | the verdict `tsp verify` publishes for a human or a host to read; its keys are output, not input |
+| `verdict.json` | unversioned object, read strictly | the verifier session writes it into the package and tsp refuses an unknown key there as malformed |
 
 Two inputs are closed on purpose and refuse a key they do not know: `tsp telemetry record` (see
-[docs/telemetry.md](telemetry.md)) and `.tsp-verify.json`. A typo in a producer must fail loudly rather
-than be ignored, so such a shape gains a key only in a release that ships both the writer and the
-reader. Everything tsp prints is the opposite: open, and additive.
+[docs/telemetry.md](telemetry.md)) and the verifier's `verdict.json`. A typo in a producer must fail
+loudly rather than be ignored, so such a shape gains a key only in a release that ships the writer and
+the reader together. Everything tsp prints is the opposite: open, and additive.
 
 ## Not stable
 
@@ -293,34 +324,68 @@ The 1.0.0 gate also requires the 0.9.15 upgrade to hold on a staged install; thi
 ## Verifying this contract
 
 Docs cannot test themselves; the CLI can. These are the probes this page was written against, and the
-ones a change to a listed surface has to keep passing. Run them from a built tree (`make build`), with
-`bin` on `PATH` for the blocks that call `tsp`:
+ones a change to a listed surface has to keep passing. Run them from a built tree (`make build`), in a
+throwaway directory with a fresh home, so none of them reads or writes the operator's state:
 
 ```sh
-./bin/tsp            >/dev/null 2>&1; echo $?   # 2, usage on stderr
-./bin/tsp nope       >/dev/null 2>&1; echo $?   # 2
-./bin/tsp probe --help >/dev/null 2>&1; echo $? # 0
-./bin/tsp status --json     # stateRoot, stateExists, installedVersion, availableVersion, features
-./bin/tsp plan count --json # findings, evidence
-./bin/tsp probe env . --json; echo $?           # one array of rows; 1 when it has findings
+TSP=$PWD/bin/tsp                    # built by `make build` in the checkout
+S=$(mktemp -d) && cd "$S" && export HOME=$S/home TSP_HOME=$S/state && mkdir -p "$HOME"
+git init -q repo && cd repo
+git -c user.name=probe -c user.email=probe@example.invalid commit -q --allow-empty -m base
+
+"$TSP"            >/dev/null 2>&1; echo $?   # 2, usage on stderr
+"$TSP" nope       >/dev/null 2>&1; echo $?   # 2
+"$TSP" probe --help >/dev/null 2>&1; echo $? # 0
+"$TSP" status --json     # stateRoot, stateExists, installedVersion, availableVersion, features
+"$TSP" probe env . --json; echo $?           # one array of rows; 1 when it has findings
+"$TSP" mutate --json > mutate.json; echo $?  # 0 on this tree, and mutate.json is the document
+head -c 1 mutate.json; echo                   # {
 ```
 
-The declaration rules, in a throwaway repository:
+The declaration, read by every command that consults it. A refusal exits 2 and names the same reason
+wherever it is read, so `refuses` prints only what fails:
 
 ```sh
-git init -q . && git commit -q --allow-empty -m base
+refuses() { pattern=$1; shift; out=$("$@" 2>&1); code=$?
+  printf '%s\n' "$out" | grep -q "$pattern" && [ "$code" = 2 ] || printf 'FAIL %s -> %s: %s\n' "$*" "$code" "$out"; }
+
 printf '{"gate":"never","environments":{"a":"path:/bin"},"recording":"m.jsonl"}\n' > .tsp.json
-tsp check --json; echo $?                 # 0: the declaration is read as a whole
-tsp replay --before true --after true     # names m.jsonl, not "no recording source"
-tsp matrix --suite true --json            # one environment declared, so the suite ran once
-printf '{"gate":"never","bogus":1}\n' > .tsp.json && tsp check --json; echo $?   # 2: unknown field "bogus"
-printf '{"gate":"never"}\n' > .tpp.json && tsp check --json; echo $?             # both at the root, 2
-printf '{"layers":[],"bogus":1}\n' > .tsp-arch.json; tsp probe arch --cwd .; echo $?
-# 2: .tsp-arch.json is not a valid declaration: unknown field "bogus"
+"$TSP" check --json; echo $?                 # 0: declared cleanly
+
+printf '{"gate":"never"}\n' > .tpp.json    # the legacy name beside it
+refuses 'multiple declarations' "$TSP" check --json
+refuses 'multiple declarations' "$TSP" matrix --suite true --json
+refuses 'multiple declarations' "$TSP" replay --before true --after true
+rm .tpp.json
+
+printf '{"gate":"never","environments":{"a":"path:/bin"},"recording":"m.jsonl","bogus":1}\n' > .tsp.json
+refuses 'unknown field.*bogus' "$TSP" check --json
+refuses 'unknown field.*bogus' "$TSP" matrix --suite true --json
+refuses 'unknown field.*bogus' "$TSP" replay --before true --after true
+
+printf '{"run":"BAD SLUG"}\n' > .tsp.json
+refuses 'must be a valid run slug' "$TSP" check --json      # check never reads run, and still refuses it
 ```
 
-And a legacy name on its own, in a second throwaway repository:
+`matrix` and `replay` read their own keys from that same declaration, legacy name included:
 
 ```sh
-git init -q . && printf '{"gate":"never"}\n' > .tpp.json && tsp check --json; echo $?   # 0: read
+printf '{"environments":{"a":"path:/bin"}}\n' > .tpp.json && rm .tsp.json
+"$TSP" matrix --suite true --json > /dev/null; echo $?   # 0: the declared environment ran
+printf '{"recording":"m.jsonl"}\n' > .tpp.json
+"$TSP" replay --before true --after true   # names m.jsonl, not "no recording source declared"
+```
+
+Machine output that cannot be written is exit 4, not a quiet success (Linux, where `/dev/full` exists):
+
+```sh
+"$TSP" probe env . --json > /dev/full; echo $?   # 4: write /dev/stdout: no space left on device
+"$TSP" doctor --json     > /dev/full; echo $?   # 4, same reason
+```
+
+And the sibling declarations, each closed:
+
+```sh
+printf '{"layers":[],"bogus":1}\n' > .tsp-arch.json; "$TSP" probe arch --cwd .; echo $?
+# 2: .tsp-arch.json is not a valid declaration: unknown field "bogus"
 ```

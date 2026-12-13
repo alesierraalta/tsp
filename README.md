@@ -310,7 +310,7 @@ flowchart LR
         skills[Embedded skills<br/>test-strategy, exploit-testing,<br/>real-run-validation, ...]
     end
     subgraph repo[Your repository]
-        plan[docs/testing/test-plan.md<br/>or the plan .tpp.json declares]
+        plan[docs/testing/test-plan.md<br/>or the plan .tsp.json declares]
         tests[Pinning tests and probes]
     end
     tsp -- "tsp sync installs" --> skills
@@ -354,7 +354,7 @@ the JSON ends the turn instead of breaking it. Each decision is one line in the 
 ### Plan audits are opt-in, per session
 
 The Stop hook sends no plan notices across chats by default. No working-tree entry, no fresh source
-mtime, and no worktree-wide `.tpp.json` declaration proves this session authored a change — so an
+mtime, and no worktree-wide `.tsp.json` declaration proves this session authored a change — so an
 unbound stop audits nothing and the log says why (`session_plan_unbound`). Automatic auditing
 starts only when this session is bound, from inside the worktree where it runs:
 
@@ -366,7 +366,7 @@ tsp bind --unset --session <host session ID>    # remove the record when the ses
 | Topic | Decision |
 |---|---|
 | The record | outside the repository, beside the gate log: a `bindings/` directory at 0700 holding one 0600 file per pair of canonical worktree root and exact session ID, named by a hash — no raw session ID in a filename |
-| What the Stop gate reads | only this session's binding, from the environment or that stored file; when both exist they must agree or the gate audits nothing. `.tpp.json`'s `planPath` is never a Stop fallback — it still drives `tsp check` and every `plan *` command, which need no session at all |
+| What the Stop gate reads | only this session's binding, from the environment or that stored file; when both exist they must agree or the gate audits nothing. `.tsp.json`'s `planPath` is never a Stop fallback — it still drives `tsp check` and every `plan *` command, which need no session at all |
 | Scope of one record | one exact session in one worktree: two sessions in the same checkout bind independently and each audits its own plan and run; a record never applies to another session or another checkout |
 | Stale records | nothing removes a record implicitly; `tsp bind --unset --session <id>` is the housekeeping when a session or worktree retires |
 | `TESTING_GATE_LOG` | keep it absolute: `bind` and the Stop hook derive the binding directory from the log path, and a relative path resolves against each process's working directory — bind and Stop would then look in different places and find nothing |
@@ -748,7 +748,7 @@ At the end of every turn the gate audits only when all of these hold:
 - the repository has no `.no-testing-gate` file at its root;
 - the turn is not already continuing because of a previous Stop hook;
 - this session carries an exact binding — `tsp bind`'s stored record or the binding environment —
-  naming this session, this worktree, a plan and a run; the worktree's `.tpp.json` declaration, a
+  naming this session, this worktree, a plan and a run; the worktree's `.tsp.json` declaration, a
   working-tree entry and a fresh source mtime are never a substitute;
 - `test-strategy` or `exploit-testing` was actually invoked in this session (a name in the
   available-skills listing does not count; a Skill call or a read of its `SKILL.md` does).
@@ -1118,10 +1118,10 @@ template.
 
 For both `check` and `plan`, a relative `--path` is resolved against the worktree root. An absolute
 `--path` is taken as given, except in `check`, which refuses it as a usage error. This is the same
-relative resolution and containment rule used for the `planPath` declaration in `.tpp.json`.
+relative resolution and containment rule used for the `planPath` declaration in `.tsp.json`.
 
 For manual `tsp check` and `tsp plan *` commands, an explicit `--path` wins, then `planPath` in
-`.tpp.json` at the worktree root, then `docs/testing/test-plan.md`. Declare a scoped plan like
+`.tsp.json` at the worktree root, then `docs/testing/test-plan.md`. Declare a scoped plan like
 this:
 
 ```json
@@ -1156,7 +1156,8 @@ staged tree that does not fit in the workspace is refused as `sandbox-bounds-unv
 apply to `tsp plan admit --sandbox` only; they do not sandbox `tsp scan` or agent activity.
 
 A malformed, unreadable or unusable declaration fails closed for these manual commands; it never
-silently falls back to the default. The Stop-hook gate ignores `.tpp.json`: it audits only the plan
+silently falls back to the default. The Stop-hook gate ignores the declaration (`.tsp.json` or a
+legacy name): it audits only the plan
 and run bound to the exact session, and stays silent without a valid binding.
 
 ```
