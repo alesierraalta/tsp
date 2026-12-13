@@ -322,11 +322,14 @@ var (
 	uuidRe         = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
 	lowercaseHexRe = regexp.MustCompile(`\b[a-f0-9]{7,40}\b`)
 	// absolutePathRe matches what a personal filesystem path looks like, which is the one thing this guard
-	// keeps out of the ledger. Two or more segments always read as a path (/home/u/x, /etc/passwd); a single
-	// segment reads as one only under a root a personal path actually starts at (/root, /home, /tmp). Every
-	// other single segment is a route: a review report naming "the /logout route" describes an endpoint, and
-	// an endpoint is not an identity. A home-relative path (~/x) and a drive-rooted one (C:\Users\x) leak
-	// the same thing as a POSIX absolute path.
+	// keeps out of the ledger. Two or more segments always read as a path (/home/u/x, /etc/passwd), and the
+	// generalizer replaces them with a placeholder before this check runs. A single segment is refused only
+	// when it is a root a personal path starts at (/root, /home, /tmp, /Users), when it is home-relative
+	// (~/x), or when it is drive-rooted (C:\Users\x). Every other single segment is accepted — /logout, and
+	// equally /alejandro or /home-alice — because a route cannot be told apart from a one-word name without
+	// a dictionary, and refusing the ambiguous case cost real review reports the route they were about. A
+	// root continued by - or _ (/home-page, /tmp_upload) does not count as that root: those are ordinary
+	// route and identifier shapes, so the same residual covers them.
 	absolutePathRe = regexp.MustCompile(
 		`(^|[^a-zA-Z0-9_:])(?:` +
 			`/(?:[a-zA-Z0-9._~+%-]+/)+[a-zA-Z0-9._~+%-]+` + // /home/u/x, /etc/passwd, /var/lib/x

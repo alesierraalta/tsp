@@ -70,8 +70,9 @@ func TestFeedbackRecordsAReportThatNamesARoute(t *testing.T) {
 	}
 }
 
-// The absolute-path guard is a privacy guard: a personal file path must never reach the ledger, whether
-// the sanitizer refuses the report or replaces the path with a placeholder.
+// The absolute-path guard is a privacy guard, not a route filter, and each case below states what the
+// operator sees: a personal path with a second segment is recorded with the path replaced, a bare root is
+// refused and writes nothing.
 func TestFeedbackNeverLetsAPersonalPathReachTheLedger(t *testing.T) {
 	bin := buildCLI(t)
 	home := t.TempDir()
@@ -81,18 +82,42 @@ func TestFeedbackNeverLetsAPersonalPathReachTheLedger(t *testing.T) {
 	}
 
 	report := filepath.Join(t.TempDir(), "report.md")
-	for _, value := range []string{
-		"/home/u/x", "/Users/u/x", "/etc/passwd", "/tmp/x", "/var/lib/x", "/root", "~/x", `C:\Users\x`,
-	} {
-		body := feedbackReport(configDir, "opened "+value+" and it failed")
+	cases := []struct {
+		value    string
+		recorded bool // a hierarchical path is generalized away instead of the report being refused
+	}{
+		{"/home/u/x", true}, {"/Users/u/x", true}, {"/etc/passwd", true}, {"/tmp/x", true}, {"/var/lib/x", true},
+		{"/root", false}, {"/home", false}, {"/tmp", false}, {"~/x", false}, {`C:\Users\x`, false},
+	}
+	rows := 0
+	for _, tc := range cases {
+		body := feedbackReport(configDir, "opened "+tc.value+" and it failed")
 		if err := os.WriteFile(report, []byte(body), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		out, _ := runCLIWithHomeEnv(t, home, bin, "feedback", "--config-dir", configDir, "--file", report)
-		for _, reason := range feedbackLedger(t, configDir) {
-			if strings.Contains(reason, value) {
-				t.Fatalf("personal path %q reached the ledger in %q after %q", value, reason, out)
+		out, code := runCLIWithHomeEnv(t, home, bin, "feedback", "--config-dir", configDir, "--file", report)
+		reasons := feedbackLedger(t, configDir)
+
+		if !tc.recorded {
+			if code != 1 || !strings.Contains(out, "absolute path") {
+				t.Fatalf("bare root %q = %d, want exit 1 with an absolute-path error\n%s", tc.value, code, out)
 			}
+			if len(reasons) != rows {
+				t.Fatalf("a refusal for %q must write nothing, ledger went from %d to %d rows", tc.value, rows, len(reasons))
+			}
+			continue
+		}
+
+		if code != 0 {
+			t.Fatalf("hierarchical path %q = %d, want the report recorded\n%s", tc.value, code, out)
+		}
+		rows++
+		if len(reasons) != rows {
+			t.Fatalf("ledger rows after %q = %d, want %d", tc.value, len(reasons), rows)
+		}
+		reason := reasons[len(reasons)-1]
+		if !strings.Contains(reason, "a source file") || strings.Contains(reason, tc.value) {
+			t.Fatalf("recorded reason for %q = %q, want the path generalized to a source file", tc.value, reason)
 		}
 	}
 }
