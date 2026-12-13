@@ -408,5 +408,5 @@ And the sibling declarations, each closed:
 
 ```sh
 printf '{"layers":[],"bogus":1}\n' > .tsp-arch.json; "$TSP" probe arch --cwd .; echo $?
-# 2: .tsp-arch.json is not a valid declaration: unknown field "bogus"
+# 2: .tsp-arch.json is not a valid declaration: json: unknown field "bogus"
 ```
