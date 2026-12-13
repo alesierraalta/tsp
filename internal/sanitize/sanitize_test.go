@@ -208,6 +208,28 @@ func TestVerifyAcceptsPseudonyms(t *testing.T) {
 	}
 }
 
+// A review report that names the route it is about ("the /logout route") describes a route, not a
+// directory. The absolute-path guard exists to keep personal file paths out of the ledger, so a single
+// slash-led segment with no filesystem shape must not be refused.
+func TestVerifyAcceptsASingleSegmentRoute(t *testing.T) {
+	for _, value := range []string{"/logout", "/health", "/login", "the /logout route", "GET /logout"} {
+		if err := Verify(value); err != nil {
+			t.Errorf("verify(%q) = %v, want the route accepted", value, err)
+		}
+	}
+}
+
+// Every value below is unmistakably a personal filesystem path, and the guard keeps refusing each.
+func TestVerifyRefusesARealAbsolutePath(t *testing.T) {
+	for _, value := range []string{
+		"/home/u/x", "/Users/u/x", "/etc/passwd", "/tmp/x", "/var/lib/x", "/root", "/home", "/tmp", "~/x", `C:\Users\x`,
+	} {
+		if err := Verify(value); err == nil {
+			t.Errorf("verify(%q) = nil, want an absolute-path refusal", value)
+		}
+	}
+}
+
 func TestIDRefusesToSealWithoutAKey(t *testing.T) {
 	var nilKey *Key
 	for _, key := range []*Key{nilKey, &Key{}} {

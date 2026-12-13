@@ -321,8 +321,20 @@ var (
 	hostRe         = regexp.MustCompile(`(?i)\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}\b`)
 	uuidRe         = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
 	lowercaseHexRe = regexp.MustCompile(`\b[a-f0-9]{7,40}\b`)
-	absolutePathRe = regexp.MustCompile(`(^|[^a-zA-Z0-9_:])/[a-zA-Z0-9._~+%-]+(?:/[a-zA-Z0-9._~+%-]+)*`)
-	pseudonymRe    = regexp.MustCompile(`^[a-z]{2,8}-[a-f0-9]{12}$`)
+	// absolutePathRe matches what a personal filesystem path looks like, which is the one thing this guard
+	// keeps out of the ledger. Two or more segments always read as a path (/home/u/x, /etc/passwd); a single
+	// segment reads as one only under a root a personal path actually starts at (/root, /home, /tmp). Every
+	// other single segment is a route: a review report naming "the /logout route" describes an endpoint, and
+	// an endpoint is not an identity. A home-relative path (~/x) and a drive-rooted one (C:\Users\x) leak
+	// the same thing as a POSIX absolute path.
+	absolutePathRe = regexp.MustCompile(
+		`(^|[^a-zA-Z0-9_:])(?:` +
+			`/(?:[a-zA-Z0-9._~+%-]+/)+[a-zA-Z0-9._~+%-]+` + // /home/u/x, /etc/passwd, /var/lib/x
+			`|/(?:home|root|Users|etc|tmp|var|usr|opt|mnt|media|srv|proc|sys|dev|bin|sbin|lib|lib64|boot|run|snap|Volumes|Windows)(?:[^a-zA-Z0-9._~+%-]|$)` + // the roots themselves: /root, /home
+			`|~[/\\]` + // ~/x
+			`|[A-Za-z]:[\\/]` + // C:\Users\x
+			`)`)
+	pseudonymRe = regexp.MustCompile(`^[a-z]{2,8}-[a-f0-9]{12}$`)
 )
 
 func replaceEndpoints(text string) string {
