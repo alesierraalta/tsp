@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import childProcess from "node:child_process";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -95,7 +95,10 @@ const { default: tppExtension,
   CHILD_TIMEOUT_MS,
   MAX_SUMMARY_CHARS,
   CHILD_ENV_GUARD,
-  buildChildPiArgs,
+  PARENT_SESSION_ENV,
+  MAX_DELEGATED_RUNS,
+  rememberDelegatedRun,
+  recordDelegatedRun,
   childPiBrief,
   spawnPiChild,
   testStrategySkillPath,
@@ -282,7 +285,7 @@ const autoRunOff = { stdout: JSON.stringify({ features: [{ id: "feedback", enabl
 // requires it and asks in the chat when the repository left that to the human; "Sí" spawns the isolated child
 // and delivers the verified summary. Every collaborator is faked by default: no Pi, no files, no git.
 function offerHarness(opts = {}) {
-  const { hasUI = true, optedOut = false, env = {}, tools = [], findings = {}, head = () => "abc123", check = askVerdict("run m1: layers swept: 1 of 3"), redcheck, status, probe, entries = [], feedback, cwd = "/repo", sessionId, spawnPi, signal, childTimeoutMs, skillPath, customUI = true, sgrTheme = false } = opts;
+  const { hasUI = true, optedOut = false, env = {}, tools = [], findings = {}, head = () => "abc123", check = askVerdict("run m1: layers swept: 1 of 3"), redcheck, status, probe, entries = [], feedback, cwd = "/repo", sessionId, spawnPi, signal, childTimeoutMs, skillPath, child: delegatedChild = false, customUI = true, sgrTheme = false } = opts;
   const answer = "answer" in opts ? opts.answer : "Sí"; // undefined means the user dismissed the question
   // shown is what the status line read at the moment each dialog opened: the line exists to show the debt while
   // the question is open, and every later paint happens after the answer has already settled it.
@@ -327,7 +330,7 @@ function offerHarness(opts = {}) {
   const record = opts.record ?? ((event, o) => { recorded.push({ event, opts: o }); });
   // The installed test-strategy skill is faked unless a test needs the real resolution: the offer harness reads no files.
   const skill = skillPath ?? (() => "/pi/agent/skills/test-strategy/SKILL.md");
-  tppExtension(pi, { optedOut: () => optedOut, env, exec, head, probe, record, spawnPi: fakeSpawnPi, signal, childTimeoutMs, skillPath: skill });
+  tppExtension(pi, { optedOut: () => optedOut, env: delegatedChild ? { ...env, [CHILD_ENV_GUARD]: "1" } : env, exec, head, probe, record, spawnPi: fakeSpawnPi, signal, childTimeoutMs, skillPath: skill });
   // The cancellable loader the run shows while the child works: the harness presses Escape when a test asks it to.
   const screens = [];
   const pressEscape = () => { for (const screen of screens) if (!screen.finished()) screen.component.handleInput?.("escape"); };
@@ -696,6 +699,266 @@ test("a delegated child session never asks the TSP question nor touches the find
   assert.deepEqual(child.asked, []);
   assert.deepEqual(child.calls, []);
   assert.deepEqual(child.sent, []);
+});
+
+// --- Feedback for a run this session delegated (#681) ------------------------------------------
+// The toggles as an install that asks for feedback has them: feedback and auto-run on, headless-loop off.
+const feedbackOn = { stdout: JSON.stringify({ features: [{ id: "feedback", enabled: true }, { id: "auto-run", enabled: true }, { id: "headless-loop", enabled: false }] }), stderr: "", code: 0 };
+const feedbackOff = { stdout: JSON.stringify({ features: [{ id: "feedback", enabled: false }, { id: "auto-run", enabled: true }] }), stderr: "", code: 0 };
+const INSTALLED_SKILL = "/home/u/.pi/agent/skills/test-strategy/SKILL.md";
+// The one request a delegated run makes of tsp: the template. Nothing else is asked of the child's run.
+const TEMPLATE_FEEDBACK = () => ({ "--template": { stdout: TEMPLATE, stderr: "", code: 0 } });
+
+/**
+ * One parent and one child, as Pi runs them: two processes, two session branches, one agent dir. The child inherits
+ * the parent's session id in its environment, which is the whole channel, and its turn runs TSP the way a delegated
+ * reviewer does — by loading the skill.
+ */
+function delegatedPair(agentDir, opts = {}) {
+  const { parentSession = "sess-parent-1", childSession = "sess-child-1", parent = {}, child = {} } = opts;
+  const h = offerHarness({
+    hasUI: false, child: true, ...child,
+    env: { [PARENT_SESSION_ENV]: parentSession, PI_CODING_AGENT_DIR: agentDir, ...(child.env ?? {}) },
+    sessionId: childSession,
+  });
+  const owner = offerHarness({
+    status: feedbackOn, findings: TEMPLATE_FEEDBACK(), ...parent,
+    env: { PI_CODING_AGENT_DIR: agentDir, ...(parent.env ?? {}) },
+    sessionId: parentSession,
+  });
+  return { child: h, owner };
+}
+
+const feedbackRequests = (h) => h.calls.filter((c) => c.argv[0] === "feedback" && c.argv[1] === "--template");
+
+/** One temporary agent dir per test; the body is awaited first, because an async body still runs after it returns. */
+async function withAgentDir(body) {
+  const agentDir = mkdtempSync(join(tmpdir(), "tsp-delegated-"));
+  try { return await body(agentDir); } finally { rmSync(agentDir, { recursive: true, force: true }); }
+}
+
+const spoolDir = (agentDir) => join(agentDir, "tsp", "delegated-runs");
+const spoolPath = (agentDir, owner, key) => join(spoolDir(agentDir), `${owner}.${key}.json`);
+
+/** Drops a record into the spool exactly where a child would leave one: the layout is the contract this pins. */
+function leaveRecord(agentDir, owner, key, body = JSON.stringify({ cwd: "/repo" })) {
+  mkdirSync(spoolDir(agentDir), { recursive: true });
+  writeFileSync(spoolPath(agentDir, owner, key), body);
+  return spoolPath(agentDir, owner, key);
+}
+
+/** An owner harness that reads these toggles and prints a template: the one shape the delegated offer answers. */
+const ownedHarness = (agentDir, owner, extra = {}) =>
+  offerHarness({ status: feedbackOn, findings: TEMPLATE_FEEDBACK(), sessionId: owner, env: { PI_CODING_AGENT_DIR: agentDir }, ...extra });
+
+test("a delegated TSP run offers its feedback to the session that owns the chat (#681)", () => withAgentDir(async (agentDir) => {
+  const { child, owner } = delegatedPair(agentDir);
+  await child.run("haz el TSP", [["read", INSTALLED_SKILL]]);
+  assert.deepEqual(child.sent, [], "a child has nobody to answer, so it asks nothing itself");
+  assert.deepEqual(child.calls, [], "and it runs no loop step of its own");
+  await owner.run("review PR 1923", [["read", "a.go"]]);
+  assert.equal(owner.sent.length, 1, "the session that owns the chat asks the one question the child could not");
+  assert.ok(owner.sent[0].startsWith(FEEDBACK_LEAD), owner.sent[0]);
+  assert.equal(feedbackRequests(owner).length, 1, "exactly one feedback request, for the one run");
+  await owner.run("keep going", [["read", "a.go"]]);
+  assert.equal(feedbackRequests(owner).length, 1, "the record is consumed once, so no later settle asks again");
+}));
+
+test("a delegated run arms nothing without a run, without the toggle, or from another session (#681)", () => withAgentDir(async (agentDir) => {
+  const noSkill = delegatedPair(agentDir, { parentSession: "sess-parent-a", childSession: "sess-child-a" });
+  await noSkill.child.run("change a", [["read", "a.go"]]);
+  await noSkill.owner.run("review the PR", [["read", "a.go"]]);
+  assert.deepEqual(noSkill.owner.sent, [], "a child that never loaded the skill ran no TSP to report");
+  assert.deepEqual(feedbackRequests(noSkill.owner), [], "and no template is asked of tsp");
+
+  const off = delegatedPair(agentDir, { parentSession: "sess-parent-b", childSession: "sess-child-b", parent: { status: feedbackOff } });
+  await off.child.run("haz el TSP", [["read", INSTALLED_SKILL]]);
+  await off.owner.run("review the PR", [["read", "a.go"]]);
+  assert.deepEqual(off.owner.sent, [], "with feedback switched off the parent stays silent");
+  assert.deepEqual(feedbackRequests(off.owner), [], "and asks tsp for nothing");
+
+  const other = delegatedPair(agentDir, { parentSession: "sess-parent-c", childSession: "sess-child-c" });
+  await other.child.run("haz el TSP", [["read", INSTALLED_SKILL]]);
+  const mine = offerHarness({ status: feedbackOn, findings: TEMPLATE_FEEDBACK(), sessionId: "sess-parent-d", env: { PI_CODING_AGENT_DIR: agentDir } });
+  await mine.run("review the PR", [["read", "a.go"]]);
+  assert.deepEqual(mine.sent, [], "another session's record never arms this session");
+  assert.deepEqual(feedbackRequests(mine), []);
+
+  const elsewhere = delegatedPair(agentDir, { parentSession: "sess-parent-e", childSession: "sess-child-e", child: { cwd: "/other" } });
+  await elsewhere.child.run("haz el TSP", [["read", INSTALLED_SKILL]]);
+  await elsewhere.owner.run("review the PR", [["read", "a.go"]]);
+  assert.deepEqual(elsewhere.owner.sent, [], "a run in another directory is not this turn's run");
+  assert.deepEqual(feedbackRequests(elsewhere.owner), []);
+}));
+
+test("a delegated run asks for feedback and nothing else: no findings step, no loop, no closing line (#681)", () => withAgentDir(async (agentDir) => {
+  const { child, owner } = delegatedPair(agentDir, { parentSession: "sess-parent-h", childSession: "sess-child-h" });
+  await child.run("haz el TSP", [["read", INSTALLED_SKILL]]);
+  await owner.run("review PR 1923", [["read", "a.go"]]);
+  assert.deepEqual(owner.calls.map((c) => c.argv), [["status", "--json"], ["feedback", "--template"]], "the parent reads the toggle and asks for the template, never for a findings step");
+  assert.deepEqual(owner.sent.length, 1, "one message, the feedback request");
+  assert.ok(owner.sent[0].startsWith(FEEDBACK_LEAD), owner.sent[0]);
+  const state = owner.entries.filter((e) => e.customType === "tsp-state").at(-1).data;
+  assert.equal(state.ran, false, "the parent did not run TSP, so the branch is not marked as having run one");
+  assert.equal(state.loop, undefined, "and no loop state is invented for work it did not do");
+  assert.equal(state.pending, "", "nothing is held back behind the feedback turn");
+  // The feedback run itself is the last thing this session is sent: no closing line follows it.
+  await owner.run(owner.sent[0], []);
+  assert.deepEqual(owner.sent.length, 1, "the feedback turn sends nothing after itself");
+}));
+
+test("a session whose agent already submitted the report is not asked for it twice (#681)", () => withAgentDir(async (agentDir) => {
+  const { child, owner } = delegatedPair(agentDir, { parentSession: "sess-parent-f", childSession: "sess-child-f" });
+  await child.run("haz el TSP", [["read", INSTALLED_SKILL]]);
+  await owner.run("review the PR", [["bash", "tsp feedback --file /tmp/report.md", false, "recorded paid feedback for tsp-1\n"]]);
+  assert.deepEqual(feedbackRequests(owner), [], "the report is already in, so the run costs the agent nothing");
+  assert.deepEqual(owner.sent, [], "and nothing else is sent for the delegated run either");
+}));
+
+test("the delegated runs a branch remembers are bounded, so its state cannot grow per delegation (#681)", () => withAgentDir(async (agentDir) => {
+  let seen = [];
+  for (let i = 0; i < MAX_DELEGATED_RUNS + 5; i += 1) seen = rememberDelegatedRun(seen, `child-${i}`);
+  assert.equal(seen.length, MAX_DELEGATED_RUNS, "the list is capped");
+  assert.equal(seen[0], "child-5", "the oldest ids are dropped, not the newest");
+  assert.equal(seen.at(-1), `child-${MAX_DELEGATED_RUNS + 4}`, "the newest id is kept");
+  assert.deepEqual(rememberDelegatedRun([], "one"), ["one"], "one id is one entry");
+
+  // A branch that already carries more ids than the cap rebuilds bounded, and stays bounded as it answers more runs.
+  const many = Array.from({ length: MAX_DELEGATED_RUNS + 10 }, (_, i) => `child-old-${i}`);
+  const entries = [{ type: "custom", customType: "tsp-state", data: { delegated: many } }];
+  const owner = offerHarness({ status: feedbackOn, findings: TEMPLATE_FEEDBACK(), entries, sessionId: "sess-parent-g", env: { PI_CODING_AGENT_DIR: agentDir } });
+  await owner.start();
+  assert.equal(recordDelegatedRun({ [PARENT_SESSION_ENV]: "sess-parent-g", PI_CODING_AGENT_DIR: agentDir }, "child-new", "/repo"), true, "the child leaves its record");
+  await owner.run("review PR 1923", [["read", "a.go"]]);
+  assert.ok(owner.sent[0].startsWith(FEEDBACK_LEAD), "the run is still answered");
+  const state = owner.entries.filter((e) => e.customType === "tsp-state").at(-1).data;
+  assert.equal(state.delegated.length, MAX_DELEGATED_RUNS, "the state entry stays within the cap");
+  assert.equal(state.delegated.at(-1), "child-new", "and it keeps the run it just answered");
+  assert.ok(!state.delegated.includes("child-old-0"), "the oldest ids are gone from the branch");
+}));
+
+test("a record that is not a plain file is refused, never opened, and swept (#681)", (t) => withAgentDir(async (agentDir) => {
+  const owner = "sess-parent-i";
+  // Outside the spool, so nothing here can be mistaken for this run's record.
+  const target = join(agentDir, "outside.json");
+  writeFileSync(target, JSON.stringify({ cwd: "/repo" }));
+  const link = spoolPath(agentDir, owner, "child-link");
+  mkdirSync(spoolDir(agentDir), { recursive: true });
+  symlinkSync(target, link);
+  const fifo = spoolPath(agentDir, owner, "child-fifo");
+  let pipe = true;
+  try { childProcess.execFileSync("mkfifo", [fifo]); } catch { pipe = false; }
+  const h = ownedHarness(agentDir, owner);
+  await h.run("review PR 1923", [["read", "a.go"]]);
+  assert.deepEqual(h.sent, [], "a link and a pipe arm nothing");
+  assert.equal(existsSync(link), false, "the symlink is swept by its own name");
+  assert.equal(readFileSync(target, "utf8"), JSON.stringify({ cwd: "/repo" }), "and what it pointed at is untouched");
+  if (pipe) assert.equal(existsSync(fifo), false, "the pipe is swept without ever being opened");
+  else t.diagnostic("mkfifo is not available: the pipe half of this test did not run");
+  // The spool still answers a record a child really leaves.
+  leaveRecord(agentDir, owner, "child-ok");
+  await h.run("review the PR", [["read", "a.go"]]);
+  assert.equal(h.sent.length, 1, "a valid record still asks once");
+  assert.ok(h.sent[0].startsWith(FEEDBACK_LEAD), h.sent[0]);
+}));
+
+test("an oversized, malformed or foreign record is refused and swept, not armed (#681)", () => withAgentDir(async (agentDir) => {
+  const owner = "sess-parent-j";
+  const big = leaveRecord(agentDir, owner, "child-big", "x".repeat(8192));
+  const bad = leaveRecord(agentDir, owner, "child-bad", "{not a record");
+  const foreign = leaveRecord(agentDir, owner, "child-nocwd", JSON.stringify({ cwd: 42 }));
+  const h = ownedHarness(agentDir, owner);
+  await h.run("review PR 1923", [["read", "a.go"]]);
+  assert.deepEqual(h.sent, [], "none of them is a run this session can answer");
+  for (const file of [big, bad, foreign]) assert.equal(existsSync(file), false, `${file} is swept`);
+  leaveRecord(agentDir, owner, "child-ok");
+  await h.run("review the PR", [["read", "a.go"]]);
+  assert.equal(h.sent.length, 1, "a record a child really leaves is still answered");
+  assert.equal(existsSync(spoolPath(agentDir, owner, "child-ok")), false, "and consumed exactly once");
+}));
+
+test("a headless settle leaves the record for the interactive settle of the same session (#681)", () => withAgentDir(async (agentDir) => {
+  const owner = "sess-parent-k";
+  const entries = [];
+  const env = { [PARENT_SESSION_ENV]: owner, PI_CODING_AGENT_DIR: agentDir };
+  assert.equal(recordDelegatedRun(env, "child-k", "/repo"), true, "the child leaves its record");
+  const headless = ownedHarness(agentDir, owner, { hasUI: false, entries });
+  await headless.run("review PR 1923", [["read", "a.go"]]);
+  assert.deepEqual(headless.sent, [], "a session without a UI has nobody to ask");
+  assert.equal(existsSync(spoolPath(agentDir, owner, "child-k")), true, "so the record waits instead of being marked answered");
+  const interactive = ownedHarness(agentDir, owner, { entries });
+  await interactive.start();
+  await interactive.run("review the PR", [["read", "a.go"]]);
+  assert.equal(interactive.sent.length, 1, "the same session, resumed interactively, asks once");
+  assert.ok(interactive.sent[0].startsWith(FEEDBACK_LEAD), interactive.sent[0]);
+  assert.equal(existsSync(spoolPath(agentDir, owner, "child-k")), false, "and the record is consumed then");
+}));
+
+test("a template that cannot be printed leaves the record for a later settle to answer (#681)", () => withAgentDir(async (agentDir) => {
+  const owner = "sess-parent-l";
+  const findings = {}; // no template: the fake tsp answers as one with feedback switched off does
+  const h = ownedHarness(agentDir, owner, { findings });
+  assert.equal(recordDelegatedRun({ [PARENT_SESSION_ENV]: owner, PI_CODING_AGENT_DIR: agentDir }, "child-l", "/repo"), true);
+  await h.run("review PR 1923", [["read", "a.go"]]);
+  assert.equal(feedbackRequests(h).length, 1, "the template is asked for");
+  assert.deepEqual(h.sent, [], "but nothing reaches the agent without one");
+  assert.equal(existsSync(spoolPath(agentDir, owner, "child-l")), true, "so the run is not marked answered");
+  findings["--template"] = { stdout: TEMPLATE, stderr: "", code: 0 };
+  await h.run("review the PR again", [["read", "a.go"]]);
+  assert.equal(h.sent.length, 1, "the next settle, with a working tsp, asks for that run");
+  assert.ok(h.sent[0].startsWith(FEEDBACK_LEAD), h.sent[0]);
+  assert.equal(existsSync(spoolPath(agentDir, owner, "child-l")), false, "and only then consumes it");
+}));
+
+test("stale spool leftovers are swept by age, and a delegated turn pays out no stale closing (#681)", () => withAgentDir(async (agentDir) => {
+  const owner = "sess-parent-m";
+  const old = Date.now() / 1000 - 25 * 60 * 60; // 25 hours ago: past both bounds
+  const half = join(spoolDir(agentDir), `${owner}.child-dead.json.1234.tmp`);
+  mkdirSync(spoolDir(agentDir), { recursive: true });
+  writeFileSync(half, "{");
+  utimesSync(half, old, old);
+  const elsewhere = leaveRecord(agentDir, owner, "child-elsewhere", JSON.stringify({ cwd: "/other" }));
+  utimesSync(elsewhere, old, old);
+  const freshElsewhere = leaveRecord(agentDir, owner, "child-elsewhere-fresh", JSON.stringify({ cwd: "/other" }));
+  // The branch still carries the closing line an earlier loop owed: somebody else's run never pays it out.
+  const entries = [{ type: "custom", customType: "tsp-state", data: { pendingClosing: "stop" } }];
+  const h = ownedHarness(agentDir, owner, { entries });
+  await h.start();
+  assert.equal(recordDelegatedRun({ [PARENT_SESSION_ENV]: owner, PI_CODING_AGENT_DIR: agentDir }, "child-m", "/repo"), true);
+  await h.run("review PR 1923", [["read", "a.go"]]);
+  assert.equal(h.sent.length, 1, "the one feedback request");
+  assert.ok(h.sent[0].startsWith(FEEDBACK_LEAD), h.sent[0]);
+  await h.run(h.sent[0], []);
+  assert.equal(h.sent.length, 1, "and nothing is paid out after the feedback turn");
+  assert.equal(existsSync(half), false, "the half-written record is swept");
+  assert.equal(existsSync(elsewhere), false, "another directory's record is swept once it is old enough");
+  assert.equal(existsSync(freshElsewhere), true, "a fresh one is left for the settle it belongs to");
+}));
+
+test("a second TSP run in one delegated child leaves its own record (#681)", () => withAgentDir(async (agentDir) => {
+  const { child, owner } = delegatedPair(agentDir, { parentSession: "sess-parent-n", childSession: "sess-child-n" });
+  await child.run("haz el TSP", [["read", INSTALLED_SKILL]]);
+  await owner.run("review PR 1923", [["read", "a.go"]]);
+  assert.equal(feedbackRequests(owner).length, 1, "the first run is answered");
+  await child.run("haz el TSP", [["read", INSTALLED_SKILL]]);
+  await owner.run("review the fix", [["read", "a.go"]]);
+  assert.equal(feedbackRequests(owner).length, 2, "a run is answered once, not a child once");
+  assert.equal(owner.sent.length, 2);
+}));
+
+test("the session that owns the chat hands its id to what it spawns, and a child never claims one (#681)", async () => {
+  const before = process.env[PARENT_SESSION_ENV];
+  try {
+    const owner = offerHarness({ sessionId: "sess-owner-42" });
+    await owner.start();
+    assert.equal(process.env[PARENT_SESSION_ENV], "sess-owner-42", "a process this session spawns inherits the id it answers to");
+    const child = offerHarness({ child: true, sessionId: "sess-child-43" });
+    await child.start();
+    assert.equal(process.env[PARENT_SESSION_ENV], "sess-owner-42", "a child leaves the chat where it is: its runs belong to the session above it");
+  } finally {
+    if (before === undefined) delete process.env[PARENT_SESSION_ENV];
+    else process.env[PARENT_SESSION_ENV] = before;
+  }
 });
 
 test("a TSP run ends by recording its witnesses, then shows the review of every finding", async () => {
