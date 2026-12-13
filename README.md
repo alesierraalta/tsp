@@ -1258,7 +1258,14 @@ is no test; editing the code again voids it, and it is refused when a plan exist
 tests is inferred for Go (`go test` on their packages), Python (`<interpreter> -m pytest` on the changed
 `.py` tests) and Node (`node --test`). The Python interpreter is that of the repository's virtual
 environment nearest the changed tests (a directory holding `pyvenv.cfg`), else `python3`, and the printed
-suite names it. A test file pytest cannot import is reported as `could not collect: <file> (<reason>)`
+suite names it. That environment outlives the copy it judges: the judged tree is extracted from a revision, so it
+carries no `.venv` of its own, while the interpreter's editable installs (`.pth`) can pin the checkout or worktree
+they were installed from, as an inherited `PYTHONPATH` can too. Before a Python suite runs, every package the
+judged tree declares is resolved with that interpreter from the tree's root, and a package that resolves outside
+the tree makes the change unjudgeable with the foreign path named — never a verdict computed from code the tree
+does not hold. A repository with no environment is judged by `python3`, and an import that interpreter cannot
+perform is answered as `the judged copy has no environment of its own` with the remedy (`--suite`, for example
+`uv run pytest`) instead of the bare `ImportError`. A test file pytest cannot import is reported as `could not collect: <file> (<reason>)`
 and is never counted as a witness; the tests that did collect are still judged. When `package.json`'s `scripts.test` starts with
 `jest` or `vitest` (optionally through `npx`), infer `npx jest` or `npx vitest run`
 on the changed files instead. Other runners, including Cargo, need `--suite`. When the tests cannot be run one
