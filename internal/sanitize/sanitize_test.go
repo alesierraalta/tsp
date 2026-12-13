@@ -208,6 +208,36 @@ func TestVerifyAcceptsPseudonyms(t *testing.T) {
 	}
 }
 
+// A review report that names the route it is about ("the /logout route") describes a route, not a
+// directory, and the guard exists to keep personal file paths out of the ledger rather than to refuse
+// routes. The residual is part of the rule: a bare single segment that happens to be a name is accepted
+// too, because nothing short of a dictionary can tell a route from a one-word name.
+func TestVerifyAcceptsASingleSegmentRoute(t *testing.T) {
+	for _, value := range []string{
+		"/logout", "/health", "/login", "the /logout route", "/alejandro", "/home-alice", "/home_alice", "/home-page", "/tmp_upload",
+	} {
+		if err := Verify(value); err != nil {
+			t.Errorf("verify(%q) = %v, want the single segment accepted", value, err)
+		}
+	}
+
+	// A method and a path already reach the ledger as an endpoint placeholder, so the guard never sees it.
+	if got, err := Field("GET /logout", true); err != nil || got != "a GET endpoint" {
+		t.Fatalf("field(%q) = %q, %v, want a GET endpoint", "GET /logout", got, err)
+	}
+}
+
+// Every value below is unmistakably a personal filesystem path, and the guard keeps refusing each.
+func TestVerifyRefusesARealAbsolutePath(t *testing.T) {
+	for _, value := range []string{
+		"/home/u/x", "/Users/u/x", "/etc/passwd", "/tmp/x", "/var/lib/x", "/root", "/home", "/tmp", "~/x", `C:\Users\x`,
+	} {
+		if err := Verify(value); err == nil {
+			t.Errorf("verify(%q) = nil, want an absolute-path refusal", value)
+		}
+	}
+}
+
 func TestIDRefusesToSealWithoutAKey(t *testing.T) {
 	var nilKey *Key
 	for _, key := range []*Key{nilKey, &Key{}} {
