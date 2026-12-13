@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import childProcess from "node:child_process";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -738,7 +738,8 @@ async function withAgentDir(body) {
 }
 
 const spoolDir = (agentDir) => join(agentDir, "tsp", "delegated-runs");
-const spoolPath = (agentDir, owner, key) => join(spoolDir(agentDir), `${owner}.${key}.json`);
+// The owner and the run are separated by a character no id can hold, so the owner is read exactly (#688).
+const spoolPath = (agentDir, owner, key) => join(spoolDir(agentDir), `${owner}~${key}.json`);
 
 /** Drops a record into the spool exactly where a child would leave one: the layout is the contract this pins. */
 function leaveRecord(agentDir, owner, key, body = JSON.stringify({ cwd: "/repo" })) {
@@ -944,6 +945,81 @@ test("a second TSP run in one delegated child leaves its own record (#681)", () 
   await owner.run("review the fix", [["read", "a.go"]]);
   assert.equal(feedbackRequests(owner).length, 2, "a run is answered once, not a child once");
   assert.equal(owner.sent.length, 2);
+}));
+
+// --- The delegated spool's own edges (#688) -----------------------------------------------------
+
+test("a report given in the delegated turn ends its record, so no later turn asks again (#688)", () => withAgentDir(async (agentDir) => {
+  const { child, owner } = delegatedPair(agentDir, { parentSession: "sess-parent-o", childSession: "sess-child-o" });
+  await child.run("haz el TSP", [["read", INSTALLED_SKILL]]);
+  assert.equal(readdirSync(spoolDir(agentDir)).length, 1, "the child left its record");
+  // The agent submits the report itself in the same turn the record is waiting: asking next turn would count it twice.
+  await owner.run("review PR 1923", [["bash", "tsp feedback --file /tmp/report.md", false, "recorded paid feedback for tsp-1\n"]]);
+  assert.deepEqual(owner.sent, [], "the report is already in, so nothing is asked for it");
+  assert.deepEqual(readdirSync(spoolDir(agentDir)), [], "and the record that report answered is gone");
+  const state = owner.entries.filter((e) => e.customType === "tsp-state").at(-1).data;
+  assert.equal(state.delegated.length, 1, "the run is remembered as answered");
+  await owner.run("keep going", [["read", "a.go"]]);
+  assert.equal(feedbackRequests(owner).length, 0, "so a later turn never asks for a run already reported");
+  assert.deepEqual(owner.sent, [], "and sends nothing else for it");
+}));
+
+test("an owner id is matched exactly: a shorter id never adopts or sweeps a longer one's record (#688)", () => withAgentDir(async (agentDir) => {
+  const short = "a.b";
+  const long = "a.b.c";
+  assert.equal(recordDelegatedRun({ [PARENT_SESSION_ENV]: long, PI_CODING_AGENT_DIR: agentDir }, "child-long", "/repo"), true);
+  const shorter = ownedHarness(agentDir, short);
+  await shorter.run("review PR 1923", [["read", "a.go"]]);
+  assert.deepEqual(shorter.sent, [], "`a.b` is not the owner of `a.b.c`'s record");
+  assert.equal(readdirSync(spoolDir(agentDir)).length, 1, "and it neither consumes nor sweeps it");
+  const owner = ownedHarness(agentDir, long);
+  await owner.run("review PR 1923", [["read", "a.go"]]);
+  assert.equal(owner.sent.length, 1, "the owner still gets its own run");
+  assert.ok(owner.sent[0].startsWith(FEEDBACK_LEAD), owner.sent[0]);
+  assert.deepEqual(readdirSync(spoolDir(agentDir)), [], "and consumes it exactly once");
+}));
+
+test("a name in the older dot form arms nothing and is swept only once it is old (#688)", () => withAgentDir(async (agentDir) => {
+  const owner = "sess-parent-r";
+  const old = Date.now() / 1000 - 25 * 60 * 60;
+  mkdirSync(spoolDir(agentDir), { recursive: true });
+  const stale = join(spoolDir(agentDir), `${owner}.child-stale.json`);
+  const fresh = join(spoolDir(agentDir), `${owner}.child-fresh.json`);
+  writeFileSync(stale, JSON.stringify({ cwd: "/repo" }));
+  writeFileSync(fresh, JSON.stringify({ cwd: "/repo" }));
+  utimesSync(stale, old, old);
+  const h = ownedHarness(agentDir, owner);
+  await h.run("review PR 1923", [["read", "a.go"]]);
+  assert.deepEqual(h.sent, [], "a dot-named record cannot say which session owns it, so it arms nothing");
+  assert.equal(existsSync(stale), false, "an old one is swept as litter");
+  assert.equal(existsSync(fresh), true, "and a fresh one is left for the version that wrote it");
+}));
+
+test("a record the reader would refuse is never written (#688)", () => withAgentDir(async (agentDir) => {  const env = { [PARENT_SESSION_ENV]: "sess-parent-p", PI_CODING_AGENT_DIR: agentDir };
+  const tooLong = `/${'x'.repeat(8192)}`;
+  assert.equal(recordDelegatedRun(env, "child-p", tooLong), false, "a cwd the record cannot hold under the reader's bound makes no record");
+  assert.deepEqual(existsSync(spoolDir(agentDir)) ? readdirSync(spoolDir(agentDir)) : [], [], "so neither a record nor its scratch file is left behind");
+  assert.equal(recordDelegatedRun(env, "child-p", "/repo"), true, "a cwd that fits is still written");
+}));
+
+test("a directory in the spool is left alone, never recursed into or deleted (#688)", () => withAgentDir(async (agentDir) => {
+  const owner = "sess-parent-q";
+  // A directory shaped like one of this owner's records, holding a file: the settle must ignore both.
+  const shaped = join(spoolDir(agentDir), `${owner}~child-dir.json`);
+  mkdirSync(shaped, { recursive: true });
+  writeFileSync(join(shaped, "keep.txt"), "keep");
+  const outside = join(agentDir, "outside.json");
+  writeFileSync(outside, JSON.stringify({ cwd: "/repo" }));
+  const h = ownedHarness(agentDir, owner);
+  await h.run("review PR 1923", [["read", "a.go"]]);
+  assert.deepEqual(h.sent, [], "a directory is not a record");
+  assert.equal(readFileSync(join(shaped, "keep.txt"), "utf8"), "keep", "what it holds is untouched");
+  assert.equal(existsSync(outside), true, "and nothing outside the spool is touched either");
+  leaveRecord(agentDir, owner, "child-q");
+  await h.run("review the PR", [["read", "a.go"]]);
+  assert.equal(h.sent.length, 1, "the settle still answers a record a child really leaves");
+  assert.equal(feedbackRequests(h).length, 1);
+  assert.equal(existsSync(join(shaped, "keep.txt")), true, "and leaves the directory exactly as it found it");
 }));
 
 test("the session that owns the chat hands its id to what it spawns, and a child never claims one (#681)", async () => {

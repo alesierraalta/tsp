@@ -8,6 +8,7 @@
 // UX evidence for mode selection, not authentication or security authority. Gentle review
 // authority is never called; UI writes are guarded by ctx.hasUI.
 
+import { Buffer } from "node:buffer";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
@@ -324,6 +325,11 @@ export const PARENT_SESSION_ENV = "GENTLE_PI_TSP_PARENT_SESSION";
 const DELEGATED_RUN_DIR: readonly string[] = ["tsp", "delegated-runs"];
 const DELEGATED_RUN_TAIL = ".json";
 const DELEGATED_TMP_TAIL = ".tmp";
+/**
+ * What separates the owner from the run in a record's name. No id can hold it (the ledger's pattern is
+ * `[A-Za-z0-9._:-]`), so the owner is read exactly instead of by prefix: `a.b` is not the owner of `a.b.c` (#688).
+ */
+const DELEGATED_OWNER_DELIMITER = "~";
 /** A record is its owner, its key and `{"cwd":…}`: a few dozen bytes. Anything larger is not one, and is never read. */
 const DELEGATED_RUN_MAX_BYTES = 4096;
 /** How long a half-written record (the `.tmp` a rename replaces) may sit before it is swept. */
@@ -359,24 +365,20 @@ function recordKey(child: unknown, run?: unknown): string | undefined {
 
 /**
  * The file one record lives in, named after the session that owns the chat and the key of the run it answers. Both
- * halves are in the one id shape Pi hands over (the same shape the ledger accepts, which carries no path separator):
- * no other session pair can read it, and another directory's run can never be mistaken for this turn's.
+ * halves are in the one id shape Pi hands over (the same shape the ledger accepts, which carries no path separator),
+ * and the delimiter between them is one no id can hold: no other session pair can read it, the owner of a record is
+ * read exactly rather than by prefix, and another directory's run can never be mistaken for this turn's.
  */
 function recordFile(env: Readonly<Record<string, string | undefined>>, owner: unknown, key: unknown): string | undefined {
   const p = telemetrySession(owner);
   const k = telemetrySession(key);
   if (p === undefined || k === undefined) return undefined;
-  return join(agentDirOf(env), ...DELEGATED_RUN_DIR, `${p}.${k}${DELEGATED_RUN_TAIL}`);
+  return join(agentDirOf(env), ...DELEGATED_RUN_DIR, `${p}${DELEGATED_OWNER_DELIMITER}${k}${DELEGATED_RUN_TAIL}`);
 }
 
 /** Removes one spool entry by its own name: `unlink` never follows a link, so the link goes and its target stays. */
 function dropSpoolFile(file: string): void {
   try { unlinkSync(file); } catch { /* nothing to remove, or nothing this may remove */ }
-}
-
-/** True when a spool entry is older than `ttl`: an entry nobody can date is never swept. */
-function spooledLongerThan(file: string, now: number, ttl: number): boolean {
-  try { return now - lstatSync(file).mtimeMs > ttl; } catch { return false; }
 }
 
 /**
@@ -388,10 +390,14 @@ function spooledLongerThan(file: string, now: number, ttl: number): boolean {
 export function recordDelegatedRun(env: Readonly<Record<string, string | undefined>>, child: unknown, cwd: string, runId?: unknown): boolean {
   const file = recordFile(env, env[PARENT_SESSION_ENV], recordKey(child, runId));
   if (file === undefined) return false;
+  const body = JSON.stringify({ cwd });
+  // A record the reader would refuse is never written (#688): over the reader's bound it would be written only to be
+  // swept unread at the next settle, losing the offer it carried.
+  if (Buffer.byteLength(body, "utf8") > DELEGATED_RUN_MAX_BYTES) return false;
   try {
     mkdirSync(dirname(file), { recursive: true });
     const scratch = `${file}.${process.pid}${DELEGATED_TMP_TAIL}`;
-    writeFileSync(scratch, JSON.stringify({ cwd }), { encoding: "utf8", mode: 0o600 });
+    writeFileSync(scratch, body, { encoding: "utf8", mode: 0o600 });
     renameSync(scratch, file);
     return true;
   } catch { return false; }
@@ -408,8 +414,9 @@ export function dropDelegatedRun(env: Readonly<Record<string, string | undefined
  * branch has not answered yet, in this directory. Nothing is removed here — a record is dropped only once its request
  * has actually been attempted — but what can never be answered is swept as it is found: an entry that is not a plain
  * file (a symlink, a FIFO, a device: never opened, so a pipe cannot block the settle and a link cannot read or delete
- * what it points at), a record too large to be one, one that does not parse, one left half-written, and another
- * directory's record once it is old enough that no settle is coming for it.
+ * what it points at), a record too large to be one, one that does not parse, one left half-written, one named in the
+ * older dot format that cannot say which session owns it, and another directory's record once it is old enough that no
+ * settle is coming for it. A directory in the spool is not a record at all: it is ignored, never entered (#688).
  */
 export function pendingDelegatedRun(env: Readonly<Record<string, string | undefined>>, owner: unknown, cwd: string, seen: readonly string[] = []): string | undefined {
   const session = telemetrySession(owner);
@@ -421,12 +428,24 @@ export function pendingDelegatedRun(env: Readonly<Record<string, string | undefi
   let found: string | undefined;
   for (const name of names) {
     const file = join(dir, name);
-    if (name.endsWith(DELEGATED_TMP_TAIL)) { if (spooledLongerThan(file, now, DELEGATED_TMP_TTL_MS)) dropSpoolFile(file); continue; }
-    if (!name.startsWith(`${session}.`) || !name.endsWith(DELEGATED_RUN_TAIL)) continue;
-    const key = name.slice(session.length + 1, -DELEGATED_RUN_TAIL.length);
-    if (telemetrySession(key) === undefined) { dropSpoolFile(file); continue; }
     let stat: ReturnType<typeof lstatSync>;
     try { stat = lstatSync(file); } catch { continue; }
+    // A directory in the spool is not a record and is left exactly as it is: it is never entered and never removed,
+    // because `unlink` cannot remove one and removing what is inside it is not this settle's to do (#688).
+    if (stat.isDirectory()) continue;
+    if (name.endsWith(DELEGATED_TMP_TAIL)) { if (now - stat.mtimeMs > DELEGATED_TMP_TTL_MS) dropSpoolFile(file); continue; }
+    if (!name.endsWith(DELEGATED_RUN_TAIL)) continue;
+    const split = name.indexOf(DELEGATED_OWNER_DELIMITER);
+    if (split <= 0) {
+      // A name written before the delimiter existed (`.`, #688) cannot say which session owns it — `a.b` and `a.b.c`
+      // read the same dots — so it is no record here, and it is swept only once no settle is coming for it, exactly
+      // like another directory's record.
+      if (now - stat.mtimeMs > DELEGATED_MISMATCH_TTL_MS) dropSpoolFile(file);
+      continue;
+    }
+    if (name.slice(0, split) !== session) continue;
+    const key = name.slice(split + DELEGATED_OWNER_DELIMITER.length, -DELEGATED_RUN_TAIL.length);
+    if (telemetrySession(key) === undefined) { dropSpoolFile(file); continue; }
     if (!stat.isFile() || stat.size > DELEGATED_RUN_MAX_BYTES) { dropSpoolFile(file); continue; }
     let record: unknown;
     try { record = JSON.parse(readFileSync(file, "utf8")); } catch { dropSpoolFile(file); continue; }
@@ -2410,9 +2429,15 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         // A closing value an earlier loop left behind belongs to that loop: this run is somebody else's, and its
         // request is the last thing this session is sent for it.
         pendingClosing = undefined;
-        // A template that cannot be printed leaves the record where it is and remembers nothing, so a later settle
-        // with a working tsp asks for that run instead of losing it.
-        if (await queueFeedback("", undefined, true)) {
+        if (feedbackGiven) {
+          // The agent submitted the report itself while this record was pending, so asking would count one run twice
+          // (#688): the report answers it, and the run is remembered and dropped without a request of its own.
+          delegated = rememberDelegatedRun(delegated, delegatedRun);
+          dropDelegatedRun(env, sessionIdOf(ctx), delegatedRun);
+          persist();
+        } else if (await queueFeedback("", undefined, true)) {
+          // A template that cannot be printed leaves the record where it is and remembers nothing, so a later settle
+          // with a working tsp asks for that run instead of losing it.
           delegated = rememberDelegatedRun(delegated, delegatedRun);
           dropDelegatedRun(env, sessionIdOf(ctx), delegatedRun);
           persist();
