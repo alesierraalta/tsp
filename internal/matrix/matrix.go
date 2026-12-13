@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/alesierraalta/tsp/internal/plan"
 )
 
 // Verdict is the outcome of the suite in one environment.
@@ -89,23 +91,21 @@ func Declared(dir string) Declaration {
 	return Declaration{}
 }
 
-// DeclaredEnvironments reads "environments" from .tsp.json, sorted by name so the matrix runs in a stable order.
+// DeclaredEnvironments reads "environments" from the repository declaration through the shared reader,
+// sorted by name so the matrix runs in a stable order. The declaration names, the one-declaration rule and
+// the unknown, repeated and wrongly shaped keys are that reader's contract, so this package keeps only the
+// value's meaning: an object of environment name to spec.
 func DeclaredEnvironments(dir string) ([]Env, error) {
-	raw, err := os.ReadFile(filepath.Join(dir, ".tsp.json"))
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
+	var declared map[string]string
+	present, err := plan.DeclaredValue(dir, "environments", "an object of environment name to spec", nil, &declared)
 	if err != nil {
 		return nil, err
 	}
-	var decl struct {
-		Environments map[string]string `json:"environments"`
-	}
-	if err := json.Unmarshal(raw, &decl); err != nil {
-		return nil, fmt.Errorf(".tsp.json: %v", err)
+	if !present {
+		return nil, nil
 	}
 	var envs []Env
-	for name, spec := range decl.Environments {
+	for name, spec := range declared {
 		envs = append(envs, Env{Name: name, Spec: spec})
 	}
 	sort.Slice(envs, func(i, j int) bool { return envs[i].Name < envs[j].Name })

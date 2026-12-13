@@ -306,7 +306,7 @@ update [--check]  --check only checks and refreshes the cache; it never installs
 restore [--id <backup-id>] [--dry-run]   (default: the latest backup)
 repair [--config-dir <dir>] [--dry-run] [--force]
 feature list|enable|disable <id> [--preview]
---path: relative values resolve against the worktree root; absolute values are taken as given except in check, which refuses them, and check --base refuses a plan file altogether: a plan records a session, not a commit range. Without --path, use the plan declared in .tpp.json when there is one, else docs/testing/test-plan.md
+--path: relative values resolve against the worktree root; absolute values are taken as given except in check, which refuses them, and check --base refuses a plan file altogether: a plan records a session, not a commit range. Without --path, use the plan declared in .tsp.json when there is one, else docs/testing/test-plan.md; the legacy .tpp.json and .rdd-plus.json names are still read
 --run: a lowercase slug identifying the active run; plan gaps uses the declaration when omitted, while --all forces whole-document counts
 feedback [--config-dir <dir>] [--template] [--file <path>] [--plan <path>] [--summary] [--pending] [--mark-reviewed <token>]
 `
