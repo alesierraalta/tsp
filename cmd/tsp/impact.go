@@ -82,7 +82,9 @@ func runImpact(args []string) int {
 	report := impact.Build(root, changed, checked, deps)
 	if *asJSON {
 		out, _ := json.MarshalIndent(report, "", "  ")
-		fmt.Println(string(out))
+		if code := writeJSONDocument("impact", os.Stdout, out); code != 0 {
+			return code
+		}
 		return impact.Exit(report)
 	}
 	fmt.Println("source:", report.Source)

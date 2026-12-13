@@ -85,17 +85,16 @@ are stable for that command:
 | 1 | something was found and is owed: debt, findings, survivors, a broken combination, unchecked dependants, an unrequested difference, a failed environment, a refused row | `check`, `redcheck`, `probe`, `verify`, `rehearse`, `mutate`, `replay`, `matrix`, `impact`, `scan`, `killmatrix`, `findings record`, `plan add-finding`, `plan add-evidence`, `plan admit`, `doctor` |
 | 2 | usage error, or nothing could be judged or measured | dispatch, and the commands above for their unjudgeable arm |
 | 3 | the human decides: `stop`, or a commit is required first | `findings next` (stop), `findings record` (commit required), `killmatrix` (the matrix did not finish) |
-| 4 | a document the command checked could not be written | only `probe env --json`, `doctor --json`, `bench score`, `bench adjudicate` and `bench run`'s record; see below |
+| 4 | the machine-readable document could not be written | every `--json` command, `bench score`, `bench adjudicate` and `bench run`'s record; see below |
 
 `tsp gate` always exits 0: a hook that failed a host's turn would be worse than a missed audit.
 
-Exit 4 is not universal, and this page does not promise it is: only those five commands check that the
-write succeeded. The other `--json` writers do not answer 4 and do not all even notice — `status`,
-`check` and `mutate` return 0 silently, `plan count` answers for its own reasons (1 without a plan),
-`redcheck` returns 1, `findings next` returns 2, and `killmatrix --json <path>` writes to the file it
-names instead of stdout and is not one of the five either. That is a defect in the CLI, not a contract:
-[issue #676](https://github.com/alesierraalta/tsp/issues/676) tracks making the check uniform, and a
-script that must know its document landed has to read the five commands above.
+Every writer of a machine-readable document answers 4 when its document did not reach the consumer,
+whatever verdict the document would have carried, and names the failed write on stderr: a caller that
+received nothing must not read an ordinary code as delivery. That covers every `--json` command above,
+`bench score`, `bench adjudicate` and `bench run`'s record. `killmatrix --json <path>` writes to the file
+it names instead of stdout and answers 4 when that file cannot be written. Text output is not part of
+this contract: a human reading a terminal can see that nothing arrived.
 
 A command that documents no exit code returns 0 for success and a non-zero code for failure, but the
 specific failure code is not a promise unless the table above names it. `plan count`, for example,
@@ -390,23 +389,24 @@ printf '{"recording":"m.jsonl"}\n' > .tpp.json
 "$TSP" replay --before true --after true   # names m.jsonl, not "no recording source declared"
 ```
 
-Only the commands that check the write answer 4; the rest answer their ordinary code, which
-[issue #676](https://github.com/alesierraalta/tsp/issues/676) tracks (Linux, where `/dev/full` exists):
+Every `--json` writer answers 4 when its document is lost, and none of them reports a verdict the
+consumer never received (Linux, where `/dev/full` exists):
 
 ```sh
 rm .tpp.json && printf '{"gate":"never"}\n' > .tsp.json   # back to one clean declaration
 "$TSP" probe env . --json > /dev/full; echo $?    # 4: write /dev/stdout: no space left on device
 "$TSP" doctor --json      > /dev/full; echo $?    # 4, same reason
-"$TSP" status --json      > /dev/full; echo $?    # 0: the write is not checked yet
-"$TSP" check --json       > /dev/full; echo $?    # 0, same
-"$TSP" mutate --json      > /dev/full; echo $?    # 0, same
-"$TSP" redcheck --json    > /dev/full; echo $?    # 1
-"$TSP" findings next --json > /dev/full; echo $?  # 2
+"$TSP" status --json      > /dev/full; echo $?    # 4, same
+"$TSP" check --json       > /dev/full; echo $?    # 4, same
+"$TSP" mutate --json      > /dev/full; echo $?    # 4, same
+"$TSP" redcheck --json    > /dev/full; echo $?    # 4, same
+"$TSP" findings next --json > /dev/full; echo $?  # 4, same
+"$TSP" telemetry stats --json > /dev/full; echo $?  # 4, same
 ```
 
 And the sibling declarations, each closed:
 
 ```sh
 printf '{"layers":[],"bogus":1}\n' > .tsp-arch.json; "$TSP" probe arch --cwd .; echo $?
-# 2: .tsp-arch.json is not a valid declaration: unknown field "bogus"
+# 2: .tsp-arch.json is not a valid declaration: json: unknown field "bogus"
 ```

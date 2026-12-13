@@ -66,7 +66,9 @@ func runRehearse(args []string) int {
 			fmt.Fprintln(os.Stderr, "rehearse:", err)
 			return 2
 		}
-		fmt.Println(string(encoded))
+		if code := writeJSONDocument("rehearse", os.Stdout, encoded); code != 0 {
+			return code
+		}
 	} else {
 		for _, c := range combos {
 			line := fmt.Sprintf("%-24s %s", c.Name, c.Verdict)

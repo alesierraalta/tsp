@@ -32,7 +32,7 @@ func runProbeSurface(args []string) int {
 	if note := analysedNote(parsed.dir); note != "" {
 		fmt.Fprintln(stderr, "probe surface:", note)
 	}
-	if code := printSurfaceReport(report, parsed.asJSON, os.Stdout, stderr); code != 0 {
+	if code := printSurfaceReport(report, parsed.asJSON, os.Stdout); code != 0 {
 		return code
 	}
 	if report.Unguarded() > 0 {
@@ -47,7 +47,7 @@ type surfaceFlags struct {
 	asJSON bool
 }
 
-const surfaceHelp = "Usage of probe surface:\n  tsp probe surface [dir] [--cwd <dir>] [--base <ref>] [--json]\nLists, for each Go, JavaScript/TypeScript or Python function a change touches, the inputs and their origins,\nthe sensitive sinks reached, and whether a guard appears between them, with an empty verdict left for the model.\nGo is read with go/ast; JavaScript/TypeScript and Python rows are heuristic (a tokenizer and an indentation\nscan) and carry that fidelity on every row, next to the languages measured and the ones skipped.\nTest files are skipped: *_test.go for Go, and *.test.*, *.spec.*, test_*.py, *_test.py and every file\nunder a test, fixture or build directory for JavaScript/TypeScript and Python; the README lists the rule.\nExit 1: unguarded input-to-sink rows; 0: none; 2: nothing measurable or usage error. Never writes.\n"
+const surfaceHelp = "Usage of probe surface:\n  tsp probe surface [dir] [--cwd <dir>] [--base <ref>] [--json]\nLists, for each Go, JavaScript/TypeScript or Python function a change touches, the inputs and their origins,\nthe sensitive sinks reached, and whether a guard appears between them, with an empty verdict left for the model.\nGo is read with go/ast; JavaScript/TypeScript and Python rows are heuristic (a tokenizer and an indentation\nscan) and carry that fidelity on every row, next to the languages measured and the ones skipped.\nTest files are skipped: *_test.go for Go, and *.test.*, *.spec.*, test_*.py, *_test.py and every file\nunder a test, fixture or build directory for JavaScript/TypeScript and Python; the README lists the rule.\nExit 1: unguarded input-to-sink rows; 0: none; 2: nothing measurable or usage error; 4: the --json document could not be written. Never writes.\n"
 
 func parseSurfaceFlags(args []string, stderr io.Writer) (surfaceFlags, int, bool) {
 	fs := flag.NewFlagSet("probe surface", flag.ContinueOnError)
@@ -77,11 +77,10 @@ func parseSurfaceFlags(args []string, stderr io.Writer) (surfaceFlags, int, bool
 	return surfaceFlags{dir: dir, base: *base, asJSON: *asJSON}, 0, false
 }
 
-func printSurfaceReport(report surface.Report, asJSON bool, stdout, stderr io.Writer) int {
+func printSurfaceReport(report surface.Report, asJSON bool, stdout io.Writer) int {
 	if asJSON {
 		if err := json.NewEncoder(stdout).Encode(report); err != nil {
-			fmt.Fprintln(stderr, "probe surface:", err)
-			return 2
+			return jsonWriteFailed("probe surface", err)
 		}
 		return 0
 	}

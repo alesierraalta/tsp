@@ -52,6 +52,24 @@ import (
 // and exit 0 would say it arrived.
 const exitArtifact = bench.ExitArtifact
 
+// writeJSONDocument delivers one already-encoded machine-readable document and reports whether the consumer
+// received it. A document nobody got is not a document: every `--json` writer answers exitArtifact instead of
+// the verdict the document would have carried, because a caller that reads a truncated report as a whole one
+// acts on nothing. name is the prefix the failure carries on stderr, the one the command uses for its errors.
+func writeJSONDocument(name string, w io.Writer, body []byte) int {
+	if _, err := fmt.Fprintln(w, string(body)); err != nil {
+		return jsonWriteFailed(name, err)
+	}
+	return 0
+}
+
+// jsonWriteFailed names the document a command could not deliver and answers the code that says so. It serves
+// the writers that print to stdout and the one that writes the path `killmatrix --json` names.
+func jsonWriteFailed(name string, err error) int {
+	fmt.Fprintf(os.Stderr, "%s: the JSON report could not be written: %v\n", name, err)
+	return exitArtifact
+}
+
 const usage = `usage: tsp <command> [flags]
 
 commands:
@@ -88,7 +106,7 @@ commands:
            none declared a verified Gentle session (TSP_GENTLE_OBSERVATION) requires the run while
            every other caller asks. --json prints that level for a host, with the plan's still-open
            Findings rows as open_findings when the plan is what it consulted. Exit 1 when there is
-           something to do.
+           something to do, 4 when the --json document could not be written.
   redcheck run the tests added or changed since HEAD -- or since the commit --since names -- against
            that code and say which new tests fail there (defect witnesses) and which pass (they pin
            nothing). --since <rev> judges the tests the working tree changed against that commit
@@ -103,13 +121,14 @@ commands:
            new_code names the identifiers the changed tests reference and the base commit does not
            define, which is why such a package is a witness rather than unjudgeable.
            Exit 0 when at least one new test fails on the unmodified code, 1 when none does or none
-           was added, 2 when nothing could be judged
+           was added, 2 when nothing could be judged, 4 when the --json document could not be written
            ([--cwd <dir>] [--suite <test command>] [--timeout <duration>] [--since <rev>] [--falsify]
            [--json])
   verify   ask a second session, with no access to the writer's conversation, whether this change's
            tests mean anything: it freezes the candidate, hands over the diff, the plan and the
            check output, and accepts only a structured verdict. Exit 0 pinned, 1 findings,
-           2 the verifier could not answer (--session-cmd is required; --cwd, --base, --task,
+           2 the verifier could not answer, 4 when the --json document could not be written
+           (--session-cmd is required; --cwd, --base, --task,
            --include-untracked, --plan, --check-output, --redcheck-output, --timeout, --keep, --json)
   rehearse merge the committed change onto --base, alone and next to each --with ref, in throwaway
            worktrees, and judge each combination: clean, merge-conflict, suite-failure (--suite),
@@ -117,13 +136,15 @@ commands:
            change is unavailable, never clean. --prs adds every open pull request into the same base
            (listed with gh, fetched as pull/N/head; those touching the change's files first, at most
            --max-prs, from --remote) and a pr-selection entry naming what was rehearsed and skipped.
-           Exit 0 all clean, 1 a combination broke, 2 nothing broke but something could not be judged
+           Exit 0 all clean, 1 a combination broke, 2 nothing broke but something could not be judged,
+           4 when the --json document could not be written
            (--cwd, --only, --timeout, --json)
   findings record defect witnesses after a TSP run; check their state at the next review
            (record [--cwd <dir>] [--suite <test command>] [--timeout <duration>])
            (check [--cwd <dir>] [--timeout <duration>])
            (next [--cwd <dir>] [--timeout <duration>] [--json]: what the TSP loop owes now — fix, tsp,
-            done or stop; exit 0 done, 1 fix or tsp, 2 cannot judge, 3 stop: the user decides)
+            done or stop; exit 0 done, 1 fix or tsp, 2 cannot judge, 3 stop: the user decides,
+            4 when the --json document could not be written)
            (verdict F<n> rejected|wontfix --reason <why> | verdict F<n> clear)
   probe    env [dir] [--json]: report undelivered environment settings (read-only)
            arch [--base <ref>] [--json]: refuse an import edge this repository does not allow,
@@ -147,7 +168,7 @@ commands:
            and the JSON it reads back. It measures pytest suites only: it appends its own junit
            flags to --test-cmd, so a Go, JS or Rust test command produces no report and exits 2.
            Exit 0 every hunk killed, 1 uncovered hunks, 2 cannot run,
-           3 the matrix did not finish
+           3 the matrix did not finish, 4 when the --json document could not be written
            (--base <ref>, --src <path> (repeatable), --test-cmd <cmd>, --tests <path>... (repeatable),
            --timeout <sec>, --jobs <n>, --budget <min>, --json <path>, --instrument <path>,
            --python <exe>).
@@ -155,27 +176,30 @@ commands:
   mutate   mutate the production source the change touched and report the mutants no test kills.
            The engine is external (gremlins for Go, mutmut for Python, Stryker for JavaScript);
            the harness owns the scope, the budget and the gate. Exit 0 no survivor at the threshold,
-           1 survivors, 2 nothing was measured
+           1 survivors, 2 nothing was measured, 4 when the --json document could not be written
            (--cwd, --base, --max-mutants, --workers, --timeout, --fail-on-survivors, --json).
 
   replay   run recorded real inputs against the previous and the changed version and judge every difference:
            intended when the requirement names the input, unrequested otherwise. Declared noise (timestamps,
            ids) is removed first; a pattern that leaves no payload makes the input unavailable. Exit 0 no
            unrequested difference, 1 an unrequested difference or an intended change that did not happen,
-           2 nothing could be judged (--recording or "recording" in .tsp.json, --before, --after,
+           2 nothing could be judged, 4 when the --json document could not be written
+           (--recording or "recording" in .tsp.json, --before, --after,
            --intended, --normalize (repeatable), --timeout, --cwd, --json).
 
   matrix   run the suite in every environment the project declares and name the one that fails. An environment
            that cannot be provisioned is unavailable, never passed; one environment runs once and the matrix is
            not applicable; the minimum package.json engines or go.mod declares is owed. Exit 0 every environment
-           passed, 1 the suite failed in one, 2 one could not run or the declared minimum ran nowhere
+           passed, 1 the suite failed in one, 2 one could not run or the declared minimum ran nowhere,
+           4 when the --json document could not be written
            (--suite, --env name=path:<bin dir>|name=docker:<image> (repeatable) or "environments" in .tsp.json,
            --timeout, --cwd, --json).
 
   impact   list what depends on the symbols the change touched since --base, unchanged callers first, so a sweep
            probes them before its budget runs out. Uses the project's CodeGraph index when it has one, else a
            whole-word text search, and says which. --checked names the dependants already probed. Exit 0 every
-           dependant checked, 1 some are unchecked, 2 the change could not be read (--base, --checked, --cwd, --json).
+           dependant checked, 1 some are unchecked, 2 the change could not be read, 4 when the --json
+           document could not be written (--base, --checked, --cwd, --json).
 
   calibrate seed sealed defects into a throwaway worktree so a testing run can be measured against ground
            truth it never sees: applies K deterministic mutations, writes the answer key outside the tree
@@ -185,7 +209,8 @@ commands:
 
   scan     bring a scanner's real findings into the change: runs gitleaks when it is installed, or
            reads a SARIF report another tool wrote, and keeps only the files the change touched.
-           Exit 0 nothing at the gated level, 1 findings, 2 nothing was scanned
+           Exit 0 nothing at the gated level, 1 findings, 2 nothing was scanned,
+           4 when the --json document could not be written
            (--cwd, --base, --sarif, --level, --timeout, --json).
 
 flags shared by gate, setup, sync, doctor, uninstall, feedback, repair:
@@ -456,7 +481,7 @@ func runProbe(args []string) int {
 }
 
 // probeHelp names every probe and what its exit codes mean.
-const probeHelp = "Usage of probe:\n  tsp probe env [dir] [--json]\n  tsp probe quality [--cwd <dir>] [--base <ref>] [--max-complexity <n>] [--dup-window <n>] [--json]\n  tsp probe arch [--cwd <dir>] [--base <ref>] [--rules <file>] [--json]\n  tsp probe surface [--cwd <dir>] [--base <ref>] [--json]\nReports literal environment reads absent from deploy artifacts with deployed siblings, the hygiene of the\nlines a change touches (complex functions, blocks copied inside the change) for the languages that have an adapter,\nthe import edges a change added that <repo>/.tsp-arch.json refuses, naming the layer, and the selector when one is declared,\nof a rule that would judge nothing, or the per-function input/sink/guard inventory for the Go, JavaScript/TypeScript and Python functions touched by a change.\nExit 1: findings (or unguarded rows); 0: clean (probe surface still prints guarded rows); 2: usage error or nothing measurable. Never writes to the scanned tree.\n"
+const probeHelp = "Usage of probe:\n  tsp probe env [dir] [--json]\n  tsp probe quality [--cwd <dir>] [--base <ref>] [--max-complexity <n>] [--dup-window <n>] [--json]\n  tsp probe arch [--cwd <dir>] [--base <ref>] [--rules <file>] [--json]\n  tsp probe surface [--cwd <dir>] [--base <ref>] [--json]\nReports literal environment reads absent from deploy artifacts with deployed siblings, the hygiene of the\nlines a change touches (complex functions, blocks copied inside the change) for the languages that have an adapter,\nthe import edges a change added that <repo>/.tsp-arch.json refuses, naming the layer, and the selector when one is declared,\nof a rule that would judge nothing, or the per-function input/sink/guard inventory for the Go, JavaScript/TypeScript and Python functions touched by a change.\nExit 1: findings (or unguarded rows); 0: clean (probe surface still prints guarded rows); 2: usage error or nothing measurable; 4: the --json document could not be written. Never writes to the scanned tree.\n"
 
 // envFlags are the environment probe's inputs after parsing.
 type envFlags struct {
@@ -522,8 +547,7 @@ func parseProbeEnvArgs(args []string) (envFlags, int) {
 func printEnvFindings(findings []probe.Finding, asJSON bool) int {
 	if asJSON {
 		if err := json.NewEncoder(os.Stdout).Encode(findings); err != nil {
-			fmt.Fprintln(os.Stderr, "probe:", err)
-			return exitArtifact
+			return jsonWriteFailed("probe", err)
 		}
 		return 0
 	}
@@ -791,8 +815,7 @@ func runStatus(args []string) int {
 			fmt.Fprintln(os.Stderr, "status:", err)
 			return 1
 		}
-		fmt.Println(string(encoded))
-		return 0
+		return writeJSONDocument("status", os.Stdout, encoded)
 	}
 	fmt.Printf("State root: %s\nState exists: %s\nInstalled version: %s\nAvailable version: %s\n\nFeatures:\n", report.StateRoot, yesNo(report.StateExists), report.InstalledVersion, report.AvailableVersion)
 	fmt.Println("ID\tTitle\tState")
@@ -1227,8 +1250,7 @@ func runDoctor(args []string) int {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(report); err != nil {
-			fmt.Fprintln(os.Stderr, "doctor:", err)
-			return exitArtifact
+			return jsonWriteFailed("doctor", err)
 		}
 	} else {
 		fmt.Print(report.String())
@@ -1433,7 +1455,9 @@ func printCheckVerdict(res check.Result) int {
 		fmt.Fprintln(os.Stderr, "check: the verdict could not be encoded: "+err.Error())
 		return 2
 	}
-	fmt.Println(string(body))
+	if code := writeJSONDocument("check", os.Stdout, body); code != 0 {
+		return code
+	}
 	return res.Exit
 }
 
@@ -1449,7 +1473,7 @@ func firstLine(text string) string {
 
 // runRedcheck tells a testing agent which of its new tests pin nothing: they pass on the code HEAD holds.
 // findingsHelp is the findings command's own usage: its subcommands and the flags each documents.
-const findingsHelp = "Usage of findings:\n  tsp findings record [--cwd <dir>] [--suite <cmd>] [--since <rev>] [--class <familia>] [--timeout <duration>]\n  tsp findings check [--cwd <dir>] [--timeout <duration>]\n  tsp findings next [--cwd <dir>] [--timeout <duration>] [--json]\n  tsp findings verdict F<n> rejected|wontfix --reason <why> | verdict F<n> clear [--cwd <dir>]\nSupported suites: go test, pytest, node --test, jest, vitest run (also npx), cargo test.\nCargo witnesses must be in recognized test files (e.g. tests/), not inline unit tests.\n--class remembers the class of the witnesses this round pins for this repository; a record without it remembers nothing.\nrecord exits 0 when witnesses are recorded, 1 when none are found, 2 on error, or 3 when a commit is required (no round recorded).\nnext answers what the TSP loop owes now: fix, tsp, done or stop (exit 1, 1, 0, 3; 2 cannot judge).\n"
+const findingsHelp = "Usage of findings:\n  tsp findings record [--cwd <dir>] [--suite <cmd>] [--since <rev>] [--class <familia>] [--timeout <duration>]\n  tsp findings check [--cwd <dir>] [--timeout <duration>]\n  tsp findings next [--cwd <dir>] [--timeout <duration>] [--json]\n  tsp findings verdict F<n> rejected|wontfix --reason <why> | verdict F<n> clear [--cwd <dir>]\nSupported suites: go test, pytest, node --test, jest, vitest run (also npx), cargo test.\nCargo witnesses must be in recognized test files (e.g. tests/), not inline unit tests.\n--class remembers the class of the witnesses this round pins for this repository; a record without it remembers nothing.\nrecord exits 0 when witnesses are recorded, 1 when none are found, 2 on error, or 3 when a commit is required (no round recorded).\nnext answers what the TSP loop owes now: fix, tsp, done or stop (exit 1, 1, 0, 3; 2 cannot judge; 4 when the --json document could not be written).\n"
 
 func runFindings(args []string) int {
 	if len(args) == 0 || (args[0] != "record" && args[0] != "check" && args[0] != "next" && args[0] != "verdict") {
@@ -1510,9 +1534,13 @@ func runFindings(args []string) int {
 			fmt.Print(answer.Text())
 			return next
 		}
-		if err := json.NewEncoder(os.Stdout).Encode(answer); err != nil {
+		body, err := json.Marshal(answer)
+		if err != nil {
 			fmt.Fprintln(os.Stderr, "tsp findings:", err)
 			return 2
+		}
+		if code := writeJSONDocument("tsp findings", os.Stdout, body); code != 0 {
+			return code
 		}
 		return next
 	default:
@@ -1647,7 +1675,9 @@ func writeRedcheckJSON(v any, code int) int {
 		fmt.Fprintln(os.Stderr, "tsp redcheck: encode json:", err)
 		return 2
 	}
-	fmt.Println(string(body))
+	if wrote := writeJSONDocument("tsp redcheck", os.Stdout, body); wrote != 0 {
+		return wrote
+	}
 	return code
 }
 
@@ -2109,8 +2139,7 @@ func runPlan(args []string) int {
 		_, evidenceRows := plan.Table(string(data), "Evidence ledger")
 		if *jsonOut {
 			out, _ := json.Marshal(map[string]int{"findings": len(findingsRows), "evidence": len(evidenceRows)})
-			fmt.Println(string(out))
-			return 0
+			return writeJSONDocument("plan count", os.Stdout, out)
 		}
 		fmt.Printf("%d finding(s), %d evidence row(s)\n", len(findingsRows), len(evidenceRows))
 		return 0

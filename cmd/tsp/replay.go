@@ -98,7 +98,9 @@ func runReplay(args []string) int {
 	}
 	if *asJSON {
 		out, _ := json.MarshalIndent(results, "", "  ")
-		fmt.Println(string(out))
+		if code := writeJSONDocument("replay", os.Stdout, out); code != 0 {
+			return code
+		}
 	} else {
 		for _, r := range results {
 			line := fmt.Sprintf("%-24s %s", r.Name, r.Verdict)

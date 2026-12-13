@@ -58,15 +58,14 @@ func runMutate(args []string) int {
 	return 0
 }
 
-// printMutateJSON writes the machine report.
+// printMutateJSON writes the machine report; a non-zero code means the document was not delivered.
 func printMutateJSON(report mutate.Report) int {
 	encoded, err := json.MarshalIndent(report, "", "  ")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "mutate:", err)
 		return 2
 	}
-	fmt.Println(string(encoded))
-	return 0
+	return writeJSONDocument("mutate", os.Stdout, encoded)
 }
 
 // printMutateReport states what was counted, what was judged, and what nobody judged, because a

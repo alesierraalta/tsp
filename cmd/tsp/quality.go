@@ -28,7 +28,7 @@ func runProbeQuality(args []string) int {
 	if note := analysedNote(parsed.dir); note != "" {
 		fmt.Fprintln(stderr, "probe quality:", note)
 	}
-	if code := printQualityReport(report, parsed.asJSON, stderr); code != 0 {
+	if code := printQualityReport(report, parsed.asJSON); code != 0 {
 		return code
 	}
 	if len(report.Findings) > 0 {
@@ -63,7 +63,7 @@ type qualityFlags struct {
 }
 
 // parseQualityFlags reads the probe's arguments; a non-zero code is the exit the caller returns.
-const qualityHelp = "Usage of probe quality:\n  tsp probe quality [dir] [--cwd <dir>] [--base <ref>] [--max-complexity N] [--dup-window N] [--json]\nReports duplication and complexity inside the lines a change touches, and names the languages it cannot\nmeasure. --base compares that ref with the working tree.\nExit 1: findings; 0: clean (no text output); 2: nothing measurable or usage error. Never writes.\n"
+const qualityHelp = "Usage of probe quality:\n  tsp probe quality [dir] [--cwd <dir>] [--base <ref>] [--max-complexity N] [--dup-window N] [--json]\nReports duplication and complexity inside the lines a change touches, and names the languages it cannot\nmeasure. --base compares that ref with the working tree.\nExit 1: findings; 0: clean (no text output); 2: nothing measurable or usage error; 4: the --json document could not be written. Never writes.\n"
 
 func parseQualityFlags(args []string, stderr io.Writer) (qualityFlags, int) {
 	fs := flag.NewFlagSet("probe quality", flag.ContinueOnError)
@@ -93,11 +93,10 @@ func parseQualityFlags(args []string, stderr io.Writer) (qualityFlags, int) {
 }
 
 // printQualityReport writes the report; a non-zero code means the output could not be written.
-func printQualityReport(report quality.Report, asJSON bool, stderr io.Writer) int {
+func printQualityReport(report quality.Report, asJSON bool) int {
 	if asJSON {
 		if err := json.NewEncoder(os.Stdout).Encode(report); err != nil {
-			fmt.Fprintln(stderr, "probe quality:", err)
-			return 2
+			return jsonWriteFailed("probe quality", err)
 		}
 		return 0
 	}
