@@ -1326,6 +1326,17 @@ judged tree holds, so a wrapper you edited but did not commit is not the one tha
 Production source is `.ts .tsx .js .jsx .mjs .cjs .py .go .rs .java .rb .php .cs .swift .kt .scala .ex
 .exs .sql`, outside test and spec names and outside test, fixture, vendored, build and `.claude`
 directories; a migration on its own is production source, and it owes its test like any other change.
+A shell script (`.sh`, `.bash`) is production source too, and so is the YAML that decides what ships or
+runs: any `.yml`/`.yaml` under `.github/workflows/` or `.github/actions/`, `.gitlab-ci.yml`, a compose
+file (`docker-compose*.yml`, `compose*.yaml`), and any `.yml`/`.yaml` under a `deploy`, `deployment`,
+`deployments`, `k8s`, `kubernetes`, `helm`, `charts`, `ansible`, `playbooks`, `.circleci` or `.buildkite`
+tree. A name that would mark source as a test does not shadow a manifest — `docker-compose.test.yml` is the
+file compose runs for tests, so it is the change, not a test. Every other YAML is not: a data file or a
+fixture that happens to end in `.yml` or `.yaml` ships nothing, and neither does a manifest quoted under
+`testdata/`, `docs/`, `examples/` or `samples/`, so the rule is the path and the extension alone never
+makes one production source. Out of scope, and answered "nothing to check" today: an executable with no
+extension (nothing here reads a shebang), a root `deployment.yaml` or `kustomization.yaml` outside those
+trees, Azure and Bitbucket pipelines, `.gitlab/ci/*.yml`, and a `Dockerfile`, `Makefile` or `Jenkinsfile`.
 
 `--paths` answers the question a host asks after a run ends: does the production source this work
 touched owe a test? Pass one `--paths` per path (`tsp check --paths a.go --paths b.go`); the value

@@ -139,6 +139,19 @@ Within a major version a JSON document may only grow:
 - The order of keys in an object, the order of rows in an array where the usage text does not fix it,
   and whitespace are never a contract.
 
+### The production-source vocabulary
+
+Which files `check` counts as production source — the extensions and the deploy manifests the README's
+host section lists, and the test, fixture, vendored and build trees it excludes — is not a surface of
+its own: it is the input to the decision. The decision's shape stays where this page puts it (`decision`
+keeps its closed set, and exit 1 still means something is owed), but growing the vocabulary **does**
+change the verdict and the exit code for the inputs it newly counts: a change that touched only
+`.github/workflows/ci.yml` answered `{"decision":"none"}` with exit 0 before #684 and answers
+`{"decision":"ask"}` with exit 1 after it. That is not "the same output for the same input", so a
+release that grows the vocabulary is a **minor** release, named in its release notes, like any other new
+accepted input. Narrowing the vocabulary is governed like a listed surface: it turns a judged change
+back into that silence, so it needs the deprecation schedule above.
+
 ### The repository declaration
 
 `.tsp.json` at the worktree root is the canonical declaration. One reader serves every command that
@@ -409,4 +422,18 @@ And the sibling declarations, each closed:
 ```sh
 printf '{"layers":[],"bogus":1}\n' > .tsp-arch.json; "$TSP" probe arch --cwd .; echo $?
 # 2: .tsp-arch.json is not a valid declaration: json: unknown field "bogus"
+```
+
+What the check judges is the input to the decision, and the two answers a manifest change moves between
+are the probe (see [The production-source vocabulary](#the-production-source-vocabulary)):
+
+```sh
+cd "$S" && git init -q manifests && cd manifests      # a fresh repository, no declaration
+M="git -c user.name=probe -c user.email=probe@example.invalid"
+$M commit -q --allow-empty -m base
+mkdir -p .github/workflows && printf 'on: push\n' > .github/workflows/ci.yml
+"$TSP" check --json; echo $?   # {"decision":"ask",...,"exit":1} and 1: what runs owes a test
+$M add -A && $M commit -qm manifest
+printf 'note: nothing that ships\n' > data.yml
+"$TSP" check --json; echo $?   # {"decision":"none",...,"exit":0} and 0: a data file ships nothing
 ```
