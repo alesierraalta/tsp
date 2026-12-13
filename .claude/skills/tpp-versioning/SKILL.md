@@ -4,7 +4,7 @@ description: "Trigger: versionar, version bump, release, subir versión, install
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "1.9"
+  version: "1.10"
 ---
 
 ## Product naming and compatibility
@@ -77,7 +77,7 @@ Classify the net diff against the fetched baseline, then read the column for the
 | Nothing that ships: only tests, `docs/`, `odd/`, `.claude/`, CI | no release (a local skill still bumps its own `metadata.version`) | same |
 | Compatible fix: no new command, flag, field, key or instruction, and the same output | next patch `0.(Y).(N+1)` | next patch `X.Y.(Z+1)` |
 | New public capability: new command, flag, JSON field, config key, new skill, or instructions that add behaviour | next `0.(Y+1).0`, with a migration note | next minor `X.(Y+1).0` |
-| Breaking: removed or renamed command, flag, JSON field, config key/path, module path or skill name; a changed default that changes output; instructions rewritten so an existing run stops producing what it produced | next `0.(Y+1).0`, naming the incompatibility and its migration | next major `(X+1).0.0` |
+| Breaking: removed or renamed command, flag, JSON field, config key/path, module path or skill name; a changed default that changes output; instructions rewritten so an existing run stops producing what it produced | next `0.(Y+1).0`, naming the incompatibility and its migration | next major `(X+1).0.0` — except a security or data-loss defect in the surface itself, which may ship as a patch with the reason in its release notes |
 
 An embedded skill ships inside the binary, so a skill-only change carries a binary release too, and
 its own diff decides the class: a clarification that keeps behaviour is a fix, added instructions are
