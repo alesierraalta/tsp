@@ -9,7 +9,9 @@ this page does not name is not a contract, even when it has worked for a long ti
 
 | Party | Reads from tsp | Where it lives |
 | --- | --- | --- |
-| Host hooks and extensions (Claude Stop, Gemini AfterAgent, Codex Stop, OpenCode, Antigravity, Pi) | `tsp gate` on stdin, `check --json`, `redcheck --json`, `findings next --json`, `status --json`, `doctor --json`, and the exit code of each | `assets/hosts/` |
+| Host hooks: Claude Stop, Gemini AfterAgent, Codex Stop, and Pi's Stop hook (payload read from the pi-hooks package, never watched firing) | `tsp gate` on stdin, and the exit code | `assets/hosts/`, wired by `tsp sync` |
+| The Pi extension | `check --json`, `redcheck --json`, `findings next --json`, `status --json`, `doctor --json`, and the exit code of each | `assets/hosts/pi/` |
+| Hosts that take skills only: OpenCode, Antigravity | the embedded skills `tsp sync` writes; neither fires a hook, so neither runs `tsp gate` | `assets/skills/` |
 | CI and operator scripts | command names, flags, exit codes, `--json` documents | any repository |
 | The operator | `.tsp.json`, `.tsp-arch.json`, `.tsp-contracts.json`, `.no-testing-gate`, environment variables, the state root | the worktree and the config directory |
 | A later release | `state.json`, `telemetry/events.jsonl`, the plan Markdown, `.tsp-waiver.json`, `.tsp-verify.json` | the state root and the worktree |
@@ -47,8 +49,11 @@ binary's `tsp sync` and `tsp doctor` run over a config a 0.9.15 binary wrote.
 ## Stable surfaces
 
 The module path `github.com/alesierraalta/tsp/cmd/tsp` is public, because `go install` names it, and
-renaming it is breaking. There is no importable library API beside it: every other package lives under
-`internal/`, which the compiler bars another module from importing.
+renaming it is breaking. Two other trees are importable and carry no stability promise of their own:
+`github.com/alesierraalta/tsp/assets` publishes the embedded skills and host adapters as an
+`embed.FS`, and `tools/complexity` and `tools/mutants` are `package main` commands run from this
+repository. Everything else lives under `internal/`, which the compiler bars another module from
+importing.
 
 ### Commands and flags
 
@@ -80,9 +85,17 @@ are stable for that command:
 | 1 | something was found and is owed: debt, findings, survivors, a broken combination, unchecked dependants, an unrequested difference, a failed environment, a refused row | `check`, `redcheck`, `probe`, `verify`, `rehearse`, `mutate`, `replay`, `matrix`, `impact`, `scan`, `killmatrix`, `findings record`, `plan add-finding`, `plan add-evidence`, `plan admit`, `doctor` |
 | 2 | usage error, or nothing could be judged or measured | dispatch, and the commands above for their unjudgeable arm |
 | 3 | the human decides: `stop`, or a commit is required first | `findings next` (stop), `findings record` (commit required), `killmatrix` (the matrix did not finish) |
-| 4 | a document the command owed could not be written | any command that writes one: `probe env --json`, `doctor --json`, `bench score`, `bench adjudicate`, and `bench run`'s own record |
+| 4 | a document the command checked could not be written | only `probe env --json`, `doctor --json`, `bench score`, `bench adjudicate` and `bench run`'s record; see below |
 
 `tsp gate` always exits 0: a hook that failed a host's turn would be worse than a missed audit.
+
+Exit 4 is not universal, and this page does not promise it is: only those five commands check that the
+write succeeded. The other `--json` writers do not answer 4 and do not all even notice — `status`,
+`check` and `mutate` return 0 silently, `plan count` answers for its own reasons (1 without a plan),
+`redcheck` returns 1, `findings next` returns 2, and `killmatrix --json <path>` writes to the file it
+names instead of stdout and is not one of the five either. That is a defect in the CLI, not a contract:
+[issue #676](https://github.com/alesierraalta/tsp/issues/676) tracks making the check uniform, and a
+script that must know its document landed has to read the five commands above.
 
 A command that documents no exit code returns 0 for success and a non-zero code for failure, but the
 specific failure code is not a promise unless the table above names it. `plan count`, for example,
@@ -91,8 +104,8 @@ on the codes the table names and treat any other non-zero as failure.
 
 ### JSON documents
 
-`--json` exists only where a command's usage text documents it, plus `doctor`, which the README
-documents:
+`--json` exists only on these commands: the ones whose usage text documents it, plus `doctor` and
+`status`, which the README documents:
 
 | Command | Document | Top-level keys |
 | --- | --- | --- |
@@ -187,7 +200,7 @@ it can never be read as internal. It is Linux only, on `amd64` or `arm64`, and i
 
 | Variable | Meaning |
 | --- | --- |
-| `TSP_VERSION` | the release to install; default: whatever `releases/latest` redirects to. A value that is not `v<digits…>` is refused |
+| `TSP_VERSION` | the release to install; default: whatever `releases/latest` redirects to. It must start with `v` and a digit and use only letters, digits, `.`, `_` and `-`, so `v1junk` passes this test and fails later at the download, which names the version and the architecture |
 | `TSP_INSTALL_DIR` | where the binary lands; default `$HOME/.local/bin` |
 | `TSP_NO_SETUP` | `1` installs and stops; anything else runs `tsp setup` at the end |
 | `TSP_RELEASE_BASE_URL` | where the assets are fetched from; default `https://github.com/alesierraalta/tsp/releases/download` |
@@ -214,8 +227,9 @@ effect on a run is.
 
 ### Integrations and legacy aliases
 
-Each alias keeps working with the new name winning when both are present. No alias is deprecated in
-1.0.0; one that is later follows the same schedule as any other surface.
+An alias keeps working, and the current name wins when both are present — except at the worktree root,
+where two declaration files are refused instead of one being chosen. No alias is deprecated in 1.0.0;
+one that is later follows the same schedule as any other surface.
 
 | Old name | Current name | What still happens |
 | --- | --- | --- |
@@ -376,11 +390,18 @@ printf '{"recording":"m.jsonl"}\n' > .tpp.json
 "$TSP" replay --before true --after true   # names m.jsonl, not "no recording source declared"
 ```
 
-Machine output that cannot be written is exit 4, not a quiet success (Linux, where `/dev/full` exists):
+Only the commands that check the write answer 4; the rest answer their ordinary code, which
+[issue #676](https://github.com/alesierraalta/tsp/issues/676) tracks (Linux, where `/dev/full` exists):
 
 ```sh
-"$TSP" probe env . --json > /dev/full; echo $?   # 4: write /dev/stdout: no space left on device
-"$TSP" doctor --json     > /dev/full; echo $?   # 4, same reason
+rm .tpp.json && printf '{"gate":"never"}\n' > .tsp.json   # back to one clean declaration
+"$TSP" probe env . --json > /dev/full; echo $?    # 4: write /dev/stdout: no space left on device
+"$TSP" doctor --json      > /dev/full; echo $?    # 4, same reason
+"$TSP" status --json      > /dev/full; echo $?    # 0: the write is not checked yet
+"$TSP" check --json       > /dev/full; echo $?    # 0, same
+"$TSP" mutate --json      > /dev/full; echo $?    # 0, same
+"$TSP" redcheck --json    > /dev/full; echo $?    # 1
+"$TSP" findings next --json > /dev/full; echo $?  # 2
 ```
 
 And the sibling declarations, each closed:
