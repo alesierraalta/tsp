@@ -797,7 +797,13 @@ export function shellQuote(path: string): string {
   return `'${path.replace(/'/g, "'\\''")}'`;
 }
 
-const SOURCE_EXT = /\.(go|ts|tsx|js|jsx|mjs|cjs|py|rs|java|kt|rb|php|cs|c|cc|cpp|h|hpp|swift|scala|ex|exs|sh|sql)$/;
+const SOURCE_EXT = /\.(go|ts|tsx|js|jsx|mjs|cjs|py|rs|java|kt|rb|php|cs|c|cc|cpp|h|hpp|swift|scala|ex|exs|sh|bash|sql)$/;
+// The YAML that decides what ships or runs, which the gate protects too (#684): a CI workflow, a compose file,
+// and any manifest under a deploy, k8s, helm, ansible or other CI tree. Anything else spelled .yml/.yaml — data,
+// fixtures, documents — changes nothing that runs, so it is not a source path and never offers a run.
+const DEPLOY_YAML =
+  /(^|\/)\.github\/(workflows|actions)\/|(^|\/)(deploy|deployment|deployments|k8s|kubernetes|helm|charts|ansible|playbooks|\.circleci|\.buildkite)\//;
+const DEPLOY_YAML_NAME = /(^|\/)(\.gitlab-ci|docker-compose|compose)(\.[^/]+)?\.ya?ml$/;
 const TEST_PATH = /(^|\/)(tests?|__tests__|testdata|e2e|spec)\/|_test\.(go|py)$|\.(test|spec)\.[^/]+$|(^|\/)test_[^/]+\.py$/;
 
 /**
@@ -811,10 +817,11 @@ export function unrecordedRunNotice(findings: number, changed: readonly string[]
   return "This TSP run added or changed a test file and the plan has no Findings row for what it found, so the finding is lost to every reader of the plan: record each defect with `tsp plan add-finding` (its `path:line`, severity, evidence and the test that fails on this code) and confirm the witness with `tsp plan check --pins`.";
 }
 
-/** True for a source file the agent may have changed behaviour in; tests, docs and config are not. */
+/** True for a source file the agent may have changed behaviour in; tests, docs and data config are not. */
 export function isSourcePath(path: string): boolean {
   const p = path.replace(/\\/g, "/");
-  return SOURCE_EXT.test(p) && !TEST_PATH.test(p);
+  if (TEST_PATH.test(p)) return false;
+  return SOURCE_EXT.test(p) || DEPLOY_YAML.test(p) || DEPLOY_YAML_NAME.test(p);
 }
 
 /**

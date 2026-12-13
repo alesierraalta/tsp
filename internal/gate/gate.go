@@ -25,6 +25,53 @@ var sourceExt = map[string]bool{
 	".cs": true, ".swift": true, ".kt": true, ".scala": true, ".ex": true, ".exs": true,
 	// A migration is the change, not the plan for it: .sql is source the gate protects.
 	".sql": true,
+	// A deploy or pipeline script is the change too: it runs what ships, so a change to it owes a test
+	// (#684). An executable with no extension is out of scope — nothing here reads a shebang.
+	".sh": true, ".bash": true,
+}
+
+// YAML is production source only where it decides what ships or runs: a CI workflow, a compose file, a
+// k8s, helm or ansible manifest, all of which change behaviour as surely as a .go file does (#684).
+// Every other YAML — data, fixtures, sample payloads, documents — changes nothing that runs, so the
+// gate stays quiet for it. That is why .yml and .yaml are not in sourceExt: the rule is the path, not
+// the extension, and reading the extension alone would judge every data file.
+var deployYAMLNames = []string{".gitlab-ci", "docker-compose", "compose"}
+
+var deployYAMLDirs = map[string]bool{
+	"deploy": true, "deployment": true, "deployments": true,
+	"k8s": true, "kubernetes": true, "helm": true, "charts": true,
+	"ansible": true, "playbooks": true, ".circleci": true, ".buildkite": true,
+}
+
+var deployYAMLPrefixes = []string{".github/workflows/", ".github/actions/"}
+
+// isDeployYAML reports whether a lowercase path is a manifest that ships or runs something: a compose
+// or CI file by name, or any YAML under a tree that holds one.
+func isDeployYAML(lower string) bool {
+	switch filepath.Ext(lower) {
+	case ".yml", ".yaml":
+	default:
+		return false
+	}
+	for _, prefix := range deployYAMLPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	segments := strings.Split(lower, "/")
+	for _, dir := range segments[:len(segments)-1] {
+		if deployYAMLDirs[dir] {
+			return true
+		}
+	}
+	// compose.yml, compose.prod.yaml, docker-compose.override.yml, .gitlab-ci.yml
+	stem := strings.TrimSuffix(strings.TrimSuffix(segments[len(segments)-1], ".yml"), ".yaml")
+	for _, name := range deployYAMLNames {
+		if stem == name || strings.HasPrefix(stem, name+".") {
+			return true
+		}
+	}
+	return false
 }
 
 var excludedDirs = map[string]bool{
@@ -128,11 +175,11 @@ type Result struct {
 	Drift string
 }
 
-// IsProductionSource decides what the gate protects: source by extension, outside test,
-// fixture, vendored, build, and Claude configuration trees.
+// IsProductionSource decides what the gate protects: source by extension — plus the YAML that decides
+// what ships (isDeployYAML) — outside test, fixture, vendored, build, and Claude configuration trees.
 func IsProductionSource(path string) bool {
 	lower := strings.ToLower(path)
-	if !sourceExt[filepath.Ext(lower)] {
+	if !sourceExt[filepath.Ext(lower)] && !isDeployYAML(lower) {
 		return false
 	}
 	if strings.HasSuffix(lower, ".d.ts") || strings.Contains(lower, ".test.") || strings.Contains(lower, ".spec.") {

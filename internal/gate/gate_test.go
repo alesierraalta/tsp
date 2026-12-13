@@ -159,8 +159,18 @@ func TestParsePorcelain(t *testing.T) {
 func TestIsProductionSource(t *testing.T) {
 	positives := []string{"src/a.ts", "lib/x.py", "cmd/main.go", "src/contest/y.ts", "src/with space.ts", "app.mjs", "lib/attest.py", "cmd/latest.go", "backend/app/core.py",
 		// A migration is production source: a change that touches only .sql must not read as no change.
-		"backend/migrations/0001_add_n.sql"}
+		"backend/migrations/0001_add_n.sql",
+		// A deploy or pipeline script runs what ships, so it is source too (#684).
+		"deploy/ec2/render-backend-env.sh", "scripts/lint.bash",
+		// YAML counts where it decides what ships or runs, and only there.
+		".github/workflows/ci.yml", ".gitlab-ci.yml", "docker-compose.override.yml",
+		"deploy/backend.yaml", "k8s/api/deployment.yaml", "helm/app/values.yaml"}
 	negatives := []string{"tests/a.test.ts", "src/a.spec.js", "src/__tests__/x.ts", "e2e/x.ts", "fixtures/f.ts", "types.d.ts",
+		// YAML that ships and runs nothing: data, fixtures, samples and documents, and a manifest that
+		// only looks like one because of its extension.
+		"testdata/x.yml", "tests/fixtures/x.yaml", "tests/k8s/deployment.yaml", "data/report.yml",
+		"config/settings.yaml", ".github/ISSUE_TEMPLATE/bug.yml", "docs/deployment.yaml",
+		"deploy/notes.md", "vendor/k8s/deploy.yaml",
 		// .sql keeps every exclusion the other extensions have: a test or fixture tree, and a dependency tree.
 		"tests/seed.sql", "fixtures/schema.sql", "vendor/db/migration.sql",
 		"README.md", ".claude/hooks/x.mjs", "evals/cases/x.js", "node_modules/p/i.js", "vendor/v.go", "dist/b.js", "src/.venv/lib.py",

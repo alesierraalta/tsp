@@ -1326,6 +1326,14 @@ judged tree holds, so a wrapper you edited but did not commit is not the one tha
 Production source is `.ts .tsx .js .jsx .mjs .cjs .py .go .rs .java .rb .php .cs .swift .kt .scala .ex
 .exs .sql`, outside test and spec names and outside test, fixture, vendored, build and `.claude`
 directories; a migration on its own is production source, and it owes its test like any other change.
+A shell script (`.sh`, `.bash`) is production source too, and so is the YAML that decides what ships or
+runs: a CI workflow (`.github/workflows/`, `.github/actions/`, `.gitlab-ci.yml`, `.circleci/`,
+`.buildkite/`), a compose file (`docker-compose*.yml`, `compose*.yaml`), and any manifest under a
+`deploy`, `k8s`, `kubernetes`, `helm`, `charts`, `ansible` or `playbooks` tree — a change to one of them
+changes what runs. Every other YAML is not: a data file, a fixture, a sample payload or a document that
+happens to end in `.yml` or `.yaml` ships nothing, so the rule is the path and the extension alone never
+makes one production source. An executable with no extension is out of scope: nothing here reads a
+shebang.
 
 `--paths` answers the question a host asks after a run ends: does the production source this work
 touched owe a test? Pass one `--paths` per path (`tsp check --paths a.go --paths b.go`); the value

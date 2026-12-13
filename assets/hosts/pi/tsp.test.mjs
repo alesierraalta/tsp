@@ -1299,9 +1299,11 @@ test("files under the test directories the Stop gate names never trigger the TSP
 
 // The Pi host keeps its own copy of the gate's production-source vocabulary (sourceExt in internal/gate/gate.go),
 // because a host cannot import the binary's Go map. The copies are not equal on purpose: the host also offers TSP for
-// the C family and shell scripts (c|cc|cpp|h|hpp|sh), which the gate does not protect. An extra extension only costs
-// one `tsp check` call whose answer stays quiet, while a missing one keeps the check from running at all — the silence
-// #652 reports — so the pin holds one direction: everything the gate protects is offered here.
+// the C family and shell scripts the gate does not protect (c|cc|cpp|h|hpp), while it now offers for every shell and
+// deploy YAML the gate protects (#684). An extra extension only costs one `tsp check` call whose answer stays quiet,
+// while a missing one keeps the check from running at all — the silence #652 reports — so the pin holds one direction:
+// everything the gate protects is offered here. The gate's YAML rule is a path rule, so it is pinned behaviourally by
+// the test that follows this one.
 test("every extension the gate calls production source is one the Pi host offers (#652)", () => {
   const gate = readFileSync(new URL("../../../internal/gate/gate.go", import.meta.url), "utf8");
   const block = gate.match(/var sourceExt = map\[string\]bool\{([\s\S]*?)\n\}/);
@@ -1309,6 +1311,28 @@ test("every extension the gate calls production source is one the Pi host offers
   const exts = [...block[1].matchAll(/"(\.[a-z0-9]+)":\s*true/g)].map((match) => match[1]);
   assert.ok(exts.length > 0, "sourceExt must name at least one extension");
   for (const ext of exts) assert.equal(isSourcePath(`src/change${ext}`), true, `${ext} is production source to the gate but not to the Pi host`);
+});
+
+// Every tree, prefix and name the gate reads as a deploy manifest is one this host offers for too, and every YAML
+// that ships nothing is out on both sides: a gate that judges a manifest the host never offers is the same silence.
+test("every deploy manifest the gate protects is source to the Pi host too (#684)", () => {
+  const gate = readFileSync(new URL("../../../internal/gate/gate.go", import.meta.url), "utf8");
+  const read = (pattern, what) => {
+    const block = gate.match(pattern);
+    assert.ok(block, `gate.go must still declare ${what} as a literal this test can read`);
+    return block[1];
+  };
+  const paths = [...read(/var deployYAMLPrefixes = \[\]string\{([^}]*)\}/, "deployYAMLPrefixes").matchAll(/"([^"]+)"/g)].map((match) => `${match[1]}ci.yml`);
+  for (const dir of [...read(/var deployYAMLDirs = map\[string\]bool\{([\s\S]*?)\n\}/, "deployYAMLDirs").matchAll(/"([^"]+)":\s*true/g)]) paths.push(`${dir[1]}/manifest.yaml`);
+  for (const name of [...read(/var deployYAMLNames = \[\]string\{([^}]*)\}/, "deployYAMLNames").matchAll(/"([^"]+)"/g)]) paths.push(`${name[1]}.yml`);
+  assert.ok(paths.length > 0, "gate.go must name at least one deploy manifest");
+  for (const path of paths) assert.equal(isSourcePath(path), true, `${path} is production source to the gate but not to the Pi host`);
+  for (const path of ["testdata/x.yml", "tests/fixtures/x.yaml", "data/report.yml", "config/settings.yaml", ".github/ISSUE_TEMPLATE/bug.yml", "docs/deployment.yaml"]) assert.equal(isSourcePath(path), false, `${path} ships nothing, so the host must not offer a run for it`);
+});
+
+test("a shell script or a deploy manifest counts as source, and data YAML does not (#684)", () => {
+  for (const p of ["deploy/x.sh", "scripts/lint.bash", ".github/workflows/ci.yml", "k8s/api/deployment.yaml", "docker-compose.override.yml"]) assert.equal(isSourcePath(p), true, p);
+  for (const p of ["docs/deploy.md", "testdata/x.yml", "tests/fixtures/x.yaml", "data/report.yml"]) assert.equal(isSourcePath(p), false, p);
 });
 
 test("/tsp check keeps a quoted argument as one word", () => {

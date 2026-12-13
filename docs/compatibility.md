@@ -139,6 +139,19 @@ Within a major version a JSON document may only grow:
 - The order of keys in an object, the order of rows in an array where the usage text does not fix it,
   and whitespace are never a contract.
 
+### The production-source vocabulary
+
+Which files `check` counts as production source — the extensions and the deploy manifests the README's
+host section lists, and the test, fixture, vendored and build trees it excludes — is not a surface of
+its own. It is the input to the decision: no command, flag, JSON key, exit code or closed value set
+here changes when the vocabulary grows, and the decision keeps its shape (`decision` stays within its
+closed set, and exit 1 still means something is owed).
+
+Growing it is a patch-release fix, because it repairs a false negative: a change that only touched a
+shell script or a deployment manifest used to answer "nothing to check", the defect #652 fixed for
+`.sql` and #684 for shell and deploy YAML. Narrowing it is what this page's schedule governs, because
+that turns a judged change back into the same silence.
+
 ### The repository declaration
 
 `.tsp.json` at the worktree root is the canonical declaration. One reader serves every command that
