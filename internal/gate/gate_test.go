@@ -169,7 +169,10 @@ func TestIsProductionSource(t *testing.T) {
 		// the file does, so the .test./.spec. filename veto must not shadow it.
 		"docker-compose.test.yml", "compose.test.yml", "compose.spec.yaml", "helm/app/values.test.yaml", "k8s/a.test.yml",
 		// A caller's spelling is not a different file: the deploy rule is anchored to the first segment.
-		"./.github/workflows/ci.yml", ".//deploy/backend.yaml", "k8s//api/deployment.yaml"}
+		"./.github/workflows/ci.yml", ".//deploy/backend.yaml", "k8s//api/deployment.yaml",
+		// testdata is a never-tree for the manifest rule alone (#684): the answer for a plain source file
+		// under it is not this rule's to change, so it keeps counting as it did before.
+		"testdata/x.go"}
 	negatives := []string{"tests/a.test.ts", "src/a.spec.js", "src/__tests__/x.ts", "e2e/x.ts", "fixtures/f.ts", "types.d.ts",
 		// YAML that ships and runs nothing: data, fixtures, samples and documents, and a manifest that
 		// only looks like one because of its extension or the tree it is quoted in.
@@ -177,6 +180,12 @@ func TestIsProductionSource(t *testing.T) {
 		"config/settings.yaml", ".github/ISSUE_TEMPLATE/bug.yml", "docs/deployment.yaml",
 		"deploy/notes.md", "vendor/k8s/deploy.yaml", "fixtures/deploy/deploy.yaml",
 		"docs/k8s/x.yaml", "examples/helm/values.yaml", "samples/deploy/x.yml",
+		// testdata is the same kind of tree: a manifest kept as a fixture ships nothing, which is what the
+		// Pi host has always assumed. The manifest rule says so at any depth, and says nothing about other
+		// extensions there — testdata/*.go is out of scope.
+		"testdata/k8s/deployment.yaml", "testdata/k8s/a.yaml", "testdata/helm/values.yaml",
+		"testdata/compose.yml", "testdata/docker-compose.test.yml",
+		"internal/gate/testdata/k8s/deployment.yaml", "internal/gate/testdata/compose.prod.yaml",
 		// .sql keeps every exclusion the other extensions have: a test or fixture tree, and a dependency tree.
 		"tests/seed.sql", "fixtures/schema.sql", "vendor/db/migration.sql",
 		"README.md", ".claude/hooks/x.mjs", "evals/cases/x.js", "node_modules/p/i.js", "vendor/v.go", "dist/b.js", "src/.venv/lib.py",

@@ -105,6 +105,10 @@ func TestCheckKeepsDocsFixturesAndDataYAMLOutOfProductionSource(t *testing.T) {
 		"docs/k8s/x.yaml",
 		"examples/helm/values.yaml",
 		"samples/deploy/x.yml",
+		// A manifest kept as a fixture: the Pi host has always treated testdata/ as a test tree, and the gate
+		// now agrees for the manifest rule (#684).
+		"testdata/k8s/deployment.yaml",
+		"testdata/compose.yml",
 	} {
 		t.Run(untouched, func(t *testing.T) {
 			dir := pathsRepo(t, "a.go")

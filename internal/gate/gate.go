@@ -44,11 +44,14 @@ var deployYAMLDirs = map[string]bool{
 	"ansible": true, "playbooks": true, ".circleci": true, ".buildkite": true,
 }
 
-// deployYAMLNeverDirs are the trees whose YAML is a document or a sample of one, whatever it is spelled
-// inside: a manifest quoted under docs/, examples/ or samples/ ships nothing, so the deploy tree's name
-// inside it does not make it production source.
+// deployYAMLNeverDirs are the trees whose YAML is a document, a sample or a fixture, whatever it is spelled
+// inside: a manifest quoted under docs/, examples/, samples/ or testdata/ ships nothing, so the deploy
+// tree's name inside it does not make it production source. testdata belongs here and not in excludedDirs:
+// this rule is about the manifest branch alone, and a testdata/*.go file's answer is not this issue's to
+// change — which is also the tree the Pi host has always called a test tree.
 var deployYAMLNeverDirs = map[string]bool{
 	"doc": true, "docs": true, "example": true, "examples": true, "sample": true, "samples": true,
+	"testdata": true,
 }
 
 var deployYAMLPrefixes = []string{".github/workflows/", ".github/actions/"}
