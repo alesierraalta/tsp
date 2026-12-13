@@ -28,7 +28,7 @@ func runProbeQuality(args []string) int {
 	if note := analysedNote(parsed.dir); note != "" {
 		fmt.Fprintln(stderr, "probe quality:", note)
 	}
-	if code := printQualityReport(report, parsed.asJSON, stderr); code != 0 {
+	if code := printQualityReport(report, parsed.asJSON); code != 0 {
 		return code
 	}
 	if len(report.Findings) > 0 {
@@ -93,11 +93,10 @@ func parseQualityFlags(args []string, stderr io.Writer) (qualityFlags, int) {
 }
 
 // printQualityReport writes the report; a non-zero code means the output could not be written.
-func printQualityReport(report quality.Report, asJSON bool, stderr io.Writer) int {
+func printQualityReport(report quality.Report, asJSON bool) int {
 	if asJSON {
 		if err := json.NewEncoder(os.Stdout).Encode(report); err != nil {
-			fmt.Fprintln(stderr, "probe quality:", err)
-			return 2
+			return jsonWriteFailed("probe quality", err)
 		}
 		return 0
 	}

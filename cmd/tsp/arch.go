@@ -23,7 +23,7 @@ func runProbeArch(args []string) int {
 		fmt.Fprintln(stderr, "probe arch:", err)
 		return 2
 	}
-	if code := printArchReport(report, parsed.asJSON, stderr); code != 0 {
+	if code := printArchReport(report, parsed.asJSON, os.Stdout, stderr); code != 0 {
 		return code
 	}
 	if len(report.Findings) > 0 {
@@ -59,22 +59,22 @@ func parseArchFlags(args []string, stderr io.Writer) (archFlags, int) {
 	return parsed, 0
 }
 
-// printArchReport writes the report in the shape the caller asked for, naming what was not measured.
-func printArchReport(report arch.Report, asJSON bool, out io.Writer) int {
+// printArchReport writes the report in the shape the caller asked for, naming what was not measured. The JSON
+// document goes to stdout, as every `--json` document does; a non-zero code means it was not delivered.
+func printArchReport(report arch.Report, asJSON bool, stdout, stderr io.Writer) int {
 	if asJSON {
 		body, err := json.Marshal(report)
 		if err != nil {
-			fmt.Fprintln(out, "probe arch:", "cannot encode the report:", err)
+			fmt.Fprintln(stderr, "probe arch:", "cannot encode the report:", err)
 			return 2
 		}
-		fmt.Fprintln(out, string(body))
-		return 0
+		return writeJSONDocument("probe arch", stdout, body)
 	}
 	for _, finding := range report.Findings {
-		fmt.Fprintf(out, "%s:%d %s %s\n", finding.File, finding.Line, finding.Rule, finding.Message)
+		fmt.Fprintf(stdout, "%s:%d %s %s\n", finding.File, finding.Line, finding.Rule, finding.Message)
 	}
 	for _, note := range report.NotChecked {
-		fmt.Fprintln(out, "note:", note)
+		fmt.Fprintln(stdout, "note:", note)
 	}
 	return 0
 }

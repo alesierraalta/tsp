@@ -47,7 +47,9 @@ func runScan(args []string) int {
 		return 2
 	}
 
-	printScanReport(report, *asJSON)
+	if code := printScanReport(report, *asJSON); code != 0 {
+		return code
+	}
 	if report.Blocking(*level) {
 		return 1
 	}
@@ -63,27 +65,28 @@ func validScanLevel(level string) error {
 	return fmt.Errorf("unknown level %q: name note, warning or error", level)
 }
 
-// printScanReport writes the finding lines, or says plainly that nothing was scanned.
-func printScanReport(report scan.Report, asJSON bool) {
+// printScanReport writes the finding lines, or says plainly that nothing was scanned; a non-zero code means
+// the document was not delivered.
+func printScanReport(report scan.Report, asJSON bool) int {
 	if asJSON {
 		encoded, err := json.MarshalIndent(report, "", "  ")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "scan:", err)
-			return
+			return 2
 		}
-		fmt.Println(string(encoded))
-		return
+		return writeJSONDocument("scan", os.Stdout, encoded)
 	}
 	if len(report.Findings) == 0 && len(report.Scanned) == 0 {
 		fmt.Println("tsp scan: the change touched nothing, so there was nothing to scan")
-		return
+		return 0
 	}
 	if len(report.Findings) == 0 {
 		fmt.Printf("tsp scan: %s scanned the change and reported nothing\n", report.Engine)
-		return
+		return 0
 	}
 	fmt.Printf("tsp scan: %d finding(s) from %s in %s\n", len(report.Findings), report.Engine, report.Elapsed.Round(time.Millisecond))
 	for _, finding := range report.Findings {
 		fmt.Printf("  %s:%d %s %s — %s\n", finding.File, finding.Line, finding.Level, finding.Rule, finding.Message)
 	}
+	return 0
 }

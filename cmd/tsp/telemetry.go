@@ -89,8 +89,7 @@ func runTelemetryStats(args []string) int {
 		encoder := json.NewEncoder(os.Stdout)
 		encoder.SetIndent("", "  ")
 		if err := encoder.Encode(report); err != nil {
-			fmt.Fprintln(os.Stderr, "tsp telemetry stats:", err)
-			return 1
+			return jsonWriteFailed("tsp telemetry stats", err)
 		}
 		return 0
 	}

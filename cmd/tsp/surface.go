@@ -32,7 +32,7 @@ func runProbeSurface(args []string) int {
 	if note := analysedNote(parsed.dir); note != "" {
 		fmt.Fprintln(stderr, "probe surface:", note)
 	}
-	if code := printSurfaceReport(report, parsed.asJSON, os.Stdout, stderr); code != 0 {
+	if code := printSurfaceReport(report, parsed.asJSON, os.Stdout); code != 0 {
 		return code
 	}
 	if report.Unguarded() > 0 {
@@ -77,11 +77,10 @@ func parseSurfaceFlags(args []string, stderr io.Writer) (surfaceFlags, int, bool
 	return surfaceFlags{dir: dir, base: *base, asJSON: *asJSON}, 0, false
 }
 
-func printSurfaceReport(report surface.Report, asJSON bool, stdout, stderr io.Writer) int {
+func printSurfaceReport(report surface.Report, asJSON bool, stdout io.Writer) int {
 	if asJSON {
 		if err := json.NewEncoder(stdout).Encode(report); err != nil {
-			fmt.Fprintln(stderr, "probe surface:", err)
-			return 2
+			return jsonWriteFailed("probe surface", err)
 		}
 		return 0
 	}

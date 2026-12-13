@@ -79,7 +79,9 @@ func reportVerify(result verify.Result, asJSON bool) int {
 			fmt.Fprintln(os.Stderr, "verify:", err)
 			return 2
 		}
-		fmt.Println(string(encoded))
+		if code := writeJSONDocument("verify", os.Stdout, encoded); code != 0 {
+			return code
+		}
 	} else {
 		printVerifyText(result)
 	}

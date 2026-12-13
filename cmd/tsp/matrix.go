@@ -71,7 +71,9 @@ func runMatrix(args []string) int {
 	})
 	if *asJSON {
 		out, _ := json.MarshalIndent(report, "", "  ")
-		fmt.Println(string(out))
+		if code := writeJSONDocument("matrix", os.Stdout, out); code != 0 {
+			return code
+		}
 	} else {
 		if report.Declared != "" {
 			fmt.Println("declared:", report.Declared)

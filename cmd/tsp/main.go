@@ -52,6 +52,24 @@ import (
 // and exit 0 would say it arrived.
 const exitArtifact = bench.ExitArtifact
 
+// writeJSONDocument delivers one already-encoded machine-readable document and reports whether the consumer
+// received it. A document nobody got is not a document: every `--json` writer answers exitArtifact instead of
+// the verdict the document would have carried, because a caller that reads a truncated report as a whole one
+// acts on nothing. name is the prefix the failure carries on stderr, the one the command uses for its errors.
+func writeJSONDocument(name string, w io.Writer, body []byte) int {
+	if _, err := fmt.Fprintln(w, string(body)); err != nil {
+		return jsonWriteFailed(name, err)
+	}
+	return 0
+}
+
+// jsonWriteFailed names the document a command could not deliver and answers the code that says so. It serves
+// the writers that print to stdout and the one that writes the path `killmatrix --json` names.
+func jsonWriteFailed(name string, err error) int {
+	fmt.Fprintf(os.Stderr, "%s: the JSON report could not be written: %v\n", name, err)
+	return exitArtifact
+}
+
 const usage = `usage: tsp <command> [flags]
 
 commands:
@@ -522,8 +540,7 @@ func parseProbeEnvArgs(args []string) (envFlags, int) {
 func printEnvFindings(findings []probe.Finding, asJSON bool) int {
 	if asJSON {
 		if err := json.NewEncoder(os.Stdout).Encode(findings); err != nil {
-			fmt.Fprintln(os.Stderr, "probe:", err)
-			return exitArtifact
+			return jsonWriteFailed("probe", err)
 		}
 		return 0
 	}
@@ -791,8 +808,7 @@ func runStatus(args []string) int {
 			fmt.Fprintln(os.Stderr, "status:", err)
 			return 1
 		}
-		fmt.Println(string(encoded))
-		return 0
+		return writeJSONDocument("status", os.Stdout, encoded)
 	}
 	fmt.Printf("State root: %s\nState exists: %s\nInstalled version: %s\nAvailable version: %s\n\nFeatures:\n", report.StateRoot, yesNo(report.StateExists), report.InstalledVersion, report.AvailableVersion)
 	fmt.Println("ID\tTitle\tState")
@@ -1227,8 +1243,7 @@ func runDoctor(args []string) int {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(report); err != nil {
-			fmt.Fprintln(os.Stderr, "doctor:", err)
-			return exitArtifact
+			return jsonWriteFailed("doctor", err)
 		}
 	} else {
 		fmt.Print(report.String())
@@ -1433,7 +1448,9 @@ func printCheckVerdict(res check.Result) int {
 		fmt.Fprintln(os.Stderr, "check: the verdict could not be encoded: "+err.Error())
 		return 2
 	}
-	fmt.Println(string(body))
+	if code := writeJSONDocument("check", os.Stdout, body); code != 0 {
+		return code
+	}
 	return res.Exit
 }
 
@@ -1510,9 +1527,13 @@ func runFindings(args []string) int {
 			fmt.Print(answer.Text())
 			return next
 		}
-		if err := json.NewEncoder(os.Stdout).Encode(answer); err != nil {
+		body, err := json.Marshal(answer)
+		if err != nil {
 			fmt.Fprintln(os.Stderr, "tsp findings:", err)
 			return 2
+		}
+		if code := writeJSONDocument("tsp findings", os.Stdout, body); code != 0 {
+			return code
 		}
 		return next
 	default:
@@ -1647,7 +1668,9 @@ func writeRedcheckJSON(v any, code int) int {
 		fmt.Fprintln(os.Stderr, "tsp redcheck: encode json:", err)
 		return 2
 	}
-	fmt.Println(string(body))
+	if wrote := writeJSONDocument("tsp redcheck", os.Stdout, body); wrote != 0 {
+		return wrote
+	}
 	return code
 }
 
@@ -2109,8 +2132,7 @@ func runPlan(args []string) int {
 		_, evidenceRows := plan.Table(string(data), "Evidence ledger")
 		if *jsonOut {
 			out, _ := json.Marshal(map[string]int{"findings": len(findingsRows), "evidence": len(evidenceRows)})
-			fmt.Println(string(out))
-			return 0
+			return writeJSONDocument("plan count", os.Stdout, out)
 		}
 		fmt.Printf("%d finding(s), %d evidence row(s)\n", len(findingsRows), len(evidenceRows))
 		return 0

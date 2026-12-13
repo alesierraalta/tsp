@@ -143,8 +143,7 @@ func runKillmatrix(args []string) int {
 	}
 	if *jsonPath != "" {
 		if err := os.WriteFile(*jsonPath, encoded, 0o644); err != nil {
-			fmt.Fprintln(os.Stderr, "killmatrix:", err)
-			return 2
+			return jsonWriteFailed("killmatrix", err)
 		}
 	}
 	fmt.Fprintf(os.Stderr, "killmatrix: complete=%t uncovered=%d vacuous=%d redundant=%d\n",
