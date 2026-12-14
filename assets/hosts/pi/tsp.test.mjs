@@ -1347,6 +1347,33 @@ test("a skill read inside a compound command is a TSP run wherever the reader si
   }
 });
 
+// A `#` that starts a word comments out the rest of its line, as bash does, and an apostrophe inside that comment opens
+// no quote: the read on the next line is a command of its own and still counts (#697).
+test("a shell comment ends at its line, even one holding an apostrophe (#697)", async () => {
+  for (const command of [
+    `head -3 a.md   # don't need it\nhead -120 ${INSTALLED_SKILL}`,
+    `head -3 a.md # don't need it; nor this\ntrue; head -120 ${INSTALLED_SKILL}`,
+    `head -3 a.md # it's fine # and still a comment\nhead -120 ${INSTALLED_SKILL}`,
+  ]) {
+    const h = offerHarness({ findings: { "--template": { stdout: TEMPLATE, stderr: "", code: 0 } } });
+    await h.run("revisa el cambio", [["bash", command]]);
+    assert.equal(h.sent.length, 1, `${JSON.stringify(command)}: the commented line hides nothing after it`);
+  }
+});
+
+// A `\` before a newline continues the same command, so the reader and its path are one segment however the line was
+// wrapped (#697).
+test("a backslash-newline continues one command, so a wrapped read counts (#697)", async () => {
+  for (const command of [
+    `head -120 \\\n   ${INSTALLED_SKILL}`,
+    `sed -n '1,120p' \\\n   ${INSTALLED_SKILL}`,
+  ]) {
+    const h = offerHarness({ findings: { "--template": { stdout: TEMPLATE, stderr: "", code: 0 } } });
+    await h.run("revisa el cambio", [["bash", command]]);
+    assert.equal(h.sent.length, 1, `${JSON.stringify(command)}: a continued line is one command`);
+  }
+});
+
 // A command that only names the file reads nothing, wherever the name sits: listing it, stat-ing it, counting it,
 // grepping it, echoing it, or carrying it inside a quoted prompt string is not loading the skill (#697).
 test("a compound command that only names the skill file is not a TSP run (#697)", async () => {
@@ -1359,12 +1386,38 @@ test("a compound command that only names the skill file is not a TSP run (#697)"
     `wc -c ${INSTALLED_SKILL}`,
     `head -3 a.md; grep -l x ${INSTALLED_SKILL}`,
     `echo "head -120 ${INSTALLED_SKILL}"`,
+    `echo 'a; cat ${INSTALLED_SKILL}'`,
+    `printf '%s\\n' "x; head -120 ${INSTALLED_SKILL}"`,
+    `# head -120 ${INSTALLED_SKILL}`,
     `tsp run --text "head -120 ${INSTALLED_SKILL}"`,
   ]) {
     const h = offerHarness({ findings: { "--template": { stdout: TEMPLATE, stderr: "", code: 0 } } });
     await h.run("mejora el skill", [["bash", command]]);
     assert.deepEqual(h.sent, [], `${JSON.stringify(command)}: naming the file loads nothing`);
   }
+});
+
+// A here-doc body is data on stdin, not a command this detector reads, so a body line that looks like a read counts as
+// little as the same text inside a quoted argument. That is how main behaved for every one of these shapes, and a body
+// handed to a shell interpreter (`bash <<'EOF'`) is left the same way as a command nested in `bash -c '...'` or
+// `$(...)`: not read here. A body line is skipped whole, so quotes and apostrophes in it cannot leak into the rest.
+test("a here-doc body is data, never a command that reads the skill (#697)", async () => {
+  for (const command of [
+    `git commit -F - <<'EOF'\n\nhead -120 ${INSTALLED_SKILL}\nEOF`,
+    `tee notes.md <<EOF\nhead -120 ${INSTALLED_SKILL}\nEOF`,
+    `node - <<EOF\nconst p = "head -120 ${INSTALLED_SKILL}";\nEOF`,
+    `cat notes.md <<-'EOF'\n\thead -120 ${INSTALLED_SKILL}\n\tEOF`,
+    `bash <<'EOF'\nhead -120 ${INSTALLED_SKILL}\nEOF`,
+  ]) {
+    const h = offerHarness({ findings: { "--template": { stdout: TEMPLATE, stderr: "", code: 0 } } });
+    await h.run("mejora el skill", [["bash", command]]);
+    assert.deepEqual(h.sent, [], `${JSON.stringify(command)}: a body is not a command`);
+  }
+  // The terminator ends the body and the command after it is read again: skipping a body never swallows the rest, and
+  // a body line ending in `\` continues nothing, so it cannot eat the terminator either.
+  const h = offerHarness({ findings: { "--template": { stdout: TEMPLATE, stderr: "", code: 0 } } });
+  await h.run("revisa el cambio", [["bash", `cat notes.md <<'EOF'\nand more \\\nstill the body\nEOF\nhead -120 ${INSTALLED_SKILL}`]]);
+  assert.equal(h.sent.length, 1, "the command after the terminator is read on its own");
 });
 
 // A second TSP in the same session may run on the skill the agent already holds without reading it again, so the exact

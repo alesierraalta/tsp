@@ -883,25 +883,64 @@ function isLoadedSkill(path: string, cwd: string): boolean {
   return !p.startsWith(`${root}/`) || p.startsWith(`${root}/.pi/`);
 }
 /**
- * The words of each shell segment, quoting respected: a segment ends at `;`, `|`, `&` or a newline, and a quoted
- * region keeps its separators and spaces, so a path inside a quoted string stays one word and never splits the
- * command. Nothing else is interpreted: this reads a command, it does not run one.
+ * The commands one shell command runs, quoting respected: a segment ends at `;`, `|`, `&` or a newline, a quoted
+ * region keeps its separators, spaces and `#`, a `#` that starts a word outside quotes comments out the rest of its
+ * line, and a `\` before a newline continues the line it wraps — so none of them hides a read bash would run. A
+ * here-doc body is data fed to stdin, not a command: it runs to its terminator line and is skipped whole, which is also
+ * why a body handed to a shell interpreter (`bash <<'EOF'`) is not read here, the same way a command nested in
+ * `bash -c '...'` or `$(...)` is not. Nothing else is interpreted: this reads a command, it does not run one.
  */
 function shellSegments(command: string): string[][] {
   const segments: string[][] = [];
+  // A here-doc's terminator and whether `<<-` lets its lines be indented with tabs, in the order the bodies arrive.
+  const pending: { term: string; tabs: boolean }[] = [];
   let words: string[] = [];
   let word = "";
   let inWord = false;
   let quote = "";
+  let comment = false;
+  let heredoc: { term: string; tabs: boolean } | undefined;
   const endWord = () => { if (inWord) { words.push(word); word = ""; inWord = false; } };
   const endSegment = () => { endWord(); if (words.length > 0) segments.push(words); words = []; };
-  for (const ch of command) {
-    if (quote !== "") { if (ch === quote) quote = ""; else word += ch; continue; }
-    if (ch === "'" || ch === '"') { quote = ch; inWord = true; continue; }
-    if (ch === ";" || ch === "|" || ch === "&" || ch === "\n") { endSegment(); continue; }
-    if (ch === " " || ch === "\t" || ch === "\r") { endWord(); continue; }
+  let i = 0;
+  while (i < command.length) {
+    const ch = command[i];
+    const next = command[i + 1];
+    if (heredoc !== undefined) {
+      const nl = command.indexOf("\n", i);
+      const line = nl === -1 ? command.slice(i) : command.slice(i, nl);
+      if ((heredoc.tabs ? line.replace(/^\t+/, "") : line) === heredoc.term) heredoc = pending.shift();
+      if (nl === -1) break;
+      i = nl + 1;
+      continue;
+    }
+    if (comment && ch !== "\n") { i += 1; continue; }
+    comment = false;
+    if (quote !== "") {
+      if (ch === "\\" && quote === '"' && next === "\n") { i += 2; continue; }
+      if (ch === quote) quote = ""; else word += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "\\" && (next === "\n" || (next === "\r" && command[i + 2] === "\n"))) { i += next === "\r" ? 3 : 2; continue; }
+    if (ch === "'" || ch === '"') { quote = ch; inWord = true; i += 1; continue; }
+    if (ch === "#" && !inWord) { comment = true; i += 1; continue; }
+    if (ch === "<" && next === "<") {
+      const op = command[i + 2] === "-" ? 3 : 2;
+      const rest = /^[ \t]*('([^']*)'|"([^"]*)"|([^ \t;&|<>]+))/.exec(command.slice(i + op));
+      if (rest !== null) {
+        endWord();
+        pending.push({ term: rest[2] ?? rest[3] ?? rest[4], tabs: op === 3 });
+        i += op + rest[0].length;
+        continue;
+      }
+    }
+    if (ch === ";" || ch === "|" || ch === "&") { endSegment(); i += 1; continue; }
+    if (ch === "\n") { endSegment(); i += 1; if (pending.length > 0) heredoc = pending.shift(); continue; }
+    if (ch === " " || ch === "\t" || ch === "\r") { endWord(); i += 1; continue; }
     word += ch;
     inWord = true;
+    i += 1;
   }
   endSegment();
   return segments;
