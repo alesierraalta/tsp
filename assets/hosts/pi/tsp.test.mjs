@@ -752,6 +752,18 @@ function leaveRecord(agentDir, owner, key, body = JSON.stringify({ cwd: "/repo" 
 const ownedHarness = (agentDir, owner, extra = {}) =>
   offerHarness({ status: feedbackOn, findings: TEMPLATE_FEEDBACK(), sessionId: owner, env: { PI_CODING_AGENT_DIR: agentDir }, ...extra });
 
+test("a delegated run that reads the skill inside a compound command is offered once (#697)", () => withAgentDir(async (agentDir) => {
+  const { child, owner } = delegatedPair(agentDir, { parentSession: "sess-parent-697", childSession: "sess-child-697" });
+  // The shape PR #1921's child used: the skill read is the last of three segments, after a pipe and a banner.
+  await child.run("revisa el cambio", [["bash", `tsp --version 2>&1 | head -3; echo "=== SKILL head ==="; head -120 ${INSTALLED_SKILL}`]]);
+  const records = existsSync(spoolDir(agentDir)) ? readdirSync(spoolDir(agentDir)) : [];
+  assert.equal(records.length, 1, "the compound read leaves exactly one record for the session that owns the chat");
+  await owner.run("review PR 1921", [["read", "a.go"]]);
+  assert.equal(owner.sent.length, 1, "and that session asks once, so the run is not lost to how the child read the file");
+  assert.ok(owner.sent[0].startsWith(FEEDBACK_LEAD), owner.sent[0]);
+  assert.equal(feedbackRequests(owner).length, 1, "one request for the one run");
+}));
+
 test("a delegated TSP run offers its feedback to the session that owns the chat (#681)", () => withAgentDir(async (agentDir) => {
   const { child, owner } = delegatedPair(agentDir);
   await child.run("haz el TSP", [["read", INSTALLED_SKILL]]);
@@ -1316,6 +1328,42 @@ test("every way Pi loads the test-strategy skill makes the run a TSP run; a sibl
     const h = offerHarness(template);
     await h.run(prompt, tools);
     assert.equal(h.sent.length, want, `${prompt.slice(0, 30)} ${JSON.stringify(tools)}`);
+  }
+});
+
+// A compound command reads the skill from wherever its reader sits: a real turn chains `tsp --version`, a banner and
+// the read into one command, and the read at the end of it is the same read as at the front (#697).
+test("a skill read inside a compound command is a TSP run wherever the reader sits (#697)", async () => {
+  for (const command of [
+    `true; head -120 ${INSTALLED_SKILL}`,
+    `tsp version && cat ${INSTALLED_SKILL}`,
+    `echo x | sed -n '1,120p' ${INSTALLED_SKILL}`,
+    `tsp --version\necho "=== skill ==="\nhead -120 ${INSTALLED_SKILL}`,
+    `tsp --version 2>&1 | head -3; echo "=== SKILL head ==="; head -120 ${INSTALLED_SKILL}`,
+  ]) {
+    const h = offerHarness({ findings: { "--template": { stdout: TEMPLATE, stderr: "", code: 0 } } });
+    await h.run("revisa el cambio", [["bash", command]]);
+    assert.equal(h.sent.length, 1, `${JSON.stringify(command)}: the read inside the command is the TSP run`);
+  }
+});
+
+// A command that only names the file reads nothing, wherever the name sits: listing it, stat-ing it, counting it,
+// grepping it, echoing it, or carrying it inside a quoted prompt string is not loading the skill (#697).
+test("a compound command that only names the skill file is not a TSP run (#697)", async () => {
+  for (const command of [
+    `ls -l ${INSTALLED_SKILL}`,
+    `true; ls -l ${INSTALLED_SKILL}`,
+    `echo ${INSTALLED_SKILL}`,
+    `stat ${INSTALLED_SKILL}`,
+    `grep -l x ${INSTALLED_SKILL}`,
+    `wc -c ${INSTALLED_SKILL}`,
+    `head -3 a.md; grep -l x ${INSTALLED_SKILL}`,
+    `echo "head -120 ${INSTALLED_SKILL}"`,
+    `tsp run --text "head -120 ${INSTALLED_SKILL}"`,
+  ]) {
+    const h = offerHarness({ findings: { "--template": { stdout: TEMPLATE, stderr: "", code: 0 } } });
+    await h.run("mejora el skill", [["bash", command]]);
+    assert.deepEqual(h.sent, [], `${JSON.stringify(command)}: naming the file loads nothing`);
   }
 });
 

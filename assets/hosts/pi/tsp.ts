@@ -866,7 +866,7 @@ export function isSourcePath(path: string): boolean {
  */
 const SKILL_FILE = /(^|[\/\\])test-strategy[\/\\]SKILL\.md$/;
 const SKILL_BLOCK = /^<skill name="test-strategy" /;
-const FILE_READER = /^\s*(cat|head|tail|less|more|bat|sed)\s/;
+const FILE_READER = /^(cat|head|tail|less|more|bat|sed)$/;
 const isTspRequest = (prompt: string | undefined): boolean =>
   SKILL_BLOCK.test(prompt ?? "") || (prompt ?? "").trim().toLowerCase() === TSP_PROMPT.toLowerCase();
 /** Which of its own messages the extension last sent: only that exact text is a feedback run, a fix run or a round. */
@@ -882,11 +882,41 @@ function isLoadedSkill(path: string, cwd: string): boolean {
   const root = cwd.replace(/\\/g, "/").replace(/\/+$/, "");
   return !p.startsWith(`${root}/`) || p.startsWith(`${root}/.pi/`);
 }
+/**
+ * The words of each shell segment, quoting respected: a segment ends at `;`, `|`, `&` or a newline, and a quoted
+ * region keeps its separators and spaces, so a path inside a quoted string stays one word and never splits the
+ * command. Nothing else is interpreted: this reads a command, it does not run one.
+ */
+function shellSegments(command: string): string[][] {
+  const segments: string[][] = [];
+  let words: string[] = [];
+  let word = "";
+  let inWord = false;
+  let quote = "";
+  const endWord = () => { if (inWord) { words.push(word); word = ""; inWord = false; } };
+  const endSegment = () => { endWord(); if (words.length > 0) segments.push(words); words = []; };
+  for (const ch of command) {
+    if (quote !== "") { if (ch === quote) quote = ""; else word += ch; continue; }
+    if (ch === "'" || ch === '"') { quote = ch; inWord = true; continue; }
+    if (ch === ";" || ch === "|" || ch === "&" || ch === "\n") { endSegment(); continue; }
+    if (ch === " " || ch === "\t" || ch === "\r") { endWord(); continue; }
+    word += ch;
+    inWord = true;
+  }
+  endSegment();
+  return segments;
+}
+/**
+ * A bash command counts when one of its segments reads the skill file. A compound command has many segments, and the
+ * reader is judged per segment, so `true; head -120 .../SKILL.md` and `tsp version && cat .../SKILL.md` load the skill
+ * wherever the read sits — while a segment that only names the file (`ls`, `stat`, `wc -c`, `grep -l`, `echo ...`) reads
+ * nothing, whatever another segment does.
+ */
 function loadsTspSkill(toolName: string, input: unknown, cwd: string): boolean {
   const { path, command } = (input ?? {}) as { path?: unknown; command?: unknown };
   if (toolName === "read") return typeof path === "string" && isLoadedSkill(path, cwd);
-  if (toolName !== "bash" || typeof command !== "string" || !FILE_READER.test(command)) return false;
-  return command.split(/\s+/).map((t) => t.replace(/^['"]|['"]$/g, "")).some((t) => isLoadedSkill(t, cwd));
+  if (toolName !== "bash" || typeof command !== "string") return false;
+  return shellSegments(command).some(([verb, ...words]) => FILE_READER.test(verb) && words.some((t) => isLoadedSkill(t, cwd)));
 }
 
 // A shell command that submits a feedback report: `tsp feedback --file <path>`, through any path to the binary.
