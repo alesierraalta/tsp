@@ -8,6 +8,7 @@
 // UX evidence for mode selection, not authentication or security authority. Gentle review
 // authority is never called; UI writes are guarded by ctx.hasUI.
 
+import { Buffer } from "node:buffer";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
@@ -324,6 +325,11 @@ export const PARENT_SESSION_ENV = "GENTLE_PI_TSP_PARENT_SESSION";
 const DELEGATED_RUN_DIR: readonly string[] = ["tsp", "delegated-runs"];
 const DELEGATED_RUN_TAIL = ".json";
 const DELEGATED_TMP_TAIL = ".tmp";
+/**
+ * What separates the owner from the run in a record's name. No id can hold it (the ledger's pattern is
+ * `[A-Za-z0-9._:-]`), so the owner is read exactly instead of by prefix: `a.b` is not the owner of `a.b.c` (#688).
+ */
+const DELEGATED_OWNER_DELIMITER = "~";
 /** A record is its owner, its key and `{"cwd":…}`: a few dozen bytes. Anything larger is not one, and is never read. */
 const DELEGATED_RUN_MAX_BYTES = 4096;
 /** How long a half-written record (the `.tmp` a rename replaces) may sit before it is swept. */
@@ -359,24 +365,20 @@ function recordKey(child: unknown, run?: unknown): string | undefined {
 
 /**
  * The file one record lives in, named after the session that owns the chat and the key of the run it answers. Both
- * halves are in the one id shape Pi hands over (the same shape the ledger accepts, which carries no path separator):
- * no other session pair can read it, and another directory's run can never be mistaken for this turn's.
+ * halves are in the one id shape Pi hands over (the same shape the ledger accepts, which carries no path separator),
+ * and the delimiter between them is one no id can hold: no other session pair can read it, the owner of a record is
+ * read exactly rather than by prefix, and another directory's run can never be mistaken for this turn's.
  */
 function recordFile(env: Readonly<Record<string, string | undefined>>, owner: unknown, key: unknown): string | undefined {
   const p = telemetrySession(owner);
   const k = telemetrySession(key);
   if (p === undefined || k === undefined) return undefined;
-  return join(agentDirOf(env), ...DELEGATED_RUN_DIR, `${p}.${k}${DELEGATED_RUN_TAIL}`);
+  return join(agentDirOf(env), ...DELEGATED_RUN_DIR, `${p}${DELEGATED_OWNER_DELIMITER}${k}${DELEGATED_RUN_TAIL}`);
 }
 
 /** Removes one spool entry by its own name: `unlink` never follows a link, so the link goes and its target stays. */
 function dropSpoolFile(file: string): void {
   try { unlinkSync(file); } catch { /* nothing to remove, or nothing this may remove */ }
-}
-
-/** True when a spool entry is older than `ttl`: an entry nobody can date is never swept. */
-function spooledLongerThan(file: string, now: number, ttl: number): boolean {
-  try { return now - lstatSync(file).mtimeMs > ttl; } catch { return false; }
 }
 
 /**
@@ -388,10 +390,14 @@ function spooledLongerThan(file: string, now: number, ttl: number): boolean {
 export function recordDelegatedRun(env: Readonly<Record<string, string | undefined>>, child: unknown, cwd: string, runId?: unknown): boolean {
   const file = recordFile(env, env[PARENT_SESSION_ENV], recordKey(child, runId));
   if (file === undefined) return false;
+  const body = JSON.stringify({ cwd });
+  // A record the reader would refuse is never written (#688): over the reader's bound it would be written only to be
+  // swept unread at the next settle, losing the offer it carried.
+  if (Buffer.byteLength(body, "utf8") > DELEGATED_RUN_MAX_BYTES) return false;
   try {
     mkdirSync(dirname(file), { recursive: true });
     const scratch = `${file}.${process.pid}${DELEGATED_TMP_TAIL}`;
-    writeFileSync(scratch, JSON.stringify({ cwd }), { encoding: "utf8", mode: 0o600 });
+    writeFileSync(scratch, body, { encoding: "utf8", mode: 0o600 });
     renameSync(scratch, file);
     return true;
   } catch { return false; }
@@ -408,8 +414,9 @@ export function dropDelegatedRun(env: Readonly<Record<string, string | undefined
  * branch has not answered yet, in this directory. Nothing is removed here — a record is dropped only once its request
  * has actually been attempted — but what can never be answered is swept as it is found: an entry that is not a plain
  * file (a symlink, a FIFO, a device: never opened, so a pipe cannot block the settle and a link cannot read or delete
- * what it points at), a record too large to be one, one that does not parse, one left half-written, and another
- * directory's record once it is old enough that no settle is coming for it.
+ * what it points at), a record too large to be one, one that does not parse, one left half-written, one named in the
+ * older dot format that cannot say which session owns it, and another directory's record once it is old enough that no
+ * settle is coming for it. A directory in the spool is not a record at all: it is ignored, never entered (#688).
  */
 export function pendingDelegatedRun(env: Readonly<Record<string, string | undefined>>, owner: unknown, cwd: string, seen: readonly string[] = []): string | undefined {
   const session = telemetrySession(owner);
@@ -421,12 +428,24 @@ export function pendingDelegatedRun(env: Readonly<Record<string, string | undefi
   let found: string | undefined;
   for (const name of names) {
     const file = join(dir, name);
-    if (name.endsWith(DELEGATED_TMP_TAIL)) { if (spooledLongerThan(file, now, DELEGATED_TMP_TTL_MS)) dropSpoolFile(file); continue; }
-    if (!name.startsWith(`${session}.`) || !name.endsWith(DELEGATED_RUN_TAIL)) continue;
-    const key = name.slice(session.length + 1, -DELEGATED_RUN_TAIL.length);
-    if (telemetrySession(key) === undefined) { dropSpoolFile(file); continue; }
     let stat: ReturnType<typeof lstatSync>;
     try { stat = lstatSync(file); } catch { continue; }
+    // A directory in the spool is not a record and is left exactly as it is: it is never entered and never removed,
+    // because `unlink` cannot remove one and removing what is inside it is not this settle's to do (#688).
+    if (stat.isDirectory()) continue;
+    if (name.endsWith(DELEGATED_TMP_TAIL)) { if (now - stat.mtimeMs > DELEGATED_TMP_TTL_MS) dropSpoolFile(file); continue; }
+    if (!name.endsWith(DELEGATED_RUN_TAIL)) continue;
+    const split = name.indexOf(DELEGATED_OWNER_DELIMITER);
+    if (split <= 0) {
+      // A name written before the delimiter existed (`.`, #688) cannot say which session owns it — `a.b` and `a.b.c`
+      // read the same dots — so it is no record here, and it is swept only once no settle is coming for it, exactly
+      // like another directory's record.
+      if (now - stat.mtimeMs > DELEGATED_MISMATCH_TTL_MS) dropSpoolFile(file);
+      continue;
+    }
+    if (name.slice(0, split) !== session) continue;
+    const key = name.slice(split + DELEGATED_OWNER_DELIMITER.length, -DELEGATED_RUN_TAIL.length);
+    if (telemetrySession(key) === undefined) { dropSpoolFile(file); continue; }
     if (!stat.isFile() || stat.size > DELEGATED_RUN_MAX_BYTES) { dropSpoolFile(file); continue; }
     let record: unknown;
     try { record = JSON.parse(readFileSync(file, "utf8")); } catch { dropSpoolFile(file); continue; }
@@ -797,8 +816,21 @@ export function shellQuote(path: string): string {
   return `'${path.replace(/'/g, "'\\''")}'`;
 }
 
-const SOURCE_EXT = /\.(go|ts|tsx|js|jsx|mjs|cjs|py|rs|java|kt|rb|php|cs|c|cc|cpp|h|hpp|swift|scala|ex|exs|sh|sql)$/;
+const SOURCE_EXT = /\.(go|ts|tsx|js|jsx|mjs|cjs|py|rs|java|kt|rb|php|cs|c|cc|cpp|h|hpp|swift|scala|ex|exs|sh|bash|sql)$/;
+// The YAML that decides what ships or runs, which the gate protects too (#684): a CI workflow, a compose file,
+// and any `.yml`/`.yaml` under a deploy, k8s, helm, ansible or other CI tree — the extension is required, as it is
+// on the gate's side, because `deploy/notes.md` is a note about the deploy, not a deploy. Anything else spelled
+// .yml/.yaml — data, fixtures, documents — changes nothing that runs, so it is not a source path and never offers a
+// run. Both rules are case-insensitive because the gate lowercases the path it matches, and a document, sample or
+// fixture tree is never a manifest even when a deploy tree's name sits inside it.
+const DEPLOY_YAML =
+  /(^|\/)\.github\/(workflows|actions)\/.*\.ya?ml$|(^|\/)(deploy|deployment|deployments|k8s|kubernetes|helm|charts|ansible|playbooks|\.circleci|\.buildkite)\/.*\.ya?ml$/i;
+const DEPLOY_YAML_NAME = /(^|\/)(\.gitlab-ci|docker-compose|compose)(\.[^/]+)?\.ya?ml$/i;
+const DOCS_DIR = /(^|\/)(docs?|examples?|samples?|testdata)\//i;
 const TEST_PATH = /(^|\/)(tests?|__tests__|testdata|e2e|spec)\/|_test\.(go|py)$|\.(test|spec)\.[^/]+$|(^|\/)test_[^/]+\.py$/;
+// TEST_PATH's directory half, for the one rule that skips its file-name half: the exclusions a directory names apply
+// to every path, a `.test.` or `.spec.` name only to source.
+const TEST_DIR = /(^|\/)(tests?|__tests__|testdata|e2e|spec)\//;
 
 /**
  * What a TSP run owes the plan when it wrote tests and recorded no finding (#398). The plan is the only thing a
@@ -811,9 +843,13 @@ export function unrecordedRunNotice(findings: number, changed: readonly string[]
   return "This TSP run added or changed a test file and the plan has no Findings row for what it found, so the finding is lost to every reader of the plan: record each defect with `tsp plan add-finding` (its `path:line`, severity, evidence and the test that fails on this code) and confirm the witness with `tsp plan check --pins`.";
 }
 
-/** True for a source file the agent may have changed behaviour in; tests, docs and config are not. */
+/** True for a source file the agent may have changed behaviour in; tests, docs and data config are not. */
 export function isSourcePath(path: string): boolean {
   const p = path.replace(/\\/g, "/");
+  // A manifest is what it does, so a name that would mark source as a test does not shadow it —
+  // `docker-compose.test.yml` is the file compose runs for tests, not a test. A document or a sample tree still
+  // ships nothing, and the directory exclusions still apply to every path.
+  if (!DOCS_DIR.test(p) && (DEPLOY_YAML.test(p) || DEPLOY_YAML_NAME.test(p))) return !TEST_DIR.test(p);
   return SOURCE_EXT.test(p) && !TEST_PATH.test(p);
 }
 
@@ -2393,9 +2429,15 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         // A closing value an earlier loop left behind belongs to that loop: this run is somebody else's, and its
         // request is the last thing this session is sent for it.
         pendingClosing = undefined;
-        // A template that cannot be printed leaves the record where it is and remembers nothing, so a later settle
-        // with a working tsp asks for that run instead of losing it.
-        if (await queueFeedback("", undefined, true)) {
+        if (feedbackGiven) {
+          // The agent submitted the report itself while this record was pending, so asking would count one run twice
+          // (#688): the report answers it, and the run is remembered and dropped without a request of its own.
+          delegated = rememberDelegatedRun(delegated, delegatedRun);
+          dropDelegatedRun(env, sessionIdOf(ctx), delegatedRun);
+          persist();
+        } else if (await queueFeedback("", undefined, true)) {
+          // A template that cannot be printed leaves the record where it is and remembers nothing, so a later settle
+          // with a working tsp asks for that run instead of losing it.
           delegated = rememberDelegatedRun(delegated, delegatedRun);
           dropDelegatedRun(env, sessionIdOf(ctx), delegatedRun);
           persist();

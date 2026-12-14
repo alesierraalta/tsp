@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import childProcess from "node:child_process";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -738,7 +738,8 @@ async function withAgentDir(body) {
 }
 
 const spoolDir = (agentDir) => join(agentDir, "tsp", "delegated-runs");
-const spoolPath = (agentDir, owner, key) => join(spoolDir(agentDir), `${owner}.${key}.json`);
+// The owner and the run are separated by a character no id can hold, so the owner is read exactly (#688).
+const spoolPath = (agentDir, owner, key) => join(spoolDir(agentDir), `${owner}~${key}.json`);
 
 /** Drops a record into the spool exactly where a child would leave one: the layout is the contract this pins. */
 function leaveRecord(agentDir, owner, key, body = JSON.stringify({ cwd: "/repo" })) {
@@ -944,6 +945,81 @@ test("a second TSP run in one delegated child leaves its own record (#681)", () 
   await owner.run("review the fix", [["read", "a.go"]]);
   assert.equal(feedbackRequests(owner).length, 2, "a run is answered once, not a child once");
   assert.equal(owner.sent.length, 2);
+}));
+
+// --- The delegated spool's own edges (#688) -----------------------------------------------------
+
+test("a report given in the delegated turn ends its record, so no later turn asks again (#688)", () => withAgentDir(async (agentDir) => {
+  const { child, owner } = delegatedPair(agentDir, { parentSession: "sess-parent-o", childSession: "sess-child-o" });
+  await child.run("haz el TSP", [["read", INSTALLED_SKILL]]);
+  assert.equal(readdirSync(spoolDir(agentDir)).length, 1, "the child left its record");
+  // The agent submits the report itself in the same turn the record is waiting: asking next turn would count it twice.
+  await owner.run("review PR 1923", [["bash", "tsp feedback --file /tmp/report.md", false, "recorded paid feedback for tsp-1\n"]]);
+  assert.deepEqual(owner.sent, [], "the report is already in, so nothing is asked for it");
+  assert.deepEqual(readdirSync(spoolDir(agentDir)), [], "and the record that report answered is gone");
+  const state = owner.entries.filter((e) => e.customType === "tsp-state").at(-1).data;
+  assert.equal(state.delegated.length, 1, "the run is remembered as answered");
+  await owner.run("keep going", [["read", "a.go"]]);
+  assert.equal(feedbackRequests(owner).length, 0, "so a later turn never asks for a run already reported");
+  assert.deepEqual(owner.sent, [], "and sends nothing else for it");
+}));
+
+test("an owner id is matched exactly: a shorter id never adopts or sweeps a longer one's record (#688)", () => withAgentDir(async (agentDir) => {
+  const short = "a.b";
+  const long = "a.b.c";
+  assert.equal(recordDelegatedRun({ [PARENT_SESSION_ENV]: long, PI_CODING_AGENT_DIR: agentDir }, "child-long", "/repo"), true);
+  const shorter = ownedHarness(agentDir, short);
+  await shorter.run("review PR 1923", [["read", "a.go"]]);
+  assert.deepEqual(shorter.sent, [], "`a.b` is not the owner of `a.b.c`'s record");
+  assert.equal(readdirSync(spoolDir(agentDir)).length, 1, "and it neither consumes nor sweeps it");
+  const owner = ownedHarness(agentDir, long);
+  await owner.run("review PR 1923", [["read", "a.go"]]);
+  assert.equal(owner.sent.length, 1, "the owner still gets its own run");
+  assert.ok(owner.sent[0].startsWith(FEEDBACK_LEAD), owner.sent[0]);
+  assert.deepEqual(readdirSync(spoolDir(agentDir)), [], "and consumes it exactly once");
+}));
+
+test("a name in the older dot form arms nothing and is swept only once it is old (#688)", () => withAgentDir(async (agentDir) => {
+  const owner = "sess-parent-r";
+  const old = Date.now() / 1000 - 25 * 60 * 60;
+  mkdirSync(spoolDir(agentDir), { recursive: true });
+  const stale = join(spoolDir(agentDir), `${owner}.child-stale.json`);
+  const fresh = join(spoolDir(agentDir), `${owner}.child-fresh.json`);
+  writeFileSync(stale, JSON.stringify({ cwd: "/repo" }));
+  writeFileSync(fresh, JSON.stringify({ cwd: "/repo" }));
+  utimesSync(stale, old, old);
+  const h = ownedHarness(agentDir, owner);
+  await h.run("review PR 1923", [["read", "a.go"]]);
+  assert.deepEqual(h.sent, [], "a dot-named record cannot say which session owns it, so it arms nothing");
+  assert.equal(existsSync(stale), false, "an old one is swept as litter");
+  assert.equal(existsSync(fresh), true, "and a fresh one is left for the version that wrote it");
+}));
+
+test("a record the reader would refuse is never written (#688)", () => withAgentDir(async (agentDir) => {  const env = { [PARENT_SESSION_ENV]: "sess-parent-p", PI_CODING_AGENT_DIR: agentDir };
+  const tooLong = `/${'x'.repeat(8192)}`;
+  assert.equal(recordDelegatedRun(env, "child-p", tooLong), false, "a cwd the record cannot hold under the reader's bound makes no record");
+  assert.deepEqual(existsSync(spoolDir(agentDir)) ? readdirSync(spoolDir(agentDir)) : [], [], "so neither a record nor its scratch file is left behind");
+  assert.equal(recordDelegatedRun(env, "child-p", "/repo"), true, "a cwd that fits is still written");
+}));
+
+test("a directory in the spool is left alone, never recursed into or deleted (#688)", () => withAgentDir(async (agentDir) => {
+  const owner = "sess-parent-q";
+  // A directory shaped like one of this owner's records, holding a file: the settle must ignore both.
+  const shaped = join(spoolDir(agentDir), `${owner}~child-dir.json`);
+  mkdirSync(shaped, { recursive: true });
+  writeFileSync(join(shaped, "keep.txt"), "keep");
+  const outside = join(agentDir, "outside.json");
+  writeFileSync(outside, JSON.stringify({ cwd: "/repo" }));
+  const h = ownedHarness(agentDir, owner);
+  await h.run("review PR 1923", [["read", "a.go"]]);
+  assert.deepEqual(h.sent, [], "a directory is not a record");
+  assert.equal(readFileSync(join(shaped, "keep.txt"), "utf8"), "keep", "what it holds is untouched");
+  assert.equal(existsSync(outside), true, "and nothing outside the spool is touched either");
+  leaveRecord(agentDir, owner, "child-q");
+  await h.run("review the PR", [["read", "a.go"]]);
+  assert.equal(h.sent.length, 1, "the settle still answers a record a child really leaves");
+  assert.equal(feedbackRequests(h).length, 1);
+  assert.equal(existsSync(join(shaped, "keep.txt")), true, "and leaves the directory exactly as it found it");
 }));
 
 test("the session that owns the chat hands its id to what it spawns, and a child never claims one (#681)", async () => {
@@ -1299,9 +1375,11 @@ test("files under the test directories the Stop gate names never trigger the TSP
 
 // The Pi host keeps its own copy of the gate's production-source vocabulary (sourceExt in internal/gate/gate.go),
 // because a host cannot import the binary's Go map. The copies are not equal on purpose: the host also offers TSP for
-// the C family and shell scripts (c|cc|cpp|h|hpp|sh), which the gate does not protect. An extra extension only costs
-// one `tsp check` call whose answer stays quiet, while a missing one keeps the check from running at all — the silence
-// #652 reports — so the pin holds one direction: everything the gate protects is offered here.
+// the C family and shell scripts the gate does not protect (c|cc|cpp|h|hpp), while it now offers for every shell and
+// deploy YAML the gate protects (#684). An extra extension only costs one `tsp check` call whose answer stays quiet,
+// while a missing one keeps the check from running at all — the silence #652 reports — so the pin holds one direction:
+// everything the gate protects is offered here. The gate's YAML rule is a path rule, so it is pinned behaviourally by
+// the test that follows this one.
 test("every extension the gate calls production source is one the Pi host offers (#652)", () => {
   const gate = readFileSync(new URL("../../../internal/gate/gate.go", import.meta.url), "utf8");
   const block = gate.match(/var sourceExt = map\[string\]bool\{([\s\S]*?)\n\}/);
@@ -1309,6 +1387,42 @@ test("every extension the gate calls production source is one the Pi host offers
   const exts = [...block[1].matchAll(/"(\.[a-z0-9]+)":\s*true/g)].map((match) => match[1]);
   assert.ok(exts.length > 0, "sourceExt must name at least one extension");
   for (const ext of exts) assert.equal(isSourcePath(`src/change${ext}`), true, `${ext} is production source to the gate but not to the Pi host`);
+});
+
+// Every tree, prefix and name the gate reads as a deploy manifest is one this host offers for too, and every YAML
+// that ships nothing is out on both sides: a gate that judges a manifest the host never offers is the same silence.
+test("every deploy manifest the gate protects is source to the Pi host too (#684)", () => {
+  const gate = readFileSync(new URL("../../../internal/gate/gate.go", import.meta.url), "utf8");
+  const read = (pattern, what) => {
+    const block = gate.match(pattern);
+    assert.ok(block, `gate.go must still declare ${what} as a literal this test can read`);
+    return block[1];
+  };
+  const paths = [...read(/var deployYAMLPrefixes = \[\]string\{([^}]*)\}/, "deployYAMLPrefixes").matchAll(/"([^"]+)"/g)].map((match) => `${match[1]}ci.yml`);
+  for (const dir of [...read(/var deployYAMLDirs = map\[string\]bool\{([\s\S]*?)\n\}/, "deployYAMLDirs").matchAll(/"([^"]+)":\s*true/g)]) paths.push(`${dir[1]}/manifest.yaml`);
+  for (const name of [...read(/var deployYAMLNames = \[\]string\{([^}]*)\}/, "deployYAMLNames").matchAll(/"([^"]+)"/g)]) paths.push(`${name[1]}.yml`);
+  assert.ok(paths.length > 0, "gate.go must name at least one deploy manifest");
+  // The gate's never-dirs are the trees whose YAML ships nothing, and every one of them has to reject the manifests the
+  // gate otherwise protects: `testdata/k8s/deployment.yaml` was judged by the gate while this host refused it, which is
+  // the silence the pin exists to catch, so the case is generated from the gate's own list rather than hand-written.
+  const neverDirs = [...read(/var deployYAMLNeverDirs = map\[string\]bool\{([\s\S]*?)\n\}/, "deployYAMLNeverDirs").matchAll(/"([^"]+)":\s*true/g)].map((match) => match[1]);
+  assert.ok(neverDirs.includes("testdata"), "the gate must keep testdata among the trees a manifest ships nothing from");
+  for (const path of paths) for (const dir of neverDirs) assert.equal(isSourcePath(`${dir}/${path}`), false, `${dir}/${path} is a fixture, so neither side may judge it`);
+  // The gate lowercases the path it matches (IsProductionSource), so the host has to read its YAML rule the same way: a
+  // caller that spells the tree or the file in capitals names the same manifest.
+  paths.push(".github/WORKFLOWS/CI.YML", "DEPLOY/MANIFEST.YAML", "DOCKER-COMPOSE.TEST.YML");
+  for (const path of paths) assert.equal(isSourcePath(path), true, `${path} is production source to the gate but not to the Pi host`);
+  // A compose file that runs for tests is the change, not a test, on both sides; a manifest quoted in a documentation,
+  // example, sample or fixture tree ships nothing, and neither does data or a template. The two directory sets differ by
+  // design for plain source — the gate's excludedDirs also names vendor, dist, build and fixtures, which this host does
+  // not — so the pin holds the manifest rule alone, and an extra offer there costs one `tsp check` call that stays quiet.
+  for (const path of ["docker-compose.test.yml", "compose.spec.yaml", "helm/app/values.test.yaml", "k8s/a.test.yml"]) assert.equal(isSourcePath(path), true, `${path} runs, so the host must offer a run for it`);
+  for (const path of ["testdata/x.yml", "tests/fixtures/x.yaml", "tests/k8s/deployment.yaml", "data/report.yml", "config/settings.yaml", ".github/ISSUE_TEMPLATE/bug.yml", "docs/deployment.yaml", "docs/k8s/x.yaml", "examples/helm/values.yaml", "samples/deploy/x.yml", "deploy/notes.md", "deploy/README.md", "k8s/README.md"]) assert.equal(isSourcePath(path), false, `${path} ships nothing, so the host must not offer a run for it`);
+});
+
+test("a shell script or a deploy manifest counts as source, and data YAML does not (#684)", () => {
+  for (const p of ["deploy/x.sh", "scripts/lint.bash", ".github/workflows/ci.yml", "k8s/api/deployment.yaml", "docker-compose.override.yml"]) assert.equal(isSourcePath(p), true, p);
+  for (const p of ["docs/deploy.md", "testdata/x.yml", "tests/fixtures/x.yaml", "data/report.yml"]) assert.equal(isSourcePath(p), false, p);
 });
 
 test("/tsp check keeps a quoted argument as one word", () => {
