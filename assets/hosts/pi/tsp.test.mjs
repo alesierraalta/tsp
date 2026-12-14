@@ -1449,6 +1449,31 @@ test("a here-doc body is data, never a command that reads the skill (#697)", asy
   }
 });
 
+// A here-string feeds a value on stdin, so the operand is data: `<<<` opens no here-doc whose body would swallow the
+// rest of the command, and the operand is never a file the command reads — while a read in the same command is still
+// one (#697).
+test("a here-string feeds a value, so the read beside it counts and its operand is no path (#697)", async () => {
+  for (const command of [
+    `cat <<< x\nhead -120 ${INSTALLED_SKILL}`,
+    `v=x; cat <<< $v\nhead -120 ${INSTALLED_SKILL}`,
+    `cat <<< "x"\nhead -120 ${INSTALLED_SKILL}`,
+    `cat <<< x; head -120 ${INSTALLED_SKILL}`,
+    `cat <<<x<<EOF\nbody\nEOF\nhead -120 ${INSTALLED_SKILL}`,
+  ]) {
+    const h = offerHarness({ findings: { "--template": { stdout: TEMPLATE, stderr: "", code: 0 } } });
+    await h.run("revisa el cambio", [["bash", command]]);
+    assert.equal(h.sent.length, 1, `${JSON.stringify(command)}: the read in the command is still a read`);
+  }
+  for (const command of [
+    `cat <<< "head -120 ${INSTALLED_SKILL}"`,
+    `cat <<< ${INSTALLED_SKILL}`,
+  ]) {
+    const h = offerHarness({ findings: { "--template": { stdout: TEMPLATE, stderr: "", code: 0 } } });
+    await h.run("mejora el skill", [["bash", command]]);
+    assert.deepEqual(h.sent, [], `${JSON.stringify(command)}: the operand is a value, not a file read`);
+  }
+});
+
 // Inside `$((...))` or `((...))` a `<<` is a shift, not a redirect: it opens no here-doc, so the read that follows is a
 // command and counts (#697). The opposite case, `<<` abutting its command word, is a here-doc and stays with the bodies.
 test("a shift inside arithmetic is not a here-doc, so the read after it counts (#697)", async () => {
@@ -1457,6 +1482,7 @@ test("a shift inside arithmetic is not a here-doc, so the read after it counts (
     `((x<<=1))\nhead -120 ${INSTALLED_SKILL}`,
     `echo $(( 1 << 2 ))\nhead -120 ${INSTALLED_SKILL}`,
     `total=$((n<<2)); head -120 ${INSTALLED_SKILL}`,
+    `echo $[1<<2]\nhead -120 ${INSTALLED_SKILL}`,
   ]) {
     const h = offerHarness({ findings: { "--template": { stdout: TEMPLATE, stderr: "", code: 0 } } });
     await h.run("revisa el cambio", [["bash", command]]);

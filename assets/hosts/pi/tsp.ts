@@ -889,9 +889,11 @@ function isLoadedSkill(path: string, cwd: string): boolean {
  * bash escapes the carriage return and the line ends there. A here-doc body is data fed to stdin, not a command: it
  * runs to the line that equals its delimiter (after leading tabs only, and only under `<<-`) and is skipped whole, so a
  * body handed to a shell interpreter (`bash <<'EOF'`) is not read here either, the same way a command nested in
- * `bash -c '...'` or `$(...)` is not. Inside `$((...))` or `((...))` a `<<` is a shift, not a redirect, so it opens no
- * here-doc; anywhere else `<<` redirected is one, however it abuts its command word (`cat<<EOF`), as bash reads it.
- * Nothing else is interpreted: this reads a command, it does not run one.
+ * `bash -c '...'` or `$(...)` is not. Inside `$((...))`, `((...))` or the older `$[...]` a `<<` is a shift, not a
+ * redirect, so it opens no here-doc; anywhere else `<<` redirected is one, however it abuts its command word
+ * (`cat<<EOF`), as bash reads it. A `<<<` here-string opens no body either: its operand is a value fed on stdin, never a
+ * file the command reads. Nothing else is interpreted: this reads a command, it does not run one — an unbalanced `((`
+ * is unparseable input here and is left as it falls.
  */
 function shellSegments(command: string): string[][] {
   const segments: string[][] = [];
@@ -903,10 +905,14 @@ function shellSegments(command: string): string[][] {
   let quote = "";
   let comment = false;
   let heredoc: { term: string; tabs: boolean } | undefined;
-  // How deep `$((...))`/`((...))` nesting runs: a shift inside it is arithmetic, never a here-doc.
+  // How deep `$((...))`/`((...))` nesting runs, and whether the deprecated `$[...]` form is open: a shift inside
+  // either is arithmetic, never a here-doc.
   let arith = 0;
-  const endWord = () => { if (inWord) { words.push(word); word = ""; inWord = false; } };
-  const endSegment = () => { endWord(); if (words.length > 0) segments.push(words); words = []; };
+  let oldArith = false;
+  // The word now being read is a here-string's operand: a value, never an argument that names a file.
+  let data = false;
+  const endWord = () => { if (!inWord) return; if (!data) words.push(word); word = ""; inWord = false; data = false; };
+  const endSegment = () => { endWord(); data = false; if (words.length > 0) segments.push(words); words = []; };
   let i = 0;
   while (i < command.length) {
     const ch = command[i];
@@ -934,13 +940,19 @@ function shellSegments(command: string): string[][] {
     if (ch === "#" && !inWord) { comment = true; i += 1; continue; }
     if (ch === "(" && next === "(") { arith += 1; i += 2; continue; }
     if (ch === ")" && next === ")" && arith > 0) { arith -= 1; i += 2; continue; }
-    if (ch === "<" && next === "<" && arith === 0) {
+    if (ch === "$" && next === "[") { oldArith = true; i += 2; continue; }
+    if (ch === "]" && oldArith) { oldArith = false; i += 1; continue; }
+    if (ch === "<" && next === "<" && arith === 0 && !oldArith) {
+      // `<<<` hands a value to stdin: the operator ends the command word and its operand is that value, so it is read
+      // as one word and dropped, never counted as a path and never a delimiter whose body would swallow what follows.
+      if (command[i + 2] === "<") { endWord(); data = true; i += 3; continue; }
       const op = command[i + 2] === "-" ? 3 : 2;
       // The delimiter is one shell word: a quoted one is taken as written, a bare one ends at a blank, a line feed or
       // an operator — a line feed never being part of it, or the terminator could never match a line of its own.
       const rest = /^[ \t]*('([^']*)'|"([^"]*)"|([^ \t\r\n;&|<>]+))/.exec(command.slice(i + op));
       if (rest !== null) {
         endWord();
+        data = false;
         pending.push({ term: rest[2] ?? rest[3] ?? rest[4], tabs: op === 3 });
         i += op + rest[0].length;
         continue;
