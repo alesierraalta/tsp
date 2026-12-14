@@ -114,6 +114,13 @@ func redCheckDetailWithRunner(dir, suite, runner, rev string, agentFiles []strin
 		}
 	}
 	rep.Suite = suite
+	// A python run that would import the tree's own packages from another checkout judges that tree, never this
+	// one: it is refused before it runs, whatever its report would say (#682).
+	if leaked := foreignPythonImport(head, suite); leaked != "" {
+		return rep, nil, nil, "", NoOutcome(fmt.Sprintf("the judged tree at %s would import %s, which is outside it: "+
+			"the interpreter that runs the suite reads another checkout's packages, so its report cannot settle a "+
+			"change in this tree", head, leaked))
+	}
 	run := runFiles(root, files)
 	witnessSuite := suite
 	if inferred {
@@ -127,7 +134,7 @@ func redCheckDetailWithRunner(dir, suite, runner, rev string, agentFiles []strin
 	// Without one outcome per test name (a build failure, a runner the parser cannot read) nothing is known about
 	// any single test, and a failed build must never read as a red witness.
 	if _, wholeSuite := after["suite"]; len(after) == 0 || (len(after) == 1 && wholeSuite) {
-		return rep, before, after, out, noOutcomes(&rep, root, witnessSuite, runner, files, timeout, out)
+		return rep, before, after, out, suiteCause(noOutcomes(&rep, root, witnessSuite, runner, files, timeout, out), inferred, suite, out)
 	}
 	if err = judgeReport(&rep, root, head, witnessSuite, runner, declaredWrapper(suite, runner), files, before, after, out, timeout); err != nil {
 		return rep, before, after, out, err
