@@ -1361,8 +1361,9 @@ test("a shell comment ends at its line, even one holding an apostrophe (#697)", 
   }
 });
 
-// A `\` before a newline continues the same command, so the reader and its path are one segment however the line was
-// wrapped (#697).
+// A `\` before a line feed continues the same command, so the reader and its path are one segment however the line was
+// wrapped (#697). A `\` before a carriage-return line ending continues nothing: bash escapes the carriage return and
+// the line ends there, so the path on the next line is a command of its own and reads nothing.
 test("a backslash-newline continues one command, so a wrapped read counts (#697)", async () => {
   for (const command of [
     `head -120 \\\n   ${INSTALLED_SKILL}`,
@@ -1372,6 +1373,9 @@ test("a backslash-newline continues one command, so a wrapped read counts (#697)
     await h.run("revisa el cambio", [["bash", command]]);
     assert.equal(h.sent.length, 1, `${JSON.stringify(command)}: a continued line is one command`);
   }
+  const crlf = offerHarness({ findings: { "--template": { stdout: TEMPLATE, stderr: "", code: 0 } } });
+  await crlf.run("revisa el cambio", [["bash", `head -120 \\\r\n   ${INSTALLED_SKILL}`]]);
+  assert.deepEqual(crlf.sent, [], "a backslash-carriage-return continues nothing, so the path on the next line reads no file");
 });
 
 // A command that only names the file reads nothing, wherever the name sits: listing it, stat-ing it, counting it,
@@ -1397,10 +1401,32 @@ test("a compound command that only names the skill file is not a TSP run (#697)"
   }
 });
 
+// A here-doc ends at the line that equals its delimiter — the word the introducing line named, tab-indented only under
+// `<<-` — so the command after the body is a command again and the skill it reads counts (#697). A body line ending in
+// `\` continues nothing, so it cannot eat the terminator either.
+test("a here-doc ends at its exact terminator, so the command after it is read (#697)", async () => {
+  for (const command of [
+    `cat > notes.md <<EOF\nline one\nEOF\nhead -120 ${INSTALLED_SKILL}`,
+    `cat > notes.md << EOF\nline one\nEOF\nhead -120 ${INSTALLED_SKILL}`,
+    `cat > notes.md <<-EOF\nline one\n\tEOF\nhead -120 ${INSTALLED_SKILL}`,
+    `cat <<'EOF'\nline one\nEOF\nhead -120 ${INSTALLED_SKILL}`,
+    `cat <<A <<B\ntheir bodies\nA\nB\nhead -120 ${INSTALLED_SKILL}`,
+    `cat <<EOF\nEOFX\nEOF\nhead -120 ${INSTALLED_SKILL}`,
+    `cat notes.md <<'EOF'\nand more \\\nstill the body\nEOF\nhead -120 ${INSTALLED_SKILL}`,
+    `cat > notes.md <<EOF\r\nline one\r\nEOF\r\nhead -120 ${INSTALLED_SKILL}`,
+  ]) {
+    const h = offerHarness({ findings: { "--template": { stdout: TEMPLATE, stderr: "", code: 0 } } });
+    await h.run("revisa el cambio", [["bash", command]]);
+    assert.equal(h.sent.length, 1, `${JSON.stringify(command)}: the body ends, so the read after it is a command`);
+  }
+});
+
 // A here-doc body is data on stdin, not a command this detector reads, so a body line that looks like a read counts as
 // little as the same text inside a quoted argument. That is how main behaved for every one of these shapes, and a body
 // handed to a shell interpreter (`bash <<'EOF'`) is left the same way as a command nested in `bash -c '...'` or
-// `$(...)`: not read here. A body line is skipped whole, so quotes and apostrophes in it cannot leak into the rest.
+// `$(...)`: not read here. A body line is skipped whole, so quotes and apostrophes in it cannot leak into the rest; a
+// line that merely starts with the delimiter is still body, an unterminated body runs to the end, and a `<<` that
+// abuts its command word (`cat<<EOF`) is a here-doc, as bash reads it.
 test("a here-doc body is data, never a command that reads the skill (#697)", async () => {
   for (const command of [
     `git commit -F - <<'EOF'\n\nhead -120 ${INSTALLED_SKILL}\nEOF`,
@@ -1408,16 +1434,34 @@ test("a here-doc body is data, never a command that reads the skill (#697)", asy
     `node - <<EOF\nconst p = "head -120 ${INSTALLED_SKILL}";\nEOF`,
     `cat notes.md <<-'EOF'\n\thead -120 ${INSTALLED_SKILL}\n\tEOF`,
     `bash <<'EOF'\nhead -120 ${INSTALLED_SKILL}\nEOF`,
+    `cat <<EOF\nsee head -120 ${INSTALLED_SKILL}\nEOF`,
+    `head <<EOF\n-120 ${INSTALLED_SKILL}\nEOF`,
+    `cat<<EOF\nhead -120 ${INSTALLED_SKILL}\nEOF`,
+    `cat <<A <<B\nhead -120 ${INSTALLED_SKILL}\nA\nB`,
+    `cat <<EOF\nline\nhead -120 ${INSTALLED_SKILL}`,
+    `cat <<-EOF\nline\n  EOF\nhead -120 ${INSTALLED_SKILL}`,
+    `cat <<EOF\nline\n\tEOF\nhead -120 ${INSTALLED_SKILL}`,
+    `cat <<EOF\nEOF2\nhead -120 ${INSTALLED_SKILL}\nEOF`,
   ]) {
     const h = offerHarness({ findings: { "--template": { stdout: TEMPLATE, stderr: "", code: 0 } } });
     await h.run("mejora el skill", [["bash", command]]);
     assert.deepEqual(h.sent, [], `${JSON.stringify(command)}: a body is not a command`);
   }
-  // The terminator ends the body and the command after it is read again: skipping a body never swallows the rest, and
-  // a body line ending in `\` continues nothing, so it cannot eat the terminator either.
-  const h = offerHarness({ findings: { "--template": { stdout: TEMPLATE, stderr: "", code: 0 } } });
-  await h.run("revisa el cambio", [["bash", `cat notes.md <<'EOF'\nand more \\\nstill the body\nEOF\nhead -120 ${INSTALLED_SKILL}`]]);
-  assert.equal(h.sent.length, 1, "the command after the terminator is read on its own");
+});
+
+// Inside `$((...))` or `((...))` a `<<` is a shift, not a redirect: it opens no here-doc, so the read that follows is a
+// command and counts (#697). The opposite case, `<<` abutting its command word, is a here-doc and stays with the bodies.
+test("a shift inside arithmetic is not a here-doc, so the read after it counts (#697)", async () => {
+  for (const command of [
+    `echo $((1<<2))\nhead -120 ${INSTALLED_SKILL}`,
+    `((x<<=1))\nhead -120 ${INSTALLED_SKILL}`,
+    `echo $(( 1 << 2 ))\nhead -120 ${INSTALLED_SKILL}`,
+    `total=$((n<<2)); head -120 ${INSTALLED_SKILL}`,
+  ]) {
+    const h = offerHarness({ findings: { "--template": { stdout: TEMPLATE, stderr: "", code: 0 } } });
+    await h.run("revisa el cambio", [["bash", command]]);
+    assert.equal(h.sent.length, 1, `${JSON.stringify(command)}: the read after the arithmetic is a command`);
+  }
 });
 
 // A second TSP in the same session may run on the skill the agent already holds without reading it again, so the exact
