@@ -1,8 +1,8 @@
 {
-  "fingerprint": "sha256:09bcb010954b94673ba01fec023c729df6b110ebe517f3fcefcf1ebd1dc6cd86",
+  "fingerprint": "sha256:a5148af54903ebe199b6833ebf8f965470a118c3bff56697ee9d515ce23a573f",
   "files": [
-    ".github/workflows/release.yml"
+    "internal/buildinfo/buildinfo.go"
   ],
-  "reason": "workflow-only timeout change; verified by dispatching the release workflow on v1.1.0",
-  "recorded": "2026-12-14T03:01:46Z"
+  "reason": "release version bump only; pinned by TestSkillRequiresTheTspReleaseItShipsWith and verify-upgrade 1.1.0-\u003e1.1.1",
+  "recorded": "2026-12-14T15:25:01Z"
 }
