@@ -20,7 +20,9 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Above Go's own `-timeout 25m`, so a hung test is reported by go test
+    # before the job is cancelled.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,7 +47,7 @@ jobs:
       - name: vet
         run: go vet ./...
       - name: test
-        run: go test ./... -count=1
+        run: go test ./... -count=1 -timeout 25m
       - name: test pi extension
         run: node --test assets/hosts/pi/tsp.test.mjs
       - name: Package

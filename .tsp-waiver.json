@@ -1,8 +1,8 @@
 {
-  "fingerprint": "sha256:ad22b9ffd069e1c169ce598d3167ec8622e1a9b85517cbf39a30f39736283f68",
+  "fingerprint": "sha256:09bcb010954b94673ba01fec023c729df6b110ebe517f3fcefcf1ebd1dc6cd86",
   "files": [
-    "internal/buildinfo/buildinfo.go"
+    ".github/workflows/release.yml"
   ],
-  "reason": "the release bumps one constant and the skills' pin; no behaviour changed, and the tag workflow re-runs the suite",
-  "recorded": "2026-11-10T15:46:48Z"
+  "reason": "workflow-only timeout change; verified by dispatching the release workflow on v1.1.0",
+  "recorded": "2026-12-14T03:01:46Z"
 }
