@@ -866,7 +866,7 @@ export function isSourcePath(path: string): boolean {
  */
 const SKILL_FILE = /(^|[\/\\])test-strategy[\/\\]SKILL\.md$/;
 const SKILL_BLOCK = /^<skill name="test-strategy" /;
-const FILE_READER = /^\s*(cat|head|tail|less|more|bat|sed)\s/;
+const FILE_READER = /^(cat|head|tail|less|more|bat|sed)$/;
 const isTspRequest = (prompt: string | undefined): boolean =>
   SKILL_BLOCK.test(prompt ?? "") || (prompt ?? "").trim().toLowerCase() === TSP_PROMPT.toLowerCase();
 /** Which of its own messages the extension last sent: only that exact text is a feedback run, a fix run or a round. */
@@ -882,11 +882,103 @@ function isLoadedSkill(path: string, cwd: string): boolean {
   const root = cwd.replace(/\\/g, "/").replace(/\/+$/, "");
   return !p.startsWith(`${root}/`) || p.startsWith(`${root}/.pi/`);
 }
+/**
+ * The commands one shell command runs, quoting respected: a segment ends at `;`, `|`, `&` or a newline, a quoted
+ * region keeps its separators, spaces and `#`, a `#` that starts a word outside quotes comments out the rest of its
+ * line, and a `\` before a line feed continues the line it wraps — a `\` before a carriage return does not, because
+ * bash escapes the carriage return and the line ends there. A here-doc body is data fed to stdin, not a command: it
+ * runs to the line that equals its delimiter (after leading tabs only, and only under `<<-`) and is skipped whole, so a
+ * body handed to a shell interpreter (`bash <<'EOF'`) is not read here either, the same way a command nested in
+ * `bash -c '...'` or `$(...)` is not. Inside `$((...))`, `((...))` or the older `$[...]` a `<<` is a shift, not a
+ * redirect, so it opens no here-doc; anywhere else `<<` redirected is one, however it abuts its command word
+ * (`cat<<EOF`), as bash reads it. A `<<<` here-string opens no body either: its operand is a value fed on stdin, never a
+ * file the command reads. Nothing else is interpreted: this reads a command, it does not run one — an unbalanced `((`
+ * is unparseable input here and is left as it falls.
+ */
+function shellSegments(command: string): string[][] {
+  const segments: string[][] = [];
+  // A here-doc's terminator and whether `<<-` lets its lines be indented with tabs, in the order the bodies arrive.
+  const pending: { term: string; tabs: boolean }[] = [];
+  let words: string[] = [];
+  let word = "";
+  let inWord = false;
+  let quote = "";
+  let comment = false;
+  let heredoc: { term: string; tabs: boolean } | undefined;
+  // How deep `$((...))`/`((...))` nesting runs, and whether the deprecated `$[...]` form is open: a shift inside
+  // either is arithmetic, never a here-doc.
+  let arith = 0;
+  let oldArith = false;
+  // The word now being read is a here-string's operand: a value, never an argument that names a file.
+  let data = false;
+  const endWord = () => { if (!inWord) return; if (!data) words.push(word); word = ""; inWord = false; data = false; };
+  const endSegment = () => { endWord(); data = false; if (words.length > 0) segments.push(words); words = []; };
+  let i = 0;
+  while (i < command.length) {
+    const ch = command[i];
+    const next = command[i + 1];
+    if (heredoc !== undefined) {
+      const nl = command.indexOf("\n", i);
+      // A carriage return before the line feed is the line's ending, not part of its text: the same delimiter the
+      // introducing line was read with has to match here.
+      const line = (nl === -1 ? command.slice(i) : command.slice(i, nl)).replace(/\r$/, "");
+      if ((heredoc.tabs ? line.replace(/^\t+/, "") : line) === heredoc.term) heredoc = pending.shift();
+      if (nl === -1) break;
+      i = nl + 1;
+      continue;
+    }
+    if (comment && ch !== "\n") { i += 1; continue; }
+    comment = false;
+    if (quote !== "") {
+      if (ch === "\\" && quote === '"' && next === "\n") { i += 2; continue; }
+      if (ch === quote) quote = ""; else word += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "\\" && next === "\n") { i += 2; continue; }
+    if (ch === "'" || ch === '"') { quote = ch; inWord = true; i += 1; continue; }
+    if (ch === "#" && !inWord) { comment = true; i += 1; continue; }
+    if (ch === "(" && next === "(") { arith += 1; i += 2; continue; }
+    if (ch === ")" && next === ")" && arith > 0) { arith -= 1; i += 2; continue; }
+    if (ch === "$" && next === "[") { oldArith = true; i += 2; continue; }
+    if (ch === "]" && oldArith) { oldArith = false; i += 1; continue; }
+    if (ch === "<" && next === "<" && arith === 0 && !oldArith) {
+      // `<<<` hands a value to stdin: the operator ends the command word and its operand is that value, so it is read
+      // as one word and dropped, never counted as a path and never a delimiter whose body would swallow what follows.
+      if (command[i + 2] === "<") { endWord(); data = true; i += 3; continue; }
+      const op = command[i + 2] === "-" ? 3 : 2;
+      // The delimiter is one shell word: a quoted one is taken as written, a bare one ends at a blank, a line feed or
+      // an operator — a line feed never being part of it, or the terminator could never match a line of its own.
+      const rest = /^[ \t]*('([^']*)'|"([^"]*)"|([^ \t\r\n;&|<>]+))/.exec(command.slice(i + op));
+      if (rest !== null) {
+        endWord();
+        data = false;
+        pending.push({ term: rest[2] ?? rest[3] ?? rest[4], tabs: op === 3 });
+        i += op + rest[0].length;
+        continue;
+      }
+    }
+    if (ch === ";" || ch === "|" || ch === "&") { endSegment(); i += 1; continue; }
+    if (ch === "\n") { endSegment(); i += 1; if (pending.length > 0) heredoc = pending.shift(); continue; }
+    if (ch === " " || ch === "\t" || ch === "\r") { endWord(); i += 1; continue; }
+    word += ch;
+    inWord = true;
+    i += 1;
+  }
+  endSegment();
+  return segments;
+}
+/**
+ * A bash command counts when one of its segments reads the skill file. A compound command has many segments, and the
+ * reader is judged per segment, so `true; head -120 .../SKILL.md` and `tsp version && cat .../SKILL.md` load the skill
+ * wherever the read sits — while a segment that only names the file (`ls`, `stat`, `wc -c`, `grep -l`, `echo ...`) reads
+ * nothing, whatever another segment does.
+ */
 function loadsTspSkill(toolName: string, input: unknown, cwd: string): boolean {
   const { path, command } = (input ?? {}) as { path?: unknown; command?: unknown };
   if (toolName === "read") return typeof path === "string" && isLoadedSkill(path, cwd);
-  if (toolName !== "bash" || typeof command !== "string" || !FILE_READER.test(command)) return false;
-  return command.split(/\s+/).map((t) => t.replace(/^['"]|['"]$/g, "")).some((t) => isLoadedSkill(t, cwd));
+  if (toolName !== "bash" || typeof command !== "string") return false;
+  return shellSegments(command).some(([verb, ...words]) => FILE_READER.test(verb) && words.some((t) => isLoadedSkill(t, cwd)));
 }
 
 // A shell command that submits a feedback report: `tsp feedback --file <path>`, through any path to the binary.
