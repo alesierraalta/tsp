@@ -245,6 +245,9 @@ func runCaptureTimed(dir string, argv []string, timeout time.Duration) (int, str
 func runCaptureDetail(dir string, argv []string, timeout time.Duration) (code int, out string, timedOut bool, startErr error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	// A python module run resolves its packages from its own interpreter's sys.path, which is the resolution this run
+	// must make from the tree it runs in (#682). Read before the private /tmp prefix wraps the command and hides it.
+	pythonRun := pythonModuleRun(argv)
 	// A repository interpreter under /tmp must remain visible in staged runs.
 	if len(argv) == 0 || !filepath.IsAbs(argv[0]) || !underTmp(filepath.Dir(argv[0])) {
 		argv = suiteArgv(dir, argv)
@@ -259,6 +262,11 @@ func runCaptureDetail(dir string, argv []string, timeout time.Duration) (code in
 	// pre-commit hook exported must not make its git — or a wrapper's `git rev-parse` — answer about the operator's
 	// checkout (#653 review 1, finding 4).
 	cmd.Env = append(benchProcessEnv(dir, RepoFreeEnv(os.Environ())), "PYTHONDONTWRITEBYTECODE=1")
+	if pythonRun {
+		// The tree's own packages first: an editable install's .pth or an inherited PYTHONPATH must not decide which
+		// checkout the run reads (#682).
+		cmd.Env = pythonRunEnv(cmd.Env, dir)
+	}
 	boundProcessTree(cmd)
 	var buf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &buf, &buf

@@ -1,6 +1,7 @@
 package bench
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -13,13 +14,9 @@ import (
 	"github.com/alesierraalta/tsp/internal/hookcmd"
 )
 
-// pythonProbeTimeout caps the resolution probe: it imports finders only, so a host that needs longer cannot have
-// its disagreement read as a leak. pythonPackageDepth bounds the walk that names the tree's packages, because a
-// monorepo keeps them a few directories down (`backend/packages/<name>/src/<module>`).
-const (
-	pythonProbeTimeout = 30 * time.Second
-	pythonPackageDepth = 6
-)
+// pythonProbeTimeout caps the resolution probe. It imports finders only, so a host that needs longer cannot have
+// its disagreement read as a leak.
+const pythonProbeTimeout = 30 * time.Second
 
 // pythonWalkSkips hold no package of the change: the vcs, caches, build output, and the environments themselves,
 // whose site-packages hold other trees' packages by design.
@@ -29,12 +26,23 @@ var pythonWalkSkips = map[string]bool{
 	"target": true, "vendor": true, ".mypy_cache": true, ".pytest_cache": true, ".ruff_cache": true,
 }
 
-// pythonOrigins is the probe an interpreter runs to say where each of the tree's own packages resolves.
+// pythonProjects name the files that make a directory a distribution of its own, whose packages live beside them or
+// under its src directory.
+var pythonProjects = map[string]bool{"pyproject.toml": true, "setup.py": true, "setup.cfg": true}
+
+// pythonTestOnlyNames are the directories a test tree carries: they hold tests, never a package of the change.
+var pythonTestOnlyNames = map[string]bool{"tests": true, "test": true, "conftest": true}
+
+// pythonOrigins is the probe an interpreter runs to say where each of the tree's own packages resolves. The names
+// python already owns as stdlib modules are its own and are skipped here, where the set is the interpreter's;
 // importlib.util.find_spec reports the origin without importing the module, so a package the tree would load is
-// named by its path even when importing it would fail.
+// named by its path even when importing it would fail (#682).
 const pythonOrigins = `import importlib.util, json, sys
+stdlib = getattr(sys, "stdlib_module_names", ())
 found = []
 for name in sys.argv[1:]:
+    if name in stdlib:
+        continue
     try:
         spec = importlib.util.find_spec(name)
     except Exception:
@@ -47,36 +55,150 @@ for name in sys.argv[1:]:
 print(json.dumps(found))
 `
 
-// foreignPythonImport names the tree's own package a python run of it would import from outside the tree, as
+// pythonImportRoots names the directories a python run of the tree reads its packages from: the tree root, every
+// src directory, and the directory and src of every distribution the tree declares. A monorepo keeps its packages
+// in those — backend/packages/<name>/src/<module> — whatever their depth (#690).
+func pythonImportRoots(head string) []string {
+	seen := map[string]bool{}
+	var roots []string
+	add := func(dir string) {
+		if dir == "" || seen[dir] {
+			return
+		}
+		seen[dir] = true
+		roots = append(roots, dir)
+	}
+	add(head)
+	_ = filepath.WalkDir(head, func(p string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if entry.IsDir() {
+			if pythonWalkSkips[entry.Name()] {
+				return filepath.SkipDir
+			}
+			if entry.Name() == "src" {
+				add(p)
+			}
+			return nil
+		}
+		if !pythonProjects[entry.Name()] {
+			return nil
+		}
+		dir := filepath.Dir(p)
+		add(dir)
+		add(filepath.Join(dir, "src"))
+		return nil
+	})
+	sort.Strings(roots)
+	return roots
+}
+
+// pythonTopLevelNames names the modules a run over those roots imports as packages: the direct children of a root
+// that python imports as a name — a package with an __init__.py, or a PEP 420 namespace directory holding .py
+// files — and the top-level .py modules beside them. A module deeper inside a package is that package's submodule,
+// never a package of the tree, and a name a test tree carries is not the tree's package (#690).
+func pythonTopLevelNames(roots []string) []string {
+	rootSet := make(map[string]bool, len(roots))
+	for _, root := range roots {
+		rootSet[root] = true
+	}
+	seen := map[string]bool{}
+	var names []string
+	add := func(name string) {
+		if name == "" || name == "__init__" || seen[name] || pythonTestOnlyNames[name] || strings.HasPrefix(name, "test_") {
+			return
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	for _, root := range roots {
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			path := filepath.Join(root, entry.Name())
+			if entry.IsDir() {
+				if pythonWalkSkips[entry.Name()] || rootSet[path] {
+					continue
+				}
+				if pythonPackageDir(path) {
+					add(entry.Name())
+				}
+				continue
+			}
+			if strings.HasSuffix(entry.Name(), ".py") {
+				add(strings.TrimSuffix(entry.Name(), ".py"))
+			}
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+// pythonPackageDir reports whether dir is a name python imports: a package with an __init__.py, or a PEP 420
+// namespace directory holding .py files.
+func pythonPackageDir(dir string) bool {
+	if _, err := os.Stat(filepath.Join(dir, "__init__.py")); err == nil {
+		return true
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".py") {
+			return true
+		}
+	}
+	return false
+}
+
+// foreignPythonImport names the tree's own package a python run of it would still import from outside the tree, as
 // "<package> from <path>", and answers "" when every package resolves inside it.
 //
 // The judged copy is extracted from a revision, so it carries no environment, and the interpreter that runs the
 // suite is a checkout's own, kept by absolute path (pytestInterpreter). That interpreter cannot be made to forget
 // the tree it was installed from: an editable install's .pth sits in its site-packages, and an inherited
-// PYTHONPATH names another tree the same way. Its report would settle this change with code the judged tree does
-// not hold, so the run is refused instead of read (#682). Nothing is claimed for a suite whose interpreter tsp
-// cannot name — a wrapper, the `pytest` console script — or for an interpreter that cannot run: no probe, no leak.
+// PYTHONPATH names another tree the same way. The run therefore gets the judged copy's own import roots first on
+// PYTHONPATH (pythonRunEnv), which settles the reported case — a src layout whose package is installed editable
+// from the checkout — inside the judged tree. What no environment order can override — a distribution that
+// installs a finder of its own (PEP 660), a namespace portion another checkout contributes — is what this probe
+// answers for (#682, #690). Nothing is claimed for a suite whose interpreter tsp cannot name — a wrapper like
+// `uv run pytest` — or for an interpreter that cannot run: no probe, no leak.
 func foreignPythonImport(head, suite string) string {
+	return foreignPythonImportWithin(head, suite, pythonProbeTimeout)
+}
+
+// foreignPythonImportWithin is foreignPythonImport with the probe's own cap, so a test can bound it.
+func foreignPythonImportWithin(head, suite string, timeout time.Duration) string {
 	interpreter := pythonModuleInterpreter(suite)
-	names := declaredPythonNames(head)
-	if interpreter == "" || len(names) == 0 {
+	if interpreter == "" {
 		return ""
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), pythonProbeTimeout)
+	names := pythonTopLevelNames(pythonImportRoots(head))
+	if len(names) == 0 {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, interpreter, append([]string{"-c", pythonOrigins}, names...)...)
 	cmd.Dir = head
-	// The environment the run itself gets: a resolution the run would make is the one to name.
-	cmd.Env = append(benchProcessEnv(head, RepoFreeEnv(os.Environ())), "PYTHONDONTWRITEBYTECODE=1")
-	out, err := cmd.Output()
-	if err != nil {
+	cmd.Env = pythonRunEnv(append(benchProcessEnv(head, RepoFreeEnv(os.Environ())), "PYTHONDONTWRITEBYTECODE=1"), head)
+	// The probe is bounded the way a suite is: a tree can leave a process behind that holds the probe's output, and
+	// the answer must arrive at the cap instead of after the process that outlived it (#690 review).
+	boundProcessTree(cmd)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	if runBounded(cmd) != nil {
 		return ""
 	}
 	var found []struct {
 		Name  string   `json:"name"`
 		Paths []string `json:"paths"`
 	}
-	if json.Unmarshal(out, &found) != nil {
+	if json.Unmarshal(out.Bytes(), &found) != nil {
 		return ""
 	}
 	for _, module := range found {
@@ -89,58 +211,80 @@ func foreignPythonImport(head, suite string) string {
 	return ""
 }
 
+// pythonRunEnv is the environment a python suite and its probe share: the tree's own import roots go first on
+// PYTHONPATH, so the tree's packages resolve inside it before an editable install's .pth or an inherited PYTHONPATH
+// names another checkout. Entries the caller already names stay after them (#682).
+func pythonRunEnv(env []string, dir string) []string {
+	roots := pythonImportRoots(dir)
+	if len(roots) == 0 {
+		return env
+	}
+	entries := append([]string{}, roots...)
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		if value, ok := strings.CutPrefix(entry, "PYTHONPATH="); ok {
+			if value != "" {
+				entries = append(entries, value)
+			}
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, "PYTHONPATH="+strings.Join(entries, string(os.PathListSeparator)))
+}
+
 // pythonModuleInterpreter is the interpreter of a `python -m pytest` suite: python resolves the module from its own
-// sys.path, so its resolution is the run's. The bare `pytest` console script is not one — python puts the script's
-// directory first — and a wrapper names no interpreter at all.
+// sys.path, so that interpreter's resolution is the run's, and it is the one tsp makes and verifies. A wrapper suits
+// the command as well — `uv run pytest`, and `uv run python -m pytest`, whose python is the wrapper's to choose —
+// and the environment such a wrapper builds is its own business, so no interpreter is claimed for it (#690 review).
 func pythonModuleInterpreter(suite string) string {
 	words, err := hookcmd.ShellWords(suite)
-	if err != nil || len(words) < 2 || words[0] == "pytest" {
+	if err != nil {
+		return ""
+	}
+	return pythonModuleInterpreterWords(words)
+}
+
+// pythonModuleInterpreterWords is pythonModuleInterpreter over words already split.
+func pythonModuleInterpreterWords(words []string) string {
+	if len(words) < 2 || !pythonProbeInterpreter(words[0]) {
 		return ""
 	}
 	for i := 1; i < len(words); i++ {
-		if words[i] == "-mpytest" || (words[i] == "-m" && i+1 < len(words) && words[i+1] == "pytest") {
-			return words[0]
+		if words[i] != "-mpytest" && !(words[i] == "-m" && i+1 < len(words) && words[i+1] == "pytest") {
+			continue
 		}
+		// Only the interpreter's own flags may stand between it and -m: any other word is a wrapper's argument.
+		if !pythonInterpreterFlags(words[1:i]) {
+			return ""
+		}
+		return words[0]
 	}
 	return ""
 }
 
-// declaredPythonNames names the modules the tree declares and python could import: every directory holding an
-// __init__.py, which the finder imports as a package, and every module file beside it.
-func declaredPythonNames(head string) []string {
-	seen := map[string]bool{}
-	var names []string
-	add := func(name string) {
-		if name == "" || name == "__init__" || seen[name] {
-			return
+// pythonProbeInterpreter reports whether word names an interpreter a probe may run: its bare name, resolved by PATH
+// like the run resolves it, or an absolute path such as a repository environment's. A relative path is a file the
+// change can rewrite, and a word that is not a python interpreter at all is a wrapper.
+func pythonProbeInterpreter(word string) bool {
+	return pythonInterpreter(word) || (filepath.IsAbs(word) && pythonInterpreter(filepath.Base(word)))
+}
+
+// pythonInterpreterFlags reports whether every word is a flag of the interpreter itself, never a wrapper's
+// argument.
+func pythonInterpreterFlags(words []string) bool {
+	for _, word := range words {
+		if !strings.HasPrefix(word, "-") {
+			return false
 		}
-		seen[name] = true
-		names = append(names, name)
 	}
-	_ = filepath.WalkDir(head, func(p string, entry os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		rel, relErr := filepath.Rel(head, p)
-		if relErr != nil || rel == "." {
-			return nil
-		}
-		if entry.IsDir() {
-			if pythonWalkSkips[entry.Name()] || len(strings.Split(rel, string(filepath.Separator))) > pythonPackageDepth {
-				return filepath.SkipDir
-			}
-			if _, err := os.Stat(filepath.Join(p, "__init__.py")); err == nil {
-				add(entry.Name())
-			}
-			return nil
-		}
-		if strings.HasSuffix(entry.Name(), ".py") {
-			add(strings.TrimSuffix(entry.Name(), ".py"))
-		}
-		return nil
-	})
-	sort.Strings(names)
-	return names
+	return true
+}
+
+// pythonModuleRun reports whether argv runs pytest as a module of its first word, which is the run whose sys.path
+// resolution tsp makes and verifies (#682).
+func pythonModuleRun(argv []string) bool {
+	return pythonModuleInterpreterWords(argv) != ""
 }
 
 // insideTree reports whether path lies inside head. A path that cannot be resolved is not inside it, which refuses
@@ -169,7 +313,7 @@ func systemPythonSuite(suite string) bool {
 	if err != nil || len(words) == 0 || !pythonInterpreter(words[0]) {
 		return false
 	}
-	return pythonModuleInterpreter(suite) != ""
+	return pythonModuleInterpreterWords(words) != ""
 }
 
 // suiteCause rewrites the unjudgeable answer of an inferred suite that ran on the host's python into the cause and

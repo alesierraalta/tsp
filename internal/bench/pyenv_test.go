@@ -5,8 +5,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func pyWrite(t *testing.T, dir, rel, body string) {
@@ -20,34 +22,233 @@ func pyWrite(t *testing.T, dir, rel, body string) {
 	}
 }
 
-// The tree's own package resolving from somewhere else is the leak the run must never be read through: an
-// inherited PYTHONPATH, an editable install's .pth and a virtualenv all point the run at another checkout (#682).
-func TestTheProbeNamesAPackageThatResolvesOutsideTheTree(t *testing.T) {
+// A tree's packages are what its import roots expose at their top: a package beside the root, a src layout, the
+// distribution a monorepo declares at any depth, and a PEP 420 namespace directory. A module deeper inside one of
+// them is that package's submodule — types.py inside pkg is never the stdlib module "types" — and a test tree names
+// no package of its own (#690 review).
+func TestTheTreeImportRootsAndTopLevelNames(t *testing.T) {
+	cases := []struct {
+		name  string
+		files []string
+		roots []string
+		names []string
+	}{
+		{
+			name:  "flat layout with stdlib-named submodules",
+			files: []string{"pkg/__init__.py", "pkg/types.py", "pkg/json.py", "app.py", "conftest.py", "tests/test_x.py"},
+			roots: []string{"."},
+			names: []string{"app", "pkg"},
+		},
+		{
+			name:  "src layout",
+			files: []string{"pyproject.toml", "src/pkg/__init__.py", "src/pkg/types.py", "tests/test_x.py"},
+			roots: []string{".", "src"},
+			names: []string{"pkg"},
+		},
+		{
+			name: "a monorepo distribution deeper than six levels",
+			files: []string{
+				"services/one/backend/packages/x/pyproject.toml",
+				"services/one/backend/packages/x/src/x/__init__.py",
+				"services/one/backend/packages/x/src/x/types.py",
+				"services/one/backend/packages/x/setup.cfg",
+			},
+			roots: []string{".", "services/one/backend/packages/x", "services/one/backend/packages/x/src"},
+			names: []string{"x"},
+		},
+		{
+			name:  "a PEP 420 namespace directory",
+			files: []string{"src/nspkg/greet.py", "src/pkg/__init__.py"},
+			roots: []string{".", "src"},
+			names: []string{"nspkg", "pkg"},
+		},
+		{
+			name:  "only test trees",
+			files: []string{"tests/__init__.py", "tests/test_a.py", "conftest.py", "test_helpers.py"},
+			roots: []string{"."},
+			names: nil,
+		},
+		{
+			name:  "an environment and a dependency tree",
+			files: []string{"pkg/__init__.py", ".venv/lib/python3.14/site-packages/leaked/__init__.py", "node_modules/mod/index.py"},
+			roots: []string{"."},
+			names: []string{"pkg"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, file := range tc.files {
+				pyWrite(t, dir, file, "x = 1\n")
+			}
+			gotRoots := pythonImportRoots(dir)
+			wantRoots := make([]string, 0, len(tc.roots))
+			for _, root := range tc.roots {
+				wantRoots = append(wantRoots, filepath.Join(dir, filepath.FromSlash(root)))
+			}
+			if strings.Join(gotRoots, ",") != strings.Join(wantRoots, ",") {
+				t.Fatalf("roots = %q, want %q", gotRoots, wantRoots)
+			}
+			if got := pythonTopLevelNames(gotRoots); strings.Join(got, ",") != strings.Join(tc.names, ",") {
+				t.Fatalf("names = %q, want %q", got, tc.names)
+			}
+		})
+	}
+}
+
+// The interpreter a probe may run is the suite's own first word, and only when it is one: a wrapper such as
+// `uv run python -m pytest` chooses the python and the environment it builds, so tsp claims no interpreter for it and
+// runs no probe on its behalf (#690 review).
+func TestPythonModuleInterpreterNamesOnlyTheRunInterpreter(t *testing.T) {
+	for _, tc := range []struct {
+		suite string
+		want  string
+	}{
+		{"python3 -m pytest tests/test_change.py", "python3"},
+		{"python3.13 -m pytest", "python3.13"},
+		{"python -mpytest tests/test_change.py", "python"},
+		{"python3 -u -m pytest tests/test_change.py", "python3"},
+		{"python3 -m pytest -q", "python3"},
+		{`"/home/me/repo/.venv/bin/python" -m pytest tests/test_change.py`, "/home/me/repo/.venv/bin/python"},
+		{"uv run python -m pytest tests/test_change.py", ""},
+		{"uv run pytest tests/test_change.py", ""},
+		{"env python3 -m pytest tests/test_change.py", ""},
+		{"pytest tests/test_change.py", ""},
+		{"./python3 -m pytest tests/test_change.py", ""},
+		{"python3 tests/test_change.py", ""},
+		{"go test ./...", ""},
+	} {
+		if got := pythonModuleInterpreter(tc.suite); got != tc.want {
+			t.Errorf("pythonModuleInterpreter(%q) = %q, want %q", tc.suite, got, tc.want)
+		}
+	}
+}
+
+// A python suite and its probe read the tree's own roots before anything the caller inherited: an editable install's
+// .pth or a PYTHONPATH naming another checkout keeps its place after them, so the tree's packages resolve inside it
+// (#682).
+func TestPythonRunEnvPutsTheTreesOwnRootsFirst(t *testing.T) {
+	dir := t.TempDir()
+	pyWrite(t, dir, "pyproject.toml", "[project]\nname = \"pkg\"\n")
+	pyWrite(t, dir, "src/pkg/__init__.py", "x = 1\n")
+	roots := []string{dir, filepath.Join(dir, "src")}
+	sep := string(os.PathListSeparator)
+	for _, tc := range []struct {
+		name string
+		env  []string
+		want []string
+	}{
+		{
+			name: "an inherited PYTHONPATH stays after the tree's roots",
+			env:  []string{"PATH=/bin", "PYTHONPATH=/other/src"},
+			want: []string{"PATH=/bin", "PYTHONPATH=" + strings.Join(append(append([]string{}, roots...), "/other/src"), sep)},
+		},
+		{
+			name: "no PYTHONPATH is named",
+			env:  []string{"PATH=/bin"},
+			want: []string{"PATH=/bin", "PYTHONPATH=" + strings.Join(roots, sep)},
+		},
+		{
+			name: "an empty PYTHONPATH adds no empty entry",
+			env:  []string{"PATH=/bin", "PYTHONPATH="},
+			want: []string{"PATH=/bin", "PYTHONPATH=" + strings.Join(roots, sep)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := pythonRunEnv(tc.env, dir); strings.Join(got, "\n") != strings.Join(tc.want, "\n") {
+				t.Fatalf("env = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// The tree's own roots settle a package another checkout also declares: the run reads the judged copy, and the probe
+// says so (#682, #690).
+func TestTheJudgedTreeResolvesItsOwnPackageAheadOfAnotherCheckout(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 is not on PATH")
 	}
 	tree, other := t.TempDir(), t.TempDir()
 	pyWrite(t, tree, "src/pkg/__init__.py", "def f():\n    return 1\n")
-	pyWrite(t, tree, "tests/test_change.py", "from pkg import f\n\n\ndef test_f():\n    assert f() == 2\n")
 	pyWrite(t, other, "pkg/__init__.py", "def f():\n    return 2\n")
-	const suite = "python3 -m pytest tests/test_change.py"
-
-	if leak := foreignPythonImport(tree, suite); leak != "" {
-		t.Fatalf("the tree's own package resolves inside it: %q", leak)
-	}
 	t.Setenv("PYTHONPATH", other)
-	leak := foreignPythonImport(tree, suite)
-	if leak != "pkg from "+filepath.Join(other, "pkg", "__init__.py") {
-		t.Fatalf("the probe must name the package and the foreign path, got %q", leak)
+
+	cmd := exec.Command("python3", "-c", "import pkg;print(pkg.__file__)")
+	cmd.Dir = tree
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.HasPrefix(strings.TrimSpace(string(out)), other) {
+		t.Fatalf("the fixture must leak pkg from %q first: %v\n%s", other, err, out)
+	}
+	if leak := foreignPythonImport(tree, "python3 -m pytest tests/test_change.py"); leak != "" {
+		t.Fatalf("the judged tree's own roots settle its package inside it: %q", leak)
+	}
+}
+
+// A distribution installs a finder of its own (PEP 660), and no PYTHONPATH order overrides a finder: the probe is
+// what keeps a verdict from being read out of that other tree, and it names the path the finder resolves (#682).
+func TestTheProbeNamesAFinderThatResolvesOutsideTheTree(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 is not on PATH")
+	}
+	tree, other, hooks := t.TempDir(), t.TempDir(), t.TempDir()
+	pyWrite(t, tree, "src/pkg/__init__.py", "def f():\n    return 1\n")
+	pyWrite(t, other, "pkg/__init__.py", "def f():\n    return 2\n")
+	pyWrite(t, hooks, "sitecustomize.py", "import importlib.util, sys\n\n"+
+		"class Finder:\n    def find_spec(self, name, path=None, target=None):\n"+
+		"        if name != 'pkg':\n            return None\n"+
+		"        return importlib.util.spec_from_file_location('pkg', "+pythonLiteral(t, filepath.Join(other, "pkg", "__init__.py"))+")\n\n"+
+		"sys.meta_path.insert(0, Finder())\n")
+	t.Setenv("PYTHONPATH", hooks)
+
+	foreign := filepath.Join(other, "pkg", "__init__.py")
+	if leak := foreignPythonImport(tree, "python3 -m pytest tests/test_change.py"); leak != "pkg from "+foreign {
+		t.Fatalf("the probe must name what the finder resolves, got %q", leak)
+	}
+}
+
+// pythonLiteral is path as a python string literal.
+func pythonLiteral(t *testing.T, path string) string {
+	t.Helper()
+	return "'" + strings.ReplaceAll(path, "'", "\\'") + "'"
+}
+
+// A process the probe starts can hold its output open past the cap: the probe must answer at the cap instead of
+// waiting for the process that outlived it (#690 review). Skipped where there are no process groups to kill.
+func TestTheProbeAnswersAtItsCap(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("no process groups to kill")
+	}
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 is not on PATH")
+	}
+	tree, hooks := t.TempDir(), t.TempDir()
+	pyWrite(t, tree, "src/pkg/__init__.py", "def f():\n    return 1\n")
+	pyWrite(t, hooks, "sitecustomize.py", "import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', 'import time;time.sleep(75)'])\n")
+	t.Setenv("PYTHONPATH", hooks)
+
+	start := time.Now()
+	leak := foreignPythonImportWithin(tree, "python3 -m pytest tests/test_change.py", 2*time.Second)
+	elapsed := time.Since(start)
+	if leak != "" {
+		t.Fatalf("a probe that was cut claims nothing, got %q", leak)
+	}
+	if elapsed > 30*time.Second {
+		t.Fatalf("the probe outlived its cap: %s", elapsed)
 	}
 }
 
 // A suite whose interpreter tsp cannot name says nothing: a wrapper runs its own environment, and no leak may be
-// claimed for a run the probe never made.
+// claimed for a run the probe never made (#682, #690 review).
 func TestTheProbeClaimsNothingForAnInterpreterItCannotName(t *testing.T) {
 	tree := t.TempDir()
 	pyWrite(t, tree, "src/pkg/__init__.py", "def f():\n    return 1\n")
-	for _, suite := range []string{"uv run pytest tests/test_change.py", "pytest tests/test_change.py", "go test ./..."} {
+	for _, suite := range []string{
+		"uv run pytest tests/test_change.py",
+		"uv run python -m pytest tests/test_change.py",
+		"pytest tests/test_change.py",
+		"./python3 -m pytest tests/test_change.py",
+		"go test ./...",
+	} {
 		if leak := foreignPythonImport(tree, suite); leak != "" {
 			t.Fatalf("%q is not a python module run tsp can probe: %q", suite, leak)
 		}
@@ -66,6 +267,7 @@ func TestSystemPythonSuiteNamesTheBareInterpreterOnly(t *testing.T) {
 		{"python3.13 -m pytest tests/test_change.py", true},
 		{`"/home/me/repo/.venv/bin/python" -m pytest tests/test_change.py`, false},
 		{"uv run pytest tests/test_change.py", false},
+		{"uv run python -m pytest tests/test_change.py", false},
 		{"pytest tests/test_change.py", false},
 		{"go test ./...", false},
 	} {
