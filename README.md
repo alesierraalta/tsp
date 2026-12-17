@@ -1433,12 +1433,12 @@ tsp feedback --template          # a fillable skeleton with the run's identity a
                                  # with feedback disabled it says so instead and exits 0
 tsp feedback --file report.md    # record one report; refusals exit 2 and write nothing
                                  # a report with no plan warns on stderr (--plan <path> names it) but is still recorded
-tsp feedback --summary           # counts per verdict and per skill version, plus the guesses
+tsp feedback --summary           # counts per verdict and per skill version, mean/median tsp_seconds per verdict, plus the guesses
 tsp feedback                     # no flags: the summary, the cheapest path to the answer
 ```
 
 One report is `paid`, `cost`, `reason`, and a `verdict` of `paid`, `partly`, `ceremony`, or
-`blocked`; `guess` and `freeform` are optional. The template defines each field on a comment line above
+`blocked`; `guess`, `freeform` and `tsp_seconds` are optional. `tsp_seconds` is the measured seconds the TSP share took, a non-negative number: leave it empty when it was not timed (it is stored as absent, never guessed), and a negative or non-numeric value refuses the report; `cost` stays free text. The template defines each field on a comment line above
 it: `paid` is what the method found or proved, not whether paid services were called. `blocked` records an
 attempt a harness, delegation or tooling failure ended before it could execute, so the summary keeps it on
 its own line instead of reading it as `ceremony`. A report that repeats the repository,

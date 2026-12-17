@@ -3996,3 +3996,43 @@ func TestFeedbackSummaryAndStatusShowPendingWithoutMovingTheCursor(t *testing.T)
 		t.Fatalf("reading the pending count moved the cursor: err=%v\nbefore=%s\nafter=%s", err, cursorBefore, cursorAfter)
 	}
 }
+
+func TestFeedbackFileTSPSecondsIsRecordedSummarizedAndRefusedWhenMalformed(t *testing.T) {
+	bin := buildCLI(t)
+	dir := t.TempDir()
+	stateHome := t.TempDir()
+	if out, code := runCLIWithHomeEnv(t, stateHome, bin, "feature", "enable", "feedback"); code != 0 {
+		t.Fatalf("enable feedback exit = %d\n%s", code, out)
+	}
+	tmpl, code := runCLIWithHomeEnv(t, stateHome, bin, "feedback", "--config-dir", dir, "--template")
+	if code != 0 || !strings.Contains(tmpl, "\ntsp_seconds: \n") {
+		t.Fatalf("template must print tsp_seconds as an optional key, exit = %d\n%s", code, tmpl)
+	}
+	report := func(extra string) string {
+		path := filepath.Join(t.TempDir(), "report.md")
+		body := "ts: 2026-09-10T12:00:00Z\nrepo: " + dir + "\nplan: docs/PLAN.md\nskill: tsp 0.3.11\nbuild: test\n" +
+			"paid: it found the defect\ncost: one hour\nreason: it earned its keep\nverdict: paid\n" + extra
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	for _, bad := range []string{"-5", "soon"} {
+		out, code := runCLIWithHomeEnv(t, stateHome, bin, "feedback", "--config-dir", dir, "--file", report("tsp_seconds: "+bad+"\n"))
+		if code != 2 || !strings.Contains(out, "tsp_seconds") {
+			t.Fatalf("tsp_seconds %q must be refused with exit 2, got %d\n%s", bad, code, out)
+		}
+	}
+	if _, err := os.Stat(sanitize.TelemetryDir(dir)); !os.IsNotExist(err) {
+		t.Fatalf("a refused report must record nothing")
+	}
+	for _, extra := range []string{"tsp_seconds: 120\n", "tsp_seconds: 240\n", ""} {
+		if out, code := runCLIWithHomeEnv(t, stateHome, bin, "feedback", "--config-dir", dir, "--file", report(extra)); code != 0 {
+			t.Fatalf("record exit = %d\n%s", code, out)
+		}
+	}
+	out, code := runCLIWithHomeEnv(t, stateHome, bin, "feedback", "--config-dir", dir, "--summary")
+	if code != 0 || !strings.Contains(out, "paid: 2 measured, mean 180s, median 180s") || !strings.Contains(out, "unmeasured: 1") {
+		t.Fatalf("summary must compare tsp_seconds per verdict, exit = %d\n%s", code, out)
+	}
+}
