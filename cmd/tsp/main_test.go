@@ -21,6 +21,7 @@ import (
 	"github.com/alesierraalta/tsp/internal/bench"
 	"github.com/alesierraalta/tsp/internal/buildinfo"
 	"github.com/alesierraalta/tsp/internal/evidence"
+	"github.com/alesierraalta/tsp/internal/feedback"
 	plancheck "github.com/alesierraalta/tsp/internal/plan"
 	"github.com/alesierraalta/tsp/internal/sanitize"
 	"github.com/alesierraalta/tsp/internal/testutil"
@@ -3922,5 +3923,76 @@ func TestBenchRunNoMatchingCasesLeavesNoResultsDir(t *testing.T) {
 	}
 	if len(entries) > 0 {
 		t.Fatalf("expected no results directory when no cases matched, found %v", entries)
+	}
+}
+
+// The pending count is read where someone acts (--summary, status) and never moves the cursor.
+func TestFeedbackSummaryAndStatusShowPendingWithoutMovingTheCursor(t *testing.T) {
+	bin := buildCLI(t)
+	home := t.TempDir()
+	configDir := t.TempDir()
+	t.Setenv("TPP_HOME", home)
+	env := []string{"TPP_HOME=" + home, "CLAUDE_CONFIG_DIR=" + configDir}
+	run := func(args ...string) (string, int) {
+		t.Helper()
+		return runCLIEnv(t, bin, env, args...)
+	}
+	appendRows := func(n int) {
+		t.Helper()
+		path := feedback.LedgerPath(configDir)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		for i := 0; i < n; i++ {
+			line, _ := json.Marshal(feedback.Report{
+				TS: fmt.Sprintf("2026-12-1%dT00:00:00Z", i), Repo: "r", Plan: "p", Skill: "s", Build: "b",
+				Paid: "paid", Cost: "c", Reason: "r", Verdict: feedback.VerdictPaid, Sanitized: true,
+			})
+			if _, err := f.Write(append(line, '\n')); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	if out, code := run("feature", "enable", "feedback"); code != 0 {
+		t.Fatalf("enable feedback = %d\n%s", code, out)
+	}
+	appendRows(2)
+	if out, code := run("feedback", "--config-dir", configDir, "--pending"); code != 0 {
+		t.Fatalf("baseline --pending = %d\n%s", code, out)
+	}
+	cursorPath := filepath.Join(filepath.Dir(feedback.LedgerPath(configDir)), "run-feedback.reviewed.json")
+	cursorBefore, err := os.ReadFile(cursorPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, code := run("status")
+	if code != 0 || strings.Contains(out, "pending feedback") {
+		t.Fatalf("status with nothing pending = %d, must not mention pending feedback\n%s", code, out)
+	}
+
+	appendRows(3)
+	for _, args := range [][]string{
+		{"feedback", "--config-dir", configDir, "--summary"},
+		{"feedback", "--config-dir", configDir},
+	} {
+		out, code := run(args...)
+		if code != 0 || !strings.Contains(out, "pending review: 3 report(s)") {
+			t.Fatalf("%v = %d, want the pending count 3\n%s", args, code, out)
+		}
+	}
+	out, code = run("status")
+	if code != 0 || !strings.Contains(out, "Pending feedback: 3 report(s)") {
+		t.Fatalf("status = %d, want pending feedback 3\n%s", code, out)
+	}
+	cursorAfter, err := os.ReadFile(cursorPath)
+	if err != nil || !bytes.Equal(cursorAfter, cursorBefore) {
+		t.Fatalf("reading the pending count moved the cursor: err=%v\nbefore=%s\nafter=%s", err, cursorBefore, cursorAfter)
 	}
 }

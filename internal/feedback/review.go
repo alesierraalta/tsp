@@ -88,6 +88,26 @@ func Pending(configDir string) (ReviewBatch, error) {
 	}, nil
 }
 
+// PendingCount counts reports appended after the review cursor without writing anything: with no
+// cursor yet it reports zero and leaves the first-use baseline to Pending.
+func PendingCount(configDir string) (int, error) {
+	reports, canonicalRows, err := readReviewLedger(configDir)
+	if err != nil {
+		return 0, err
+	}
+	cursor, exists, err := readReviewCursor(configDir)
+	if err != nil {
+		return 0, err
+	}
+	if !exists {
+		return 0, nil
+	}
+	if err := validateReviewCursor(cursor, canonicalRows); err != nil {
+		return 0, err
+	}
+	return len(reports) - cursor.CurrentCount, nil
+}
+
 // MarkReviewed acknowledges the exact ledger prefix identified by token.
 func MarkReviewed(configDir, token string) (ReviewMark, error) {
 	reports, canonicalRows, err := readReviewLedger(configDir)

@@ -822,6 +822,10 @@ func runStatus(args []string) int {
 	for _, item := range report.Features {
 		fmt.Printf("%s\t%s\t%s\n", item.ID, item.Title, enabledState(item.Enabled))
 	}
+	// An unreadable ledger or cursor stays silent here: status is a glance, `tsp feedback` names the error.
+	if pendingCount, err := feedback.PendingCount(defaultConfigDir()); err == nil && pendingCount > 0 {
+		fmt.Printf("\nPending feedback: %d report(s) since the review cursor; read them with `tsp feedback --pending`\n", pendingCount)
+	}
 	return 0
 }
 
@@ -1887,6 +1891,12 @@ func runFeedback(args []string) int {
 			return 1
 		}
 		fmt.Print(out)
+		pendingCount, err := feedback.PendingCount(*configDir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "feedback:", err)
+			return 1
+		}
+		fmt.Printf("\npending review: %d report(s) since the review cursor; read them with `tsp feedback --pending`\n", pendingCount)
 		return 0
 	}
 }

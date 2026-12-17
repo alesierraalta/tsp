@@ -387,3 +387,42 @@ func TestPendingAndMarkReviewedFailClosedOnReviewedPrefixDrift(t *testing.T) {
 		t.Errorf("Pending accepted a drifted reviewed prefix")
 	}
 }
+
+func TestPendingCountReadsWithoutMovingTheCursor(t *testing.T) {
+	configDir := reviewTestConfigDir(t)
+	writeReviewLedger(t, configDir, reviewTestReport("one"), reviewTestReport("two"))
+
+	count, err := PendingCount(configDir)
+	if err != nil || count != 0 {
+		t.Fatalf("PendingCount without a cursor = %d, %v; want 0, nil", count, err)
+	}
+	if _, err := os.Lstat(reviewCursorPath(configDir)); !os.IsNotExist(err) {
+		t.Fatalf("PendingCount created the first-use baseline cursor (stat err = %v)", err)
+	}
+
+	if _, err := Pending(configDir); err != nil {
+		t.Fatalf("baseline Pending: %v", err)
+	}
+	appendReviewLedger(t, configDir, reviewTestReport("three"), reviewTestReport("four"), reviewTestReport("five"))
+	cursorBefore, err := os.ReadFile(reviewCursorPath(configDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	count, err = PendingCount(configDir)
+	if err != nil || count != 3 {
+		t.Fatalf("PendingCount = %d, %v; want 3, nil", count, err)
+	}
+	assertFileContents(t, reviewCursorPath(configDir), cursorBefore)
+
+	batch, err := Pending(configDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MarkReviewed(configDir, batch.Token); err != nil {
+		t.Fatal(err)
+	}
+	if count, err = PendingCount(configDir); err != nil || count != 0 {
+		t.Fatalf("PendingCount after mark-reviewed = %d, %v; want 0, nil", count, err)
+	}
+}
