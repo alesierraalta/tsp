@@ -1817,6 +1817,9 @@ func runFeedback(args []string) int {
 		if strings.TrimSpace(r.Plan) == "" {
 			r.Plan = feedback.NotGiven
 		}
+		if r.Plan == feedback.NotGiven {
+			fmt.Fprintln(os.Stderr, "feedback: warning: the report names no plan (plan: (not given)), so it cannot be joined to the plan it graded; pass --plan <path>. It was recorded anyway")
+		}
 		// Read before recording: once the report lands, it is the last report it would be compared with.
 		repeats, _ := feedback.Repeats(*configDir, r, feedbackRepeatWindow)
 		if err := feedback.Record(*configDir, r); err != nil {

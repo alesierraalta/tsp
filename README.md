@@ -1432,6 +1432,7 @@ verdict it could not classify.
 tsp feedback --template          # a fillable skeleton with the run's identity already filled;
                                  # with feedback disabled it says so instead and exits 0
 tsp feedback --file report.md    # record one report; refusals exit 2 and write nothing
+                                 # a report with no plan warns on stderr (--plan <path> names it) but is still recorded
 tsp feedback --summary           # counts per verdict and per skill version, plus the guesses
 tsp feedback                     # no flags: the summary, the cheapest path to the answer
 ```

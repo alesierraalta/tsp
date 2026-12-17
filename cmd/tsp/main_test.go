@@ -1062,6 +1062,53 @@ func TestFeedbackCLI(t *testing.T) {
 	}
 }
 
+func TestFeedbackFileWarnsWhenPlanIsMissing(t *testing.T) {
+	bin := buildCLI(t)
+	dir := t.TempDir()
+	stateHome := t.TempDir()
+	if out, code := runCLIWithHomeEnv(t, stateHome, bin, "feature", "enable", "feedback"); code != 0 {
+		t.Fatalf("enable feedback exit = %d\n%s", code, out)
+	}
+	report := func(plan string) string {
+		path := filepath.Join(t.TempDir(), "report.md")
+		body := "ts: 2026-09-10T12:00:00Z\nrepo: " + dir + "\nplan: " + plan + "\nskill: tsp 0.3.11\nbuild: test\n" +
+			"paid: it found the defect\ncost: one hour\nreason: it earned its keep\nverdict: paid\nguess: what a probe proves\n"
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	out, code := runCLIWithHomeEnv(t, stateHome, bin, "feedback", "--config-dir", dir, "--file", report("(not given)"))
+	if code != 0 || !strings.Contains(out, "feedback: warning:") || !strings.Contains(out, "plan") || !strings.Contains(out, "recorded paid feedback") {
+		t.Fatalf("missing plan must warn and still record, exit = %d\n%s", code, out)
+	}
+
+	out, code = runCLIWithHomeEnv(t, stateHome, bin, "feedback", "--config-dir", dir, "--file", report("(not given)"), "--plan", "docs/PLAN.md")
+	if code != 0 || strings.Contains(out, "warning") || !strings.Contains(out, "recorded paid feedback") {
+		t.Fatalf("--plan must silence the warning, exit = %d\n%s", code, out)
+	}
+	raw, err := os.ReadFile(filepath.Join(sanitize.TelemetryDir(dir), "run-feedback.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+	if len(rows) != 2 {
+		t.Fatalf("both reports must be recorded: %s", raw)
+	}
+	// The ledger stores plans as pseudonyms, so the two rows must differ rather than match a literal.
+	var first, second struct{ Plan string }
+	if err := json.Unmarshal([]byte(rows[0]), &first); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(rows[1]), &second); err != nil {
+		t.Fatal(err)
+	}
+	if first.Plan == "" || second.Plan == "" || first.Plan == second.Plan {
+		t.Fatalf("--plan must change the stored plan: %q vs %q", first.Plan, second.Plan)
+	}
+}
+
 func TestFeedbackPendingCLIReviewLifecycle(t *testing.T) {
 	bin := buildCLI(t)
 	home := t.TempDir()
