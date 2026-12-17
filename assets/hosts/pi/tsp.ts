@@ -2535,7 +2535,12 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         pi.sendUserMessage(`The TSP run is finished. ${q}`);
         return;
       }
-      pi.sendUserMessage(`The TSP run finished: ${outcome}.`);
+      // The outcome alone lets the agent close the turn with a bare status, so the closing line asks it to
+      // report what the run found, what it changed and what remains (#706).
+      const report = "Tell the user what this TSP run found, what it changed, and what remains.";
+      pi.sendUserMessage(outcome.endsWith(".")
+        ? `The TSP run finished: ${outcome} ${report}`
+        : `The TSP run finished: ${outcome}. ${report}`);
     };
     const endLoop = (command: string, why: string) => {
       if (!capped) { capped = true; pi.appendEntry(LOOP_FAILURE_TYPE, loopFailure(command, 0, why)); }
