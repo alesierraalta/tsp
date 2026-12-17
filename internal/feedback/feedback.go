@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -52,6 +54,9 @@ type Report struct {
 	Verdict  string `json:"verdict"`
 	Guess    string `json:"guess,omitempty"`
 	Freeform string `json:"freeform,omitempty"`
+	// TSPSeconds is the measured time the TSP share took. Nil means unmeasured: it is never guessed,
+	// and a measured zero stays distinct from absence.
+	TSPSeconds *float64 `json:"tsp_seconds,omitempty"`
 	// Sanitized is the marker of a row written through the sanitization stage. It is output-only:
 	// it is deliberately absent from knownKeys and from Template, so a submitted report cannot
 	// claim it. Rows written before the stage existed lack it.
@@ -82,7 +87,7 @@ var requiredFields = []string{"ts", "repo", "plan", "skill", "build", "paid", "c
 // knownKeys is every field the template shape accepts; anything else is a typo, not a new field.
 var knownKeys = map[string]bool{
 	"ts": true, "repo": true, "plan": true, "skill": true, "build": true,
-	"paid": true, "cost": true, "reason": true, "verdict": true, "guess": true, "freeform": true,
+	"paid": true, "cost": true, "reason": true, "verdict": true, "guess": true, "freeform": true, "tsp_seconds": true,
 }
 
 // keyLine matches `key: value`; a line that does not match continues the previous value.
@@ -130,6 +135,13 @@ func Parse(text string) (Report, error) {
 		Paid: val("paid"), Cost: val("cost"), Reason: val("reason"), Verdict: val("verdict"),
 		Guess: val("guess"), Freeform: val("freeform"),
 	}
+	if raw := val("tsp_seconds"); raw != "" {
+		secs, err := strconv.ParseFloat(raw, 64)
+		if err != nil || math.IsNaN(secs) || math.IsInf(secs, 0) || secs < 0 {
+			return Report{}, fmt.Errorf("tsp_seconds %q must be a non-negative number of seconds, or empty when unmeasured", raw)
+		}
+		r.TSPSeconds = &secs
+	}
 	for _, req := range requiredFields {
 		if val(req) == "" {
 			return Report{}, fmt.Errorf("missing required field: %s", req)
@@ -176,6 +188,8 @@ func Template(r Report) string {
 		"guess: ",
 		"# freeform = optional: anything else the next run should know",
 		"freeform: ",
+		"# tsp_seconds = optional: measured seconds the TSP share took, a non-negative number; leave empty when it was not timed",
+		"tsp_seconds: ",
 	}, "\n") + "\n"
 }
 
@@ -283,7 +297,7 @@ func renderSection(r Report) string {
 	for _, f := range []struct{ name, value string }{
 		{"repo", r.Repo}, {"plan", r.Plan}, {"skill", r.Skill}, {"build", r.Build},
 		{"paid", r.Paid}, {"cost", r.Cost}, {"reason", r.Reason},
-		{"guess", r.Guess}, {"freeform", r.Freeform},
+		{"guess", r.Guess}, {"freeform", r.Freeform}, {"tsp_seconds", formatSeconds(r.TSPSeconds)},
 	} {
 		if strings.TrimSpace(f.value) == "" {
 			continue
@@ -292,6 +306,13 @@ func renderSection(r Report) string {
 	}
 	b.WriteString("\n")
 	return b.String()
+}
+
+func formatSeconds(v *float64) string {
+	if v == nil {
+		return ""
+	}
+	return strconv.FormatFloat(math.Round(*v*100)/100, 'f', -1, 64)
 }
 
 func appendFile(path string, data []byte) error {
@@ -434,6 +455,35 @@ func Summary(configDir string) (string, error) {
 	for _, project := range projects {
 		writeSplit(project, perProject[project])
 	}
+
+	b.WriteString("\ntsp_seconds by verdict (rows that carry it):\n")
+	measured := map[string][]float64{}
+	unmeasured := 0
+	for _, r := range reports {
+		if r.TSPSeconds == nil {
+			unmeasured++
+			continue
+		}
+		measured[r.Verdict] = append(measured[r.Verdict], *r.TSPSeconds)
+	}
+	for _, v := range Verdicts {
+		vals := measured[v]
+		if len(vals) == 0 {
+			continue
+		}
+		sort.Float64s(vals)
+		sum := 0.0
+		for _, x := range vals {
+			sum += x
+		}
+		median := vals[len(vals)/2]
+		if len(vals)%2 == 0 {
+			median = (vals[len(vals)/2-1] + vals[len(vals)/2]) / 2
+		}
+		mean, med := sum/float64(len(vals)), median
+		fmt.Fprintf(&b, "  %s: %d measured, mean %ss, median %ss\n", v, len(vals), formatSeconds(&mean), formatSeconds(&med))
+	}
+	fmt.Fprintf(&b, "  unmeasured: %d\n", unmeasured)
 
 	b.WriteString("\nrecent guesses (newest first):\n")
 	shown := 0

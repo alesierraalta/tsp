@@ -21,6 +21,7 @@ import (
 	"github.com/alesierraalta/tsp/internal/bench"
 	"github.com/alesierraalta/tsp/internal/buildinfo"
 	"github.com/alesierraalta/tsp/internal/evidence"
+	"github.com/alesierraalta/tsp/internal/feedback"
 	plancheck "github.com/alesierraalta/tsp/internal/plan"
 	"github.com/alesierraalta/tsp/internal/sanitize"
 	"github.com/alesierraalta/tsp/internal/testutil"
@@ -1059,6 +1060,53 @@ func TestFeedbackCLI(t *testing.T) {
 	}
 	if rows := strings.Count(strings.TrimRight(string(raw), "\n"), "\n") + 1; rows != 1 {
 		t.Fatalf("a refusal must write nothing, ledger has %d rows:\n%s", rows, raw)
+	}
+}
+
+func TestFeedbackFileWarnsWhenPlanIsMissing(t *testing.T) {
+	bin := buildCLI(t)
+	dir := t.TempDir()
+	stateHome := t.TempDir()
+	if out, code := runCLIWithHomeEnv(t, stateHome, bin, "feature", "enable", "feedback"); code != 0 {
+		t.Fatalf("enable feedback exit = %d\n%s", code, out)
+	}
+	report := func(plan string) string {
+		path := filepath.Join(t.TempDir(), "report.md")
+		body := "ts: 2026-09-10T12:00:00Z\nrepo: " + dir + "\nplan: " + plan + "\nskill: tsp 0.3.11\nbuild: test\n" +
+			"paid: it found the defect\ncost: one hour\nreason: it earned its keep\nverdict: paid\nguess: what a probe proves\n"
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	out, code := runCLIWithHomeEnv(t, stateHome, bin, "feedback", "--config-dir", dir, "--file", report("(not given)"))
+	if code != 0 || !strings.Contains(out, "feedback: warning:") || !strings.Contains(out, "plan") || !strings.Contains(out, "recorded paid feedback") {
+		t.Fatalf("missing plan must warn and still record, exit = %d\n%s", code, out)
+	}
+
+	out, code = runCLIWithHomeEnv(t, stateHome, bin, "feedback", "--config-dir", dir, "--file", report("(not given)"), "--plan", "docs/PLAN.md")
+	if code != 0 || strings.Contains(out, "warning") || !strings.Contains(out, "recorded paid feedback") {
+		t.Fatalf("--plan must silence the warning, exit = %d\n%s", code, out)
+	}
+	raw, err := os.ReadFile(filepath.Join(sanitize.TelemetryDir(dir), "run-feedback.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+	if len(rows) != 2 {
+		t.Fatalf("both reports must be recorded: %s", raw)
+	}
+	// The ledger stores plans as pseudonyms, so the two rows must differ rather than match a literal.
+	var first, second struct{ Plan string }
+	if err := json.Unmarshal([]byte(rows[0]), &first); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(rows[1]), &second); err != nil {
+		t.Fatal(err)
+	}
+	if first.Plan == "" || second.Plan == "" || first.Plan == second.Plan {
+		t.Fatalf("--plan must change the stored plan: %q vs %q", first.Plan, second.Plan)
 	}
 }
 
@@ -3875,5 +3923,116 @@ func TestBenchRunNoMatchingCasesLeavesNoResultsDir(t *testing.T) {
 	}
 	if len(entries) > 0 {
 		t.Fatalf("expected no results directory when no cases matched, found %v", entries)
+	}
+}
+
+// The pending count is read where someone acts (--summary, status) and never moves the cursor.
+func TestFeedbackSummaryAndStatusShowPendingWithoutMovingTheCursor(t *testing.T) {
+	bin := buildCLI(t)
+	home := t.TempDir()
+	configDir := t.TempDir()
+	t.Setenv("TPP_HOME", home)
+	env := []string{"TPP_HOME=" + home, "CLAUDE_CONFIG_DIR=" + configDir}
+	run := func(args ...string) (string, int) {
+		t.Helper()
+		return runCLIEnv(t, bin, env, args...)
+	}
+	appendRows := func(n int) {
+		t.Helper()
+		path := feedback.LedgerPath(configDir)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		for i := 0; i < n; i++ {
+			line, _ := json.Marshal(feedback.Report{
+				TS: fmt.Sprintf("2026-12-1%dT00:00:00Z", i), Repo: "r", Plan: "p", Skill: "s", Build: "b",
+				Paid: "paid", Cost: "c", Reason: "r", Verdict: feedback.VerdictPaid, Sanitized: true,
+			})
+			if _, err := f.Write(append(line, '\n')); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	if out, code := run("feature", "enable", "feedback"); code != 0 {
+		t.Fatalf("enable feedback = %d\n%s", code, out)
+	}
+	appendRows(2)
+	if out, code := run("feedback", "--config-dir", configDir, "--pending"); code != 0 {
+		t.Fatalf("baseline --pending = %d\n%s", code, out)
+	}
+	cursorPath := filepath.Join(filepath.Dir(feedback.LedgerPath(configDir)), "run-feedback.reviewed.json")
+	cursorBefore, err := os.ReadFile(cursorPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, code := run("status")
+	if code != 0 || strings.Contains(out, "pending feedback") {
+		t.Fatalf("status with nothing pending = %d, must not mention pending feedback\n%s", code, out)
+	}
+
+	appendRows(3)
+	for _, args := range [][]string{
+		{"feedback", "--config-dir", configDir, "--summary"},
+		{"feedback", "--config-dir", configDir},
+	} {
+		out, code := run(args...)
+		if code != 0 || !strings.Contains(out, "pending review: 3 report(s)") {
+			t.Fatalf("%v = %d, want the pending count 3\n%s", args, code, out)
+		}
+	}
+	out, code = run("status")
+	if code != 0 || !strings.Contains(out, "Pending feedback: 3 report(s)") {
+		t.Fatalf("status = %d, want pending feedback 3\n%s", code, out)
+	}
+	cursorAfter, err := os.ReadFile(cursorPath)
+	if err != nil || !bytes.Equal(cursorAfter, cursorBefore) {
+		t.Fatalf("reading the pending count moved the cursor: err=%v\nbefore=%s\nafter=%s", err, cursorBefore, cursorAfter)
+	}
+}
+
+func TestFeedbackFileTSPSecondsIsRecordedSummarizedAndRefusedWhenMalformed(t *testing.T) {
+	bin := buildCLI(t)
+	dir := t.TempDir()
+	stateHome := t.TempDir()
+	if out, code := runCLIWithHomeEnv(t, stateHome, bin, "feature", "enable", "feedback"); code != 0 {
+		t.Fatalf("enable feedback exit = %d\n%s", code, out)
+	}
+	tmpl, code := runCLIWithHomeEnv(t, stateHome, bin, "feedback", "--config-dir", dir, "--template")
+	if code != 0 || !strings.Contains(tmpl, "\ntsp_seconds: \n") {
+		t.Fatalf("template must print tsp_seconds as an optional key, exit = %d\n%s", code, tmpl)
+	}
+	report := func(extra string) string {
+		path := filepath.Join(t.TempDir(), "report.md")
+		body := "ts: 2026-09-10T12:00:00Z\nrepo: " + dir + "\nplan: docs/PLAN.md\nskill: tsp 0.3.11\nbuild: test\n" +
+			"paid: it found the defect\ncost: one hour\nreason: it earned its keep\nverdict: paid\n" + extra
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	for _, bad := range []string{"-5", "soon"} {
+		out, code := runCLIWithHomeEnv(t, stateHome, bin, "feedback", "--config-dir", dir, "--file", report("tsp_seconds: "+bad+"\n"))
+		if code != 2 || !strings.Contains(out, "tsp_seconds") {
+			t.Fatalf("tsp_seconds %q must be refused with exit 2, got %d\n%s", bad, code, out)
+		}
+	}
+	if _, err := os.Stat(sanitize.TelemetryDir(dir)); !os.IsNotExist(err) {
+		t.Fatalf("a refused report must record nothing")
+	}
+	for _, extra := range []string{"tsp_seconds: 120\n", "tsp_seconds: 240\n", ""} {
+		if out, code := runCLIWithHomeEnv(t, stateHome, bin, "feedback", "--config-dir", dir, "--file", report(extra)); code != 0 {
+			t.Fatalf("record exit = %d\n%s", code, out)
+		}
+	}
+	out, code := runCLIWithHomeEnv(t, stateHome, bin, "feedback", "--config-dir", dir, "--summary")
+	if code != 0 || !strings.Contains(out, "paid: 2 measured, mean 180s, median 180s") || !strings.Contains(out, "unmeasured: 1") {
+		t.Fatalf("summary must compare tsp_seconds per verdict, exit = %d\n%s", code, out)
 	}
 }

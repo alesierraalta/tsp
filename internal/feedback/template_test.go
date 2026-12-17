@@ -11,7 +11,7 @@ import (
 func TestTemplateDefinesEveryFieldItAsksFor(t *testing.T) {
 	got := Template(Report{TS: "t", Repo: "/repo", Skill: "s", Build: "b"})
 	lines := strings.Split(got, "\n")
-	for _, field := range []string{"skill", "paid", "cost", "reason", "verdict", "guess", "freeform"} {
+	for _, field := range []string{"skill", "paid", "cost", "reason", "verdict", "guess", "freeform", "tsp_seconds"} {
 		at := -1
 		for i, l := range lines {
 			if l == field+": " {
@@ -31,6 +31,9 @@ func TestTemplateDefinesEveryFieldItAsksFor(t *testing.T) {
 	}
 	if r.Paid != "found a defect" || r.Verdict != "paid" {
 		t.Fatalf("parsed %+v", r)
+	}
+	if r.TSPSeconds != nil {
+		t.Fatalf("an untouched tsp_seconds line must leave the field unmeasured: %+v", r)
 	}
 	if r.Skill != "test-strategy 0.7.6" {
 		t.Fatalf("the operator's own skill identity must survive the parse: %+v", r)

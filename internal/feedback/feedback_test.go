@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/alesierraalta/tsp/internal/feature"
 	"github.com/alesierraalta/tsp/internal/sanitize"
@@ -787,5 +788,81 @@ func TestSummaryOfAnEmptyLedgerNamesTheTspCommand(t *testing.T) {
 	}
 	if !strings.Contains(got, "`tsp feedback --template`") {
 		t.Fatalf("empty summary must name the tsp command:\n%s", got)
+	}
+}
+
+// tsp_seconds is optional and numeric: absent stays absent, a measured value round-trips through the
+// ledger, and a malformed value is a refusal that names the key.
+func TestParseTSPSecondsIsOptionalNumericAndNonNegative(t *testing.T) {
+	r, err := Parse(validText())
+	if err != nil || r.TSPSeconds != nil {
+		t.Fatalf("a report without the key must stay unmeasured: %+v %v", r.TSPSeconds, err)
+	}
+	r, err = Parse(validText() + "tsp_seconds: \n")
+	if err != nil || r.TSPSeconds != nil {
+		t.Fatalf("an empty value is absent, never zero: %+v %v", r.TSPSeconds, err)
+	}
+	r, err = Parse(validText() + "tsp_seconds: 90.5\n")
+	if err != nil || r.TSPSeconds == nil || *r.TSPSeconds != 90.5 {
+		t.Fatalf("a measured value must parse: %+v %v", r.TSPSeconds, err)
+	}
+	r, err = Parse(validText() + "tsp_seconds: 0\n")
+	if err != nil || r.TSPSeconds == nil || *r.TSPSeconds != 0 {
+		t.Fatalf("zero is a measurement, not absence: %+v %v", r.TSPSeconds, err)
+	}
+	for _, bad := range []string{"-1", "fast", "NaN", "Inf", "1 2"} {
+		if _, err := Parse(validText() + "tsp_seconds: " + bad + "\n"); err == nil || !strings.Contains(err.Error(), "tsp_seconds") {
+			t.Fatalf("tsp_seconds %q must be refused naming the key, got %v", bad, err)
+		}
+	}
+}
+
+func TestSummaryComparesTSPSecondsPerVerdictAndCountsUnmeasured(t *testing.T) {
+	enableFeedbackForTest(t)
+	dir := t.TempDir()
+	secs := func(v float64) *float64 { return &v }
+	base := Report{Repo: "/repo", Plan: "p", Skill: "test-strategy 0.7.6", Build: "b", Paid: "x", Cost: "c", Reason: "r"}
+	rows := []struct {
+		verdict string
+		secs    *float64
+	}{
+		{VerdictPaid, secs(10)}, {VerdictPaid, secs(20)}, {VerdictPaid, secs(60)},
+		{VerdictPartly, secs(30)}, {VerdictPartly, nil}, {VerdictCeremony, nil},
+	}
+	for i, row := range rows {
+		r := base
+		r.TS = time.Date(2026, 12, 1+i, 10, 0, 0, 0, time.UTC).Format(time.RFC3339)
+		r.Verdict, r.TSPSeconds = row.verdict, row.secs
+		if err := Record(dir, r); err != nil {
+			t.Fatalf("Record: %v", err)
+		}
+	}
+	// A row written before the field existed parses and counts as unmeasured.
+	ledger := LedgerPath(dir)
+	f, err := os.OpenFile(ledger, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"ts":"2026-11-01T10:00:00Z","repo":"/repo","plan":"p","skill":"s","build":"b","paid":"x","cost":"c","reason":"r","verdict":"blocked"}` + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	got, err := Summary(dir)
+	if err != nil {
+		t.Fatalf("Summary: %v", err)
+	}
+	for _, want := range []string{
+		"paid: 3 measured, mean 30s, median 20s",
+		"partly: 1 measured, mean 30s, median 30s",
+		"unmeasured: 3",
+		"paid: 3\n", "blocked: 1\n", // the existing verdict counts stay intact
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("summary missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "ceremony: 0 measured") || strings.Contains(got, "blocked: 0 measured") {
+		t.Fatalf("a verdict with no measured row gets no mean:\n%s", got)
 	}
 }
