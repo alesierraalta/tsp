@@ -3466,6 +3466,81 @@ function probeRunWritesTest() {
   };
 }
 
+// A worktree that already holds one edited test file (pre-existing, the user's) and one source file; the fake child
+// then adds a new test, rewrites a clean tracked one is not needed, and touches the pre-existing edit again.
+function probeTimeoutRun({ restore } = {}) {
+  let files = new Map([["src/a.go", "1"], ["src/user_test.go", "u1"]]);
+  const restored = [];
+  const probe = {
+    state: () => ({ head: "abc123", files: new Map(files) }),
+    committed: () => [],
+    ...(restore === undefined ? {} : { restore: (cwd, paths) => { restored.push({ cwd, paths: [...paths] }); return restore(paths); } }),
+  };
+  const childWrites = () => { files = new Map([...files, ["src/a_test.go", "2"], ["src/user_test.go", "u2"]]); };
+  return { probe, restored, childWrites };
+}
+
+test("the child timeout is configurable by TSP_CHILD_TIMEOUT_MS and the summary honours the value used (#701 S1-S4)", async () => {
+  const run = probeTimeoutRun();
+  const h = offerHarness({
+    env: { TSP_CHILD_TIMEOUT_MS: "4321" },
+    probe: run.probe,
+    spawnPi: async () => ({ code: null, timedOut: true, aborted: false }),
+  });
+  await h.run("change a", [["edit", "src/a.go"]]);
+  assert.equal(h.piSpawns[0].timeoutMs, 4321, "the env value reaches the child spawn");
+  assert.match(h.sent[0], /not verified: timeout after 4321ms/);
+
+  for (const bad of ["", "abc", "0", "-5", "1.5", "12ms"]) {
+    const d = offerHarness({ env: { TSP_CHILD_TIMEOUT_MS: bad }, probe: probeTimeoutRun().probe, spawnPi: async () => ({ code: null, timedOut: true, aborted: false }) });
+    await d.run("change a", [["edit", "src/a.go"]]);
+    assert.equal(d.piSpawns[0].timeoutMs, 600000, `an unusable value (${JSON.stringify(bad)}) falls back to the 600000ms default`);
+    assert.match(d.sent[0], /timeout after 600000ms/);
+  }
+  const unset = offerHarness({ probe: probeTimeoutRun().probe, spawnPi: async () => ({ code: null, timedOut: true, aborted: false }) });
+  await unset.run("change a", [["edit", "src/a.go"]]);
+  assert.equal(unset.piSpawns[0].timeoutMs, 600000);
+});
+
+test("a timeout restores only the test files the child changed and says so; pre-existing edits stay untouched (#701 S2-S4)", async () => {
+  const run = probeTimeoutRun({ restore: (paths) => paths });
+  const h = offerHarness({
+    probe: run.probe,
+    spawnPi: async () => { run.childWrites(); return { code: null, timedOut: true, aborted: false }; },
+  });
+  await h.run("change a", [["edit", "src/a.go"]]);
+  assert.equal(run.restored.length, 1);
+  assert.deepEqual(run.restored[0].paths, ["src/a_test.go"], "only the file the tree did not hold before the run is restored");
+  assert.match(h.sent[0], /test files left unverified: .*src\/a_test\.go/);
+  assert.match(h.sent[0], /restored from the before snapshot: src\/a_test\.go/);
+  assert.match(h.sent[0], /not restored.*src\/user_test\.go/s, "a file that held edits before the run is named, never rewritten");
+  assert.ok(!h.sent[0].includes("undo with"), "nothing is left to undo by hand for the restored file");
+  assert.match(h.sent[0], /not verified: timeout after 600000ms/);
+});
+
+test("a timeout whose restore is impossible or fails prints the exact undo command (#701 S2-S4)", async () => {
+  for (const restore of [undefined, () => []]) {
+    const run = probeTimeoutRun(restore === undefined ? {} : { restore });
+    const h = offerHarness({
+      probe: run.probe,
+      spawnPi: async () => { run.childWrites(); return { code: null, timedOut: true, aborted: false }; },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    assert.match(h.sent[0], /not verified: timeout after 600000ms/);
+    assert.match(h.sent[0], /undo with: .*git -C '\/repo' checkout HEAD -- 'src\/a_test\.go'.*rm -f -- '\/repo\/src\/a_test\.go'/s);
+    assert.ok(!h.sent[0].includes("restored from the before snapshot"));
+    assert.ok(!/undo with:[^\n]*user_test/.test(h.sent[0]), "the undo command never touches a pre-existing edit");
+  }
+});
+
+test("a non-timeout failure never restores anything (#701 S2)", async () => {
+  const run = probeTimeoutRun({ restore: (paths) => paths });
+  const h = offerHarness({ probe: run.probe, spawnPi: async () => { run.childWrites(); return { code: 2, timedOut: false, aborted: false }; } });
+  await h.run("change a", [["edit", "src/a.go"]]);
+  assert.equal(run.restored.length, 0);
+  assert.match(h.sent[0], /child exited 2/);
+});
+
 test("isolated TSP fails closed on timeout, non-zero exit, and missing/unreadable check (S4)", async () => {
   // 1. Timeout -> not verified, names unverified test file
   const timeoutRun = probeRunWritesTest();

@@ -274,6 +274,16 @@ export const TSP_PROMPT = "haz el TSP";
 export const CHILD_ENV_GUARD = "GENTLE_PI_AGENTS_CHILD";
 export const CHILD_TOOLS = ["read", "edit", "write", "bash"] as const;
 export const CHILD_TIMEOUT_MS = 10 * 60 * 1000;
+/** The env var that raises (or lowers) the child's wall-clock timeout, in whole milliseconds, without a rebuild. */
+export const CHILD_TIMEOUT_ENV = "TSP_CHILD_TIMEOUT_MS";
+
+/** The configured child timeout: a positive whole number of milliseconds, or the default when unset or unusable. */
+export function childTimeoutFromEnv(env: Readonly<Record<string, string | undefined>>): number {
+  const raw = env[CHILD_TIMEOUT_ENV]?.trim() ?? "";
+  if (!/^\d+$/.test(raw)) return CHILD_TIMEOUT_MS;
+  const ms = Number(raw);
+  return Number.isSafeInteger(ms) && ms > 0 ? ms : CHILD_TIMEOUT_MS;
+}
 export const MAX_SUMMARY_CHARS = 2000;
 const MAX_SUMMARY_FIELD_CHARS = 400;
 export const SKILL_NAME = "test-strategy";
@@ -1316,6 +1326,31 @@ function unverifiedTestFiles(worktree: string, probe: RepoProbe, before: Readonl
 }
 
 /**
+ * The timeout path's cleanup: restores the test files the child changed during this run (never one the tree already
+ * held changed before it started, whose edits are not the child's to lose) and returns the summary lines that say
+ * what was restored, what was left, and the exact undo command for whatever could not be restored.
+ */
+function cleanUpChildTests(worktree: string, probe: RepoProbe, before: ReadonlyMap<string, string> | undefined, unverified: readonly string[]): string[] {
+  const childOwn = unverified.filter((path) => before !== undefined && !before.has(path));
+  const heldBefore = unverified.filter((path) => before === undefined || before.has(path));
+  let restored: readonly string[] = [];
+  if (childOwn.length > 0 && probe.restore !== undefined) {
+    try { restored = probe.restore(worktree, childOwn); } catch { restored = []; }
+  }
+  const left = childOwn.filter((path) => !restored.includes(path));
+  const lines: string[] = [];
+  if (restored.length > 0) lines.push(`- restored from the before snapshot: ${formatSummaryList([...restored], "none")}`);
+  if (left.length > 0) {
+    const undo = left.map((path) => `(git -C ${shellQuote(worktree)} checkout HEAD -- ${shellQuote(path)} 2>/dev/null || rm -f -- ${shellQuote(join(worktree, path))})`).join(" ; ");
+    lines.push(`- could not restore: ${formatSummaryList(left, "none")}; undo with: ${undo}`);
+  }
+  if (heldBefore.length > 0) {
+    lines.push(`- not restored (already changed before the run, review with \`git diff\`): ${formatSummaryList(heldBefore, "none")}`);
+  }
+  return lines;
+}
+
+/**
  * What a verified run says when the post-run check still owes something. The run happened in its own worktree, so
  * the check's remaining words are a statement about the plan, never work left for the chat that reads the summary:
  * B1 read the verdict as an order and ran the whole skill again on top of the child (26 more requests, 803k prompt
@@ -1365,9 +1400,9 @@ function formatVerifiedSummary(redcheck: RedcheckFacts, check: CheckFacts): stri
   return capChars([...facts, ...openFindingsLines(check, room)].join("\n"), MAX_SUMMARY_CHARS);
 }
 
-function formatUnverifiedSummary(reason: string, unverifiedTests: readonly string[]): string {
+function formatUnverifiedSummary(reason: string, unverifiedTests: readonly string[], extra: readonly string[] = []): string {
   const header = `TSP summary: not verified: ${stripControls(reason).trim() || "incomplete run"}`;
-  const lines = [header, `- test files left unverified: ${formatSummaryList(unverifiedTests, "none")}`];
+  const lines = [header, `- test files left unverified: ${formatSummaryList(unverifiedTests, "none")}`, ...extra];
   return capChars(lines.join("\n"), MAX_SUMMARY_CHARS);
 }
 
@@ -1398,6 +1433,8 @@ export interface WorktreeInfo { path: string; prunable: boolean }
 export interface RepoProbe {
   state(cwd: string, opts?: { timeoutMs?: number }): RepoSnapshot | undefined;
   committed(cwd: string, from: string, to: string): readonly string[];
+  /** Puts each path back as HEAD holds it (removing one HEAD lacks); returns the paths it restored. */
+  restore?(cwd: string, paths: readonly string[]): readonly string[];
   /** The worktree root that holds a directory, or undefined outside any repository. */
   toplevel?(dir: string): string | undefined;
   /** The git directory this clone shares with its linked worktrees. */
@@ -1514,6 +1551,26 @@ export const repoProbe: RepoProbe = {
     const out = gitOut(cwd, ["diff", "--name-only", "--relative", `${from}..${to}`]);
     if (out === undefined) return [];
     return out.split("\n").map((line) => line.trim()).filter((path) => path !== "");
+  },
+  restore(cwd, paths) {
+    const done: string[] = [];
+    for (const path of paths) {
+      const abs = resolve(cwd, path);
+      const rel = relative(resolve(cwd), abs);
+      if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) continue;
+      const tracked = gitOut(cwd, ["ls-files", "--error-unmatch", "--", path]) !== undefined;
+      if (tracked) {
+        if (gitOut(cwd, ["checkout", "HEAD", "--", path]) !== undefined) done.push(path);
+        continue;
+      }
+      try {
+        unlinkSync(abs);
+        done.push(path);
+      } catch {
+        if (!existsSync(abs)) done.push(path);
+      }
+    }
+    return done;
   },
   toplevel(dir) {
     const at = nearestDir(dir);
@@ -1885,7 +1942,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   const record = opts.record ?? sendTelemetry;
   const spawnPi = opts.spawnPi ?? spawnPiChild;
   const skill = opts.skillPath ?? testStrategySkillPath;
-  const childTimeoutMs = opts.childTimeoutMs ?? CHILD_TIMEOUT_MS;
+  const childTimeoutMs = opts.childTimeoutMs ?? childTimeoutFromEnv(env);
   const child = env[CHILD_ENV_GUARD] === "1";
   const shutdownAbort = new AbortController();
   // Children still running: a shutdown kills their process groups at once and waits for them to be gone, instead of
@@ -2339,12 +2396,14 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       if (childResult.aborted) offer = "aborted";
       unverifiedAutoRun = true;
       const unverified = unverifiedTestFiles(worktree, probe, testsBefore);
+      // Only a timeout leaves a child's half-finished edits behind for the caller to mistake as its own.
+      const cleanup = childResult.timedOut && !childResult.aborted ? cleanUpChildTests(worktree, probe, testsBefore, unverified) : [];
       const failReason = childResult.aborted
         ? "aborted"
         : childResult.timedOut
           ? `timeout after ${childTimeoutMs}ms`
           : `child exited ${childResult.code ?? "unknown"}`;
-      const summary = formatUnverifiedSummary(failReason, unverified);
+      const summary = formatUnverifiedSummary(failReason, unverified, cleanup);
       ctx.ui.notify(notice(summary), "warning");
       deliverSummary(ctx, summary, q);
       return;
