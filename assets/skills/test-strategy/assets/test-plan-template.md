@@ -58,6 +58,15 @@ contract states is a guessed rule and is not used (`references/metamorphic-testi
 
 How each critical journey is driven for real (`real-run-validation`), so EXECUTE never rediscovers it.
 
+A journey that needs an external dependency (identity provider such as Keycloak, database, queue, object store,
+mail sink, third-party API) records the disposable local instance in its row — pinned image or binary version,
+synthetic seed config, loopback only, torn down after. Reuse the project's existing fixture or write one here:
+a missing fixture is a gap to close, not a reason to skip,
+and a mock or fake of the dependency is not a real run. The journey is not marked `unavailable` or
+`not applicable` for a dependency that can run locally; `unavailable` only when the real dependency
+cannot run locally at all, naming what was tried and the blocker. Never real credentials, never a
+shared DEV or production target; prefer `docker-test-containers`.
+
 | Journey | Start command | Data setup | Sample requests | Expected observable |
 |---|---|---|---|---|
 

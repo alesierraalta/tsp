@@ -99,6 +99,93 @@ func TestTestStrategyRoutesRealRunsBeforeReporting(t *testing.T) {
 	}
 }
 
+// Issue #705: a locally runnable external dependency (identity provider such as Keycloak, database, queue,
+// object store, mail sink, third-party API) never leaves a real-run journey `unavailable` or
+// `not-applicable`. The rule is pinned in each of the four documents a run reads, inside the section that owns
+// real runs: step 6c, the real-run criteria, the plan's recipes, and the real-run skill's hard rules and gates.
+func TestTestStrategyRequiresDisposableRealDependencyFixtures(t *testing.T) {
+	planAudit, err := fs.ReadFile(Skills(), "test-strategy/references/plan-and-audit.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const step6c = "## 6c. Run Applicable Journeys Through the Real Interface"
+	_, after, found := strings.Cut(string(planAudit), step6c)
+	step, _, has6d := strings.Cut(after, "## 6d. Rehearse the Integration")
+	if !found || !has6d {
+		t.Fatal("plan-and-audit.md must keep step 6c ahead of 6d")
+	}
+	for _, required := range []string{
+		"disposable local instance",
+		"a missing fixture is a gap to close, not a reason to skip",
+		"a mock or fake of the dependency is not a real run",
+		"cannot run locally at all",
+		"`docker-test-containers`",
+	} {
+		if !strings.Contains(step, required) {
+			t.Errorf("step 6c is missing %q", required)
+		}
+	}
+
+	criteria, err := fs.ReadFile(Skills(), "test-strategy/references/verification-techniques.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, afterCriteria, found := strings.Cut(string(criteria), "## Real-run validation")
+	realRun, _, hasRehearsal := strings.Cut(afterCriteria, "## Integration rehearsal")
+	if !found || !hasRehearsal {
+		t.Fatal("verification-techniques.md must keep Real-run validation ahead of Integration rehearsal")
+	}
+	for _, required := range []string{
+		"disposable local instance",
+		"a missing fixture is a gap to close, not a reason to skip",
+		"a mock or fake of the dependency is not a real run",
+		"cannot run locally at all",
+		"`docker-test-containers`",
+	} {
+		if !strings.Contains(realRun, required) {
+			t.Errorf("the real-run criteria are missing %q", required)
+		}
+	}
+
+	plan, err := fs.ReadFile(Skills(), "test-strategy/assets/test-plan-template.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, afterPlan, found := strings.Cut(string(plan), "## Real-run recipes")
+	recipes, _, hasMatrix := strings.Cut(afterPlan, "## Layer matrix")
+	if !found || !hasMatrix {
+		t.Fatal("the plan template must keep Real-run recipes ahead of the Layer matrix")
+	}
+	for _, required := range []string{
+		"disposable local instance",
+		"a missing fixture is a gap to close, not a reason to skip",
+		"a mock or fake of the dependency is not a real run",
+		"cannot run locally at all",
+		"`docker-test-containers`",
+	} {
+		if !strings.Contains(recipes, required) {
+			t.Errorf("the Real-run recipes section is missing %q", required)
+		}
+	}
+
+	skill, err := fs.ReadFile(Skills(), "real-run-validation/SKILL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, required := range []string{
+		"External service (IdP, DB, queue, object storage, mail, third-party API)",
+		"disposable local instance",
+		"a missing fixture is a gap to close, not a reason to report the journey unverified",
+		"a mock or fake of the dependency is not a real run",
+		"cannot run locally at all",
+		"`docker-test-containers`",
+	} {
+		if !strings.Contains(string(skill), required) {
+			t.Errorf("real-run-validation/SKILL.md is missing %q", required)
+		}
+	}
+}
+
 // The legacy bridge requirement remains pinned independently of the TSP build version.
 func TestSkillNamesTheTppVersionItRequires(t *testing.T) {
 	data, err := fs.ReadFile(Skills(), "test-strategy/SKILL.md")

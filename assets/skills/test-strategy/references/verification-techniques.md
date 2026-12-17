@@ -30,6 +30,15 @@ in an isolated environment without a shared DEV or production target.
 **Control:** a promise with no observable surface must not select it. Catch rate and over-application are both
 measured on the bench.
 
+**External dependencies:** a locally runnable external dependency — an identity provider such as Keycloak, a
+database, a queue, an object store, a mail sink, a third-party API — never makes this technique not-applicable
+and never leaves the journey `unavailable`: run the real service in a disposable local instance (pinned image or
+binary version, synthetic seed config, loopback only, torn down after), reusing the project fixture or writing
+the recipe into `Real-run recipes`; a missing fixture is a gap to close, not a reason to skip;
+a mock or fake of the dependency is not a real run. `unavailable` only when the real dependency
+cannot run locally at all, naming what was tried and the blocker. Never real credentials, never a shared DEV
+or production target; prefer `docker-test-containers` for the disposable instance.
+
 ## Integration rehearsal
 
 **Applies when** the change is committed, has an intended base, and other work may be merging into the same base at
