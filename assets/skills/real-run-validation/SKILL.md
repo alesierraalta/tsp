@@ -26,6 +26,15 @@ test-only, or is pure logic whose unit test already exercises the real artifact.
   not enough when HOME still points at the operator's: SDKs such as boto3 read
   `~/.aws/credentials` and can reach real services at startup. If only an unsafe target
   exists, stop and report it.
+- External dependencies run for real, never as a stand-in: a journey that needs an
+  external service (identity provider such as Keycloak, database, queue, object store,
+  mail sink, third-party API) starts the REAL service in a disposable local instance —
+  pinned image or binary version, synthetic seed config, loopback only, torn down after —
+  prefer the `docker-test-containers` skill, and
+  a missing fixture is a gap to close, not a reason to report the journey unverified;
+  a mock or fake of the dependency is not a real run. Mark `unavailable` / `not applicable`
+  only when the real dependency cannot run locally at all, naming what was tried and the
+  blocker. Never real credentials, never a shared DEV or production target.
 - Exercise the REAL built artifact (installed module / built binary / running
   service), never a mock or reimplementation, and never the source tree shadowing it.
 - Prove artifact identity before the run: print which build actually executed (installed
@@ -62,6 +71,7 @@ Also fill the plan's "Real-run recipes" table for every journey you contribute (
 | HTTP endpoint / API | Real request (curl / http client) against the running service; inspect status + body |
 | CLI | Invoke the built binary with real args; check stdout/stderr/exit + effect |
 | DB / migration | Apply, then query to confirm the observable state changed |
+| External service (IdP, DB, queue, object storage, mail, third-party API) | The real service in a disposable local instance (pinned version, synthetic seed config, loopback only, torn down after; `docker-test-containers`) — drive the journey against it, never against a mock or a shared target |
 | UI / flow | Drive the actual flow (the `run` skill); screenshot or read resulting state |
 | CI workflow / trigger | Reproduce the trigger→workflow relationship in an isolated repository or fork with the same default-branch wiring; read the run log, inputs and artifacts |
 | Deployed configuration | Start the real artifact through its real factory with the deployment's rendered configuration; observe the effect of the setting |
