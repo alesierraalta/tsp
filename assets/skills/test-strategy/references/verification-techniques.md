@@ -39,6 +39,12 @@ a mock or fake of the dependency is not a real run. `unavailable` only when the 
 cannot run locally at all, naming what was tried and the blocker. Never real credentials, never a shared DEV
 or production target; prefer `docker-test-containers` for the disposable instance.
 
+Measure the disposable instance as part of the run: record its startup time to readiness and `docker system df`
+before and after — teardown leaves no container, volume or image left behind (delta zero). Start each run from
+one pinned image reused across runs (never build a new tag per run), label test containers `ephemeral=1` with
+`--rm` and trap teardown per `docker-test-containers`, and wait on readiness, never a fixed sleep. A leftover
+container, volume or image is a defect to clean and fix, not an accepted cost.
+
 ## Integration rehearsal
 
 **Applies when** the change is committed, has an intended base, and other work may be merging into the same base at

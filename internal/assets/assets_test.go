@@ -103,6 +103,9 @@ func TestTestStrategyRoutesRealRunsBeforeReporting(t *testing.T) {
 // object store, mail sink, third-party API) never leaves a real-run journey `unavailable` or
 // `not-applicable`. The rule is pinned in each of the four documents a run reads, inside the section that owns
 // real runs: step 6c, the real-run criteria, the plan's recipes, and the real-run skill's hard rules and gates.
+// Issue #711: the disposable-instance rule also requires measuring startup and storage cleanup: record the
+// startup time to readiness and `docker system df` before/after, reuse one pinned image, label test containers
+// `ephemeral=1`, wait on readiness (never a fixed sleep), and leave no container, volume or image left behind.
 func TestTestStrategyRequiresDisposableRealDependencyFixtures(t *testing.T) {
 	// section reads path and returns the text between the start and end headings; a missing
 	// heading fails with missing.
@@ -126,13 +129,21 @@ func TestTestStrategyRequiresDisposableRealDependencyFixtures(t *testing.T) {
 		}
 	}
 
-	shared := []string{
+	measure := []string{
+		"startup time to readiness",
+		"`docker system df`",
+		"no container, volume or image left behind",
+		"one pinned image reused",
+		"`ephemeral=1`",
+		"never a fixed sleep",
+	}
+	shared := append([]string{
 		"disposable local instance",
 		"a missing fixture is a gap to close, not a reason to skip",
 		"a mock or fake of the dependency is not a real run",
 		"cannot run locally at all",
 		"`docker-test-containers`",
-	}
+	}, measure...)
 	for _, s := range []struct{ path, start, end, missing, label string }{
 		{
 			path:    "test-strategy/references/plan-and-audit.md",
@@ -163,14 +174,14 @@ func TestTestStrategyRequiresDisposableRealDependencyFixtures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	check("real-run-validation/SKILL.md", string(skill), []string{
+	check("real-run-validation/SKILL.md", string(skill), append([]string{
 		"External service (IdP, DB, queue, object storage, mail, third-party API)",
 		"disposable local instance",
 		"a missing fixture is a gap to close, not a reason to report the journey unverified",
 		"a mock or fake of the dependency is not a real run",
 		"cannot run locally at all",
 		"`docker-test-containers`",
-	})
+	}, measure...))
 }
 
 // The legacy bridge requirement remains pinned independently of the TSP build version.

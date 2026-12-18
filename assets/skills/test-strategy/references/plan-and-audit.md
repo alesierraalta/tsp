@@ -42,6 +42,12 @@ and a mock or fake of the dependency is not a real run. `unavailable` is only fo
 cannot run locally at all, and it names what was tried and the blocker. Never real credentials, and never a
 shared DEV or production target; prefer the `docker-test-containers` skill for the disposable instance.
 
+Measure the disposable instance, not just the journey: record its startup time to readiness and the disk before
+and after with `docker system df` — teardown leaves no container, volume or image left behind (delta zero).
+Start every run from one pinned image reused across runs, never a new tag built per run, label the test
+containers `ephemeral=1` with `--rm` and trap teardown per `docker-test-containers`, and wait on readiness,
+never a fixed sleep. A leftover container, volume or image is a defect to clean and fix, not an accepted cost.
+
 ## 6d. Rehearse the Integration
 
 When the change is committed and has a base it will merge into, run `tsp rehearse` with `--base <upstream>` and `--suite '<suite command>'`, `--plan` with the plan path so the change's admitted evidence is replayed in each combination, and `--prs` so every open pull request into the same base is rehearsed (add `--with <ref>` for a branch that has no pull request). It merges the change onto the base, alone and next to each of them, in throwaway worktrees, and judges each combination: `clean`, `merge-conflict`, `suite-failure`, `refused-evidence` (a pinned observation no longer holds there) or `unavailable`. Report every combination that is not clean with its detail and the pull request it involves, and the `pr-selection` line saying which pull requests were rehearsed and which were skipped. `unavailable` is never a pass: an uncommitted change, a missing `gh`, or a combination that could not be built is reported as such, and the change is not called ready on that combination. A worktree protects the checkout, not the host: the suite and evidence can execute code from a companion. Use `--prs` only if all selected PR code is trusted for local execution; otherwise use `--with` only for trusted refs and mark the remaining combinations unavailable. Without a base (a repository with no upstream), say why rehearsal does not apply.

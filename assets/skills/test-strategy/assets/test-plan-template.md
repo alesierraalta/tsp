@@ -67,6 +67,12 @@ and a mock or fake of the dependency is not a real run. The journey is not marke
 cannot run locally at all, naming what was tried and the blocker. Never real credentials, never a
 shared DEV or production target; prefer `docker-test-containers`.
 
+Each recipe also carries the measurement of its disposable instance: the startup time to readiness and
+`docker system df` before and after — teardown leaves no container, volume or image left behind (delta zero).
+Recipes share one pinned image reused across runs (never a new tag per run), label containers `ephemeral=1`
+with `--rm`/trap teardown per `docker-test-containers`, and wait on readiness, never a fixed sleep. A leftover
+container, volume or image is a defect to clean and fix, not an accepted cost.
+
 | Journey | Start command | Data setup | Sample requests | Expected observable |
 |---|---|---|---|---|
 
