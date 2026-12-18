@@ -1,8 +1,8 @@
 {
-  "fingerprint": "sha256:4d65779e8df4bfe104fcf44877c57067ba2a3479dd7a6b728dec67c0c3bd3bc3",
+  "fingerprint": "sha256:c57df235bbd721f83040ae96a8af7de1caab206be9ecfee9b0a3d668f35190be",
   "files": [
     "internal/buildinfo/buildinfo.go"
   ],
-  "reason": "release version bump only; pinned by TestSkillRequiresTheTspReleaseItShipsWith and verify-upgrade 1.1.1-\u003e1.1.2",
-  "recorded": "2026-12-18T16:10:50Z"
+  "reason": "release version bump only; pinned by TestSkillRequiresTheTspReleaseItShipsWith and verify-upgrade 1.1.2-\u003e1.1.3",
+  "recorded": "2026-12-18T18:15:00Z"
 }
