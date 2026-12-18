@@ -427,3 +427,22 @@ func TestDockerTestContainersTmpfsCoversTheDeclaredPgVolume(t *testing.T) {
 		t.Errorf("SKILL.md still claims %q", wrongClaim)
 	}
 }
+
+// Issue #719: redis:7-alpine declares VOLUME /data, so Docker creates that anonymous volume even with
+// snapshots and AOF disabled (measured 2026-12-18: volumes 12 -> 13, startup to PONG 463 ms). The recipe
+// must tmpfs the declared path too (measured fix: --tmpfs /data:rw,size=16m,mode=1777 left volumes 12 -> 12,
+// readiness PONG in 412 ms), and may not claim disabling snapshots and the AOF alone avoids the volume.
+func TestDockerTestContainersRedisTmpfsCoversTheDeclaredVolume(t *testing.T) {
+	skill, err := fs.ReadFile(Skills(), "docker-test-containers/SKILL.md")
+	if err != nil {
+		t.Fatalf("SKILL.md missing: %v", err)
+	}
+	const recipeTmpfs = "--tmpfs /data:rw,size=16m,mode=1777"
+	if !strings.Contains(string(skill), recipeTmpfs) {
+		t.Errorf("SKILL.md Redis recipe is missing %q", recipeTmpfs)
+	}
+	const wrongClaim = "Disabling both snapshots and the AOF keeps Redis entirely out of the filesystem."
+	if strings.Contains(string(skill), wrongClaim) {
+		t.Errorf("SKILL.md still claims %q", wrongClaim)
+	}
+}
