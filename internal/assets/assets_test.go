@@ -396,3 +396,34 @@ func TestTestStrategyDecidesTheTechniquePerPromise(t *testing.T) {
 		t.Error("the plan template does not say every promise decides every technique, so a partial table reads as complete")
 	}
 }
+
+// Issue #713: pgvector/pgvector:pg16 declares VOLUME /var/lib/postgresql/data, and Docker creates that
+// anonymous volume even when PGDATA points elsewhere (measured 2026-12-18: tmpfs on /pgdata alone left
+// volumes 12 -> 13; tmpfs on both paths left 12 -> 12). The recipe, the compose example and the helper
+// must tmpfs the declared volume path too, and neither may claim PGDATA alone avoids the anonymous volume.
+func TestDockerTestContainersTmpfsCoversTheDeclaredPgVolume(t *testing.T) {
+	skill, err := fs.ReadFile(Skills(), "docker-test-containers/SKILL.md")
+	if err != nil {
+		t.Fatalf("SKILL.md missing: %v", err)
+	}
+	script, err := fs.ReadFile(Skills(), "docker-test-containers/assets/ephemeral-pg.sh")
+	if err != nil {
+		t.Fatalf("ephemeral-pg.sh missing: %v", err)
+	}
+	const recipeTmpfs = "--tmpfs /var/lib/postgresql/data:rw,size=16m,mode=1777"
+	if !strings.Contains(string(skill), recipeTmpfs) {
+		t.Errorf("SKILL.md Postgres recipe is missing %q", recipeTmpfs)
+	}
+	const composeTmpfs = "/var/lib/postgresql/data:size=16m,mode=1777"
+	if !strings.Contains(string(skill), composeTmpfs) {
+		t.Errorf("SKILL.md compose example is missing a tmpfs on the declared volume path %q", composeTmpfs)
+	}
+	const scriptTmpfs = "/var/lib/postgresql/data:rw,size=16m,mode=1777"
+	if !strings.Contains(string(script), scriptTmpfs) {
+		t.Errorf("ephemeral-pg.sh is missing a tmpfs on the declared volume path %q", scriptTmpfs)
+	}
+	const wrongClaim = "`PGDATA` points **outside** the image's declared `VOLUME`, so no anonymous volume is created"
+	if strings.Contains(string(skill), wrongClaim) {
+		t.Errorf("SKILL.md still claims %q", wrongClaim)
+	}
+}

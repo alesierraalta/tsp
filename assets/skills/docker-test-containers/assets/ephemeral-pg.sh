@@ -7,7 +7,9 @@
 #   ./ephemeral-pg.sh -- pytest tests/       # start, run the command, tear down
 #
 # Env overrides: PG_IMAGE, PG_PORT, PG_DB, PG_PASSWORD, TMPFS_SIZE, PG_MEMORY, PG_CPUS
-# Port is published on 127.0.0.1 only. PGDATA=/pgdata sits outside every image VOLUME (PG16-PG18+).
+# Port is published on 127.0.0.1 only. Two tmpfs mounts keep the volume count at zero: PGDATA=/pgdata
+# alone does not, because the image declares VOLUME /var/lib/postgresql/data and Docker would create an
+# anonymous volume there (measured 2026-12-18, pgvector/pgvector:pg16: volumes 12 -> 13 without it).
 set -Eeuo pipefail
 
 PG_IMAGE="${PG_IMAGE:-pgvector/pgvector:pg16}"
@@ -27,6 +29,7 @@ docker run --rm -d --name "$NAME" --label ephemeral=1 \
   -e POSTGRES_DB="$PG_DB" \
   -e PGDATA=/pgdata \
   --tmpfs "/pgdata:rw,size=${TMPFS_SIZE},mode=1777" \
+  --tmpfs "/var/lib/postgresql/data:rw,size=16m,mode=1777" \
   --memory "${PG_MEMORY:-1g}" --cpus "${PG_CPUS:-2}" \
   -p "127.0.0.1:${PG_PORT}:5432" \
   "$PG_IMAGE" >/dev/null
