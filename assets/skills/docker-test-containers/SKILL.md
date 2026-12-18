@@ -88,19 +88,25 @@ everything, sweep by label.
 
 ```bash
 RUN_ID="pg-$$"
+# The image declares VOLUME /var/lib/postgresql/data: without the second tmpfs Docker creates an
+# anonymous volume there even with PGDATA=/pgdata (measured 2026-12-18, volumes 12 -> 13).
 docker run --rm -d --name test-pg --label ephemeral=1 --label "run=$RUN_ID" \
   --memory 1g --cpus 2 \
   -e POSTGRES_PASSWORD=test -e PGDATA=/pgdata \
   --tmpfs /pgdata:rw,size=512m,mode=1777 \
+  --tmpfs /var/lib/postgresql/data:rw,size=16m,mode=1777 \
   -p 127.0.0.1:55432:5432 pgvector/pgvector:pg16
 ```
 
-`PGDATA` points **outside** the image's declared `VOLUME`, so no anonymous volume is created (works
-for PG16 and PG17 images). PG18+ images moved `PGDATA` and the `VOLUME` to `/var/lib/postgresql`
-(data in a version subdirectory such as `/var/lib/postgresql/18/docker`): for those, either keep
-`PGDATA=/pgdata` on tmpfs as above, or mount the tmpfs at `/var/lib/postgresql` itself. Mounting
-only `/var/lib/postgresql/data` on PG18+ leaves the declared volume unmounted and creates an
-anonymous volume. Check the result with `docker inspect -f '{{.Mounts}}' test-pg` (no `volume` entry).
+Measured on 2026-12-18 with `pgvector/pgvector:pg16`: tmpfs on `/pgdata` alone still let Docker create
+one anonymous volume for the image's declared `VOLUME /var/lib/postgresql/data` (volumes 12 -> 13);
+tmpfs on both paths left volumes 12 -> 12, startup to readiness 1313 ms. So `PGDATA` pointing outside
+the declared `VOLUME` is **not** enough — always tmpfs the declared volume path too, as in the recipe
+above. PG18+ images moved `PGDATA` and the `VOLUME` to `/var/lib/postgresql` (data in a version
+subdirectory such as `/var/lib/postgresql/18/docker`): for those, keep `PGDATA=/pgdata` on tmpfs
+**and** tmpfs the declared path `/var/lib/postgresql` itself. Mounting only
+`/var/lib/postgresql/data` on PG18+ leaves the declared volume unmounted and creates an anonymous
+volume. Check the result with `docker inspect -f '{{.Mounts}}' test-pg` (no `volume` entry).
 Plain `postgres` has no `vector` extension; use the pgvector image when the code needs embeddings.
 
 Wait on readiness over TCP, never on `sleep`. The image's init phase serves only the Unix socket,
@@ -144,6 +150,9 @@ services:
       PGDATA: /pgdata
     tmpfs:
       - /pgdata:size=512m,mode=1777
+      # the image declares VOLUME /var/lib/postgresql/data: without this entry compose creates the
+      # same anonymous volume the docker run recipe avoids
+      - /var/lib/postgresql/data:size=16m,mode=1777
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U postgres"]
       interval: 1s
