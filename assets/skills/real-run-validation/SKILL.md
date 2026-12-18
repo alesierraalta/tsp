@@ -35,6 +35,12 @@ test-only, or is pure logic whose unit test already exercises the real artifact.
   a mock or fake of the dependency is not a real run. Mark `unavailable` / `not applicable`
   only when the real dependency cannot run locally at all, naming what was tried and the
   blocker. Never real credentials, never a shared DEV or production target.
+  Measure the disposable instance while it runs: record its startup time to readiness and
+  `docker system df` before and after — teardown leaves no container, volume or image left behind
+  (delta zero). Start from one pinned image reused across runs (never a new tag per run),
+  label test containers `ephemeral=1` with `--rm` and trap teardown per `docker-test-containers`,
+  and wait on readiness, never a fixed sleep. A leftover container, volume or image is a defect
+  to clean and fix, not an accepted cost.
 - Exercise the REAL built artifact (installed module / built binary / running
   service), never a mock or reimplementation, and never the source tree shadowing it.
 - Prove artifact identity before the run: print which build actually executed (installed
@@ -71,7 +77,7 @@ Also fill the plan's "Real-run recipes" table for every journey you contribute (
 | HTTP endpoint / API | Real request (curl / http client) against the running service; inspect status + body |
 | CLI | Invoke the built binary with real args; check stdout/stderr/exit + effect |
 | DB / migration | Apply, then query to confirm the observable state changed |
-| External service (IdP, DB, queue, object storage, mail, third-party API) | The real service in a disposable local instance (pinned version, synthetic seed config, loopback only, torn down after; `docker-test-containers`) — drive the journey against it, never against a mock or a shared target |
+| External service (IdP, DB, queue, object storage, mail, third-party API) | The real service in a disposable local instance (pinned version, synthetic seed config, loopback only, torn down after; `docker-test-containers`) — record the startup time to readiness and the `docker system df` before/after, then drive the journey against it, never against a mock or a shared target |
 | UI / flow | Drive the actual flow (the `run` skill); screenshot or read resulting state |
 | CI workflow / trigger | Reproduce the trigger→workflow relationship in an isolated repository or fork with the same default-branch wiring; read the run log, inputs and artifacts |
 | Deployed configuration | Start the real artifact through its real factory with the deployment's rendered configuration; observe the effect of the setting |
