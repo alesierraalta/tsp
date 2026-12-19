@@ -288,48 +288,35 @@ func TestNoChangedFilesIsQuiet(t *testing.T) {
 	}
 }
 
+func makeJSFunc(name string, headerExtra []string, totalLines int) string {
+	var b strings.Builder
+	b.WriteString("function ")
+	b.WriteString(name)
+	b.WriteString("() {\n")
+	for _, line := range headerExtra {
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	bodyLines := totalLines - 2 - len(headerExtra)
+	for i := 0; i < bodyLines; i++ {
+		b.WriteString("  let v")
+		b.WriteByte(byte('0' + i))
+		b.WriteString(" = 1;\n")
+	}
+	b.WriteString("}\n")
+	return b.String()
+}
+
 func TestHeuristicFunctionLengthJS(t *testing.T) {
 	// Braces inside strings and comments must not break function boundary detection.
-	body := `function exactTen() {
-  const s = "{";
-  // } not a close brace
-  /* } still not a close brace */
-  let a = 1;
-  a += 1;
-  a += 1;
-  a += 1;
-  return a;
-}
+	exactTen := makeJSFunc("exactTen", []string{`  const s = "{";`, `  // } not a close brace`, `  /* } still not a close brace */`}, 10)
+	overEleven := makeJSFunc("overEleven", []string{`  const s = "{{{";`, `  // }}}`}, 11)
+	untouchedLong := makeJSFunc("untouchedLong", nil, 14)
+	body := exactTen + "\n" + overEleven + "\n" + untouchedLong
 
-function overEleven() {
-  const s = "{{{";
-  // }}}
-  let a = 1;
-  a += 1;
-  a += 1;
-  a += 1;
-  a += 1;
-  a += 1;
-  return a;
-}
-
-function untouchedLong() {
-  let a = 1;
-  a += 1;
-  a += 1;
-  a += 1;
-  a += 1;
-  a += 1;
-  a += 1;
-  a += 1;
-  a += 1;
-  a += 1;
-  return a;
-}
-`
 	r := newRepo(t, map[string]string{"web/app.js": body})
-	// Touch exactTen (line 5) and overEleven (line 15); do not touch untouchedLong.
-	r.hunks["web/app.js"] = "diff --git a/web/app.js b/web/app.js\n--- a/web/app.js\n+++ b/web/app.js\n@@ -5,0 +5,1 @@\n+  let a = 1;\n@@ -15,0 +15,1 @@\n+  let a = 1;\n"
+	// Touch exactTen (line 5) and overEleven (line 15); do not touch untouchedLong (starts at line 24).
+	r.hunks["web/app.js"] = "diff --git a/web/app.js b/web/app.js\n--- a/web/app.js\n+++ b/web/app.js\n@@ -5,0 +5,1 @@\n+  let x = 1;\n@@ -15,0 +15,1 @@\n+  let x = 1;\n"
 	rep, err := Run(context.Background(), Options{Cwd: r.dir, Base: "main", MaxFunctionLines: 10, DupWindow: 99, Deps: r.deps()})
 	if err != nil {
 		t.Fatalf("run: %v", err)

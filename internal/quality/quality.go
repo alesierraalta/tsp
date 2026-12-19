@@ -264,24 +264,30 @@ func heuristicFunctionLengthFindings(root string, files []string, ranges map[str
 		if len(touched) == 0 {
 			continue
 		}
-		body, err := d.ReadFile(filepath.Join(root, rel))
-		if err != nil {
+		findings = append(findings, fileHeuristicFunctionLengths(root, rel, language, touched, maxFuncLines, d)...)
+	}
+	return findings
+}
+
+func fileHeuristicFunctionLengths(root, rel, language string, touched []lineRange, maxFuncLines int, d Deps) []Finding {
+	body, err := d.ReadFile(filepath.Join(root, rel))
+	if err != nil {
+		return nil
+	}
+	whole := wholeFile(touched)
+	var findings []Finding
+	for _, fn := range detectFunctions(body, specFor(language)) {
+		if !whole && !intersects(touched, fn.start, fn.end) {
 			continue
 		}
-		whole := wholeFile(touched)
-		for _, fn := range detectFunctions(body, specFor(language)) {
-			if !whole && !intersects(touched, fn.start, fn.end) {
-				continue
-			}
-			if length := fn.end - fn.start + 1; length > maxFuncLines {
-				findings = append(findings, Finding{
-					Rule:      RuleFunctionLength,
-					File:      filepath.ToSlash(rel),
-					Line:      fn.start,
-					Heuristic: true,
-					Message:   fmt.Sprintf("function %s is %d lines (max %d, heuristic): split it so a reader loads less", fn.name, length, maxFuncLines),
-				})
-			}
+		if length := fn.end - fn.start + 1; length > maxFuncLines {
+			findings = append(findings, Finding{
+				Rule:      RuleFunctionLength,
+				File:      filepath.ToSlash(rel),
+				Line:      fn.start,
+				Heuristic: true,
+				Message:   fmt.Sprintf("function %s is %d lines (max %d, heuristic): split it so a reader loads less", fn.name, length, maxFuncLines),
+			})
 		}
 	}
 	return findings

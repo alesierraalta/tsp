@@ -36,49 +36,25 @@ var (
 	reRubyEndKw  = regexp.MustCompile(`^end\b`)
 )
 
+func cStyleBraceSpec(funcPattern *regexp.Regexp, quotes string) langSpec {
+	return langSpec{
+		style:        styleBrace,
+		lineComments: []string{"//"},
+		blockOpen:    "/*",
+		blockClose:   "*/",
+		quotes:       quotes,
+		funcPattern:  funcPattern,
+	}
+}
+
 // langSpecs maps each language returned by languageOf to its heuristic syntax rules.
 // Adding a new language means adding a table entry here, not new detector code.
 var langSpecs = map[string]langSpec{
-	"javascript": {
-		style:        styleBrace,
-		lineComments: []string{"//"},
-		blockOpen:    "/*",
-		blockClose:   "*/",
-		quotes:       "\"'`",
-		funcPattern:  reJSFunc,
-	},
-	"typescript": {
-		style:        styleBrace,
-		lineComments: []string{"//"},
-		blockOpen:    "/*",
-		blockClose:   "*/",
-		quotes:       "\"'`",
-		funcPattern:  reJSFunc,
-	},
-	"rust": {
-		style:        styleBrace,
-		lineComments: []string{"//"},
-		blockOpen:    "/*",
-		blockClose:   "*/",
-		quotes:       "\"",
-		funcPattern:  reRustFunc,
-	},
-	"java": {
-		style:        styleBrace,
-		lineComments: []string{"//"},
-		blockOpen:    "/*",
-		blockClose:   "*/",
-		quotes:       "\"'",
-		funcPattern:  reJavaCFunc,
-	},
-	"c/c++": {
-		style:        styleBrace,
-		lineComments: []string{"//"},
-		blockOpen:    "/*",
-		blockClose:   "*/",
-		quotes:       "\"'",
-		funcPattern:  reJavaCFunc,
-	},
+	"javascript": cStyleBraceSpec(reJSFunc, "\"'`"),
+	"typescript": cStyleBraceSpec(reJSFunc, "\"'`"),
+	"rust":       cStyleBraceSpec(reRustFunc, "\""),
+	"java":       cStyleBraceSpec(reJavaCFunc, "\"'"),
+	"c/c++":      cStyleBraceSpec(reJavaCFunc, "\"'"),
 	"python": {
 		style:        styleIndent,
 		lineComments: []string{"#"},
@@ -119,14 +95,9 @@ func specFor(language string) langSpec {
 	if s, ok := langSpecs[language]; ok {
 		return s
 	}
-	return langSpec{
-		style:        styleBrace,
-		lineComments: []string{"//", "#"},
-		blockOpen:    "/*",
-		blockClose:   "*/",
-		quotes:       "\"'",
-		funcPattern:  reJavaCFunc,
-	}
+	spec := cStyleBraceSpec(reJavaCFunc, "\"'")
+	spec.lineComments = []string{"//", "#"}
+	return spec
 }
 
 // matchFuncName returns the first non-empty capture group from re.
@@ -161,83 +132,105 @@ func detectFunctions(body []byte, spec langSpec) []funcSpan {
 	}
 }
 
+type depthFrame struct {
+	name  string
+	start int
+	depth int // block depth before the function opened
+}
+
+func closeAtDepth(stack []depthFrame, depth, endLine int, spans []funcSpan) ([]depthFrame, []funcSpan) {
+	for len(stack) > 0 && depth == stack[len(stack)-1].depth {
+		top := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		spans = append(spans, funcSpan{name: top.name, start: top.start, end: endLine})
+	}
+	return stack, spans
+}
+
+type braceScanner struct {
+	spec           langSpec
+	stack          []depthFrame
+	waiting        *depthFrame
+	spans          []funcSpan
+	depth          int
+	inBlockComment bool
+	quote          byte
+}
+
+func (s *braceScanner) scanLine(line string, lineNo int) {
+	if !s.inBlockComment && s.quote == 0 && s.waiting == nil {
+		if name, ok := matchFuncName(s.spec.funcPattern, line); ok {
+			p := depthFrame{name: name, start: lineNo, depth: s.depth}
+			s.waiting = &p
+		}
+	}
+	for j := 0; j < len(line); j++ {
+		advance, stop := s.stepChar(line, j, lineNo)
+		if stop {
+			return
+		}
+		j += advance
+	}
+}
+
+func (s *braceScanner) stepChar(line string, j, lineNo int) (int, bool) {
+	if s.inBlockComment {
+		if s.spec.blockClose != "" && strings.HasPrefix(line[j:], s.spec.blockClose) {
+			s.inBlockComment = false
+			return len(s.spec.blockClose) - 1, false
+		}
+		return 0, false
+	}
+	c := line[j]
+	if s.quote != 0 {
+		if c == '\\' {
+			return 1, false
+		}
+		if c == s.quote {
+			s.quote = 0
+		}
+		return 0, false
+	}
+	if isLineCommentAt(line, j, s.spec.lineComments) {
+		return 0, true
+	}
+	if s.spec.blockOpen != "" && strings.HasPrefix(line[j:], s.spec.blockOpen) {
+		s.inBlockComment = true
+		return len(s.spec.blockOpen) - 1, false
+	}
+	if strings.IndexByte(s.spec.quotes, c) >= 0 {
+		s.quote = c
+		return 0, false
+	}
+	s.handleBrace(c, lineNo)
+	return 0, false
+}
+
+func (s *braceScanner) handleBrace(c byte, lineNo int) {
+	switch c {
+	case '{':
+		if s.waiting != nil {
+			p := *s.waiting
+			p.depth = s.depth
+			s.stack = append(s.stack, p)
+			s.waiting = nil
+		}
+		s.depth++
+	case '}':
+		if s.depth > 0 {
+			s.depth--
+		}
+		s.stack, s.spans = closeAtDepth(s.stack, s.depth, lineNo, s.spans)
+	}
+}
+
 // detectBraceFunctions tracks brace depth while ignoring braces inside strings and comments.
 func detectBraceFunctions(lines []string, spec langSpec) []funcSpan {
-	var spans []funcSpan
-	type pendingFn struct {
-		name  string
-		start int
-		depth int // brace depth before the opening '{'
-	}
-	var stack []pendingFn
-	var waiting *pendingFn
-
-	depth := 0
-	inBlockComment := false
-	var quote byte
-
+	s := braceScanner{spec: spec}
 	for i, line := range lines {
-		lineNo := i + 1
-		if !inBlockComment && quote == 0 {
-			if name, ok := matchFuncName(spec.funcPattern, line); ok && waiting == nil {
-				p := pendingFn{name: name, start: lineNo, depth: depth}
-				waiting = &p
-			}
-		}
-
-		for j := 0; j < len(line); j++ {
-			c := line[j]
-			if inBlockComment {
-				if spec.blockClose != "" && strings.HasPrefix(line[j:], spec.blockClose) {
-					inBlockComment = false
-					j += len(spec.blockClose) - 1
-				}
-				continue
-			}
-			if quote != 0 {
-				if c == '\\' {
-					j++
-					continue
-				}
-				if c == quote {
-					quote = 0
-				}
-				continue
-			}
-			if isLineCommentAt(line, j, spec.lineComments) {
-				break
-			}
-			if spec.blockOpen != "" && strings.HasPrefix(line[j:], spec.blockOpen) {
-				inBlockComment = true
-				j += len(spec.blockOpen) - 1
-				continue
-			}
-			if strings.IndexByte(spec.quotes, c) >= 0 {
-				quote = c
-				continue
-			}
-			if c == '{' {
-				if waiting != nil {
-					p := *waiting
-					p.depth = depth
-					stack = append(stack, p)
-					waiting = nil
-				}
-				depth++
-			} else if c == '}' {
-				depth--
-				if depth < 0 {
-					depth = 0
-				}
-				for len(stack) > 0 && depth == stack[len(stack)-1].depth {
-					top := stack[len(stack)-1]
-					stack = stack[:len(stack)-1]
-					spans = append(spans, funcSpan{name: top.name, start: top.start, end: lineNo})
-				}
-			}
-		}
+		s.scanLine(line, i+1)
 	}
-	return spans
+	return s.spans
 }
 
 func isLineCommentAt(line string, idx int, prefixes []string) bool {
@@ -314,23 +307,17 @@ func detectIndentFunctions(lines []string, spec langSpec) []funcSpan {
 
 // detectKeywordFunctions provides best-effort def...end tracking for keyword-delimited languages (e.g. Ruby).
 func detectKeywordFunctions(lines []string, spec langSpec) []funcSpan {
-	type frame struct {
-		name  string
-		start int
-		depth int
-	}
-	var stack []frame
+	var stack []depthFrame
 	var spans []funcSpan
 	depth := 0
 
 	for i, line := range lines {
-		lineNo := i + 1
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || isCommentLine(trimmed, spec) {
 			continue
 		}
 		if name, ok := matchFuncName(spec.funcPattern, line); ok {
-			stack = append(stack, frame{name: name, start: lineNo, depth: depth})
+			stack = append(stack, depthFrame{name: name, start: i + 1, depth: depth})
 			depth++
 			continue
 		}
@@ -339,15 +326,10 @@ func detectKeywordFunctions(lines []string, spec langSpec) []funcSpan {
 			continue
 		}
 		if reRubyEndKw.MatchString(trimmed) {
-			depth--
-			if depth < 0 {
-				depth = 0
+			if depth > 0 {
+				depth--
 			}
-			for len(stack) > 0 && depth == stack[len(stack)-1].depth {
-				top := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				spans = append(spans, funcSpan{name: top.name, start: top.start, end: lineNo})
-			}
+			stack, spans = closeAtDepth(stack, depth, i+1, spans)
 		}
 	}
 	return spans
