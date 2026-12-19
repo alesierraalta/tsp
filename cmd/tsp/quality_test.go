@@ -50,11 +50,41 @@ func TestProbeQualityReportsOnARealChange(t *testing.T) {
 		t.Fatalf("exit = %d, want 1 for a change with a complex function and a copied block", code)
 	}
 
-	// Only Python changed: no adapter, so the probe must refuse to report clean.
-	writeGoFile(t, filepath.Join(dir, "tool.py"), "def f():\n    return 1\n")
+	// Only non-source markdown changed: nothing measurable, so the probe must refuse to report clean.
+	writeGoFile(t, filepath.Join(dir, "NOTES.md"), "# notes\n")
 	verifyGit(t, dir, "checkout", "--", "app.go")
 	if code := runProbeQuality([]string{"--cwd", dir}); code != 2 {
-		t.Fatalf("exit = %d, want 2 when the only changed source is a language without an adapter", code)
+		t.Fatalf("exit = %d, want 2 when the only changed file is not source", code)
+	}
+}
+
+func TestProbeQualityLengthFlagsAndOutput(t *testing.T) {
+	bin := buildCLI(t)
+	home := t.TempDir()
+	root := qualityRepo(t)
+	var b strings.Builder
+	b.WriteString("package app\n\nfunc Long() {\n")
+	for i := 0; i < 6; i++ {
+		b.WriteString("\t_ = 1\n")
+	}
+	b.WriteString("}\n")
+	writeGoFile(t, filepath.Join(root, "app.go"), b.String())
+
+	ctx, cancel := context.WithTimeout(context.Background(), cliChildTimeout)
+	defer cancel()
+
+	stdout, stderr, code := cliRun(t, ctx, root, bin, "", cliEnv(home, filepath.Dir(root), nil),
+		"probe", "quality", "--cwd", root, "--base", "HEAD", "--max-function-lines", "5", "--max-file-lines", "7")
+	if code != 1 {
+		t.Fatalf("exit = %d, stdout %q, stderr %q: want 1 for function-length and file-length findings", code, stdout, stderr)
+	}
+	wantFile := "app.go:1 file-length — file is 10 lines (max 7): split it so a reader loads less"
+	wantFunc := "app.go:3 function-length — function Long is 8 lines (max 5): split it so a reader loads less"
+	if !strings.Contains(stdout, wantFile) {
+		t.Fatalf("stdout %q does not contain %q", stdout, wantFile)
+	}
+	if !strings.Contains(stdout, wantFunc) {
+		t.Fatalf("stdout %q does not contain %q", stdout, wantFunc)
 	}
 }
 

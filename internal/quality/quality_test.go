@@ -153,13 +153,125 @@ func TestDuplicationCountsOnlyInsideTheChange(t *testing.T) {
 	}
 }
 
-// A language with no adapter is named instead of being passed over: silence there would read as clean.
-func TestLanguageWithoutAnAdapterIsUnusable(t *testing.T) {
-	r := newRepo(t, map[string]string{"app/main.py": "def main():\n    pass\n"})
-	r.status = "?? app/main.py\x00"
+// A non-Go source file is measured for file-length; complexity and function-length are truthfully noted
+// as not checked for it yet. A change touching only non-source files has nothing measurable (ErrUnusable).
+func TestNonSourceOnlyIsUnusableAndPythonGetsFileLength(t *testing.T) {
+	r := newRepo(t, map[string]string{"docs/notes.md": "# notes\n"})
+	r.status = "?? docs/notes.md\x00"
 	_, err := Run(context.Background(), Options{Cwd: r.dir, Deps: r.deps()})
-	if !errors.Is(err, ErrUnusable) || !strings.Contains(err.Error(), "python") {
-		t.Fatalf("err = %v, want an unusable probe naming the language without an adapter", err)
+	if !errors.Is(err, ErrUnusable) || !strings.Contains(err.Error(), "not source") {
+		t.Fatalf("err = %v, want an unusable probe when only non-source files changed", err)
+	}
+
+	// A Python file over the threshold gets a file-length finding and notes what wasn't checked.
+	longPy := strings.Repeat("x = 1\n", 11)
+	r2 := newRepo(t, map[string]string{"app/main.py": longPy})
+	r2.status = "?? app/main.py\x00"
+	rep, err := Run(context.Background(), Options{Cwd: r2.dir, MaxFileLines: 10, Deps: r2.deps()})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(rep.Findings) != 1 || rep.Findings[0].Rule != RuleFileLength {
+		t.Fatalf("findings = %+v, want one file-length finding for python file", rep.Findings)
+	}
+	if got := rep.Findings[0]; got.File != "app/main.py" || got.Line != 1 {
+		t.Fatalf("finding = %+v, want app/main.py:1", got)
+	}
+	foundNotChecked := false
+	for _, note := range rep.NotChecked {
+		if strings.Contains(note, "python") {
+			foundNotChecked = true
+		}
+	}
+	if !foundNotChecked {
+		t.Fatalf("not_checked = %+v, want a note that python complexity/function-length is not checked yet", rep.NotChecked)
+	}
+}
+
+func makeGoFunc(name string, lines int) string {
+	// Line 1: func header, line lines: closing brace, middle: lines-2 statements.
+	var b strings.Builder
+	b.WriteString("func ")
+	b.WriteString(name)
+	b.WriteString("() {\n")
+	for i := 0; i < lines-2; i++ {
+		b.WriteString("\t_ = 1\n")
+	}
+	b.WriteString("}\n")
+	return b.String()
+}
+
+func TestFunctionLengthThresholdAndScope(t *testing.T) {
+	// p.go layout:
+	// 1: package p
+	// 2: (blank)
+	// 3..12: exact10 (10 lines)
+	// 13: (blank)
+	// 14..24: over11 (11 lines)
+	// 25: (blank)
+	// 26..40: untouched15 (15 lines)
+	body := "package p\n\n" +
+		makeGoFunc("exact10", 10) + "\n" +
+		makeGoFunc("over11", 11) + "\n" +
+		makeGoFunc("untouched15", 15) +
+		"\nvar _ = []any{exact10, over11, untouched15}\n"
+
+	r := newRepo(t, map[string]string{"p/p.go": body})
+	// Touch exact10 (line 4) and over11 (line 15); do not touch untouched15 (lines 26..40).
+	r.hunks["p/p.go"] = "diff --git a/p/p.go b/p/p.go\n--- a/p/p.go\n+++ b/p/p.go\n@@ -4,0 +4,1 @@\n+\t_ = 1\n@@ -15,0 +15,1 @@\n+\t_ = 1\n"
+	rep, err := Run(context.Background(), Options{Cwd: r.dir, Base: "main", MaxComplexity: 99, DupWindow: 99, MaxFunctionLines: 10, Deps: r.deps()})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(rep.Findings) != 1 || rep.Findings[0].Rule != RuleFunctionLength {
+		t.Fatalf("findings = %+v, want exactly one function-length finding (over11 only)", rep.Findings)
+	}
+	got := rep.Findings[0]
+	if got.File != "p/p.go" || got.Line != 14 {
+		t.Fatalf("finding = %+v, want p/p.go:14", got)
+	}
+	if !strings.Contains(got.Message, "over11") || !strings.Contains(got.Message, "11") || !strings.Contains(got.Message, "10") {
+		t.Fatalf("message = %q, want function name, length 11, and max 10", got.Message)
+	}
+}
+
+func TestFileLengthThresholdAndDeletionOnly(t *testing.T) {
+	// Exactly at threshold (10 lines): not reported.
+	exact := "package p\n" + strings.Repeat("var _ = 1\n", 9)
+	r := newRepo(t, map[string]string{"p/exact.go": exact})
+	r.status = "?? p/exact.go\x00"
+	rep, err := Run(context.Background(), Options{Cwd: r.dir, MaxComplexity: 99, MaxFunctionLines: 99, MaxFileLines: 10, Deps: r.deps()})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(rep.Findings) != 0 {
+		t.Fatalf("findings = %+v, want none for file at exact threshold", rep.Findings)
+	}
+
+	// One line over threshold (11 lines): reported at line 1.
+	over := "package p\n" + strings.Repeat("var _ = 1\n", 10)
+	r2 := newRepo(t, map[string]string{"p/over.go": over})
+	r2.status = "?? p/over.go\x00"
+	rep, err = Run(context.Background(), Options{Cwd: r2.dir, MaxComplexity: 99, MaxFunctionLines: 99, MaxFileLines: 10, Deps: r2.deps()})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(rep.Findings) != 1 || rep.Findings[0].Rule != RuleFileLength {
+		t.Fatalf("findings = %+v, want one file-length finding", rep.Findings)
+	}
+	if got := rep.Findings[0]; got.File != "p/over.go" || got.Line != 1 {
+		t.Fatalf("finding = %+v, want p/over.go:1", got)
+	}
+
+	// File over threshold, but change only deletes lines (+5,0): not reported.
+	r3 := newRepo(t, map[string]string{"p/del.go": over})
+	r3.hunks["p/del.go"] = "diff --git a/p/del.go b/p/del.go\n--- a/p/del.go\n+++ b/p/del.go\n@@ -5,2 +5,0 @@\n-var _ = 1\n-var _ = 1\n"
+	rep, err = Run(context.Background(), Options{Cwd: r3.dir, Base: "main", MaxComplexity: 99, MaxFunctionLines: 99, MaxFileLines: 10, Deps: r3.deps()})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(rep.Findings) != 0 {
+		t.Fatalf("findings = %+v, want none when change only deletes lines", rep.Findings)
 	}
 }
 
