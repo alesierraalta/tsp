@@ -12,11 +12,13 @@ import (
 // repo writes a small tree and answers git with the hunks the test declares, so the probe's decisions
 // are tested without a repository: what counts as the change is the input, not the fixture.
 type repo struct {
-	dir    string
-	files  map[string]string
-	hunks  map[string]string
-	status string
-	base   string
+	dir       string
+	files     map[string]string
+	baseFiles map[string]string
+	dmFiles   []string
+	hunks     map[string]string
+	status    string
+	base      string
 }
 
 func (r *repo) deps() Deps {
@@ -27,8 +29,22 @@ func (r *repo) deps() Deps {
 				return r.dir + "\n", nil
 			case "status":
 				return r.status, nil
+			case "show":
+				if len(args) >= 2 {
+					if idx := strings.IndexByte(args[1], ':'); idx >= 0 {
+						p := args[1][idx+1:]
+						if body, ok := r.baseFiles[p]; ok {
+							return body, nil
+						}
+					}
+				}
+				return "", errors.New("not found in base")
 			case "diff":
-				if strings.Contains(strings.Join(args, " "), "--name-only") {
+				joined := strings.Join(args, " ")
+				if strings.Contains(joined, "--diff-filter=DM") {
+					return strings.Join(r.dmFiles, "\n"), nil
+				}
+				if strings.Contains(joined, "--name-only") {
 					names := make([]string, 0, len(r.files))
 					for name := range r.files {
 						names = append(names, name)
@@ -72,34 +88,7 @@ func newRepo(t *testing.T, files map[string]string) *repo {
 // The complexity rule follows the change: a sprawling function nobody touched is not this change's
 // problem, and reporting it is how a tool becomes noise nobody runs twice.
 func TestComplexityCountsOnlyWhatTheChangeTouches(t *testing.T) {
-	body := `package p
-
-func simple() int {
-	return 1
-}
-
-func sprawling(n int) int {
-	total := 0
-	for i := 0; i < n; i++ {
-		if i%2 == 0 {
-			if i%3 == 0 {
-				total++
-			}
-			total++
-		}
-		switch n {
-		case 1:
-			total++
-		case 2:
-			total++
-		}
-	}
-	if total > 3 && n > 2 || total < 0 {
-		total = 0
-	}
-	return total
-}
-`
+	body := "package p\n\nfunc simple() int {\n\treturn 1\n}\n\n" + sprawlingGoFunc + "\n"
 	body += "\nvar _ = []any{simple, sprawling}\n"
 	r := newRepo(t, map[string]string{"p/p.go": body})
 	r.base = "main"
@@ -423,5 +412,150 @@ func TestDuplicationNonGoLanguages(t *testing.T) {
 	}
 	if len(repJS.Findings) != 1 || repJS.Findings[0].Rule != RuleDuplication {
 		t.Fatalf("js findings = %+v, want one duplication finding", repJS.Findings)
+	}
+}
+
+const sprawlingGoFunc = `func sprawling(n int) int {
+	total := 0
+	for i := 0; i < n; i++ {
+		if i%2 == 0 {
+			if i%3 == 0 {
+				total++
+			}
+			total++
+		}
+		switch n {
+		case 1:
+			total++
+		case 2:
+			total++
+		}
+	}
+	if total > 3 && n > 2 || total < 0 {
+		total = 0
+	}
+	return total
+}`
+
+func newMovedGoRepo(t *testing.T, movedFunc string) *repo {
+	t.Helper()
+	r := newRepo(t, map[string]string{
+		"a.go": "package p\n\nfunc keep() int { return 1 }\n",
+		"b.go": "package p\n\n" + movedFunc + "\n",
+	})
+	r.baseFiles = map[string]string{
+		"a.go": "package p\n\nfunc keep() int { return 1 }\n\n" + sprawlingGoFunc + "\n",
+	}
+	r.dmFiles = []string{"a.go"}
+	r.status = "?? b.go\x00"
+	return r
+}
+
+func TestMovedGoFunctionNotReported(t *testing.T) {
+	r := newMovedGoRepo(t, sprawlingGoFunc)
+	rep, err := Run(context.Background(), Options{Cwd: r.dir, Base: "origin/main", MaxComplexity: 5, MaxFunctionLines: 5, DupWindow: 99, Deps: r.deps()})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	for _, f := range rep.Findings {
+		if f.Rule == RuleComplexity || f.Rule == RuleFunctionLength {
+			t.Fatalf("unexpected finding for unchanged moved Go function: %+v", f)
+		}
+	}
+}
+
+func TestMovedAndEditedGoFunctionReported(t *testing.T) {
+	edited := strings.Replace(sprawlingGoFunc, "total := 0", "total := 1", 1)
+	r := newMovedGoRepo(t, edited)
+	rep, err := Run(context.Background(), Options{Cwd: r.dir, Base: "origin/main", MaxComplexity: 5, MaxFunctionLines: 5, DupWindow: 99, Deps: r.deps()})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	var gotComplexity, gotLength bool
+	for _, f := range rep.Findings {
+		if f.Rule == RuleComplexity {
+			gotComplexity = true
+		}
+		if f.Rule == RuleFunctionLength {
+			gotLength = true
+		}
+	}
+	if !gotComplexity || !gotLength {
+		t.Fatalf("findings = %+v, want both complexity and function-length for edited moved function", rep.Findings)
+	}
+}
+
+func TestMovedHeuristicFunctionNotReported(t *testing.T) {
+	jsFn := `function bigTask(x) {
+  const a = x + 1;
+  const b = a + 2;
+  const c = b + 3;
+  const d = c + 4;
+  return d;
+}`
+	r := newRepo(t, map[string]string{
+		"old.js": "function tiny() { return 1; }\n",
+		"new.js": jsFn + "\n",
+	})
+	r.baseFiles = map[string]string{
+		"old.js": "function tiny() { return 1; }\n\n" + jsFn + "\n",
+	}
+	r.dmFiles = []string{"old.js"}
+	r.status = "?? new.js\x00"
+	rep, err := Run(context.Background(), Options{Cwd: r.dir, Base: "origin/main", MaxFunctionLines: 5, DupWindow: 99, Deps: r.deps()})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	for _, f := range rep.Findings {
+		if f.Rule == RuleFunctionLength {
+			t.Fatalf("unexpected function-length finding for unchanged moved JS function: %+v", f)
+		}
+	}
+}
+
+func TestMovedPreexistingDuplicationNotReported(t *testing.T) {
+	block := strings.Repeat("const value = compute(input);\nstore(value);\n", 3)
+	// Pre-existing pair moved from old.js to new.js -> not reported.
+	r := newRepo(t, map[string]string{
+		"old.js": "function keep() { return 1; }\n",
+		"new.js": "function run() {\n" + block + "\n" + block + "}\n",
+	})
+	r.baseFiles = map[string]string{
+		"old.js": "function run() {\n" + block + "\n" + block + "}\n",
+	}
+	r.dmFiles = []string{"old.js"}
+	r.status = "?? new.js\x00"
+	rep, err := Run(context.Background(), Options{Cwd: r.dir, Base: "origin/main", MaxFunctionLines: 99, DupWindow: 6, Deps: r.deps()})
+	if err != nil {
+		t.Fatalf("run moved dup: %v", err)
+	}
+	for _, f := range rep.Findings {
+		if f.Rule == RuleDuplication {
+			t.Fatalf("unexpected duplication finding for pre-existing moved pair: %+v", f)
+		}
+	}
+
+	// Newly created duplicate (only 1 copy existed in base) -> still reported.
+	r2 := newRepo(t, map[string]string{
+		"old.js": "function keep() { return 1; }\n",
+		"new.js": "function run() {\n" + block + "\n" + block + "}\n",
+	})
+	r2.baseFiles = map[string]string{
+		"old.js": "function run() {\n" + block + "}\n",
+	}
+	r2.dmFiles = []string{"old.js"}
+	r2.status = "?? new.js\x00"
+	rep2, err := Run(context.Background(), Options{Cwd: r2.dir, Base: "origin/main", MaxFunctionLines: 99, DupWindow: 6, Deps: r2.deps()})
+	if err != nil {
+		t.Fatalf("run new dup: %v", err)
+	}
+	var gotDup bool
+	for _, f := range rep2.Findings {
+		if f.Rule == RuleDuplication {
+			gotDup = true
+		}
+	}
+	if !gotDup {
+		t.Fatalf("findings = %+v, want duplication finding for newly created duplicate", rep2.Findings)
 	}
 }
