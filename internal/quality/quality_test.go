@@ -179,12 +179,12 @@ func TestNonSourceOnlyIsUnusableAndPythonGetsFileLength(t *testing.T) {
 	}
 	foundNotChecked := false
 	for _, note := range rep.NotChecked {
-		if strings.Contains(note, "python") {
+		if strings.Contains(note, "python") && strings.Contains(note, "complexity") {
 			foundNotChecked = true
 		}
 	}
 	if !foundNotChecked {
-		t.Fatalf("not_checked = %+v, want a note that python complexity/function-length is not checked yet", rep.NotChecked)
+		t.Fatalf("not_checked = %+v, want a note that python complexity is not checked yet", rep.NotChecked)
 	}
 }
 
@@ -285,5 +285,156 @@ func TestNoChangedFilesIsQuiet(t *testing.T) {
 	}
 	if len(rep.Measured) != 0 || len(rep.Findings) != 0 {
 		t.Fatalf("report = %+v, want an empty probe", rep)
+	}
+}
+
+func TestHeuristicFunctionLengthJS(t *testing.T) {
+	// Braces inside strings and comments must not break function boundary detection.
+	body := `function exactTen() {
+  const s = "{";
+  // } not a close brace
+  /* } still not a close brace */
+  let a = 1;
+  a += 1;
+  a += 1;
+  a += 1;
+  return a;
+}
+
+function overEleven() {
+  const s = "{{{";
+  // }}}
+  let a = 1;
+  a += 1;
+  a += 1;
+  a += 1;
+  a += 1;
+  a += 1;
+  return a;
+}
+
+function untouchedLong() {
+  let a = 1;
+  a += 1;
+  a += 1;
+  a += 1;
+  a += 1;
+  a += 1;
+  a += 1;
+  a += 1;
+  a += 1;
+  a += 1;
+  return a;
+}
+`
+	r := newRepo(t, map[string]string{"web/app.js": body})
+	// Touch exactTen (line 5) and overEleven (line 15); do not touch untouchedLong.
+	r.hunks["web/app.js"] = "diff --git a/web/app.js b/web/app.js\n--- a/web/app.js\n+++ b/web/app.js\n@@ -5,0 +5,1 @@\n+  let a = 1;\n@@ -15,0 +15,1 @@\n+  let a = 1;\n"
+	rep, err := Run(context.Background(), Options{Cwd: r.dir, Base: "main", MaxFunctionLines: 10, DupWindow: 99, Deps: r.deps()})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(rep.Findings) != 1 || rep.Findings[0].Rule != RuleFunctionLength {
+		t.Fatalf("findings = %+v, want one function-length finding for overEleven only", rep.Findings)
+	}
+	got := rep.Findings[0]
+	if got.File != "web/app.js" || got.Line != 12 {
+		t.Fatalf("finding = %+v, want web/app.js:12", got)
+	}
+	if !got.Heuristic {
+		t.Fatalf("finding = %+v, want Heuristic=true for non-Go function-length", got)
+	}
+	if !strings.Contains(got.Message, "overEleven") || !strings.Contains(got.Message, "heuristic") {
+		t.Fatalf("message = %q, want function name and heuristic marker", got.Message)
+	}
+}
+
+func TestHeuristicFunctionLengthPython(t *testing.T) {
+	body := `def exact_five():
+    a = 1
+    b = 2
+    c = 3
+    return a + b + c
+
+def over_six():
+    a = 1
+    b = 2
+    c = 3
+    d = 4
+    return a + b + c + d
+
+def untouched_long():
+    a = 1
+    b = 2
+    c = 3
+    d = 4
+    e = 5
+    f = 6
+    return a + b + c + d + e + f
+`
+	r := newRepo(t, map[string]string{"app/util.py": body})
+	// Touch exact_five (line 2) and over_six (line 8); leave untouched_long untouched.
+	r.hunks["app/util.py"] = "diff --git a/app/util.py b/app/util.py\n--- a/app/util.py\n+++ b/app/util.py\n@@ -2,0 +2,1 @@\n+    a = 1\n@@ -8,0 +8,1 @@\n+    a = 1\n"
+	rep, err := Run(context.Background(), Options{Cwd: r.dir, Base: "main", MaxFunctionLines: 5, DupWindow: 99, Deps: r.deps()})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(rep.Findings) != 1 || rep.Findings[0].Rule != RuleFunctionLength {
+		t.Fatalf("findings = %+v, want one function-length finding for over_six only", rep.Findings)
+	}
+	got := rep.Findings[0]
+	if got.File != "app/util.py" || got.Line != 7 || !got.Heuristic {
+		t.Fatalf("finding = %+v, want app/util.py:7 with Heuristic=true", got)
+	}
+}
+
+func TestHeuristicFunctionLengthRust(t *testing.T) {
+	body := `fn short_fn() {
+    let x = 1;
+}
+
+fn long_fn() {
+    let a = 1;
+    let b = 2;
+    let c = 3;
+    let d = 4;
+    let e = 5;
+}
+`
+	r := newRepo(t, map[string]string{"src/lib.rs": body})
+	r.status = "?? src/lib.rs\x00"
+	rep, err := Run(context.Background(), Options{Cwd: r.dir, MaxFunctionLines: 5, DupWindow: 99, Deps: r.deps()})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(rep.Findings) != 1 || rep.Findings[0].Rule != RuleFunctionLength {
+		t.Fatalf("findings = %+v, want one function-length finding for long_fn", rep.Findings)
+	}
+	if got := rep.Findings[0]; got.File != "src/lib.rs" || got.Line != 5 || !got.Heuristic {
+		t.Fatalf("finding = %+v, want src/lib.rs:5 with Heuristic=true", got)
+	}
+}
+
+func TestDuplicationNonGoLanguages(t *testing.T) {
+	pyBlock := strings.Repeat("value = compute(input)\nstore(value)\n", 3)
+	rPy := newRepo(t, map[string]string{"app/dup.py": "def run():\n" + pyBlock + "\n" + pyBlock})
+	rPy.status = "?? app/dup.py\x00"
+	repPy, err := Run(context.Background(), Options{Cwd: rPy.dir, MaxFunctionLines: 99, DupWindow: 6, Deps: rPy.deps()})
+	if err != nil {
+		t.Fatalf("run py: %v", err)
+	}
+	if len(repPy.Findings) != 1 || repPy.Findings[0].Rule != RuleDuplication {
+		t.Fatalf("py findings = %+v, want one duplication finding", repPy.Findings)
+	}
+
+	jsBlock := strings.Repeat("const value = compute(input);\nstore(value);\n", 3)
+	rJS := newRepo(t, map[string]string{"web/dup.js": "function run() {\n" + jsBlock + "\n" + jsBlock + "}\n"})
+	rJS.status = "?? web/dup.js\x00"
+	repJS, err := Run(context.Background(), Options{Cwd: rJS.dir, MaxFunctionLines: 99, DupWindow: 6, Deps: rJS.deps()})
+	if err != nil {
+		t.Fatalf("run js: %v", err)
+	}
+	if len(repJS.Findings) != 1 || repJS.Findings[0].Rule != RuleDuplication {
+		t.Fatalf("js findings = %+v, want one duplication finding", repJS.Findings)
 	}
 }

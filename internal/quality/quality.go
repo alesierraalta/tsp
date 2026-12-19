@@ -1,6 +1,7 @@
 // Package quality probes the lines a change touches for the code hygiene a reviewer would have to point
-// out by hand: functions over the complexity or length bar, files over the length bar, and blocks copied
-// inside the change.
+// out by hand: functions over the complexity (Go) or length bar (Go exact, other source languages
+// heuristic), files over the length bar, and blocks copied inside the change across all recognized
+// source languages.
 //
 // Two rules make the probe usable twice. It measures only the lines the change touches, because a
 // five-year-old repository returns thousands of findings nobody acts on; and it names the languages it
@@ -36,10 +37,11 @@ const (
 
 // Finding is one hygiene problem, located where a person can open it.
 type Finding struct {
-	Rule    string `json:"rule"`
-	File    string `json:"file"`
-	Line    int    `json:"line"`
-	Message string `json:"message"`
+	Rule      string `json:"rule"`
+	File      string `json:"file"`
+	Line      int    `json:"line"`
+	Message   string `json:"message"`
+	Heuristic bool   `json:"heuristic,omitempty"`
 }
 
 // Report is what one probe measured.
@@ -92,8 +94,9 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		return report, err
 	}
 	report.Findings = append(report.Findings, complexityFindings(root, goFiles, ranges, limits.MaxComplexity, limits.MaxFunctionLines, d)...)
+	report.Findings = append(report.Findings, heuristicFunctionLengthFindings(root, sourceFiles, ranges, limits.MaxFunctionLines, d)...)
 	report.Findings = append(report.Findings, fileLengthFindings(root, sourceFiles, ranges, limits.MaxFileLines, d)...)
-	dupes, err := duplicationFindings(root, changed, ranges, limits.DupWindow, d)
+	dupes, err := duplicationFindings(root, sourceFiles, ranges, limits.DupWindow, d)
 	if err != nil {
 		return report, err
 	}
@@ -167,7 +170,7 @@ func measurable(report *Report, source map[string][]string) ([]string, []string,
 		report.Measured = append(report.Measured, language)
 		sourceFiles = append(sourceFiles, source[language]...)
 		if language != "go" {
-			report.NotChecked = appendUnique(report.NotChecked, "complexity and function-length for "+language+" ("+fmt.Sprint(len(source[language]))+" file(s)): not implemented yet")
+			report.NotChecked = appendUnique(report.NotChecked, "complexity for "+language+" ("+fmt.Sprint(len(source[language]))+" file(s)): not implemented yet")
 			continue
 		}
 		goFiles = source[language]
@@ -248,6 +251,42 @@ func fileComplexity(root, rel string, touched []lineRange, bar, maxFuncLines int
 	return findings
 }
 
+// heuristicFunctionLengthFindings measures non-Go recognized source files with the data-driven
+// function boundary detector and marks every finding heuristic.
+func heuristicFunctionLengthFindings(root string, files []string, ranges map[string][]lineRange, maxFuncLines int, d Deps) []Finding {
+	var findings []Finding
+	for _, rel := range files {
+		language, isSource := languageOf(rel)
+		if !isSource || language == "go" {
+			continue
+		}
+		touched := ranges[filepath.ToSlash(rel)]
+		if len(touched) == 0 {
+			continue
+		}
+		body, err := d.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			continue
+		}
+		whole := wholeFile(touched)
+		for _, fn := range detectFunctions(body, specFor(language)) {
+			if !whole && !intersects(touched, fn.start, fn.end) {
+				continue
+			}
+			if length := fn.end - fn.start + 1; length > maxFuncLines {
+				findings = append(findings, Finding{
+					Rule:      RuleFunctionLength,
+					File:      filepath.ToSlash(rel),
+					Line:      fn.start,
+					Heuristic: true,
+					Message:   fmt.Sprintf("function %s is %d lines (max %d, heuristic): split it so a reader loads less", fn.name, length, maxFuncLines),
+				})
+			}
+		}
+	}
+	return findings
+}
+
 // fileLengthFindings reports any recognized source file the change added lines to that ends over the bar.
 func fileLengthFindings(root string, files []string, ranges map[string][]lineRange, bar int, d Deps) []Finding {
 	var findings []Finding
@@ -312,6 +351,8 @@ func collectBlocks(root string, files []string, ranges map[string][]lineRange, w
 		if err != nil {
 			continue
 		}
+		language, _ := languageOf(rel)
+		spec := specFor(language)
 		lines := strings.Split(string(body), "\n")
 		normalized := make([]string, len(lines))
 		for i, line := range lines {
@@ -320,7 +361,7 @@ func collectBlocks(root string, files []string, ranges map[string][]lineRange, w
 		whole := wholeFile(ranges[filepath.ToSlash(rel)])
 		touched := ranges[filepath.ToSlash(rel)]
 		for i := 0; i+window <= len(lines); i++ {
-			key, ok := windowSignature(normalized, i, window)
+			key, ok := windowSignature(normalized, i, window, spec)
 			if !ok {
 				continue
 			}
@@ -405,11 +446,11 @@ func dropSlidingCopies(findings []Finding, window int) []Finding {
 
 // windowSignature is the canonical form of a window of lines, or false when the window has too little
 // substance to count: blank lines, braces and comments repeat for honest reasons.
-func windowSignature(normalized []string, start, window int) (string, bool) {
+func windowSignature(normalized []string, start, window int, spec langSpec) (string, bool) {
 	parts := make([]string, 0, window)
 	content := 0
 	for _, line := range normalized[start : start+window] {
-		if line != "" && !structural(line) {
+		if line != "" && !structural(line, spec) {
 			content++
 		}
 		parts = append(parts, line)
@@ -423,12 +464,12 @@ func windowSignature(normalized []string, start, window int) (string, bool) {
 }
 
 // structural reports a line that carries punctuation or commentary but no statement of its own.
-func structural(line string) bool {
+func structural(line string, spec langSpec) bool {
 	switch line {
 	case "", "{", "}", "};", ")", "else {", "return", "break", "continue":
 		return true
 	}
-	return strings.HasPrefix(line, "//") || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "*")
+	return isCommentLine(line, spec)
 }
 
 // normalizeLine removes the whitespace that formatting decides, so indentation does not hide a copy.

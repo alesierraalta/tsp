@@ -72,7 +72,7 @@ type qualityFlags struct {
 }
 
 // parseQualityFlags reads the probe's arguments; a non-zero code is the exit the caller returns.
-const qualityHelp = "Usage of probe quality:\n  tsp probe quality [dir] [--cwd <dir>] [--base <ref>] [--max-complexity N] [--dup-window N] [--max-function-lines N] [--max-file-lines N] [--json]\nReports duplication, complexity, function length (Go), and file length (all source languages) inside the\nlines a change touches, and names what it cannot measure. --base compares that ref with the working tree.\nExit 1: findings; 0: clean (no text output); 2: nothing measurable or usage error; 4: the --json document could not be written. Never writes.\n"
+const qualityHelp = "Usage of probe quality:\n  tsp probe quality [dir] [--cwd <dir>] [--base <ref>] [--max-complexity N] [--dup-window N] [--max-function-lines N] [--max-file-lines N] [--json]\nReports duplication (all source languages), complexity (Go), function length (Go exact; other source languages heuristic), and file length (all source languages) inside the\nlines a change touches, and names what it cannot measure. --base compares that ref with the working tree.\nExit 1: findings; 0: clean (no text output); 2: nothing measurable or usage error; 4: the --json document could not be written. Never writes.\n"
 
 func parseQualityFlags(args []string, stderr io.Writer) (qualityFlags, int) {
 	fs := flag.NewFlagSet("probe quality", flag.ContinueOnError)

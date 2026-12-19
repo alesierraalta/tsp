@@ -88,6 +88,42 @@ func TestProbeQualityLengthFlagsAndOutput(t *testing.T) {
 	}
 }
 
+func TestProbeQualityHeuristicJSONAndText(t *testing.T) {
+	bin := buildCLI(t)
+	home := t.TempDir()
+	root := qualityRepo(t)
+	writeGoFile(t, filepath.Join(root, "app.go"), "package app\n\nfunc LongGo() {\n\t_ = 1\n\t_ = 1\n\t_ = 1\n\t_ = 1\n\t_ = 1\n}\n")
+	writeGoFile(t, filepath.Join(root, "app.js"), "function longJS() {\n  let a = 1;\n  a += 1;\n  a += 1;\n  a += 1;\n  a += 1;\n  return a;\n}\n")
+
+	ctx, cancel := context.WithTimeout(context.Background(), cliChildTimeout)
+	defer cancel()
+
+	stdout, stderr, code := cliRun(t, ctx, root, bin, "", cliEnv(home, filepath.Dir(root), nil),
+		"probe", "quality", "--cwd", root, "--base", "HEAD", "--max-function-lines", "5", "--json")
+	if code != 1 {
+		t.Fatalf("exit = %d, stdout %q, stderr %q: want 1", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, `"heuristic":true`) {
+		t.Fatalf("json stdout %q missing heuristic:true for non-Go finding", stdout)
+	}
+	// Go finding must omit heuristic.
+	if strings.Contains(stdout, `"LongGo"`) && strings.Contains(stdout, `"heuristic":false`) {
+		t.Fatalf("json stdout %q must omit heuristic for Go finding", stdout)
+	}
+
+	stdoutText, stderrText, codeText := cliRun(t, ctx, root, bin, "", cliEnv(home, filepath.Dir(root), nil),
+		"probe", "quality", "--cwd", root, "--base", "HEAD", "--max-function-lines", "5")
+	if codeText != 1 {
+		t.Fatalf("exit = %d, stdout %q, stderr %q: want 1", codeText, stdoutText, stderrText)
+	}
+	if !strings.Contains(stdoutText, "(max 5, heuristic)") {
+		t.Fatalf("text stdout %q missing (max 5, heuristic) marker", stdoutText)
+	}
+	if !strings.Contains(stdoutText, "function LongGo is 7 lines (max 5):") {
+		t.Fatalf("text stdout %q changed Go finding format", stdoutText)
+	}
+}
+
 // #502 S3: the probe analyses the repository its directory belongs to, or says the directory is not one. A
 // --cwd inside a larger repository is analysed as that repository, whose change may name files the caller
 // never mentioned, so the command says which repository it measured instead of reporting silently.
