@@ -1352,7 +1352,7 @@ function captureTestSnapshot(worktree: string, probe: RepoProbe): { states: Map<
       if (st.isFile() && st.size <= MAX_CAPTURED_TEST_BYTES) {
         const buf = readFileSync(target);
         contents.set(path, buf);
-        states.set(path, probeDigest || createHash("sha1").update(buf).digest("hex"));
+        states.set(path, createHash("sha1").update(buf).digest("hex"));
         continue;
       }
     } catch {
@@ -1442,7 +1442,10 @@ function cleanUpChildTests(
   }
 
   const nowStates = testFileStates(worktree, probe);
-  const heldBeforeVanished = heldBefore.some((path) => nowStates === undefined || !nowStates.has(path));
+  const heldBeforeVanished = heldBefore.some((path) => {
+    if (nowStates === undefined || !nowStates.has(path)) return true;
+    return nowStates.get(path) === "";
+  });
   const restored: string[] = [];
   if (!heldBeforeVanished) {
     if (childOwn.length > 0 && probe.restore !== undefined) {
@@ -1615,11 +1618,15 @@ function worktreesOf(cwd: string): readonly WorktreeInfo[] {
   return found.map((w) => (!existsSync(w.path) ? { ...w, prunable: true } : w));
 }
 
-/** The file's content, or "" when it is gone or exceeds MAX_CAPTURED_TEST_BYTES. */
+/**
+ * The file's content digest, "" only when it is missing, or a distinct sentinel when present but not hashed
+ * (so an oversized dirty file that is later deleted never compares equal to a missing file, #726 D1b).
+ */
 function digest(path: string): string {
   try {
     const st = lstatSync(path);
-    if (!st.isFile() || st.size > MAX_CAPTURED_TEST_BYTES) return "";
+    if (!st.isFile()) return "unhashed:nonfile";
+    if (st.size > MAX_CAPTURED_TEST_BYTES) return `oversize:${st.size}:${st.mtimeMs}`;
     return createHash("sha1").update(readFileSync(path)).digest("hex");
   } catch {
     return "";

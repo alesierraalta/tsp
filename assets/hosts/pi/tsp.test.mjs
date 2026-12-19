@@ -3543,14 +3543,17 @@ function extractBackupPath(summary) {
 
 test("a timeout leaves a parent-edited test untouched and saves child-start bytes to a backup (#726)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "tsp-timeout-726-"));
+  const { createHash } = await import("node:crypto");
   try {
     mkdirSync(join(dir, "src"), { recursive: true });
-    writeFileSync(join(dir, "src/parent_test.go"), "package src // parent untouched\n");
-    writeFileSync(join(dir, "src/both_test.go"), "package src // parent version at child start\n");
+    const parentBytes = "package src // parent untouched\n";
+    const bothBytes = "package src // parent version at child start\n";
+    writeFileSync(join(dir, "src/parent_test.go"), parentBytes);
+    writeFileSync(join(dir, "src/both_test.go"), bothBytes);
     let files = new Map([
       ["src/a.go", "1"],
-      ["src/parent_test.go", "p1"],
-      ["src/both_test.go", "b1"],
+      ["src/parent_test.go", createHash("sha1").update(parentBytes).digest("hex")],
+      ["src/both_test.go", createHash("sha1").update(bothBytes).digest("hex")],
     ]);
     const restored = [];
     const probe = {
@@ -3788,6 +3791,73 @@ test("defect 4: repoProbe.restore refuses paths whose parent dir is a symlink ou
     const done = repoProbe.restore(wt, ["linked/x_test.go"]);
     assert.deepEqual(done, []);
     assert.equal(readFileSync(target, "utf8"), "DO NOT DELETE\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("defect D1b: unstaged mv of a tracked >5 MiB dirty test on timeout unlinks nothing and reports both paths (#726)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-726-d1b-"));
+  const { renameSync } = await import("node:fs");
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/a.go"), "package src\n");
+    writeFileSync(join(dir, "src/big_test.go"), "package src // base\n");
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["add", "src/a.go", "src/big_test.go"], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+    // Dirty at child start and over 5 MiB.
+    writeFileSync(join(dir, "src/big_test.go"), Buffer.alloc(5 * 1024 * 1024 + 10, "x"));
+    const h = offerHarness({
+      cwd: dir,
+      spawnPi: async () => {
+        renameSync(join(dir, "src/big_test.go"), join(dir, "src/big_renamed_test.go"));
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    assert.equal(existsSync(join(dir, "src/big_renamed_test.go")), true, "renamed copy must not be unlinked");
+    assert.match(h.sent[0], /src\/big_test\.go/);
+    assert.match(h.sent[0], /src\/big_renamed_test\.go/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("defect D5a: concurrent write between state read and capture uses sha1(buf) so untouched file is not reported changed (#726)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-726-d5a-"));
+  const { createHash } = await import("node:crypto");
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    const p = join(dir, "src/race_test.go");
+    const v1 = Buffer.from("package src // v1\n");
+    const v2 = Buffer.from("package src // v2 written concurrently\n");
+    writeFileSync(p, v1);
+    const v1Hash = createHash("sha1").update(v1).digest("hex");
+    const v2Hash = createHash("sha1").update(v2).digest("hex");
+    let firstState = true;
+    const probe = {
+      state: () => {
+        if (firstState) {
+          firstState = false;
+          // Simulate concurrent write happening right between state() and readFileSync() in captureTestSnapshot.
+          writeFileSync(p, v2);
+          return { head: "base", files: new Map([["src/a.go", "1"], ["src/race_test.go", v1Hash]]) };
+        }
+        return { head: "base", files: new Map([["src/a.go", "1"], ["src/race_test.go", v2Hash]]) };
+      },
+      committed: () => [],
+    };
+    const h = offerHarness({
+      cwd: dir,
+      probe,
+      spawnPi: async () => ({ code: null, timedOut: true, aborted: false }),
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    assert.ok(!/race_test\.go/.test(h.sent[0]), `untouched file should not be reported changed: ${h.sent[0]}`);
+    assert.equal(extractBackupPath(h.sent[0]), undefined, "no backup should be created");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
