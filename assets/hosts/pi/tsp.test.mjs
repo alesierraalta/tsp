@@ -3536,7 +3536,12 @@ test("a timeout whose restore is impossible or fails prints the exact undo comma
   }
 });
 
-test("a timeout leaves a parent-edited test untouched and restores a doubly-edited test to its child-start content (#726)", async () => {
+function extractBackupPath(summary) {
+  const m = summary.match(/your version is saved at: ([^\n]+)/);
+  return m ? m[1].trim() : undefined;
+}
+
+test("a timeout leaves a parent-edited test untouched and saves child-start bytes to a backup (#726)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "tsp-timeout-726-"));
   try {
     mkdirSync(join(dir, "src"), { recursive: true });
@@ -3563,17 +3568,19 @@ test("a timeout leaves a parent-edited test untouched and restores a doubly-edit
       },
     });
     await h.run("change a", [["edit", "src/a.go"]]);
-    assert.equal(restored.length, 0, "probe.restore (which reverts to HEAD) must not be called for parent-edited files");
+    assert.equal(restored.length, 0, "probe.restore must not be called when a parent-dirty file changed");
     assert.equal(readFileSync(join(dir, "src/parent_test.go"), "utf8"), "package src // parent untouched\n");
-    assert.equal(readFileSync(join(dir, "src/both_test.go"), "utf8"), "package src // parent version at child start\n");
-    assert.match(h.sent[0], /restored from the before snapshot: src\/both_test\.go/);
-    assert.ok(!/parent_test\.go/.test(h.sent[0]), "untouched parent test file is not mentioned as unverified or restored");
+    assert.equal(readFileSync(join(dir, "src/both_test.go"), "utf8"), "package src // child overwrote parent\n");
+    const backup = extractBackupPath(h.sent[0]);
+    assert.ok(backup, `expected backup path in summary: ${h.sent[0]}`);
+    assert.equal(readFileSync(backup, "utf8"), "package src // parent version at child start\n");
+    assert.ok(!/parent_test\.go/.test(h.sent[0]), "untouched parent test file is not mentioned");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("case 1: timeout restores an untracked parent-dirty test deleted by the child (#726)", async () => {
+test("case 1: timeout leaves deleted untracked parent-dirty test absent and saves its backup (#726)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "tsp-726-case1-"));
   try {
     mkdirSync(join(dir, "src"), { recursive: true });
@@ -3583,7 +3590,6 @@ test("case 1: timeout restores an untracked parent-dirty test deleted by the chi
     execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
     execFileSync("git", ["add", "src/a.go"], { cwd: dir });
     execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
-    // Parent writes an untracked test before child starts.
     writeFileSync(join(dir, "src/parent_new_test.go"), "package src // precious parent test\n");
     const h = offerHarness({
       cwd: dir,
@@ -3593,14 +3599,16 @@ test("case 1: timeout restores an untracked parent-dirty test deleted by the chi
       },
     });
     await h.run("change a", [["edit", "src/a.go"]]);
-    assert.equal(readFileSync(join(dir, "src/parent_new_test.go"), "utf8"), "package src // precious parent test\n");
-    assert.match(h.sent[0], /restored from the before snapshot: src\/parent_new_test\.go/);
+    assert.equal(existsSync(join(dir, "src/parent_new_test.go")), false, "worktree is not written into");
+    const backup = extractBackupPath(h.sent[0]);
+    assert.ok(backup, `expected backup path in summary: ${h.sent[0]}`);
+    assert.equal(readFileSync(backup, "utf8"), "package src // precious parent test\n");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("case 2: timeout recreates deleted parent directory before restoring parent-dirty test (#726)", async () => {
+test("case 2: timeout leaves deleted parent directory absent and saves backup (#726)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "tsp-726-case2-"));
   try {
     mkdirSync(join(dir, "src/sub"), { recursive: true });
@@ -3616,13 +3624,16 @@ test("case 2: timeout recreates deleted parent directory before restoring parent
       },
     });
     await h.run("change a", [["edit", "src/a.go"]]);
-    assert.equal(readFileSync(join(dir, "src/sub/p_test.go"), "utf8"), "package sub // parent\n");
+    assert.equal(existsSync(join(dir, "src/sub")), false, "deleted parent dir is not recreated");
+    const backup = extractBackupPath(h.sent[0]);
+    assert.ok(backup, `expected backup path in summary: ${h.sent[0]}`);
+    assert.equal(readFileSync(backup, "utf8"), "package sub // parent\n");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("case 3: timeout unlinks symlink before restoring parent-dirty test instead of overwriting target (#726)", async () => {
+test("case 3: timeout never writes through symlink and saves backup (#726)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "tsp-726-case3-"));
   const { symlinkSync } = await import("node:fs");
   try {
@@ -3644,13 +3655,15 @@ test("case 3: timeout unlinks symlink before restoring parent-dirty test instead
     });
     await h.run("change a", [["edit", "src/a.go"]]);
     assert.equal(readFileSync(victim, "utf8"), "DO NOT OVERWRITE\n");
-    assert.equal(readFileSync(testPath, "utf8"), "package src // parent\n");
+    const backup = extractBackupPath(h.sent[0]);
+    assert.ok(backup, `expected backup path in summary: ${h.sent[0]}`);
+    assert.equal(readFileSync(backup, "utf8"), "package src // parent\n");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("case 4: timeout restores source of unstaged mv of untracked parent-dirty test (#726)", async () => {
+test("case 4: timeout leaves unstaged mv destination intact and saves source backup (#726)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "tsp-726-case4-"));
   const { renameSync } = await import("node:fs");
   try {
@@ -3670,7 +3683,11 @@ test("case 4: timeout restores source of unstaged mv of untracked parent-dirty t
       },
     });
     await h.run("change a", [["edit", "src/a.go"]]);
-    assert.equal(readFileSync(join(dir, "src/orig_test.go"), "utf8"), "package src // parent orig\n");
+    assert.equal(existsSync(join(dir, "src/orig_test.go")), false, "source is not written back");
+    assert.equal(readFileSync(join(dir, "src/moved_test.go"), "utf8"), "package src // parent orig\n", "moved copy is not unlinked");
+    const backup = extractBackupPath(h.sent[0]);
+    assert.ok(backup, `expected backup path in summary: ${h.sent[0]}`);
+    assert.equal(readFileSync(backup, "utf8"), "package src // parent orig\n");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -3714,7 +3731,63 @@ test("case 6: timeout skips capturing test files over 5 MiB and leaves them unto
     });
     await h.run("change a", [["edit", "src/a.go"]]);
     assert.equal(readFileSync(bigPath, "utf8"), "child edited big\n", "oversized file is not captured or overwritten");
-    assert.match(h.sent[0], /not restored.*src\/big_test\.go/);
+    assert.match(h.sent[0], /not restored, left as the child left it: src\/big_test\.go/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("defect 2: repoProbe.restore restores a staged-renamed clean file from HEAD (#726)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-726-d2-"));
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/old_test.go"), "package src // head\n");
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["add", "src/old_test.go"], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+    execFileSync("git", ["mv", "src/old_test.go", "src/new_test.go"], { cwd: dir });
+    const { repoProbe } = await import("./tsp.ts");
+    const done = repoProbe.restore(dir, ["src/old_test.go"]);
+    assert.deepEqual(done, ["src/old_test.go"]);
+    assert.equal(readFileSync(join(dir, "src/old_test.go"), "utf8"), "package src // head\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("defect 3: repoProbe.restore refuses paths escaping the worktree via ../ (#726)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-726-d3-"));
+  try {
+    const wt = join(dir, "wt");
+    mkdirSync(wt, { recursive: true });
+    const outside = join(dir, "outside_test.go");
+    writeFileSync(outside, "DO NOT DELETE\n");
+    const { repoProbe } = await import("./tsp.ts");
+    const done = repoProbe.restore(wt, ["../outside_test.go"]);
+    assert.deepEqual(done, []);
+    assert.equal(readFileSync(outside, "utf8"), "DO NOT DELETE\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("defect 4: repoProbe.restore refuses paths whose parent dir is a symlink outside the worktree (#726)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-726-d4-"));
+  const { symlinkSync } = await import("node:fs");
+  try {
+    const wt = join(dir, "wt");
+    const outsideDir = join(dir, "outside");
+    mkdirSync(wt, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    const target = join(outsideDir, "x_test.go");
+    writeFileSync(target, "DO NOT DELETE\n");
+    symlinkSync(outsideDir, join(wt, "linked"));
+    const { repoProbe } = await import("./tsp.ts");
+    const done = repoProbe.restore(wt, ["linked/x_test.go"]);
+    assert.deepEqual(done, []);
+    assert.equal(readFileSync(target, "utf8"), "DO NOT DELETE\n");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
