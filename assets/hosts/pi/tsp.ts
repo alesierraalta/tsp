@@ -1325,27 +1325,62 @@ function unverifiedTestFiles(worktree: string, probe: RepoProbe, before: Readonl
   return [...now.keys()].filter((path) => before === undefined || before.get(path) !== now.get(path)).sort();
 }
 
+/** Raw bytes of each dirty test file at child start, so a timeout can revert a child edit made on top of a parent edit. */
+function captureTestContents(worktree: string, before: ReadonlyMap<string, string> | undefined): Map<string, Buffer> {
+  const contents = new Map<string, Buffer>();
+  if (before === undefined) return contents;
+  for (const path of before.keys()) {
+    try {
+      contents.set(path, readFileSync(join(worktree, path)));
+    } catch {
+      // Unreadable or absent at spawn: fall back to reporting "not restored".
+    }
+  }
+  return contents;
+}
+
 /**
- * The timeout path's cleanup: restores the test files the child changed during this run (never one the tree already
- * held changed before it started, whose edits are not the child's to lose) and returns the summary lines that say
- * what was restored, what was left, and the exact undo command for whatever could not be restored.
+ * The timeout path's cleanup: restores the test files the child changed during this run (#701). A file already
+ * dirty before the child started is restored to its child-start content when captured (#726), never to HEAD.
+ * Returns the summary lines that say what was restored, what was left, and the exact undo command for whatever
+ * could not be restored.
  */
-function cleanUpChildTests(worktree: string, probe: RepoProbe, before: ReadonlyMap<string, string> | undefined, unverified: readonly string[]): string[] {
+function cleanUpChildTests(
+  worktree: string,
+  probe: RepoProbe,
+  before: ReadonlyMap<string, string> | undefined,
+  unverified: readonly string[],
+  beforeContents?: ReadonlyMap<string, Buffer>,
+): string[] {
   const childOwn = unverified.filter((path) => before !== undefined && !before.has(path));
   const heldBefore = unverified.filter((path) => before === undefined || before.has(path));
-  let restored: readonly string[] = [];
+  let restored: string[] = [];
   if (childOwn.length > 0 && probe.restore !== undefined) {
-    try { restored = probe.restore(worktree, childOwn); } catch { restored = []; }
+    try { restored = [...probe.restore(worktree, childOwn)]; } catch { restored = []; }
+  }
+  const stillHeld: string[] = [];
+  for (const path of heldBefore) {
+    const saved = beforeContents?.get(path);
+    if (saved !== undefined) {
+      try {
+        writeFileSync(join(worktree, path), saved);
+        restored.push(path);
+        continue;
+      } catch {
+        // Fall through to reporting it as not restored.
+      }
+    }
+    stillHeld.push(path);
   }
   const left = childOwn.filter((path) => !restored.includes(path));
   const lines: string[] = [];
-  if (restored.length > 0) lines.push(`- restored from the before snapshot: ${formatSummaryList([...restored], "none")}`);
+  if (restored.length > 0) lines.push(`- restored from the before snapshot: ${formatSummaryList(restored, "none")}`);
   if (left.length > 0) {
     const undo = left.map((path) => `(git -C ${shellQuote(worktree)} checkout HEAD -- ${shellQuote(path)} 2>/dev/null || rm -f -- ${shellQuote(join(worktree, path))})`).join(" ; ");
     lines.push(`- could not restore: ${formatSummaryList(left, "none")}; undo with: ${undo}`);
   }
-  if (heldBefore.length > 0) {
-    lines.push(`- not restored (already changed before the run, review with \`git diff\`): ${formatSummaryList(heldBefore, "none")}`);
+  if (stillHeld.length > 0) {
+    lines.push(`- not restored (already changed before the run, review with \`git diff\`): ${formatSummaryList(stillHeld, "none")}`);
   }
   return lines;
 }
@@ -2363,6 +2398,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     const screen = showRunScreen(ctx, () => cancel.abort());
     // What the tests looked like before the child touched them: only what it adds or changes is this run's.
     const testsBefore = testFileStates(worktree, probe);
+    const testsBeforeContents = captureTestContents(worktree, testsBefore);
 
     let childResult: SpawnPiResult;
     try {
@@ -2396,8 +2432,11 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       if (childResult.aborted) offer = "aborted";
       unverifiedAutoRun = true;
       const unverified = unverifiedTestFiles(worktree, probe, testsBefore);
-      // Only a timeout leaves a child's half-finished edits behind for the caller to mistake as its own.
-      const cleanup = childResult.timedOut && !childResult.aborted ? cleanUpChildTests(worktree, probe, testsBefore, unverified) : [];
+      // Only a timeout leaves a child's half-finished edits behind for the caller to mistake as its own (#701).
+      // Pre-existing dirty files edited by the child are reverted to their child-start content (#726).
+      const cleanup = childResult.timedOut && !childResult.aborted
+        ? cleanUpChildTests(worktree, probe, testsBefore, unverified, testsBeforeContents)
+        : [];
       const failReason = childResult.aborted
         ? "aborted"
         : childResult.timedOut

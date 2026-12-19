@@ -3534,6 +3534,43 @@ test("a timeout whose restore is impossible or fails prints the exact undo comma
   }
 });
 
+test("a timeout leaves a parent-edited test untouched and restores a doubly-edited test to its child-start content (#726)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-timeout-726-"));
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/parent_test.go"), "package src // parent untouched\n");
+    writeFileSync(join(dir, "src/both_test.go"), "package src // parent version at child start\n");
+    let files = new Map([
+      ["src/a.go", "1"],
+      ["src/parent_test.go", "p1"],
+      ["src/both_test.go", "b1"],
+    ]);
+    const restored = [];
+    const probe = {
+      state: () => ({ head: "base", files }),
+      committed: () => [],
+      restore: (_cwd, paths) => { restored.push(paths); return paths; },
+    };
+    const h = offerHarness({
+      cwd: dir,
+      probe,
+      spawnPi: async () => {
+        writeFileSync(join(dir, "src/both_test.go"), "package src // child overwrote parent\n");
+        files = new Map([...files, ["src/both_test.go", "b2"]]);
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    assert.equal(restored.length, 0, "probe.restore (which reverts to HEAD) must not be called for parent-edited files");
+    assert.equal(readFileSync(join(dir, "src/parent_test.go"), "utf8"), "package src // parent untouched\n");
+    assert.equal(readFileSync(join(dir, "src/both_test.go"), "utf8"), "package src // parent version at child start\n");
+    assert.match(h.sent[0], /restored from the before snapshot: src\/both_test\.go/);
+    assert.ok(!/parent_test\.go/.test(h.sent[0]), "untouched parent test file is not mentioned as unverified or restored");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a non-timeout failure never restores anything (#701 S2)", async () => {
   const run = probeTimeoutRun({ restore: (paths) => paths });
   const h = offerHarness({ probe: run.probe, spawnPi: async () => { run.childWrites(); return { code: 2, timedOut: false, aborted: false }; } });
