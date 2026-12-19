@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import childProcess from "node:child_process";
+const { execFileSync } = childProcess;
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -3528,7 +3529,8 @@ test("a timeout whose restore is impossible or fails prints the exact undo comma
     });
     await h.run("change a", [["edit", "src/a.go"]]);
     assert.match(h.sent[0], /not verified: timeout after 600000ms/);
-    assert.match(h.sent[0], /undo with: .*git -C '\/repo' checkout HEAD -- 'src\/a_test\.go'.*rm -f -- '\/repo\/src\/a_test\.go'/s);
+    assert.match(h.sent[0], /undo with: .*git -C '\/repo' checkout HEAD -- 'src\/a_test\.go'/s);
+    assert.ok(!h.sent[0].includes("rm -f --"), "undo command must never rm -f a file that might hold the only copy (#726)");
     assert.ok(!h.sent[0].includes("restored from the before snapshot"));
     assert.ok(!/undo with:[^\n]*user_test/.test(h.sent[0]), "the undo command never touches a pre-existing edit");
   }
@@ -3566,6 +3568,153 @@ test("a timeout leaves a parent-edited test untouched and restores a doubly-edit
     assert.equal(readFileSync(join(dir, "src/both_test.go"), "utf8"), "package src // parent version at child start\n");
     assert.match(h.sent[0], /restored from the before snapshot: src\/both_test\.go/);
     assert.ok(!/parent_test\.go/.test(h.sent[0]), "untouched parent test file is not mentioned as unverified or restored");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("case 1: timeout restores an untracked parent-dirty test deleted by the child (#726)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-726-case1-"));
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/a.go"), "package src\n");
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["add", "src/a.go"], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+    // Parent writes an untracked test before child starts.
+    writeFileSync(join(dir, "src/parent_new_test.go"), "package src // precious parent test\n");
+    const h = offerHarness({
+      cwd: dir,
+      spawnPi: async () => {
+        rmSync(join(dir, "src/parent_new_test.go"));
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    assert.equal(readFileSync(join(dir, "src/parent_new_test.go"), "utf8"), "package src // precious parent test\n");
+    assert.match(h.sent[0], /restored from the before snapshot: src\/parent_new_test\.go/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("case 2: timeout recreates deleted parent directory before restoring parent-dirty test (#726)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-726-case2-"));
+  try {
+    mkdirSync(join(dir, "src/sub"), { recursive: true });
+    writeFileSync(join(dir, "src/sub/p_test.go"), "package sub // parent\n");
+    let files = new Map([["src/a.go", "1"], ["src/sub/p_test.go", "p1"]]);
+    const h = offerHarness({
+      cwd: dir,
+      probe: { state: () => ({ head: "base", files }), committed: () => [] },
+      spawnPi: async () => {
+        rmSync(join(dir, "src/sub"), { recursive: true, force: true });
+        files = new Map([["src/a.go", "1"]]);
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    assert.equal(readFileSync(join(dir, "src/sub/p_test.go"), "utf8"), "package sub // parent\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("case 3: timeout unlinks symlink before restoring parent-dirty test instead of overwriting target (#726)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-726-case3-"));
+  const { symlinkSync } = await import("node:fs");
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    const victim = join(dir, "victim.txt");
+    writeFileSync(victim, "DO NOT OVERWRITE\n");
+    const testPath = join(dir, "src/p_test.go");
+    writeFileSync(testPath, "package src // parent\n");
+    let files = new Map([["src/a.go", "1"], ["src/p_test.go", "p1"]]);
+    const h = offerHarness({
+      cwd: dir,
+      probe: { state: () => ({ head: "base", files }), committed: () => [] },
+      spawnPi: async () => {
+        rmSync(testPath);
+        symlinkSync(victim, testPath);
+        files = new Map([["src/a.go", "1"], ["src/p_test.go", "sym"]]);
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    assert.equal(readFileSync(victim, "utf8"), "DO NOT OVERWRITE\n");
+    assert.equal(readFileSync(testPath, "utf8"), "package src // parent\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("case 4: timeout restores source of unstaged mv of untracked parent-dirty test (#726)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-726-case4-"));
+  const { renameSync } = await import("node:fs");
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/a.go"), "package src\n");
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["add", "src/a.go"], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+    writeFileSync(join(dir, "src/orig_test.go"), "package src // parent orig\n");
+    const h = offerHarness({
+      cwd: dir,
+      spawnPi: async () => {
+        renameSync(join(dir, "src/orig_test.go"), join(dir, "src/moved_test.go"));
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    assert.equal(readFileSync(join(dir, "src/orig_test.go"), "utf8"), "package src // parent orig\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("case 5: repoProbe.state records staged git mv rename source path (#726)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-726-case5-"));
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/old_test.go"), "package src // old\n");
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["add", "src/old_test.go"], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+    execFileSync("git", ["mv", "src/old_test.go", "src/new_test.go"], { cwd: dir });
+    const { repoProbe } = await import("./tsp.ts");
+    const snap = repoProbe.state(dir);
+    assert.ok(snap.files.has("src/new_test.go"), "rename destination is recorded");
+    assert.ok(snap.files.has("src/old_test.go"), "rename source is also recorded");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("case 6: timeout skips capturing test files over 5 MiB and leaves them untouched (#726)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-726-case6-"));
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    const bigPath = join(dir, "src/big_test.go");
+    writeFileSync(bigPath, Buffer.alloc(5 * 1024 * 1024 + 1, "a"));
+    let files = new Map([["src/a.go", "1"], ["src/big_test.go", "big1"]]);
+    const h = offerHarness({
+      cwd: dir,
+      probe: { state: () => ({ head: "base", files }), committed: () => [] },
+      spawnPi: async () => {
+        writeFileSync(bigPath, "child edited big\n");
+        files = new Map([["src/a.go", "1"], ["src/big_test.go", "big2"]]);
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    assert.equal(readFileSync(bigPath, "utf8"), "child edited big\n", "oversized file is not captured or overwritten");
+    assert.match(h.sent[0], /not restored.*src\/big_test\.go/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -1315,35 +1315,59 @@ function testFileStates(worktree: string, probe: RepoProbe): Map<string, string>
   }
 }
 
+const MAX_CAPTURED_TEST_BYTES = 5 * 1024 * 1024; // 5 MiB
+
 /**
- * The test files this run added or changed, never the ones the tree already held: a file that was there before the
- * child started is not what the child left half-written, and naming it would blame the run for somebody else's test.
+ * The test files this run added, changed, or removed (union of `before` and `now` keys), never the ones the tree
+ * already held unchanged: a file that vanished from `git status` (deleted untracked file or reverted tracked file)
+ * still has to be seen so timeout cleanup can restore its child-start content (#726).
  */
 function unverifiedTestFiles(worktree: string, probe: RepoProbe, before: ReadonlyMap<string, string> | undefined): string[] {
   const now = testFileStates(worktree, probe);
   if (now === undefined) return [];
-  return [...now.keys()].filter((path) => before === undefined || before.get(path) !== now.get(path)).sort();
+  const keys = new Set<string>([...now.keys(), ...(before === undefined ? [] : before.keys())]);
+  return [...keys].filter((path) => before === undefined || before.get(path) !== now.get(path)).sort();
 }
 
-/** Raw bytes of each dirty test file at child start, so a timeout can revert a child edit made on top of a parent edit. */
-function captureTestContents(worktree: string, before: ReadonlyMap<string, string> | undefined): Map<string, Buffer> {
+/**
+ * Single-pass snapshot of dirty test files at child start: reads each regular file <= 5 MiB once, computes its
+ * digest from those exact bytes (no TOCTOU window), and stores the buffer so timeout cleanup can revert a child
+ * edit made on top of a parent edit. Oversized, symlinked, or unreadable files are omitted and left untouched.
+ */
+function captureTestSnapshot(worktree: string, probe: RepoProbe): { states: Map<string, string> | undefined; contents: Map<string, Buffer> } {
   const contents = new Map<string, Buffer>();
-  if (before === undefined) return contents;
-  for (const path of before.keys()) {
-    try {
-      contents.set(path, readFileSync(join(worktree, path)));
-    } catch {
-      // Unreadable or absent at spawn: fall back to reporting "not restored".
-    }
+  let snap: RepoSnapshot | undefined;
+  try {
+    snap = probe.state(worktree);
+  } catch {
+    return { states: undefined, contents };
   }
-  return contents;
+  if (snap === undefined) return { states: undefined, contents };
+  const states = new Map<string, string>();
+  for (const [path, probeDigest] of snap.files) {
+    if (!TEST_PATH.test(path)) continue;
+    const target = join(worktree, path);
+    try {
+      const st = lstatSync(target);
+      if (st.isFile() && st.size <= MAX_CAPTURED_TEST_BYTES) {
+        const buf = readFileSync(target);
+        contents.set(path, buf);
+        states.set(path, probeDigest || createHash("sha256").update(buf).digest("hex"));
+        continue;
+      }
+    } catch {
+      // Unreadable or absent at spawn: fall through to keeping probeDigest without bytes.
+    }
+    states.set(path, probeDigest);
+  }
+  return { states, contents };
 }
 
 /**
  * The timeout path's cleanup: restores the test files the child changed during this run (#701). A file already
  * dirty before the child started is restored to its child-start content when captured (#726), never to HEAD.
- * Returns the summary lines that say what was restored, what was left, and the exact undo command for whatever
- * could not be restored.
+ * If any parent-dirty file could not be restored, child-own files are left untouched too so a renamed copy is
+ * never unlinked. Undo hints never emit `rm -f`.
  */
 function cleanUpChildTests(
   worktree: string,
@@ -1354,16 +1378,21 @@ function cleanUpChildTests(
 ): string[] {
   const childOwn = unverified.filter((path) => before !== undefined && !before.has(path));
   const heldBefore = unverified.filter((path) => before === undefined || before.has(path));
-  let restored: string[] = [];
-  if (childOwn.length > 0 && probe.restore !== undefined) {
-    try { restored = [...probe.restore(worktree, childOwn)]; } catch { restored = []; }
-  }
+  const restored: string[] = [];
   const stillHeld: string[] = [];
   for (const path of heldBefore) {
     const saved = beforeContents?.get(path);
     if (saved !== undefined) {
+      const target = join(worktree, path);
       try {
-        writeFileSync(join(worktree, path), saved);
+        // Recreate deleted parent dirs (#726 case 2) and never write through a symlink (#726 case 3).
+        mkdirSync(dirname(target), { recursive: true });
+        try {
+          if (lstatSync(target).isSymbolicLink()) unlinkSync(target);
+        } catch {
+          // Target absent; writeFileSync will create it.
+        }
+        writeFileSync(target, saved);
         restored.push(path);
         continue;
       } catch {
@@ -1372,11 +1401,14 @@ function cleanUpChildTests(
     }
     stillHeld.push(path);
   }
+  if (childOwn.length > 0 && probe.restore !== undefined) {
+    try { restored.push(...probe.restore(worktree, childOwn)); } catch { /* leave un-restored */ }
+  }
   const left = childOwn.filter((path) => !restored.includes(path));
   const lines: string[] = [];
   if (restored.length > 0) lines.push(`- restored from the before snapshot: ${formatSummaryList(restored, "none")}`);
   if (left.length > 0) {
-    const undo = left.map((path) => `(git -C ${shellQuote(worktree)} checkout HEAD -- ${shellQuote(path)} 2>/dev/null || rm -f -- ${shellQuote(join(worktree, path))})`).join(" ; ");
+    const undo = left.map((path) => `git -C ${shellQuote(worktree)} checkout HEAD -- ${shellQuote(path)}`).join(" ; ");
     lines.push(`- could not restore: ${formatSummaryList(left, "none")}; undo with: ${undo}`);
   }
   if (stillHeld.length > 0) {
@@ -1573,12 +1605,18 @@ export const repoProbe: RepoProbe = {
       const entry = parts[i];
       if (entry.length < 4) continue;
       const status = entry.slice(0, 2);
-      // A rename or copy carries the source path in the next field, which is not a change of its own.
-      if (status[0] === "R" || status[0] === "C") i++;
+      // A rename or copy carries the source path in the next field; record rename sources too so timeout cleanup
+      // can see and restore the original file (#726 case 5).
+      let sourcePath: string | undefined;
+      if (status[0] === "R" || status[0] === "C") {
+        const src = parts[++i];
+        if (status[0] === "R" && src !== undefined && src !== "") sourcePath = cwdPath(prefix.trim(), src);
+      }
       const path = cwdPath(prefix.trim(), entry.slice(3));
       // Every changed path is kept, tests included: the offer filters source paths itself, and a test the turn wrote
       // is what a finding has to be recorded for (#398).
       if (path !== undefined) files.set(path, digest(join(cwd, path)));
+      if (sourcePath !== undefined) files.set(sourcePath, digest(join(cwd, sourcePath)));
     }
     return { head: headAt(cwd), files };
   },
@@ -2396,9 +2434,8 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     const signals = [cancel.signal, opts.signal, shutdownAbort.signal].filter((s): s is AbortSignal => s !== undefined);
     const combinedSignal = signals.length === 1 ? signals[0] : AbortSignal.any(signals);
     const screen = showRunScreen(ctx, () => cancel.abort());
-    // What the tests looked like before the child touched them: only what it adds or changes is this run's.
-    const testsBefore = testFileStates(worktree, probe);
-    const testsBeforeContents = captureTestContents(worktree, testsBefore);
+    // What the tests looked like before the child touched them: single-pass snapshot (#726 case 6).
+    const { states: testsBefore, contents: testsBeforeContents } = captureTestSnapshot(worktree, probe);
 
     let childResult: SpawnPiResult;
     try {
