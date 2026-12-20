@@ -1281,7 +1281,7 @@ function parseCheckFacts(stdout: string): CheckFacts | undefined {
   let parsed: unknown;
   try { parsed = JSON.parse(stdout.trim()); } catch { return undefined; }
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-  // The field names are the ones `printCheckVerdict` writes in cmd/tsp/main.go: nothing here is guessed, because a
+  // The field names are the ones `printCheckVerdict` writes in cmd/tsp/check.go: nothing here is guessed, because a
   // host that invents a field reads it as empty and reports a plan's open findings as none.
   const obj = parsed as {
     decision?: unknown;
