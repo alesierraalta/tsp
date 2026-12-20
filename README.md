@@ -132,9 +132,11 @@ errors (stderr only), **4** when the `--json` document could not be written.
 
 ### Code hygiene inside the change
 
-`tsp probe quality [--cwd <dir>] [--base <ref>]` asks the same kind of question about the change
-itself: it scores every Go function the change touches with the E63 rule, and reports blocks copied
-inside the change. `--base` compares that ref with the working tree, so the probe runs before you
+`tsp probe quality [--cwd <dir>] [--base <ref>] [--max-complexity N] [--dup-window N] [--max-function-lines N] [--max-file-lines N]`
+asks the same kind of question about the change itself: it scores every Go function the change touches
+with the E63 rule, flags functions over `--max-function-lines` (default 80; exact via `go/ast` for Go, heuristic and marked `(max N, heuristic)` / `"heuristic": true` for other recognized source languages), flags any recognized
+source file over `--max-file-lines` (default 800) when the change adds lines to it, and reports blocks
+copied inside the change. `--base` compares that ref with the working tree, so the probe runs before you
 commit.
 
 ```
@@ -707,7 +709,7 @@ Additional commands:
 | `tsp scan [--base <ref>] [--sarif <report>] [--level <l>]` | Brings a scanner's real findings into the change: runs gitleaks when installed and semgrep beside it when it is too, or reads any SARIF report, keeps only the files the change touched, and gates at `--level` (default `warning`). Exit 0 nothing at that level, 1 findings, 2 nothing scanned, 4 the `--json` document could not be written. |
 | `tsp findings record\|check\|next\|verdict` | Records defect witnesses, checks their state at the next review, answers what the TSP loop owes next, or records a verdict. |
 | `tsp probe env [dir] [--json]` | Reports undelivered environment settings (read-only). |
-| `tsp probe quality [--cwd <dir>] [--base <ref>]` | Reports complexity and copied blocks inside the lines a change touches, and names the languages it cannot measure. Exit 0 clean, 1 findings, 2 nothing measurable, 4 the `--json` document could not be written. |
+| `tsp probe quality [--cwd <dir>] [--base <ref>] [--max-complexity N] [--dup-window N] [--max-function-lines N] [--max-file-lines N]` | Reports complexity (Go), function length (Go exact, other source languages heuristic), file length (all source languages), and copied blocks (all source languages) inside the lines a change touches, and names what it cannot measure. Exit 0 clean, 1 findings, 2 nothing measurable, 4 the `--json` document could not be written. |
 | `tsp probe arch [--cwd <dir>] [--base <ref>] [--rules <file>]` | Reports the import edges a change added that `.tsp-arch.json` refuses, and refuses a rule naming a layer by a selector that matches no path here, so a vacuous rule is unmeasurable instead of clean. Exit 0 clean, 1 findings, 2 nothing measurable, 4 the `--json` document could not be written. |
 | `tsp probe surface [--cwd <dir>] [--base <ref>] [--json]` | Lists, for the Go, JavaScript/TypeScript and Python functions a change touches, each input and its origin, the sensitive sinks reached, and whether a guard appears between them, with an empty verdict for the model; heuristic rows say so in their `fidelity` field. Exit 0 no unguarded rows, 1 unguarded rows, 2 nothing measurable, 4 the `--json` document could not be written. |
 | `tsp plan upgrade [--run <slug>] [--path <path>]` | Upgrades a plan to the current contract. |

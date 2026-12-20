@@ -20,7 +20,6 @@ import (
 )
 
 // exitArtifact is what the CLI returns when its machine-readable output could not be written: the run
-
 // finished, the report exists, and the consumer did not receive it. It is the number the benchmark returns
 // for a record it could not persist, used here for the same fact — a document nobody got is not a document,
 // and exit 0 would say it arrived.
