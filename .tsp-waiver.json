@@ -1,8 +1,25 @@
 {
-  "fingerprint": "sha256:c57df235bbd721f83040ae96a8af7de1caab206be9ecfee9b0a3d668f35190be",
+  "fingerprint": "sha256:fecc59cb4ddcdb8c7d2a95f26402bdd2700d37a6a3ebb1b004aa059a9d6a1c72",
   "files": [
-    "internal/buildinfo/buildinfo.go"
+    "assets/hosts/pi/tsp.ts",
+    "cmd/tsp/bench.go",
+    "cmd/tsp/bench_adjudicate.go",
+    "cmd/tsp/bench_gate.go",
+    "cmd/tsp/bind.go",
+    "cmd/tsp/check.go",
+    "cmd/tsp/doctor.go",
+    "cmd/tsp/feature.go",
+    "cmd/tsp/feedback.go",
+    "cmd/tsp/findings.go",
+    "cmd/tsp/main.go",
+    "cmd/tsp/plan.go",
+    "cmd/tsp/probe.go",
+    "cmd/tsp/redcheck.go",
+    "cmd/tsp/shell.go",
+    "cmd/tsp/status.go",
+    "cmd/tsp/sync.go",
+    "cmd/tsp/tui.go"
   ],
-  "reason": "release version bump only; pinned by TestSkillRequiresTheTspReleaseItShipsWith and verify-upgrade 1.1.2-\u003e1.1.3",
-  "recorded": "2026-12-18T18:15:00Z"
+  "reason": "pure move of declarations from main.go into per-command files (216 identical declaration hashes against origin/main); the only test edit re-points a source-reading host test to the split files and a comment, no behavior changed",
+  "recorded": "2026-12-20T00:28:32Z"
 }

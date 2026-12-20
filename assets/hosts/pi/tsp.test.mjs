@@ -4427,12 +4427,17 @@ test("GENTLE_PI_AGENTS_CHILD=1 suppresses the offer and spawns no child (S7)", a
 
 // The two objects the summary is built from are the CLI's own, so the field names are read from the Go that writes
 // them: a renamed key fails here instead of turning into an empty list the summary reports as "none".
-test("the parsers read the field names cmd/tsp/main.go writes, and no others (S2)", () => {
-  const go = readFileSync(new URL("../../../cmd/tsp/main.go", import.meta.url), "utf8");
+test("the parsers read the field names cmd/tsp writes, and no others (S2)", () => {
+  const dir = new URL("../../../cmd/tsp/", import.meta.url);
+  const sources = readdirSync(dir)
+    .filter((name) => name.endsWith(".go") && !name.endsWith("_test.go"))
+    .sort()
+    .map((name) => readFileSync(new URL(name, dir), "utf8"));
   const structTags = (fn) => {
-    const start = go.indexOf(`func ${fn}(`);
-    assert.ok(start >= 0, `${fn} is in cmd/tsp/main.go`);
-    const body = go.slice(start);
+    const marker = `func ${fn}(`;
+    const go = sources.find((src) => src.includes(marker));
+    assert.ok(go !== undefined, `${fn} is in cmd/tsp/*.go`);
+    const body = go.slice(go.indexOf(marker));
     const open = body.indexOf("struct {");
     assert.ok(open >= 0, `${fn} writes a struct`);
     const end = body.indexOf("}{", open);
