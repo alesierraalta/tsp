@@ -147,26 +147,47 @@ func changedPaths(ranges map[string][]lineRange) []string {
 // newReport is the honest floor every run reports: the rules this probe does not implement.
 func newReport() Report {
 	return Report{NotChecked: []string{
-		"test files: the bar governs shipped code, so test files are not measured",
+		"test files: the bar governs shipped code, so Go *_test.go, JS/TS *.test.*/*.spec.*/test/tests/__tests__, and Python test_*.py/*_test.py/test/tests files are not measured",
 	}}
 }
 
 // isTestFile reports whether a path is a test file excluded from quality measurement.
-// It follows the repository convention (see internal/surface/surface.go and internal/impact/impact.go).
+// It applies each language's runner convention (matching internal/surface and internal/impact):
+// Go uses *_test.go only; JS/TS use *.test.*, *.spec.* and test/tests/__tests__ dirs;
+// Python uses test_*.py, *_test.py and test/tests dirs.
 func isTestFile(p string) bool {
 	lower := filepath.ToSlash(strings.ToLower(p))
 	segments := strings.Split(lower, "/")
 	base := segments[len(segments)-1]
-	if strings.HasSuffix(base, "_test.go") || strings.Contains(base, ".test.") || strings.Contains(base, ".spec.") {
-		return true
+	dirs := segments[:len(segments)-1]
+	switch filepath.Ext(lower) {
+	case ".go":
+		return strings.HasSuffix(base, "_test.go")
+	case ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx":
+		return isJSTestFile(base, dirs)
+	case ".py":
+		return isPythonTestFile(base, dirs)
 	}
-	if strings.HasSuffix(base, "_test.py") || (strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")) {
-		return true
-	}
-	for _, dir := range segments[:len(segments)-1] {
-		switch dir {
-		case "test", "tests", "__tests__":
-			return true
+	return false
+}
+
+func isJSTestFile(base string, dirs []string) bool {
+	return strings.Contains(base, ".test.") || strings.Contains(base, ".spec.") ||
+		hasDir(dirs, "test", "tests", "__tests__")
+}
+
+func isPythonTestFile(base string, dirs []string) bool {
+	return strings.HasSuffix(base, "_test.py") ||
+		(strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")) ||
+		hasDir(dirs, "test", "tests")
+}
+
+func hasDir(dirs []string, names ...string) bool {
+	for _, d := range dirs {
+		for _, n := range names {
+			if d == n {
+				return true
+			}
 		}
 	}
 	return false
@@ -581,35 +602,47 @@ func duplicatePairs(blocks map[string][]occurrence, window int, baseIdx baseInde
 	return findings
 }
 
-// firstPairPerCopy reports each copy once, pointing at the earliest earlier occurrence in the same file.
-// The copy that receives the finding has to sit inside the change: the author can only act on lines they
-// are touching, and a pre-existing pair is not this change's problem.
+// firstPairPerCopy reports each touched copy once, pointing at the earliest non-overlapping
+// occurrence in the same file. When a copy is inserted before an existing untouched occurrence,
+// it reports the touched copy pointing at the later one.
 func firstPairPerCopy(occurrences []occurrence, window int) []dupCandidate {
 	var findings []dupCandidate
-	for i := 1; i < len(occurrences); i++ {
+	for i := range occurrences {
 		if !occurrences[i].touched {
 			continue
 		}
-		for j := 0; j < i; j++ {
-			if occurrences[i].file != occurrences[j].file {
-				continue
-			}
-			if occurrences[i].line-occurrences[j].line < window {
-				continue
-			}
-			findings = append(findings, dupCandidate{
-				finding: Finding{
-					Rule:    RuleDuplication,
-					File:    occurrences[i].file,
-					Line:    occurrences[i].line,
-					Message: fmt.Sprintf("this %d-line block also appears at %s:%d: keep one of them", window, occurrences[j].file, occurrences[j].line),
-				},
-				startTouched: occurrences[i].startTouched,
-			})
-			break
+		if other, ok := pairPartner(occurrences, i, window); ok {
+			findings = append(findings, newDupCandidate(occurrences[i], other, window))
 		}
 	}
 	return findings
+}
+
+func pairPartner(occurrences []occurrence, i, window int) (occurrence, bool) {
+	cur := occurrences[i]
+	for j := 0; j < i; j++ {
+		if occurrences[j].file == cur.file && cur.line-occurrences[j].line >= window {
+			return occurrences[j], true
+		}
+	}
+	for j := i + 1; j < len(occurrences); j++ {
+		if occurrences[j].file == cur.file && !occurrences[j].touched && occurrences[j].line-cur.line >= window {
+			return occurrences[j], true
+		}
+	}
+	return occurrence{}, false
+}
+
+func newDupCandidate(a, b occurrence, window int) dupCandidate {
+	return dupCandidate{
+		finding: Finding{
+			Rule:    RuleDuplication,
+			File:    a.file,
+			Line:    a.line,
+			Message: fmt.Sprintf("this %d-line block also appears at %s:%d: keep one of them", window, b.file, b.line),
+		},
+		startTouched: a.startTouched,
+	}
 }
 
 // dropSlidingCopies keeps one finding per copied block: a block of N lines produces N overlapping
