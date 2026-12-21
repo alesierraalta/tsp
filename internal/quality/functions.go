@@ -1,6 +1,10 @@
 package quality
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -333,4 +337,49 @@ func detectKeywordFunctions(lines []string, spec langSpec) []funcSpan {
 		}
 	}
 	return spans
+}
+
+func countCandidateFuncs(root string, goFiles, sourceFiles []string, d Deps) (map[[32]byte]int, map[[32]byte]int) {
+	return countGoFuncs(root, goFiles, d), countHeuristicFuncs(root, sourceFiles, d)
+}
+
+func countGoFuncs(root string, goFiles []string, d Deps) map[[32]byte]int {
+	counts := map[[32]byte]int{}
+	for _, rel := range goFiles {
+		body, lines, ok := readSourceLines(root, rel, d)
+		if !ok {
+			continue
+		}
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, filepath.Join(root, rel), body, 0)
+		if err != nil {
+			continue
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			counts[hashNormalizedBody(lines, fset.Position(fn.Body.Lbrace).Line, fset.Position(fn.Body.Rbrace).Line)]++
+		}
+	}
+	return counts
+}
+
+func countHeuristicFuncs(root string, sourceFiles []string, d Deps) map[[32]byte]int {
+	counts := map[[32]byte]int{}
+	for _, rel := range sourceFiles {
+		language, isSource := languageOf(rel)
+		if !isSource || language == "go" {
+			continue
+		}
+		body, lines, ok := readSourceLines(root, rel, d)
+		if !ok {
+			continue
+		}
+		for _, fn := range detectFunctions(body, specFor(language)) {
+			counts[hashNormalizedBody(lines, fn.start, fn.end)]++
+		}
+	}
+	return counts
 }

@@ -95,8 +95,9 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 		return report, err
 	}
 	baseIdx := loadBaseIndex(root, opts.Base, changed, limits.DupWindow, d)
-	report.Findings = append(report.Findings, complexityFindings(root, goFiles, ranges, limits.MaxComplexity, limits.MaxFunctionLines, baseIdx, d)...)
-	report.Findings = append(report.Findings, heuristicFunctionLengthFindings(root, sourceFiles, ranges, limits.MaxFunctionLines, baseIdx, d)...)
+	candGoFuncs, candHeuristicFuncs := countCandidateFuncs(root, goFiles, sourceFiles, d)
+	report.Findings = append(report.Findings, complexityFindings(root, goFiles, ranges, limits.MaxComplexity, limits.MaxFunctionLines, baseIdx, candGoFuncs, d)...)
+	report.Findings = append(report.Findings, heuristicFunctionLengthFindings(root, sourceFiles, ranges, limits.MaxFunctionLines, baseIdx, candHeuristicFuncs, d)...)
 	report.Findings = append(report.Findings, fileLengthFindings(root, sourceFiles, ranges, limits.MaxFileLines, d)...)
 	dupes, err := duplicationFindings(root, sourceFiles, ranges, limits.DupWindow, baseIdx, d)
 	if err != nil {
@@ -146,14 +147,38 @@ func changedPaths(ranges map[string][]lineRange) []string {
 // newReport is the honest floor every run reports: the rules this probe does not implement.
 func newReport() Report {
 	return Report{NotChecked: []string{
-		"test files: the bar governs shipped code, so *_test.go helpers are not measured",
+		"test files: the bar governs shipped code, so test files are not measured",
 	}}
+}
+
+// isTestFile reports whether a path is a test file excluded from quality measurement.
+// It follows the repository convention (see internal/surface/surface.go and internal/impact/impact.go).
+func isTestFile(p string) bool {
+	lower := filepath.ToSlash(strings.ToLower(p))
+	segments := strings.Split(lower, "/")
+	base := segments[len(segments)-1]
+	if strings.HasSuffix(base, "_test.go") || strings.Contains(base, ".test.") || strings.Contains(base, ".spec.") {
+		return true
+	}
+	if strings.HasSuffix(base, "_test.py") || (strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")) {
+		return true
+	}
+	for _, dir := range segments[:len(segments)-1] {
+		switch dir {
+		case "test", "tests", "__tests__":
+			return true
+		}
+	}
+	return false
 }
 
 // classify groups the changed paths by language and records what is not source at all.
 func classify(report *Report, changed []string) map[string][]string {
 	source := map[string][]string{}
 	for _, p := range changed {
+		if isTestFile(p) {
+			continue
+		}
 		language, isSource := languageOf(p)
 		if !isSource {
 			report.Skipped = appendUnique(report.Skipped, "not source: "+filepath.ToSlash(p))
@@ -201,15 +226,15 @@ func sortFindings(findings []Finding) {
 // baseIndex caches normalized function body hashes and duplication window counts from the base
 // versions of deleted/modified/changed files, so code that was only moved is not reported as touched.
 type baseIndex struct {
-	goFuncs        map[[32]byte]bool
-	heuristicFuncs map[[32]byte]bool
+	goFuncs        map[[32]byte]int
+	heuristicFuncs map[[32]byte]int
 	blocks         map[string]int
 }
 
 func loadBaseIndex(root, base string, changed []string, window int, d Deps) baseIndex {
 	idx := baseIndex{
-		goFuncs:        map[[32]byte]bool{},
-		heuristicFuncs: map[[32]byte]bool{},
+		goFuncs:        map[[32]byte]int{},
+		heuristicFuncs: map[[32]byte]int{},
 		blocks:         map[string]int{},
 	}
 	baseRef := base
@@ -217,6 +242,9 @@ func loadBaseIndex(root, base string, changed []string, window int, d Deps) base
 		baseRef = "HEAD"
 	}
 	for _, rel := range baseCandidatePaths(root, baseRef, changed, d) {
+		if isTestFile(rel) {
+			continue
+		}
 		language, isSource := languageOf(rel)
 		if !isSource {
 			continue
@@ -289,14 +317,14 @@ func indexBaseGoFile(idx *baseIndex, rel string, body []byte) {
 		}
 		start := fset.Position(fn.Body.Lbrace).Line
 		end := fset.Position(fn.Body.Rbrace).Line
-		idx.goFuncs[hashNormalizedBody(lines, start, end)] = true
+		idx.goFuncs[hashNormalizedBody(lines, start, end)]++
 	}
 }
 
 func indexBaseHeuristicFile(idx *baseIndex, body []byte, spec langSpec) {
 	lines := strings.Split(string(body), "\n")
 	for _, fn := range detectFunctions(body, spec) {
-		idx.heuristicFuncs[hashNormalizedBody(lines, fn.start, fn.end)] = true
+		idx.heuristicFuncs[hashNormalizedBody(lines, fn.start, fn.end)]++
 	}
 }
 
@@ -319,13 +347,13 @@ func indexBaseBlocks(idx *baseIndex, body []byte, window int, spec langSpec) {
 }
 
 // complexityFindings scores the Go functions the change touches and reports the ones over the complexity or length bar.
-func complexityFindings(root string, files []string, ranges map[string][]lineRange, bar, maxFuncLines int, baseIdx baseIndex, d Deps) []Finding {
+func complexityFindings(root string, files []string, ranges map[string][]lineRange, bar, maxFuncLines int, baseIdx baseIndex, candGoFuncs map[[32]byte]int, d Deps) []Finding {
 	var findings []Finding
 	for _, rel := range files {
 		if strings.HasSuffix(rel, "_test.go") {
 			continue
 		}
-		findings = append(findings, fileComplexity(root, rel, ranges[filepath.ToSlash(rel)], bar, maxFuncLines, baseIdx, d)...)
+		findings = append(findings, fileComplexity(root, rel, ranges[filepath.ToSlash(rel)], bar, maxFuncLines, baseIdx, candGoFuncs, d)...)
 	}
 	return findings
 }
@@ -339,7 +367,7 @@ func readSourceLines(root, rel string, d Deps) ([]byte, []string, bool) {
 }
 
 // fileComplexity scores one parsed file, keeping the functions whose lines meet the change.
-func fileComplexity(root, rel string, touched []lineRange, bar, maxFuncLines int, baseIdx baseIndex, d Deps) []Finding {
+func fileComplexity(root, rel string, touched []lineRange, bar, maxFuncLines int, baseIdx baseIndex, candGoFuncs map[[32]byte]int, d Deps) []Finding {
 	fset := token.NewFileSet()
 	body, lines, ok := readSourceLines(root, rel, d)
 	if !ok {
@@ -356,24 +384,25 @@ func fileComplexity(root, rel string, touched []lineRange, bar, maxFuncLines int
 		if !ok || fn.Body == nil {
 			continue
 		}
-		findings = append(findings, goFuncFindings(fset, rel, fn, lines, touched, whole, bar, maxFuncLines, baseIdx)...)
+		findings = append(findings, goFuncFindings(fset, rel, fn, lines, touched, whole, bar, maxFuncLines, baseIdx, candGoFuncs)...)
 	}
 	return findings
 }
 
-func shouldCheckSpan(base map[[32]byte]bool, lines []string, touched []lineRange, whole bool, spanStart, spanEnd, bodyStart, bodyEnd int) bool {
+func shouldCheckSpan(base, cand map[[32]byte]int, lines []string, touched []lineRange, whole bool, spanStart, spanEnd, bodyStart, bodyEnd int) bool {
 	if !whole && !intersects(touched, spanStart, spanEnd) {
 		return false
 	}
-	return !base[hashNormalizedBody(lines, bodyStart, bodyEnd)]
+	h := hashNormalizedBody(lines, bodyStart, bodyEnd)
+	return cand[h] > base[h]
 }
 
-func goFuncFindings(fset *token.FileSet, rel string, fn *ast.FuncDecl, lines []string, touched []lineRange, whole bool, bar, maxFuncLines int, baseIdx baseIndex) []Finding {
+func goFuncFindings(fset *token.FileSet, rel string, fn *ast.FuncDecl, lines []string, touched []lineRange, whole bool, bar, maxFuncLines int, baseIdx baseIndex, candGoFuncs map[[32]byte]int) []Finding {
 	start := fset.Position(fn.Pos()).Line
 	end := fset.Position(fn.End()).Line
 	bodyStart := fset.Position(fn.Body.Lbrace).Line
 	bodyEnd := fset.Position(fn.Body.Rbrace).Line
-	if !shouldCheckSpan(baseIdx.goFuncs, lines, touched, whole, start, end, bodyStart, bodyEnd) {
+	if !shouldCheckSpan(baseIdx.goFuncs, candGoFuncs, lines, touched, whole, start, end, bodyStart, bodyEnd) {
 		return nil
 	}
 	var findings []Finding
@@ -398,7 +427,7 @@ func goFuncFindings(fset *token.FileSet, rel string, fn *ast.FuncDecl, lines []s
 
 // heuristicFunctionLengthFindings measures non-Go recognized source files with the data-driven
 // function boundary detector and marks every finding heuristic.
-func heuristicFunctionLengthFindings(root string, files []string, ranges map[string][]lineRange, maxFuncLines int, baseIdx baseIndex, d Deps) []Finding {
+func heuristicFunctionLengthFindings(root string, files []string, ranges map[string][]lineRange, maxFuncLines int, baseIdx baseIndex, candHeuristicFuncs map[[32]byte]int, d Deps) []Finding {
 	var findings []Finding
 	for _, rel := range files {
 		language, isSource := languageOf(rel)
@@ -409,12 +438,12 @@ func heuristicFunctionLengthFindings(root string, files []string, ranges map[str
 		if len(touched) == 0 {
 			continue
 		}
-		findings = append(findings, fileHeuristicFunctionLengths(root, rel, language, touched, maxFuncLines, baseIdx, d)...)
+		findings = append(findings, fileHeuristicFunctionLengths(root, rel, language, touched, maxFuncLines, baseIdx, candHeuristicFuncs, d)...)
 	}
 	return findings
 }
 
-func fileHeuristicFunctionLengths(root, rel, language string, touched []lineRange, maxFuncLines int, baseIdx baseIndex, d Deps) []Finding {
+func fileHeuristicFunctionLengths(root, rel, language string, touched []lineRange, maxFuncLines int, baseIdx baseIndex, candHeuristicFuncs map[[32]byte]int, d Deps) []Finding {
 	body, lines, ok := readSourceLines(root, rel, d)
 	if !ok {
 		return nil
@@ -422,7 +451,7 @@ func fileHeuristicFunctionLengths(root, rel, language string, touched []lineRang
 	whole := wholeFile(touched)
 	var findings []Finding
 	for _, fn := range detectFunctions(body, specFor(language)) {
-		if !shouldCheckSpan(baseIdx.heuristicFuncs, lines, touched, whole, fn.start, fn.end, fn.start, fn.end) {
+		if !shouldCheckSpan(baseIdx.heuristicFuncs, candHeuristicFuncs, lines, touched, whole, fn.start, fn.end, fn.start, fn.end) {
 			continue
 		}
 		if length := fn.end - fn.start + 1; length > maxFuncLines {
@@ -488,9 +517,15 @@ func duplicationFindings(root string, files []string, ranges map[string][]lineRa
 
 // occurrence is one place a block of lines appears, and whether the change touches it.
 type occurrence struct {
-	file    string
-	line    int
-	touched bool
+	file         string
+	line         int
+	touched      bool
+	startTouched bool
+}
+
+type dupCandidate struct {
+	finding      Finding
+	startTouched bool
 }
 
 // collectBlocks indexes every window of every changed file by its normalized content. Occurrences
@@ -517,9 +552,10 @@ func collectBlocks(root string, files []string, ranges map[string][]lineRange, w
 				continue
 			}
 			blocks[key] = append(blocks[key], occurrence{
-				file:    filepath.ToSlash(rel),
-				line:    i + 1,
-				touched: whole || intersects(touched, i+1, i+window),
+				file:         filepath.ToSlash(rel),
+				line:         i + 1,
+				touched:      whole || intersects(touched, i+1, i+window),
+				startTouched: whole || intersects(touched, i+1, i+1),
 			})
 		}
 	}
@@ -528,10 +564,10 @@ func collectBlocks(root string, files []string, ranges map[string][]lineRange, w
 
 // duplicatePairs pairs two non-overlapping occurrences of the same block in one file: a window pair that
 // overlaps is the same copy seen through a sliding window, not a second copy.
-func duplicatePairs(blocks map[string][]occurrence, window int, baseIdx baseIndex) []Finding {
-	var findings []Finding
+func duplicatePairs(blocks map[string][]occurrence, window int, baseIdx baseIndex) []dupCandidate {
+	var findings []dupCandidate
 	for key, occurrences := range blocks {
-		if len(occurrences) < 2 || baseIdx.blocks[key] >= 2 {
+		if len(occurrences) < 2 || len(occurrences) <= baseIdx.blocks[key] {
 			continue
 		}
 		sort.Slice(occurrences, func(i, j int) bool {
@@ -548,8 +584,8 @@ func duplicatePairs(blocks map[string][]occurrence, window int, baseIdx baseInde
 // firstPairPerCopy reports each copy once, pointing at the earliest earlier occurrence in the same file.
 // The copy that receives the finding has to sit inside the change: the author can only act on lines they
 // are touching, and a pre-existing pair is not this change's problem.
-func firstPairPerCopy(occurrences []occurrence, window int) []Finding {
-	var findings []Finding
+func firstPairPerCopy(occurrences []occurrence, window int) []dupCandidate {
+	var findings []dupCandidate
 	for i := 1; i < len(occurrences); i++ {
 		if !occurrences[i].touched {
 			continue
@@ -561,11 +597,14 @@ func firstPairPerCopy(occurrences []occurrence, window int) []Finding {
 			if occurrences[i].line-occurrences[j].line < window {
 				continue
 			}
-			findings = append(findings, Finding{
-				Rule:    RuleDuplication,
-				File:    occurrences[i].file,
-				Line:    occurrences[i].line,
-				Message: fmt.Sprintf("this %d-line block also appears at %s:%d: keep one of them", window, occurrences[j].file, occurrences[j].line),
+			findings = append(findings, dupCandidate{
+				finding: Finding{
+					Rule:    RuleDuplication,
+					File:    occurrences[i].file,
+					Line:    occurrences[i].line,
+					Message: fmt.Sprintf("this %d-line block also appears at %s:%d: keep one of them", window, occurrences[j].file, occurrences[j].line),
+				},
+				startTouched: occurrences[i].startTouched,
 			})
 			break
 		}
@@ -575,21 +614,29 @@ func firstPairPerCopy(occurrences []occurrence, window int) []Finding {
 
 // dropSlidingCopies keeps one finding per copied block: a block of N lines produces N overlapping
 // candidates, and the author only has one decision to make.
-func dropSlidingCopies(findings []Finding, window int) []Finding {
-	sort.Slice(findings, func(i, j int) bool {
-		if findings[i].File != findings[j].File {
-			return findings[i].File < findings[j].File
+func dropSlidingCopies(candidates []dupCandidate, window int) []Finding {
+	sort.Slice(candidates, func(i, j int) bool {
+		a, b := candidates[i].finding, candidates[j].finding
+		if a.File != b.File {
+			return a.File < b.File
 		}
-		return findings[i].Line < findings[j].Line
+		return a.Line < b.Line
 	})
-	kept := findings[:0]
-	lastByFile := map[string]int{}
-	for _, f := range findings {
-		last, seen := lastByFile[f.File]
-		if seen && f.Line-last < window {
+	var kept []Finding
+	lastIdxByFile := map[string]int{}
+	lastStartTouched := map[string]bool{}
+	for _, c := range candidates {
+		f := c.finding
+		idx, seen := lastIdxByFile[f.File]
+		if seen && f.Line-kept[idx].Line < window {
+			if !lastStartTouched[f.File] && c.startTouched {
+				kept[idx] = f
+				lastStartTouched[f.File] = true
+			}
 			continue
 		}
-		lastByFile[f.File] = f.Line
+		lastIdxByFile[f.File] = len(kept)
+		lastStartTouched[f.File] = c.startTouched
 		kept = append(kept, f)
 	}
 	return kept
