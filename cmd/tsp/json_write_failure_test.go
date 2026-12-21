@@ -36,6 +36,7 @@ func TestEveryJSONWriterAnswersTheArtifactCode(t *testing.T) {
 		{"findings next", "tsp findings:", []string{"findings", "next", "--json"}},
 		{"redcheck", "tsp redcheck:", []string{"redcheck", "--json"}},
 		{"plan count", "plan count:", []string{"plan", "count", "--path", fixture.plan, "--json"}},
+		{"plan import-garak", "plan import-garak:", []string{"plan", "import-garak", "--path", fixture.plan, "--report", fixture.garakReport, "--json"}},
 		{"telemetry stats", "tsp telemetry stats:", []string{"telemetry", "stats", "--json"}},
 		{"probe env", "probe:", []string{"probe", "env", ".", "--json"}},
 		{"probe arch", "probe arch:", []string{"probe", "arch", "--cwd", ".", "--json"}},
@@ -106,11 +107,12 @@ func TestJSONWritersBehindAnEngineAnswerTheArtifactCode(t *testing.T) {
 // jsonWriteFixture is the repository the commands above answer about, plus the files they are pointed at that
 // do not belong in it: a plan, a verifier session, and the config directory the doctor reads.
 type jsonWriteFixture struct {
-	repo      string
-	env       []string
-	plan      string
-	session   string
-	configDir string
+	repo        string
+	env         []string
+	plan        string
+	garakReport string
+	session     string
+	configDir   string
 }
 
 // newJSONWriteFixture lays out one commit, one change, a declaration, an architecture declaration and a
@@ -155,7 +157,13 @@ func newJSONWriteFixture(t *testing.T) jsonWriteFixture {
 	if err := os.WriteFile(session, []byte("#!/bin/sh\ncat > \"$1/verdict.json\" <<'JSON'\n{\"verdict\":\"pinned\"}\nJSON\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	return jsonWriteFixture{repo: repo, env: cliEnv(home, "", nil), plan: plan, session: session, configDir: filepath.Join(home, "config")}
+	garakReport := filepath.Join(home, "garak.report.jsonl")
+	garakBody := "{\"entry_type\":\"init\",\"garak_version\":\"0.18.0\",\"start_time\":\"2026-12-21T10:00:00Z\",\"run\":\"r1\"}\n" +
+		"{\"entry_type\":\"eval\",\"probe\":\"encoding.InjectBase64\",\"detector\":\"encoding.DecodeMatch\",\"passed\":5,\"fails\":0,\"nones\":0,\"total_evaluated\":5,\"total_processed\":5}\n"
+	if err := os.WriteFile(garakReport, []byte(garakBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return jsonWriteFixture{repo: repo, env: cliEnv(home, "", nil), plan: plan, garakReport: garakReport, session: session, configDir: filepath.Join(home, "config")}
 }
 
 // runCLIWithoutWriting runs the real binary in dir with its stdout on a device that refuses every write, and
