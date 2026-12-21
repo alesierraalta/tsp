@@ -23,362 +23,488 @@ import (
 
 // exitArtifact is what the CLI returns when its machine-readable output could not be written: the run
 
+type planOptions struct {
+	path          string
+	run           string
+	all           bool
+	force         bool
+	micro         bool
+	spec          string
+	id            string
+	location      string
+	severity      string
+	dataSafe      string
+	evidence      string
+	test          string
+	status        string
+	verdictBy     string
+	reason        string
+	fingerprint   string
+	causality     string
+	claim         string
+	executed      string
+	admitCommand  string
+	inputs        string
+	observedText  string
+	report        string
+	jsonOut       bool
+	baseRef       string
+	replay        bool
+	replayTimeout time.Duration
+	pins          bool
+	normalize     string
+	mutate        string
+	expect        string
+	control       string
+	reproduction  string
+	label         string
+	execute       bool
+	timeout       time.Duration
+	only          string
+	record        string
+	sandbox       bool
+	sandboxImage  string
+	commit        string
+}
+
+func newPlanFlagSet() (*flag.FlagSet, *planOptions) {
+	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
+	opts := &planOptions{}
+	fs.StringVar(&opts.path, "path", "", "plan file")
+	fs.StringVar(&opts.run, "run", "", "active run slug (gaps and upgrade)")
+	fs.BoolVar(&opts.all, "all", false, "count every row (gaps only)")
+	fs.BoolVar(&opts.force, "force", false, "replace an existing plan (init only)")
+	fs.BoolVar(&opts.micro, "micro", false, "write the micro plan skeleton for one small function (init only)")
+	fs.StringVar(&opts.spec, "spec", "", "request file or - for stdin (init only); issue URLs are not fetched: gh issue view 123 | tsp plan init --spec -")
+	fs.StringVar(&opts.id, "id", "", "row id for add-finding, add-evidence and settle; omitted, the next free F or E number is taken")
+	fs.StringVar(&opts.location, "location", "", "the `path:line` the finding cites (add-finding)")
+	fs.StringVar(&opts.severity, "severity", "", "consequence class (add-finding)")
+	fs.StringVar(&opts.dataSafe, "data-safe", "", "whether data is safe (add-finding)")
+	fs.StringVar(&opts.evidence, "evidence", "", "Evidence ledger ids the finding cites (add-finding)")
+	fs.StringVar(&opts.test, "test", "", "pinning test, required when the status is confirmed or fixed (add-finding, settle)")
+	fs.StringVar(&opts.status, "status", "", "one of "+plan.FindingsStatusList+" (add-finding, settle)")
+	fs.StringVar(&opts.verdictBy, "verdict-by", "", "who settled it and when (add-finding, settle)")
+	fs.StringVar(&opts.reason, "reason", "", "why the verdict stands (add-finding, settle)")
+	fs.StringVar(&opts.fingerprint, "fingerprint", "", "cited-files fingerprint at verdict, default - (add-finding)")
+	fs.StringVar(&opts.causality, "causality", "", "whether the defect came with the change: introduced, pre-existing, or unknown, the default (add-finding)")
+	fs.StringVar(&opts.claim, "claim", "", "what the observation establishes (add-evidence)")
+	fs.StringVar(&opts.executed, "executed", "", "what was executed, as prose a human reads (add-evidence)")
+	fs.StringVar(&opts.admitCommand, "admit", "", "the one bare command plan admit runs for this row (add-evidence)")
+	fs.StringVar(&opts.inputs, "inputs", "", "inputs and parameters (add-evidence)")
+	fs.StringVar(&opts.observedText, "observed", "", "what was observed (add-evidence)")
+	fs.StringVar(&opts.report, "report", "", "a final report to compare with the Findings table, or - for stdin (check only): every production path:line it cites must be a Findings row")
+	fs.BoolVar(&opts.jsonOut, "json", false, "machine-readable output (count only)")
+	fs.StringVar(&opts.baseRef, "base", "", "check only: a finding that says introduced must cite a file this change against <ref> touches")
+	fs.BoolVar(&opts.replay, "replay", false, "run finding reproductions (check only)")
+	fs.DurationVar(&opts.replayTimeout, "replay-timeout", 60*time.Second, "timeout for each reproduction (check only)")
+	fs.BoolVar(&opts.pins, "pins", false, "run the test each settled Findings row names as its witness (check only): a witness that passes on this code pins nothing and is refused")
+	fs.StringVar(&opts.normalize, "normalize", "", "Go regexp for the part of the output that moves, such as a time (add-evidence)")
+	fs.StringVar(&opts.mutate, "mutate", "", "falsifiability claim: '<old> => <new> @ <path>:<line>' (add-evidence)")
+	fs.StringVar(&opts.expect, "expect", "", "pass (default) or fail for a test observed red (add-evidence)")
+	fs.StringVar(&opts.control, "control", "", "mutation or negative control and its result, as prose (add-evidence)")
+	fs.StringVar(&opts.reproduction, "reproduction", "", "reproduction command (add-finding) or how to reproduce the observation (add-evidence)")
+	fs.StringVar(&opts.label, "label", "observado", "the row's label; the ledger holds only observado rows (add-evidence)")
+	fs.BoolVar(&opts.execute, "execute", false, "run each admitted command; the default is a dry run (admit only)")
+	fs.DurationVar(&opts.timeout, "timeout", 120*time.Second, "bound one command; 0 leaves it unbounded (admit only)")
+	fs.StringVar(&opts.only, "only", "", "comma-separated evidence ids to admit; empty means every row (admit only)")
+	fs.StringVar(&opts.record, "record", "", "comma-separated evidence ids whose freshly observed digest is written into the plan (admit only; requires --execute)")
+	fs.BoolVar(&opts.sandbox, "sandbox", false, "observe each command inside a container instead of on this machine, with memory, cpu, process, storage and output bounds the container must confirm (admit only; requires --execute, docker and cgroup v2)")
+	fs.StringVar(&opts.sandboxImage, "sandbox-image", sandboxImageDefault, "image the sandbox runs in (admit only; see --sandbox); sandboxImage in the repository declaration overrides this default, which is pulled on first use")
+	fs.StringVar(&opts.commit, "commit", "", "commit the export covers; the default is the short HEAD of the repository (export only)")
+	return fs, opts
+}
+
+func validatePlanFlags(sub string, fs *flag.FlagSet, opts *planOptions) int {
+	if flagSet(fs, "spec") && sub != "init" {
+		fmt.Fprintln(os.Stderr, "plan: --spec is only valid with init")
+		return 2
+	}
+	if opts.all && flagSet(fs, "run") {
+		fmt.Fprintln(os.Stderr, "plan gaps: --run and --all cannot combine")
+		return 2
+	}
+	if opts.all && sub != "gaps" {
+		fmt.Fprintln(os.Stderr, "plan: --all is only valid with gaps")
+		return 2
+	}
+	if flagSet(fs, "run") {
+		if err := plan.ValidateRun("--run", opts.run); err != nil {
+			fmt.Fprintln(os.Stderr, "plan:", err)
+			return 2
+		}
+	}
+	return 0
+}
+
+func resolvePlanPath(root string, fs *flag.FlagSet, path string) (string, string, error) {
+	if flagSet(fs, "path") {
+		effectivePath, err := plan.ResolveFromRoot(root, "--path", path)
+		if err != nil {
+			return "", "", err
+		}
+		declaredRun, err := plan.DeclaredRun(root, nil)
+		return effectivePath, declaredRun, err
+	}
+	return plan.Resolve(root, nil)
+}
+
 func runPlan(args []string) int {
 	if len(args) == 0 {
 		fmt.Fprint(os.Stderr, usage)
 		return 2
 	}
-	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
-	path := fs.String("path", "", "plan file")
-	run := fs.String("run", "", "active run slug (gaps and upgrade)")
-	all := fs.Bool("all", false, "count every row (gaps only)")
-	force := fs.Bool("force", false, "replace an existing plan (init only)")
-	micro := fs.Bool("micro", false, "write the micro plan skeleton for one small function (init only)")
-	spec := fs.String("spec", "", "request file or - for stdin (init only); issue URLs are not fetched: gh issue view 123 | tsp plan init --spec -")
-	id := fs.String("id", "", "row id for add-finding, add-evidence and settle; omitted, the next free F or E number is taken")
-	location := fs.String("location", "", "the `path:line` the finding cites (add-finding)")
-	severity := fs.String("severity", "", "consequence class (add-finding)")
-	dataSafe := fs.String("data-safe", "", "whether data is safe (add-finding)")
-	evidence := fs.String("evidence", "", "Evidence ledger ids the finding cites (add-finding)")
-	test := fs.String("test", "", "pinning test, required when the status is confirmed or fixed (add-finding, settle)")
-	status := fs.String("status", "", "one of "+plan.FindingsStatusList+" (add-finding, settle)")
-	verdictBy := fs.String("verdict-by", "", "who settled it and when (add-finding, settle)")
-	reason := fs.String("reason", "", "why the verdict stands (add-finding, settle)")
-	fingerprint := fs.String("fingerprint", "", "cited-files fingerprint at verdict, default - (add-finding)")
-	causality := fs.String("causality", "", "whether the defect came with the change: introduced, pre-existing, or unknown, the default (add-finding)")
-	claim := fs.String("claim", "", "what the observation establishes (add-evidence)")
-	executed := fs.String("executed", "", "what was executed, as prose a human reads (add-evidence)")
-	admitCommand := fs.String("admit", "", "the one bare command plan admit runs for this row (add-evidence)")
-	inputs := fs.String("inputs", "", "inputs and parameters (add-evidence)")
-	observedText := fs.String("observed", "", "what was observed (add-evidence)")
-	report := fs.String("report", "", "a final report to compare with the Findings table, or - for stdin (check only): every production path:line it cites must be a Findings row")
-	jsonOut := fs.Bool("json", false, "machine-readable output (count only)")
-	baseRef := fs.String("base", "", "check only: a finding that says introduced must cite a file this change against <ref> touches")
-	replay := fs.Bool("replay", false, "run finding reproductions (check only)")
-	replayTimeout := fs.Duration("replay-timeout", 60*time.Second, "timeout for each reproduction (check only)")
-	pins := fs.Bool("pins", false, "run the test each settled Findings row names as its witness (check only): a witness that passes on this code pins nothing and is refused")
-	normalize := fs.String("normalize", "", "Go regexp for the part of the output that moves, such as a time (add-evidence)")
-	mutate := fs.String("mutate", "", "falsifiability claim: '<old> => <new> @ <path>:<line>' (add-evidence)")
-	expect := fs.String("expect", "", "pass (default) or fail for a test observed red (add-evidence)")
-	control := fs.String("control", "", "mutation or negative control and its result, as prose (add-evidence)")
-	reproduction := fs.String("reproduction", "", "reproduction command (add-finding) or how to reproduce the observation (add-evidence)")
-	label := fs.String("label", "observado", "the row's label; the ledger holds only observado rows (add-evidence)")
-	execute := fs.Bool("execute", false, "run each admitted command; the default is a dry run (admit only)")
-	timeout := fs.Duration("timeout", 120*time.Second, "bound one command; 0 leaves it unbounded (admit only)")
-	only := fs.String("only", "", "comma-separated evidence ids to admit; empty means every row (admit only)")
-	record := fs.String("record", "", "comma-separated evidence ids whose freshly observed digest is written into the plan (admit only; requires --execute)")
-	sandbox := fs.Bool("sandbox", false, "observe each command inside a container instead of on this machine, with memory, cpu, process, storage and output bounds the container must confirm (admit only; requires --execute, docker and cgroup v2)")
-	sandboxImage := fs.String("sandbox-image", sandboxImageDefault, "image the sandbox runs in (admit only; see --sandbox); sandboxImage in the repository declaration overrides this default, which is pulled on first use")
-	commit := fs.String("commit", "", "commit the export covers; the default is the short HEAD of the repository (export only)")
+	sub := args[0]
+	fs, opts := newPlanFlagSet()
 	if code, ok := parseFlags(fs, args[1:]); !ok {
 		return code
 	}
-	if flagSet(fs, "spec") && args[0] != "init" {
-		fmt.Fprintln(os.Stderr, "plan: --spec is only valid with init")
-		return 2
-	}
-	if *all && flagSet(fs, "run") {
-		fmt.Fprintln(os.Stderr, "plan gaps: --run and --all cannot combine")
-		return 2
-	}
-	if *all && args[0] != "gaps" {
-		fmt.Fprintln(os.Stderr, "plan: --all is only valid with gaps")
-		return 2
-	}
-	if flagSet(fs, "run") {
-		if err := plan.ValidateRun("--run", *run); err != nil {
-			fmt.Fprintln(os.Stderr, "plan:", err)
-			return 2
-		}
+	if code := validatePlanFlags(sub, fs, opts); code != 0 {
+		return code
 	}
 	root := feedback.RepoRoot(".")
-	var err error
-	var declaredRun string
-	effectivePath := *path
-	if flagSet(fs, "path") {
-		effectivePath, err = plan.ResolveFromRoot(root, "--path", *path)
-		if err == nil {
-			declaredRun, err = plan.DeclaredRun(root, nil)
-		}
-	} else {
-		effectivePath, declaredRun, err = plan.Resolve(root, nil)
-	}
+	effectivePath, declaredRun, err := resolvePlanPath(root, fs, opts.path)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "plan:", err)
 		return 1
 	}
-	switch args[0] {
+	return dispatchPlan(sub, root, effectivePath, declaredRun, fs, opts)
+}
+
+func dispatchPlan(sub, root, effectivePath, declaredRun string, fs *flag.FlagSet, opts *planOptions) int {
+	switch sub {
 	case "admit":
-		// The image is the flag when it was asked for, else the repository's sandboxImage declaration,
-		// else nothing: resolveSandboxImage only reads the declaration on this path, so an admit that
-		// runs on this machine cannot be refused by a declaration it does not use.
-		image, err := resolveSandboxImage(root, *sandbox, flagSet(fs, "sandbox-image"), *sandboxImage)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "plan:", err)
-			return 1
-		}
-		// Only --record rewrites the plan, and only an executed run records: that pair is the write this
-		// refusal guards. A --record without --execute stays runPlanAdmit's usage error (exit 2).
-		if *execute && *record != "" && refuseIgnoredPlanWrite(root, "admit", effectivePath) {
-			return 1
-		}
-		return runPlanAdmit(effectivePath, *execute, *timeout, *only, *record, *sandbox, image)
+		return runPlanAdmitCmd(root, effectivePath, fs, opts)
 	case "gaps":
-		selectedRun := declaredRun
-		if *all {
-			selectedRun = ""
-		} else if flagSet(fs, "run") {
-			selectedRun = *run
-		}
-		g, err := plan.GapsInFileForRun(effectivePath, selectedRun)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "plan gaps:", err)
-			return 1
-		}
-		fmt.Print(g.Report())
-		if g.Any() {
-			return 1
-		}
-		return 0
+		return runPlanGaps(effectivePath, declaredRun, fs, opts)
 	case "upgrade":
-		if refuseIgnoredPlanWrite(root, "upgrade", effectivePath) {
-			return 1
-		}
-		selectedRun := ""
-		if flagSet(fs, "run") {
-			selectedRun = *run
-		}
-		changed, err := plan.Upgrade(effectivePath, selectedRun)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "plan upgrade:", err)
-			return 1
-		}
-		fmt.Printf("upgraded %s: %d table(s) changed\n", effectivePath, changed)
-		return 0
+		return runPlanUpgrade(root, effectivePath, fs, opts)
 	case "init":
-		if refuseIgnoredPlanWrite(root, "init", effectivePath) {
-			return 1
-		}
-		initPlan := plan.Init
-		if *micro {
-			initPlan = plan.InitMicro
-		}
-		shown := effectivePath
-		if rel, err := filepath.Rel(root, effectivePath); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			shown = filepath.ToSlash(rel)
-		}
-		var initErr error
-		if flagSet(fs, "spec") {
-			var data []byte
-			if *spec == "-" {
-				data, initErr = io.ReadAll(os.Stdin)
-			} else if data, initErr = os.ReadFile(*spec); errors.Is(initErr, os.ErrNotExist) {
-				initErr = fmt.Errorf("--spec names a request file, or - for stdin; %q is not a file (pass text through stdin: printf '%%s\\n' '<request>' | tsp plan init --spec -)", *spec)
-			}
-			if initErr == nil {
-				if data == nil {
-					data = []byte{}
-				}
-				initErr = plan.InitRequest(effectivePath, shown, *force, *micro, data)
-			}
-		} else {
-			initErr = initPlan(effectivePath, shown, *force)
-		}
-		if err := initErr; err != nil {
-			fmt.Fprintln(os.Stderr, "plan init:", err)
-			return 1
-		}
-		action := "init"
-		if *micro {
-			action = "micro"
-		}
-		notePlan(action, effectivePath, nil)
-		fmt.Printf("wrote %s\n", effectivePath)
-		return 0
+		return runPlanInit(root, effectivePath, fs, opts)
 	case "export":
-		covered := *commit
-		if !flagSet(fs, "commit") {
-			out, err := exec.Command("git", "-C", root, "rev-parse", "--short", "HEAD").Output()
-			if err != nil {
-				fmt.Fprintln(os.Stderr, "plan export: no commit to name: pass --commit <sha>")
-				return 1
-			}
-			covered = strings.TrimSpace(string(out))
-		}
-		out, err := plan.ExportFile(effectivePath, covered)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "plan export:", err)
-			return 1
-		}
-		fmt.Print(out)
-		return 0
+		return runPlanExport(root, effectivePath, fs, opts)
 	case "check":
-		problems, err := plan.CheckChange(effectivePath, *baseRef)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "plan check:", err)
-			return 1
-		}
-		if *report != "" {
-			unrecorded, err := unrecordedReportCitations(effectivePath, *report)
-			if err != nil {
-				fmt.Fprintln(os.Stderr, "plan check:", err)
-				return 1
-			}
-			problems = append(problems, unrecorded...)
-		}
-		if *pins {
-			problems = append(problems, pinProblems(effectivePath)...)
-		}
-		if *baseRef != "" {
-			problems = append(problems, causalityProblems(effectivePath, *baseRef)...)
-		}
-		var unproven []string
-		if *replay {
-			if *replayTimeout <= 0 {
-				fmt.Fprintln(os.Stderr, "plan check: --replay-timeout must be positive")
-				return 2
-			}
-			replayProblems, reports := replayFindings(effectivePath, *replayTimeout)
-			problems = append(problems, replayProblems...)
-			unproven = reports
-		}
-		notice := ""
-		if data, readErr := os.ReadFile(effectivePath); readErr == nil {
-			notice = plan.RequestNotice(string(data))
-		}
-		for _, p := range problems {
-			fmt.Fprintf(os.Stderr, "%s: %s\n", effectivePath, p)
-		}
-		for _, p := range unproven {
-			fmt.Printf("%s: %s\n", effectivePath, p)
-		}
-		if notice != "" {
-			fmt.Println(notice)
-		}
-		problemCount := len(problems)
-		notePlan("check", effectivePath, &problemCount)
-		if len(problems) != 0 {
-			return 1
-		}
-		fmt.Printf("%s: well formed\n", effectivePath)
-		return 0
+		return runPlanCheck(effectivePath, opts)
 	case "count":
-		// A machine-readable count of the plan's rows, for the hosts that ask whether a run recorded anything
-		// (#398): the plan is what every later reader sees.
-		data, err := os.ReadFile(effectivePath)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "plan count:", err)
-			return 1
-		}
-		_, findingsRows := plan.Table(string(data), "Findings")
-		_, evidenceRows := plan.Table(string(data), "Evidence ledger")
-		if *jsonOut {
-			out, _ := json.Marshal(map[string]int{"findings": len(findingsRows), "evidence": len(evidenceRows)})
-			return writeJSONDocument("plan count", os.Stdout, out)
-		}
-		fmt.Printf("%d finding(s), %d evidence row(s)\n", len(findingsRows), len(evidenceRows))
-		return 0
+		return runPlanCount(effectivePath, opts.jsonOut)
 	case "add-finding":
-		// A flag the row cannot be built without is a usage error, not a plan-side refusal: nothing has
-		// been read yet, and the operator still holds the whole command on the line. --test is conditional
-		// on the status and is answered by the plan package, which also knows whether the table carries
-		// the column at all.
-		for _, req := range []struct{ flag, value string }{
-			{"location", *location}, {"severity", *severity}, {"data-safe", *dataSafe},
-			{"evidence", *evidence}, {"status", *status}, {"verdict-by", *verdictBy}, {"reason", *reason},
-		} {
-			if strings.TrimSpace(req.value) == "" {
-				fmt.Fprintf(os.Stderr, "plan add-finding: --%s is required\n", req.flag)
-				return 2
-			}
-		}
-		if refuseIgnoredPlanWrite(root, "add-finding", effectivePath) {
-			return 1
-		}
-		line, rowID, err := plan.AddFindingID(effectivePath, plan.Finding{
-			ID: *id, Location: *location, Severity: *severity, DataSafe: *dataSafe,
-			Evidence: *evidence, Test: *test, Status: *status, VerdictBy: *verdictBy,
-			Reason: *reason, Fingerprint: *fingerprint, Causality: *causality, Reproduction: *reproduction,
-		})
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "plan add-finding:", err)
-			// The package owns the vocabulary, so it owns the split: a value it refuses is a malformed
-			// invocation (2), anything else is the plan refusing the row (1).
-			if errors.Is(err, plan.ErrUsage) {
-				return 2
-			}
-			return 1
-		}
-		notePlan("add-finding", effectivePath, nil)
-		fmt.Printf("added %s to %s at line %d\n", rowID, effectivePath, line)
-		return 0
+		return runPlanAddFinding(root, effectivePath, opts)
 	case "settle":
-		// The row is named, not discovered. A value the vocabulary does not carry is a malformed invocation
-		// (2); an id the plan does not hold is the plan's refusal (1), and the plan is left byte-identical.
-		if strings.TrimSpace(*id) == "" {
-			fmt.Fprintln(os.Stderr, "plan settle: --id is required")
-			return 2
-		}
-		if strings.TrimSpace(*status) == "" {
-			fmt.Fprintln(os.Stderr, "plan settle: --status is required")
-			return 2
-		}
-		if refuseIgnoredPlanWrite(root, "settle", effectivePath) {
-			return 1
-		}
-		line, err := plan.Settle(effectivePath, plan.SettleEdit{
-			ID: *id, Status: *status, Test: *test, Reason: *reason, VerdictBy: *verdictBy,
-		})
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "plan settle:", err)
-			if errors.Is(err, plan.ErrUsage) {
-				return 2
-			}
-			return 1
-		}
-		notePlan("settle", effectivePath, nil)
-		fmt.Printf("settled %s in %s at line %d\n", *id, effectivePath, line)
-		return 0
+		return runPlanSettle(root, effectivePath, opts)
 	case "add-evidence":
-		for _, req := range []struct{ flag, value string }{
-			{"claim", *claim}, {"executed", *executed}, {"observed", *observedText},
-		} {
-			if strings.TrimSpace(req.value) == "" {
-				fmt.Fprintf(os.Stderr, "plan add-evidence: --%s is required\n", req.flag)
-				return 2
-			}
-		}
-		// The Admit cell is held to the checks plan admit runs before spawning anything, so a row this writes is
-		// never one admit refuses for its command. A row without --admit is still an observation, recorded for a
-		// human to read; admit reports it as no-admit-command.
-		if strings.TrimSpace(*admitCommand) != "" {
-			if reason, detail := admitCommandProblem(*id, *admitCommand); reason != "" {
-				fmt.Fprintf(os.Stderr, "plan add-evidence: --admit: %s [%s]\n", detail, reason)
-				return 2
-			}
-		}
-		if refuseIgnoredPlanWrite(root, "add-evidence", effectivePath) {
-			return 1
-		}
-		line, rowID, err := plan.AddEvidenceID(effectivePath, plan.Evidence{
-			ID: *id, Claim: *claim, Executed: *executed, Admit: *admitCommand, Inputs: *inputs,
-			Observed: *observedText, Normalize: *normalize, Mutate: *mutate, Expect: *expect,
-			Control: *control, Reproduction: *reproduction, Label: *label,
-		})
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "plan add-evidence:", err)
-			if errors.Is(err, plan.ErrUsage) {
-				return 2
-			}
-			return 1
-		}
-		notePlan("add-evidence", effectivePath, nil)
-		fmt.Printf("added %s to %s at line %d\n", rowID, effectivePath, line)
-		return 0
+		return runPlanAddEvidence(root, effectivePath, opts)
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		return 2
 	}
+}
+
+func runPlanAdmitCmd(root, effectivePath string, fs *flag.FlagSet, opts *planOptions) int {
+	// The image is the flag when it was asked for, else the repository's sandboxImage declaration,
+	// else nothing: resolveSandboxImage only reads the declaration on this path, so an admit that
+	// runs on this machine cannot be refused by a declaration it does not use.
+	image, err := resolveSandboxImage(root, opts.sandbox, flagSet(fs, "sandbox-image"), opts.sandboxImage)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "plan:", err)
+		return 1
+	}
+	// Only --record rewrites the plan, and only an executed run records: that pair is the write this
+	// refusal guards. A --record without --execute stays runPlanAdmit's usage error (exit 2).
+	if opts.execute && opts.record != "" && refuseIgnoredPlanWrite(root, "admit", effectivePath) {
+		return 1
+	}
+	return runPlanAdmit(effectivePath, opts.execute, opts.timeout, opts.only, opts.record, opts.sandbox, image)
+}
+
+func runPlanGaps(effectivePath, declaredRun string, fs *flag.FlagSet, opts *planOptions) int {
+	selectedRun := declaredRun
+	if opts.all {
+		selectedRun = ""
+	} else if flagSet(fs, "run") {
+		selectedRun = opts.run
+	}
+	g, err := plan.GapsInFileForRun(effectivePath, selectedRun)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "plan gaps:", err)
+		return 1
+	}
+	fmt.Print(g.Report())
+	if g.Any() {
+		return 1
+	}
+	return 0
+}
+
+func runPlanUpgrade(root, effectivePath string, fs *flag.FlagSet, opts *planOptions) int {
+	if refuseIgnoredPlanWrite(root, "upgrade", effectivePath) {
+		return 1
+	}
+	selectedRun := ""
+	if flagSet(fs, "run") {
+		selectedRun = opts.run
+	}
+	changed, err := plan.Upgrade(effectivePath, selectedRun)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "plan upgrade:", err)
+		return 1
+	}
+	fmt.Printf("upgraded %s: %d table(s) changed\n", effectivePath, changed)
+	return 0
+}
+
+func readPlanSpec(spec string) ([]byte, error) {
+	var data []byte
+	var err error
+	if spec == "-" {
+		data, err = io.ReadAll(os.Stdin)
+	} else {
+		data, err = os.ReadFile(spec)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("--spec names a request file, or - for stdin; %q is not a file (pass text through stdin: printf '%%s\\n' '<request>' | tsp plan init --spec -)", spec)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if data == nil {
+		return []byte{}, nil
+	}
+	return data, nil
+}
+
+func runPlanInit(root, effectivePath string, fs *flag.FlagSet, opts *planOptions) int {
+	if refuseIgnoredPlanWrite(root, "init", effectivePath) {
+		return 1
+	}
+	shown := effectivePath
+	if rel, err := filepath.Rel(root, effectivePath); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		shown = filepath.ToSlash(rel)
+	}
+	var initErr error
+	if flagSet(fs, "spec") {
+		data, err := readPlanSpec(opts.spec)
+		if err != nil {
+			initErr = err
+		} else {
+			initErr = plan.InitRequest(effectivePath, shown, opts.force, opts.micro, data)
+		}
+	} else {
+		initPlan := plan.Init
+		if opts.micro {
+			initPlan = plan.InitMicro
+		}
+		initErr = initPlan(effectivePath, shown, opts.force)
+	}
+	if initErr != nil {
+		fmt.Fprintln(os.Stderr, "plan init:", initErr)
+		return 1
+	}
+	action := "init"
+	if opts.micro {
+		action = "micro"
+	}
+	notePlan(action, effectivePath, nil)
+	fmt.Printf("wrote %s\n", effectivePath)
+	return 0
+}
+
+func runPlanExport(root, effectivePath string, fs *flag.FlagSet, opts *planOptions) int {
+	covered := opts.commit
+	if !flagSet(fs, "commit") {
+		out, err := exec.Command("git", "-C", root, "rev-parse", "--short", "HEAD").Output()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "plan export: no commit to name: pass --commit <sha>")
+			return 1
+		}
+		covered = strings.TrimSpace(string(out))
+	}
+	out, err := plan.ExportFile(effectivePath, covered)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "plan export:", err)
+		return 1
+	}
+	fmt.Print(out)
+	return 0
+}
+
+func collectPlanCheckProblems(effectivePath string, opts *planOptions) ([]string, []string, int) {
+	problems, err := plan.CheckChange(effectivePath, opts.baseRef)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "plan check:", err)
+		return nil, nil, 1
+	}
+	if opts.report != "" {
+		unrecorded, err := unrecordedReportCitations(effectivePath, opts.report)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "plan check:", err)
+			return nil, nil, 1
+		}
+		problems = append(problems, unrecorded...)
+	}
+	if opts.pins {
+		problems = append(problems, pinProblems(effectivePath)...)
+	}
+	if opts.baseRef != "" {
+		problems = append(problems, causalityProblems(effectivePath, opts.baseRef)...)
+	}
+	var unproven []string
+	if opts.replay {
+		if opts.replayTimeout <= 0 {
+			fmt.Fprintln(os.Stderr, "plan check: --replay-timeout must be positive")
+			return nil, nil, 2
+		}
+		replayProblems, reports := replayFindings(effectivePath, opts.replayTimeout)
+		problems = append(problems, replayProblems...)
+		unproven = reports
+	}
+	return problems, unproven, 0
+}
+
+func runPlanCheck(effectivePath string, opts *planOptions) int {
+	problems, unproven, code := collectPlanCheckProblems(effectivePath, opts)
+	if code != 0 {
+		return code
+	}
+	notice := ""
+	if data, readErr := os.ReadFile(effectivePath); readErr == nil {
+		notice = plan.RequestNotice(string(data))
+	}
+	for _, p := range problems {
+		fmt.Fprintf(os.Stderr, "%s: %s\n", effectivePath, p)
+	}
+	for _, p := range unproven {
+		fmt.Printf("%s: %s\n", effectivePath, p)
+	}
+	if notice != "" {
+		fmt.Println(notice)
+	}
+	problemCount := len(problems)
+	notePlan("check", effectivePath, &problemCount)
+	if len(problems) != 0 {
+		return 1
+	}
+	fmt.Printf("%s: well formed\n", effectivePath)
+	return 0
+}
+
+func runPlanCount(effectivePath string, jsonOut bool) int {
+	// A machine-readable count of the plan's rows, for the hosts that ask whether a run recorded anything
+	// (#398): the plan is what every later reader sees.
+	data, err := os.ReadFile(effectivePath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "plan count:", err)
+		return 1
+	}
+	_, findingsRows := plan.Table(string(data), "Findings")
+	_, evidenceRows := plan.Table(string(data), "Evidence ledger")
+	if jsonOut {
+		out, _ := json.Marshal(map[string]int{"findings": len(findingsRows), "evidence": len(evidenceRows)})
+		return writeJSONDocument("plan count", os.Stdout, out)
+	}
+	fmt.Printf("%d finding(s), %d evidence row(s)\n", len(findingsRows), len(evidenceRows))
+	return 0
+}
+
+func runPlanAddFinding(root, effectivePath string, opts *planOptions) int {
+	// A flag the row cannot be built without is a usage error, not a plan-side refusal: nothing has
+	// been read yet, and the operator still holds the whole command on the line. --test is conditional
+	// on the status and is answered by the plan package, which also knows whether the table carries
+	// the column at all.
+	for _, req := range []struct{ flag, value string }{
+		{"location", opts.location}, {"severity", opts.severity}, {"data-safe", opts.dataSafe},
+		{"evidence", opts.evidence}, {"status", opts.status}, {"verdict-by", opts.verdictBy}, {"reason", opts.reason},
+	} {
+		if strings.TrimSpace(req.value) == "" {
+			fmt.Fprintf(os.Stderr, "plan add-finding: --%s is required\n", req.flag)
+			return 2
+		}
+	}
+	if refuseIgnoredPlanWrite(root, "add-finding", effectivePath) {
+		return 1
+	}
+	line, rowID, err := plan.AddFindingID(effectivePath, plan.Finding{
+		ID: opts.id, Location: opts.location, Severity: opts.severity, DataSafe: opts.dataSafe,
+		Evidence: opts.evidence, Test: opts.test, Status: opts.status, VerdictBy: opts.verdictBy,
+		Reason: opts.reason, Fingerprint: opts.fingerprint, Causality: opts.causality, Reproduction: opts.reproduction,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "plan add-finding:", err)
+		// The package owns the vocabulary, so it owns the split: a value it refuses is a malformed
+		// invocation (2), anything else is the plan refusing the row (1).
+		if errors.Is(err, plan.ErrUsage) {
+			return 2
+		}
+		return 1
+	}
+	notePlan("add-finding", effectivePath, nil)
+	fmt.Printf("added %s to %s at line %d\n", rowID, effectivePath, line)
+	return 0
+}
+
+func runPlanSettle(root, effectivePath string, opts *planOptions) int {
+	// The row is named, not discovered. A value the vocabulary does not carry is a malformed invocation
+	// (2); an id the plan does not hold is the plan's refusal (1), and the plan is left byte-identical.
+	if strings.TrimSpace(opts.id) == "" {
+		fmt.Fprintln(os.Stderr, "plan settle: --id is required")
+		return 2
+	}
+	if strings.TrimSpace(opts.status) == "" {
+		fmt.Fprintln(os.Stderr, "plan settle: --status is required")
+		return 2
+	}
+	if refuseIgnoredPlanWrite(root, "settle", effectivePath) {
+		return 1
+	}
+	line, err := plan.Settle(effectivePath, plan.SettleEdit{
+		ID: opts.id, Status: opts.status, Test: opts.test, Reason: opts.reason, VerdictBy: opts.verdictBy,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "plan settle:", err)
+		if errors.Is(err, plan.ErrUsage) {
+			return 2
+		}
+		return 1
+	}
+	notePlan("settle", effectivePath, nil)
+	fmt.Printf("settled %s in %s at line %d\n", opts.id, effectivePath, line)
+	return 0
+}
+
+func runPlanAddEvidence(root, effectivePath string, opts *planOptions) int {
+	for _, req := range []struct{ flag, value string }{
+		{"claim", opts.claim}, {"executed", opts.executed}, {"observed", opts.observedText},
+	} {
+		if strings.TrimSpace(req.value) == "" {
+			fmt.Fprintf(os.Stderr, "plan add-evidence: --%s is required\n", req.flag)
+			return 2
+		}
+	}
+	// The Admit cell is held to the checks plan admit runs before spawning anything, so a row this writes is
+	// never one admit refuses for its command. A row without --admit is still an observation, recorded for a
+	// human to read; admit reports it as no-admit-command.
+	if strings.TrimSpace(opts.admitCommand) != "" {
+		if reason, detail := admitCommandProblem(opts.id, opts.admitCommand); reason != "" {
+			fmt.Fprintf(os.Stderr, "plan add-evidence: --admit: %s [%s]\n", detail, reason)
+			return 2
+		}
+	}
+	if refuseIgnoredPlanWrite(root, "add-evidence", effectivePath) {
+		return 1
+	}
+	line, rowID, err := plan.AddEvidenceID(effectivePath, plan.Evidence{
+		ID: opts.id, Claim: opts.claim, Executed: opts.executed, Admit: opts.admitCommand, Inputs: opts.inputs,
+		Observed: opts.observedText, Normalize: opts.normalize, Mutate: opts.mutate, Expect: opts.expect,
+		Control: opts.control, Reproduction: opts.reproduction, Label: opts.label,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "plan add-evidence:", err)
+		if errors.Is(err, plan.ErrUsage) {
+			return 2
+		}
+		return 1
+	}
+	notePlan("add-evidence", effectivePath, nil)
+	fmt.Printf("added %s to %s at line %d\n", rowID, effectivePath, line)
+	return 0
 }
 
 // runPlanAdmit decides every row of the plan's Evidence ledger. Without --record it reads the plan and
