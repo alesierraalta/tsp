@@ -1,8 +1,9 @@
 {
-  "fingerprint": "sha256:76f6ced98cbb3fe587053dc59fb979bb5699ca91222e94e1c52ac36e24db16d2",
+  "fingerprint": "sha256:03ff0db2c3432dfaf6b856b56f490476c8e22c6bdd60d74809df7c8b187f73a7",
   "files": [
-    "cmd/tsp/feedback.go"
+    "cmd/tsp/bench.go",
+    "cmd/tsp/bench_run.go"
   ],
-  "reason": "behavior-preserving split of runFeedback into one function per feedback action; the new tests characterize existing branches and pass on origin/main by design; the full cmd/tsp suite passes",
-  "recorded": "2026-12-21T15:49:58Z"
+  "reason": "behavior-preserving split of runBenchRun into a dispatcher plus named steps (named return and deferred cleanup kept); the 10 new tests characterize existing flag guards and pass on origin/main by design; the full cmd/tsp suite passes",
+  "recorded": "2026-12-21T16:50:05Z"
 }
