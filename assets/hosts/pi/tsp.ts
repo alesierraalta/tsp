@@ -1618,8 +1618,12 @@ function cleanUpChildTests(
     if (restored.length > 0) {
       lines.unshift(`- restored from the before snapshot: ${formatSummaryList(restored, "none")}`);
       for (const path of restored) {
-        const dest = lastMovedBackups.get(`${worktree}\0${path}`);
-        if (dest !== undefined) lines.push(`- moved to backup: ${dest}`);
+        const key = `${worktree}\0${path}`;
+        const dest = lastMovedBackups.get(key);
+        if (dest !== undefined) {
+          lastMovedBackups.delete(key);
+          lines.push(`- moved to backup: ${dest}`);
+        }
       }
     }
     if (left.length > 0) {
@@ -1720,16 +1724,31 @@ function formatVerifiedSummary(redcheck: RedcheckFacts, check: CheckFacts): stri
 function formatUnverifiedSummary(reason: string, unverifiedTests: readonly string[], extra: readonly string[] = []): string {
   const header = `TSP summary: not verified: ${stripControls(reason).trim() || "incomplete run"}`;
   const unverifiedLine = `- test files left unverified: ${formatSummaryList(unverifiedTests, "none")}`;
-  const isPinned = (line: string): boolean => line.includes("undo script:") || line.includes("- moved to backup:");
-  const pinned = extra.filter(isPinned);
-  const rest = extra.filter((line) => !isPinned(line));
-  if (pinned.length === 0) {
-    return capChars([header, unverifiedLine, ...rest].join("\n"), MAX_SUMMARY_CHARS);
+  const isUndoScript = (line: string): boolean => line.includes("undo script:");
+  const isMoved = (line: string): boolean => line.startsWith("- moved to backup: ");
+  const undoLines = extra.filter(isUndoScript);
+  const movedLines = extra.filter(isMoved);
+  const rest = extra.filter((line) => !isUndoScript(line) && !isMoved(line));
+
+  const pinned = [...undoLines];
+  const movedDirMatch = movedLines[0]?.match(/(\/[^\s]*tsp-timeout-backup-[^/\s]+)/);
+  const collapsedMoved = movedLines.length > 0 && movedDirMatch
+    ? `- moved ${movedLines.length} files to backup: ${movedDirMatch[1]}`
+    : movedLines.length > 0
+      ? `- moved ${movedLines.length} files to backup`
+      : undefined;
+
+  const baseBody = [header, unverifiedLine, ...rest].join("\n");
+  const fullWithMoved = [...[baseBody], ...movedLines, ...pinned].join("\n");
+  if (fullWithMoved.length <= MAX_SUMMARY_CHARS) {
+    return fullWithMoved;
   }
-  const fixedTail = `\n${pinned.join("\n")}`;
-  const budget = Math.max(0, MAX_SUMMARY_CHARS - fixedTail.length);
-  const body = capChars([header, unverifiedLine, ...rest].join("\n"), budget);
-  return `${body}${fixedTail}`;
+
+  const tailLines = [...(collapsedMoved === undefined ? [] : [collapsedMoved]), ...pinned];
+  const fixedTail = tailLines.length > 0 ? `\n${tailLines.join("\n")}` : "";
+  const budget = Math.max(header.length, MAX_SUMMARY_CHARS - fixedTail.length);
+  const cappedBody = capChars(baseBody, budget);
+  return `${cappedBody}${fixedTail}`;
 }
 
 export interface OfferOptions {
@@ -1898,6 +1917,7 @@ export const repoProbe: RepoProbe = {
     return out.split("\n").map((line) => line.trim()).filter((path) => path !== "");
   },
   restore(cwd, paths) {
+    lastMovedBackups.clear();
     const done: string[] = [];
     const cwdPrefixOut = gitOut(cwd, ["rev-parse", "--show-prefix"]);
     if (cwdPrefixOut === undefined) return done;

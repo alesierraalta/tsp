@@ -4598,6 +4598,98 @@ test("issue 737 round-3 (4): summary prints backup path when repoProbe.restore m
   }
 });
 
+test("issue 737 round-4 (1): later checkout restore never prints a previous run's moved-to-backup path", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-737-r4-1-"));
+  const { createHash } = await import("node:crypto");
+  const { repoProbe } = await import("./tsp.ts");
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    const trackedRel = "src/tracked_test.go";
+    writeFileSync(join(dir, "src/a.go"), "package src\n");
+    writeFileSync(join(dir, trackedRel), "package src // head\n");
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["add", "src/a.go", trackedRel], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+    const sha = (s) => createHash("sha1").update(s).digest("hex");
+
+    // Run 1: trackedRel is absent from HEAD? No, use a separate untracked first:
+    // Simulate run 1 having moved trackedRel (e.g., before a commit) or same path across two calls:
+    const movedRel = "src/same_name_test.go";
+    writeFileSync(join(dir, movedRel), "package src // untracked\n");
+    const first = repoProbe.restore(dir, [movedRel]);
+    assert.deepEqual(first, [movedRel]);
+
+    // Now commit movedRel so run 2 restores it via `git checkout HEAD --`, NOT move-to-backup
+    writeFileSync(join(dir, movedRel), "package src // committed\n");
+    execFileSync("git", ["add", movedRel], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "add same_name_test"], { cwd: dir });
+    let files = new Map([["src/a.go", "1"]]);
+    const h = offerHarness({
+      cwd: dir,
+      probe: {
+        state: () => ({ head: "base", files: new Map(files) }),
+        committed: () => [],
+        restore: (cwd, paths) => repoProbe.restore(cwd, paths),
+      },
+      spawnPi: async () => {
+        writeFileSync(join(dir, movedRel), "package src // child edited\n");
+        files = new Map([["src/a.go", "1"], [movedRel, sha("package src // child edited\n")]]);
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    const summary = h.sent[0] ?? "";
+    assert.doesNotMatch(summary, /- moved to backup:/, `stale backup path from previous run must not be printed: ${summary}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("issue 737 round-4 (2): many moved-to-backup lines collapse so header stays within MAX_SUMMARY_CHARS", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-737-r4-2-"));
+  const { createHash } = await import("node:crypto");
+  const { repoProbe, MAX_SUMMARY_CHARS } = await import("./tsp.ts");
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/a.go"), "package src\n");
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["add", "src/a.go"], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+    const sha = (s) => createHash("sha1").update(s).digest("hex");
+    let files = new Map([["src/a.go", "1"]]);
+    const h = offerHarness({
+      cwd: dir,
+      probe: {
+        state: () => ({ head: "base", files: new Map(files) }),
+        committed: () => [],
+        restore: (cwd, paths) => repoProbe.restore(cwd, paths),
+      },
+      spawnPi: async () => {
+        const next = new Map(files);
+        for (let i = 0; i < 30; i++) {
+          const rel = `src/child_many_moved_padding_padding_padding_${i}_test.go`;
+          const bytes = `package src // ${i}\n`;
+          writeFileSync(join(dir, rel), bytes);
+          next.set(rel, sha(bytes));
+        }
+        files = next;
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    const summary = h.sent[0] ?? "";
+    assert.ok(summary.startsWith("TSP summary: not verified:"), `header must be preserved: ${summary}`);
+    assert.ok(summary.length <= MAX_SUMMARY_CHARS, `summary must fit in MAX_SUMMARY_CHARS (${summary.length} > ${MAX_SUMMARY_CHARS})`);
+    assert.match(summary, /moved 30 files to backup:/, `many moved lines must collapse to one summary line: ${summary}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a non-timeout failure never restores anything (#701 S2)", async () => {
   const run = probeTimeoutRun({ restore: (paths) => paths });
   const h = offerHarness({ probe: run.probe, spawnPi: async () => { run.childWrites(); return { code: 2, timedOut: false, aborted: false }; } });
