@@ -1394,14 +1394,57 @@ function isInsideWorktree(cwd: string, targetPath: string): boolean {
   }
 }
 
-function ensureBackupDir(backupDirRef: { dir: string | undefined }): string | undefined {
+const MAX_BACKUP_ROOT_CHARS = 1024;
+
+interface BackupDirRef { dir: string | undefined; reason?: string }
+
+function ensureBackupDir(backupDirRef: BackupDirRef): string | undefined {
   try {
     if (backupDirRef.dir === undefined) {
-      backupDirRef.dir = mkdtempSync(join(tmpdir(), "tsp-timeout-backup-"));
+      const tmp = tmpdir();
+      let root: string;
+      if (tmp.length <= MAX_BACKUP_ROOT_CHARS) {
+        root = tmp;
+      } else {
+        const home = homedir();
+        if (!home || !isAbsolute(home)) {
+          backupDirRef.reason = "HOME is empty or not absolute";
+          return undefined;
+        }
+        root = join(home, ".tsp-backups");
+        let exists = false;
+        try {
+          const st = lstatSync(root);
+          if (st.isSymbolicLink()) {
+            backupDirRef.reason = `${root} is a symlink`;
+            return undefined;
+          }
+          if (!st.isDirectory()) {
+            backupDirRef.reason = `${root} is not a directory`;
+            return undefined;
+          }
+          const uid = process.getuid?.();
+          if (uid !== undefined && st.uid !== uid) {
+            backupDirRef.reason = `${root} is not owned by the current user`;
+            return undefined;
+          }
+          exists = true;
+        } catch (err: unknown) {
+          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+        }
+        if (!exists) {
+          mkdirSync(root, { mode: 0o700 });
+        }
+        try { chmodSync(root, 0o700); } catch { /* best effort on non-POSIX */ }
+      }
+      backupDirRef.dir = mkdtempSync(join(root, "tsp-timeout-backup-"));
       try { chmodSync(backupDirRef.dir, 0o700); } catch { /* best effort on non-POSIX */ }
     }
     return backupDirRef.dir;
-  } catch {
+  } catch (err: unknown) {
+    if (backupDirRef.reason === undefined) {
+      backupDirRef.reason = err instanceof Error ? err.message : String(err);
+    }
     return undefined;
   }
 }
@@ -1560,7 +1603,7 @@ function cleanUpChildTests(
   const childOwn = unverified.filter((path) => before !== undefined && !before.has(path));
   const heldBefore = unverified.filter((path) => before === undefined || before.has(path));
   const lines: string[] = [];
-  const backupDirRef: { dir: string | undefined } = { dir: undefined };
+  const backupDirRef: BackupDirRef = { dir: undefined };
   const unbacked: string[] = [];
 
   for (const path of heldBefore) {
@@ -1634,6 +1677,7 @@ function cleanUpChildTests(
     }
     if (left.length > 0) {
       const undoCmds: string[] = [];
+      let backupDirFailed = false;
       for (const path of left) {
         const repoRel = cwdPrefix === undefined ? undefined : safeRepoRelPath(worktreeRoot, cwdPrefix, path);
         if (repoRel === undefined) {
@@ -1649,26 +1693,37 @@ function cleanUpChildTests(
             undoCmds.push(`mkdir -p -- ${shellQuote(dirname(dest))} && mv -- ${shellQuote(abs)} ${shellQuote(dest)}`);
             continue;
           }
+          backupDirFailed = true;
+          continue;
         }
         undoCmds.push(`git -C ${shellQuote(worktree)} checkout HEAD -- ${shellQuote(path)}`);
       }
-      const undoLine = `- could not restore: ${formatSummaryList(left, "none")}; undo with: ${undoCmds.join(" ; ")}`;
-      const projectedLength = baseHeaderLength + 1 + [...lines, undoLine].join("\n").length;
-      if (projectedLength > MAX_SUMMARY_CHARS) {
-        const dir = ensureBackupDir(backupDirRef);
-        if (dir !== undefined) {
-          const scriptPath = join(dir, "undo.sh");
-          try {
-            writeFileSync(scriptPath, `#!/bin/sh\nset -e\n${undoCmds.join("\n")}\n`, { mode: 0o700 });
-            undoScript = scriptPath;
-          } catch {
+      const noBackupLine = (): string =>
+        `- no backup dir: ${stripControls(backupDirRef.reason ?? "unavailable").trim() || "unavailable"}; files were left as the child left them`;
+      if (undoCmds.length === 0 && backupDirFailed) {
+        lines.push(`- could not restore: ${formatSummaryList(left, "none")}`);
+        lines.push(noBackupLine());
+      } else {
+        const undoLine = `- could not restore: ${formatSummaryList(left, "none")}; undo with: ${undoCmds.join(" ; ")}`;
+        const projectedLength = baseHeaderLength + 1 + [...lines, undoLine].join("\n").length;
+        if (projectedLength > MAX_SUMMARY_CHARS || tmpdir().length > MAX_BACKUP_ROOT_CHARS) {
+          const dir = ensureBackupDir(backupDirRef);
+          if (dir !== undefined) {
+            const scriptPath = join(dir, "undo.sh");
+            try {
+              writeFileSync(scriptPath, `#!/bin/sh\nset -e\n${undoCmds.join("\n")}\n`, { mode: 0o700 });
+              undoScript = scriptPath;
+            } catch {
+              lines.push(`- could not restore: ${formatSummaryList(left, "none")}`);
+            }
+          } else {
             lines.push(`- could not restore: ${formatSummaryList(left, "none")}`);
+            lines.push(noBackupLine());
           }
         } else {
-          lines.push(`- could not restore: ${formatSummaryList(left, "none")}`);
+          lines.push(undoLine);
+          if (backupDirFailed) lines.push(noBackupLine());
         }
-      } else {
-        lines.push(undoLine);
       }
     }
   } else if (safeChildOwn.length > 0) {
@@ -1727,6 +1782,17 @@ function formatVerifiedSummary(redcheck: RedcheckFacts, check: CheckFacts): stri
   return capChars([...facts, ...openFindingsLines(check, room)].join("\n"), MAX_SUMMARY_CHARS);
 }
 
+function fitWholeNamesLine(prefix: string, items: readonly string[], budget: number): string {
+  if (items.length === 0) return `${prefix}none`;
+  const full = `${prefix}${items.join(", ")}`;
+  if (full.length <= budget) return full;
+  for (let k = items.length - 1; k >= 1; k--) {
+    const candidate = `${prefix}${items.slice(0, k).join(", ")}, (+${items.length - k} more)`;
+    if (candidate.length <= budget) return candidate;
+  }
+  return `${prefix}(+${items.length} more)`;
+}
+
 function formatUnverifiedSummary(
   reason: string,
   unverifiedTests: readonly string[],
@@ -1734,9 +1800,13 @@ function formatUnverifiedSummary(
   structured?: { moved?: readonly RestoreMovedEntry[]; undoScript?: string },
 ): string {
   const header = `TSP summary: not verified: ${stripControls(reason).trim() || "incomplete run"}`;
-  const unverifiedLine = `- test files left unverified: ${formatSummaryList(unverifiedTests, "none")}`;
+  const unverifiedPrefix = "- test files left unverified: ";
+  const unverifiedLine = `${unverifiedPrefix}${formatSummaryList(unverifiedTests, "none")}`;
   const moved = structured?.moved ?? [];
   const undoLine = structured?.undoScript === undefined ? undefined : `- undo script: ${structured.undoScript}`;
+  const unlistedHint = structured?.undoScript === undefined ? undefined : "- unlisted files are in undo.sh";
+  const hasTruncatedUnverified = unverifiedLine.endsWith(" more)");
+  const extraHint = hasTruncatedUnverified && unlistedHint !== undefined ? [unlistedHint] : [];
 
   const movedLines = moved.map((m) => `- moved to backup: ${m.dest}`);
   const byDir = new Map<string, number>();
@@ -1746,15 +1816,32 @@ function formatUnverifiedSummary(
   );
 
   const baseBody = [header, unverifiedLine, ...extra].join("\n");
-  const tailFull = [...movedLines, ...(undoLine === undefined ? [] : [undoLine])];
+  const tailFull = [...movedLines, ...extraHint, ...(undoLine === undefined ? [] : [undoLine])];
   const full = tailFull.length > 0 ? `${baseBody}\n${tailFull.join("\n")}` : baseBody;
   if (full.length <= MAX_SUMMARY_CHARS) return full;
 
-  const mandatory = [header, ...(undoLine === undefined ? [] : [undoLine])];
+  const mandatory = [header, unverifiedLine, ...extraHint, ...(undoLine === undefined ? [] : [undoLine])];
   const mandatoryText = mandatory.join("\n");
-  if (mandatoryText.length >= MAX_SUMMARY_CHARS) return mandatoryText;
+  if (mandatoryText.length > MAX_SUMMARY_CHARS) {
+    const tailCandidates = undoLine === undefined
+      ? [""]
+      : [
+          ...(unlistedHint === undefined ? [] : [`\n${unlistedHint}\n${undoLine}`]),
+          `\n${undoLine}`,
+          `\n- undo script: path omitted (exceeds summary limit); unlisted files are in undo.sh`,
+        ];
+    for (const tail of tailCandidates) {
+      const budget = MAX_SUMMARY_CHARS - header.length - 1 - tail.length;
+      if (budget >= unverifiedPrefix.length + 10) {
+        const fitted = fitWholeNamesLine(unverifiedPrefix, unverifiedTests, budget);
+        const result = `${header}\n${fitted}${tail}`;
+        if (result.length <= MAX_SUMMARY_CHARS) return result;
+      }
+    }
+    return capChars(header, MAX_SUMMARY_CHARS);
+  }
 
-  const tailCollapsed = [...collapsedMoved, ...(undoLine === undefined ? [] : [undoLine])];
+  const tailCollapsed = [...collapsedMoved, ...extraHint, ...(undoLine === undefined ? [] : [undoLine])];
   const collapsedText = tailCollapsed.length > 0 ? `\n${tailCollapsed.join("\n")}` : "";
   const remaining = MAX_SUMMARY_CHARS - collapsedText.length;
   if (remaining >= header.length) {
@@ -1934,7 +2021,7 @@ export const repoProbe: RepoProbe = {
     const cwdPrefix = cwdPrefixOut.trim();
     const worktreeRoot = gitOut(cwd, ["rev-parse", "--show-toplevel"])?.trim();
     if (!worktreeRoot) return { restored: done, moved };
-    const backupDirRef: { dir: string | undefined } = { dir: undefined };
+    const backupDirRef: BackupDirRef = { dir: undefined };
     for (const path of paths) {
       const repoRel = safeRepoRelPath(worktreeRoot, cwdPrefix, path);
       if (repoRel === undefined) continue;
