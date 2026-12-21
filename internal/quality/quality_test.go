@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -51,10 +52,17 @@ func (r *repo) deps() Deps {
 					}
 					return strings.Join(names, "\n"), nil
 				}
-				if len(r.hunks) == 1 {
-					for _, hunk := range r.hunks {
-						return hunk, nil
+				if len(r.hunks) > 0 {
+					names := make([]string, 0, len(r.hunks))
+					for name := range r.hunks {
+						names = append(names, name)
 					}
+					sort.Strings(names)
+					var joined strings.Builder
+					for _, name := range names {
+						joined.WriteString(r.hunks[name])
+					}
+					return joined.String(), nil
 				}
 				return "", nil
 			}
@@ -557,5 +565,79 @@ func TestMovedPreexistingDuplicationNotReported(t *testing.T) {
 	}
 	if !gotDup {
 		t.Fatalf("findings = %+v, want duplication finding for newly created duplicate", rep2.Findings)
+	}
+}
+
+// A change that adds a third copy of a block that was already duplicated in the base still copies a block
+// inside the change, and the probe must report it. Counting how many copies the base held only tells a
+// pre-existing pair apart from a new copy when it is compared with the copies the change leaves.
+func TestDuplicationReportsACopyAddedToAPreexistingPair(t *testing.T) {
+	block := "const value = compute(input);\nstore(value);\nupdate(value);\nflush(value);\nlog(value);\nprint(value);\n"
+	baseBody := "function run() {\n" + block + block + "}\n"
+	body := "function run() {\n" + block + block + block + "}\n"
+	r := newRepo(t, map[string]string{"web/app.js": body})
+	r.baseFiles = map[string]string{"web/app.js": baseBody}
+	// The third copy occupies new-side lines 14..19; the other two copies are untouched base lines.
+	r.hunks["web/app.js"] = "diff --git a/web/app.js b/web/app.js\n--- a/web/app.js\n+++ b/web/app.js\n@@ -0,0 +14,6 @@\n+const value = compute(input);\n"
+	rep, err := Run(context.Background(), Options{Cwd: r.dir, Base: "main", MaxComplexity: 99, MaxFunctionLines: 99, MaxFileLines: 99, DupWindow: 6, Deps: r.deps()})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	var found bool
+	for _, f := range rep.Findings {
+		if f.Rule == RuleDuplication && f.File == "web/app.js" && f.Line >= 14 && f.Line <= 19 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("findings = %+v, want a duplication finding for the copy added at web/app.js:14", rep.Findings)
+	}
+}
+
+// A new function copied verbatim from one still present in the base is not code moved unchanged: the
+// original remains, so the change added a function over the length bar. A base-body hash that only asks
+// "did this text exist before" hides the copy instead of measuring what the change added.
+func TestFunctionLengthReportsANewFunctionCopiedFromAnUnchangedOne(t *testing.T) {
+	longFunc := "func original() {\n\t_ = 1\n\t_ = 1\n\t_ = 1\n\t_ = 1\n\t_ = 1\n\t_ = 1\n}\n"
+	baseA := "package p\n\n" + longFunc
+	currentA := baseA + "\nvar _ = 1\n"
+	currentB := "package q\n\n" + longFunc
+	r := newRepo(t, map[string]string{
+		"pkg1/a.go": currentA,
+		"pkg2/b.go": currentB,
+	})
+	r.baseFiles = map[string]string{"pkg1/a.go": baseA}
+	// a.go only changes after its function (line 12); b.go is the new file and touches the copied function.
+	r.hunks["pkg1/a.go"] = "diff --git a/pkg1/a.go b/pkg1/a.go\n--- a/pkg1/a.go\n+++ b/pkg1/a.go\n@@ -0,0 +12,1 @@\n+var _ = 1\n"
+	r.hunks["pkg2/b.go"] = "diff --git a/pkg2/b.go b/pkg2/b.go\n--- a/pkg2/b.go\n+++ b/pkg2/b.go\n@@ -0,0 +1,10 @@\n+package q\n"
+	rep, err := Run(context.Background(), Options{Cwd: r.dir, Base: "main", MaxComplexity: 99, MaxFunctionLines: 5, MaxFileLines: 99, DupWindow: 99, Deps: r.deps()})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	var found bool
+	for _, f := range rep.Findings {
+		if f.Rule == RuleFunctionLength && f.File == "pkg2/b.go" && f.Line == 3 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("findings = %+v, want a function-length finding for the copied function at pkg2/b.go:3", rep.Findings)
+	}
+}
+
+// *_test.go files are not measured: the bar governs shipped code. A duplicated block in a Go test file is
+// not a quality-probe finding, whether the probe measures other files or nothing at all.
+func TestGoTestFilesAreNotMeasured(t *testing.T) {
+	block := "const value = compute(input);\nstore(value);\nupdate(value);\nflush(value);\nlog(value);\nprint(value);\n"
+	r := newRepo(t, map[string]string{"p/p_test.go": "package p\n\nfunc TestDuplicated(t *testing.T) {\n\t" + strings.ReplaceAll(block, "\n", "\t\n") + "\t" + strings.ReplaceAll(block, "\n", "\t\n") + "}\n"})
+	r.status = "?? p/p_test.go\x00"
+	rep, err := Run(context.Background(), Options{Cwd: r.dir, MaxComplexity: 99, MaxFunctionLines: 99, MaxFileLines: 99, DupWindow: 6, Deps: r.deps()})
+	if err != nil && !errors.Is(err, ErrUnusable) {
+		t.Fatalf("run: %v", err)
+	}
+	for _, f := range rep.Findings {
+		if f.File == "p/p_test.go" {
+			t.Fatalf("findings = %+v, want *_test.go files not measured", rep.Findings)
+		}
 	}
 }
