@@ -5507,3 +5507,95 @@ test("summary enforces MAX_SUMMARY_CHARS cap and stays well-formed (S3)", async 
   assert.match(summary, /check verdict:/);
   assert.match(summary, /open findings:/);
 });
+
+test("issue 737: a timeout summary still names the changed test file when the backup path alone exceeds the cap", async () => {
+  const base = mkdtempSync(join(tmpdir(), "tsp-737-long-moved-"));
+  let longTmp = base;
+  for (let i = 0; i < 24; i++) longTmp = join(longTmp, "d".repeat(90));
+  mkdirSync(longTmp, { recursive: true });
+  const dir = mkdtempSync(join(tmpdir(), "tsp-737-long-moved-repo-"));
+  const { createHash } = await import("node:crypto");
+  const { repoProbe } = await import("./tsp.ts");
+  const origTmp = process.env.TMPDIR;
+  try {
+    process.env.TMPDIR = longTmp;
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/a.go"), "package src\n");
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["add", "src/a.go"], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+    const sha = (s) => createHash("sha1").update(s).digest("hex");
+    const childRel = "src/child_long_moved_test.go";
+    const childBytes = "package src // child\n";
+    let files = new Map([["src/a.go", "1"]]);
+    const h = offerHarness({
+      cwd: dir,
+      probe: {
+        state: () => ({ head: "base", files: new Map(files) }),
+        committed: () => [],
+        restore: (cwd, paths) => repoProbe.restore(cwd, paths),
+      },
+      spawnPi: async () => {
+        writeFileSync(join(dir, childRel), childBytes);
+        files = new Map([["src/a.go", "1"], [childRel, sha(childBytes)]]);
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    const summary = h.sent[0] ?? "";
+    assert.match(summary, /child_long_moved_test\.go/, `timeout summary must name the test file the child changed: ${summary}`);
+  } finally {
+    if (origTmp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = origTmp;
+    rmSync(base, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("issue 737: a timeout summary keeps the exact undo script path within the cap when TMPDIR is long", async () => {
+  const base = mkdtempSync(join(tmpdir(), "tsp-737-long-undo-"));
+  let longTmp = base;
+  for (let i = 0; i < 24; i++) longTmp = join(longTmp, "d".repeat(90));
+  mkdirSync(longTmp, { recursive: true });
+  const dir = mkdtempSync(join(tmpdir(), "tsp-737-long-undo-repo-"));
+  const { createHash } = await import("node:crypto");
+  const { MAX_SUMMARY_CHARS } = await import("./tsp.ts");
+  const origTmp = process.env.TMPDIR;
+  try {
+    process.env.TMPDIR = longTmp;
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/a.go"), "package src\n");
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["add", "src/a.go"], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+    const sha = (s) => createHash("sha1").update(s).digest("hex");
+    const childRel = "src/child_long_undo_test.go";
+    const childBytes = "package src // child\n";
+    let files = new Map([["src/a.go", "1"]]);
+    const h = offerHarness({
+      cwd: dir,
+      probe: { state: () => ({ head: "base", files: new Map(files) }), committed: () => [] },
+      spawnPi: async () => {
+        writeFileSync(join(dir, childRel), childBytes);
+        files = new Map([["src/a.go", "1"], [childRel, sha(childBytes)]]);
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    const summary = h.sent[0] ?? "";
+    assert.ok(summary.length <= MAX_SUMMARY_CHARS, `summary must fit in MAX_SUMMARY_CHARS (${summary.length})`);
+    const match = summary.match(/undo script: (\/[^\n]+undo\.sh)/);
+    assert.ok(match, `timeout summary must print the exact undo script path: ${summary}`);
+    assert.equal(existsSync(match[1]), true, "the printed undo script must exist on disk");
+  } finally {
+    if (origTmp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = origTmp;
+    rmSync(base, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+

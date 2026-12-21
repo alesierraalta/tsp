@@ -1394,10 +1394,18 @@ function isInsideWorktree(cwd: string, targetPath: string): boolean {
   }
 }
 
+const MAX_BACKUP_ROOT_CHARS = 1024;
+
 function ensureBackupDir(backupDirRef: { dir: string | undefined }): string | undefined {
   try {
     if (backupDirRef.dir === undefined) {
-      backupDirRef.dir = mkdtempSync(join(tmpdir(), "tsp-timeout-backup-"));
+      const tmp = tmpdir();
+      const root = tmp.length <= MAX_BACKUP_ROOT_CHARS ? tmp : join(homedir(), ".tsp-backups");
+      if (root !== tmp) {
+        mkdirSync(root, { recursive: true, mode: 0o700 });
+        try { chmodSync(root, 0o700); } catch { /* best effort on non-POSIX */ }
+      }
+      backupDirRef.dir = mkdtempSync(join(root, "tsp-timeout-backup-"));
       try { chmodSync(backupDirRef.dir, 0o700); } catch { /* best effort on non-POSIX */ }
     }
     return backupDirRef.dir;
@@ -1654,7 +1662,7 @@ function cleanUpChildTests(
       }
       const undoLine = `- could not restore: ${formatSummaryList(left, "none")}; undo with: ${undoCmds.join(" ; ")}`;
       const projectedLength = baseHeaderLength + 1 + [...lines, undoLine].join("\n").length;
-      if (projectedLength > MAX_SUMMARY_CHARS) {
+      if (projectedLength > MAX_SUMMARY_CHARS || tmpdir().length > MAX_BACKUP_ROOT_CHARS) {
         const dir = ensureBackupDir(backupDirRef);
         if (dir !== undefined) {
           const scriptPath = join(dir, "undo.sh");
@@ -1750,9 +1758,15 @@ function formatUnverifiedSummary(
   const full = tailFull.length > 0 ? `${baseBody}\n${tailFull.join("\n")}` : baseBody;
   if (full.length <= MAX_SUMMARY_CHARS) return full;
 
-  const mandatory = [header, ...(undoLine === undefined ? [] : [undoLine])];
+  const mandatory = [header, unverifiedLine, ...(undoLine === undefined ? [] : [undoLine])];
   const mandatoryText = mandatory.join("\n");
-  if (mandatoryText.length >= MAX_SUMMARY_CHARS) return mandatoryText;
+  if (mandatoryText.length >= MAX_SUMMARY_CHARS) {
+    if (undoLine !== undefined) {
+      const fallback = `${header}\n${unverifiedLine}\n- undo script: path omitted (exceeds summary limit)`;
+      if (fallback.length <= MAX_SUMMARY_CHARS) return fallback;
+    }
+    return mandatoryText;
+  }
 
   const tailCollapsed = [...collapsedMoved, ...(undoLine === undefined ? [] : [undoLine])];
   const collapsedText = tailCollapsed.length > 0 ? `\n${tailCollapsed.join("\n")}` : "";
