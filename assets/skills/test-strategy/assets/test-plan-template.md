@@ -134,6 +134,17 @@ Statuses: open · confirmed · fixed · gap-closed · rejected · wontfix.
 `confirmed` and `fixed` it owes that test. A repaired finding is settled with
 `tsp plan settle --id <id> --status fixed` when its witness passes, and `fixed` is never typed by hand.
 
+## Pre-existing diagnostics
+
+One row per `## Findings` row whose `Causality` is `pre-existing`. Record with `tsp plan add-diagnostic`
+after adding the `Evidence ledger` and `Findings` rows.
+- `Prior TSP check`: `unseen-change` · `not-in-prior-run` · `no-prior-run` · `already-known` (must carry concrete `Prior TSP evidence`).
+- `Issue decision`: `create-issue` · `already-tracked` · `wontfix` · `not-an-issue` (must carry duplicate-check / issue ref or rationale in `Issue evidence`; never open a GitHub issue without explicit human confirmation).
+Placeholders (`-`, `TBD`, `TODO`, `N/A`, `none`, `unknown`, `revisado`) and bare `pre-existing` as `Root cause` are refused. Both `tsp plan check --base <ref>` and `tsp plan gaps` fail closed when a `pre-existing` finding lacks a valid row here.
+
+| Finding id | Root cause | Prior TSP check | Prior TSP evidence | Issue decision | Issue evidence | Evidence id | Backing |
+|---|---|---|---|---|---|---|---|
+
 ## Security candidates
 
 This optional table records security dispositions separately from Findings statuses; older plans do not

@@ -48,7 +48,9 @@ every turn on the test file and its run.
    and one row per defect under
    `| Id | Finding (path:line, one line) | Severity | Data safe? | Evidence id | Pinning test (suite path :: test name) | Status |`,
    the finding cell opening with `path:line`, the pinning-test cell naming the failing test. Zero
-   defects is zero rows. Then stop: no cleanup, re-greps or re-runs.
+   defects is zero rows. For a real failure unrelated to the current change, do not dismiss it as
+   bare `pre-existing`: follow `references/plan-and-audit.md` §6e to diagnose it and record a backed
+   diagnostic. Then stop: no cleanup, re-greps or re-runs.
 
 ## References
 
@@ -56,7 +58,7 @@ Read `references/change-impact.md` for a diff.
 Read `references/environment-matrix.md` for OS, locale or flags.
 Read `references/metamorphic-testing.md` with no direct oracle.
 Read `references/model-based-testing.md` for a state machine.
-Read `references/plan-and-audit.md` for `tsp plan` or `tsp pin`.
+Read `references/plan-and-audit.md` for `tsp plan`, `tsp pin`, or unrelated real failures (§6e).
 Read `references/probe-techniques.md` for a family of inputs.
 Read `references/record-replay.md` for captured traffic.
 Read `references/screen-flows.md` for screens.

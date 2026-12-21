@@ -67,8 +67,8 @@ commands:
   bench    run the testing skill against sealed-key fixtures and score it (run | score | history |
            compare | rescore | adjudicate | gate)
   plan     write the skeleton, check the contract, name what breadth is still owed, record a
-           Findings or Evidence ledger row from flags, and admit every Evidence row
-           (init | check | gaps | upgrade | add-finding | add-evidence | admit)
+           Findings, Evidence ledger, or Pre-existing diagnostics row from flags, and admit every Evidence row
+           (init | check | gaps | upgrade | add-finding | add-evidence | add-diagnostic | settle | admit)
   check    say what this repository still owes, from git, the tests and a plan if one exists: no
            hook payload, no transcript, no host. Without a plan, changed source needs a new test that
            fails on HEAD's code (see redcheck; --suite names how to run it), a waiver
@@ -263,9 +263,10 @@ plan check [--path <path>] [--report <file|->] [--pins] [--base <ref>] [--replay
             every flag below; admit a cited row with tsp plan admit --execute --record <id>, and demote a
             claim whose command cannot run to a Hypothesis or to Status open)
            (--replay: run finding reproductions in the plan directory; a passing command is refused)
-           (--base: a row that says introduced must cite a file the change against <ref> touches; and a
-            change that touches a path .tsp-contracts.json declares published owes one Consumers: line
-            naming them, or none with the search that found none)
+           (--base: a row that says introduced must cite a file the change against <ref> touches; a row that
+            says pre-existing must have a valid row in Pre-existing diagnostics; and a change that touches a
+            path .tsp-contracts.json declares published owes one Consumers: line naming them, or none with
+            the search that found none)
            (--pins: run the test each settled Findings row names as its witness; a witness that
             passes on this code pins nothing, so the row is refused)
            (--report: every production path:line the final report cites must be a Findings row; a defect
@@ -293,6 +294,12 @@ plan add-evidence --id <id> --claim <text> --executed <text> --observed <text> [
             --mutate or --expect that plan admit would refuse before running; never writes Digest or Mode, which
             plan admit --record pins. A row without --admit is recorded but admit reports it as no-admit-command.
             A bad value exits 2; a plan that refuses the row exits 1)
+plan add-diagnostic --finding <id> --root-cause <why> --prior-tsp <unseen-change|not-in-prior-run|no-prior-run|already-known>
+           --prior-tsp-evidence <detail> --issue-decision <create-issue|already-tracked|wontfix|not-an-issue>
+           --issue-evidence <detail> --evidence <ids> --backing <detail> [--path <path>]
+           (writes one Pre-existing diagnostics row, creating the section if absent; refuses placeholders,
+            bare pre-existing as root cause, missing or non-pre-existing findings, unknown evidence ids,
+            and duplicates; never creates a GitHub issue. A bad value exits 2; a plan refusal exits 1)
 plan admit [--path <path>] [--execute] [--sandbox] [--sandbox-image <image>] [--timeout 120s] [--only <ids>] [--record <ids>]
            (dry run by default: --execute runs each admitted row's one command through sh -c;
             --record writes the freshly observed digest back into the named rows and requires

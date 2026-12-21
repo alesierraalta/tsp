@@ -24,6 +24,15 @@ finding names the promoted test that asserts the promised behaviour; a finding t
 
 Statuses: open · confirmed · fixed · gap-closed · rejected · wontfix.
 
+## Pre-existing diagnostics
+
+One row per `## Findings` row with `Causality = pre-existing` (`tsp plan add-diagnostic`).
+`Prior TSP check`: `unseen-change` · `not-in-prior-run` · `no-prior-run` · `already-known`.
+`Issue decision`: `create-issue` · `already-tracked` · `wontfix` · `not-an-issue` (never auto-open an issue; ask human confirmation first).
+
+| Finding id | Root cause | Prior TSP check | Prior TSP evidence | Issue decision | Issue evidence | Evidence id | Backing |
+|---|---|---|---|---|---|---|---|
+
 ## Evidence ledger
 
 One row per `observado` conclusion: the pinning test observed red then green, and the mutation it kills.

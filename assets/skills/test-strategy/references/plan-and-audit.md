@@ -52,6 +52,34 @@ never a fixed sleep. A leftover container, volume or image is a defect to clean 
 
 When the change is committed and has a base it will merge into, run `tsp rehearse` with `--base <upstream>` and `--suite '<suite command>'`, `--plan` with the plan path so the change's admitted evidence is replayed in each combination, and `--prs` so every open pull request into the same base is rehearsed (add `--with <ref>` for a branch that has no pull request). It merges the change onto the base, alone and next to each of them, in throwaway worktrees, and judges each combination: `clean`, `merge-conflict`, `suite-failure`, `refused-evidence` (a pinned observation no longer holds there) or `unavailable`. Report every combination that is not clean with its detail and the pull request it involves, and the `pr-selection` line saying which pull requests were rehearsed and which were skipped. `unavailable` is never a pass: an uncommitted change, a missing `gh`, or a combination that could not be built is reported as such, and the change is not called ready on that combination. A worktree protects the checkout, not the host: the suite and evidence can execute code from a companion. Use `--prs` only if all selected PR code is trusted for local execution; otherwise use `--with` only for trusted refs and mark the remaining combinations unavailable. Without a base (a repository with no upstream), say why rehearsal does not apply.
 
+## 6e. Unrelated Real Failures (Pre-existing Diagnosis)
+
+When a run uncovers a real failure that is unrelated to the current change, never dismiss it with a bare `pre-existing`, `preexistente`, or `base-only` label. Diagnose why it exists, check whether it came from an unseen change relative to a prior TSP run, triage whether an issue should be tracked, and record the backed diagnostic in `## Pre-existing diagnostics`:
+
+1. **Prove unrelated on base and real defect.** Reproduce the failure against the base revision (e.g. a clean base worktree or `git show` / base checkout) and confirm it violates a real contract or breaks a real test rather than local setup noise. Record the observed command and output with `tsp plan add-evidence`.
+2. **Diagnose the root cause.** Trace the concrete mechanism and origin using `git blame`, `git log -S`, or `git log -L` on the failing code path. State the technical reason the defect exists (commit, condition, broken invariant), never a bare causality label.
+3. **Cross-check prior TSP runs (unseen-change validation).** Inspect prior TSP artifacts before classifying:
+   - `docs/testing/test-plan.md` (existing `## Findings`, `rejected`/`wontfix` rows, `## Execution log`, baseline and finding fingerprints),
+   - `~/.config/tsp/reviews/<repo>/INDEX.tsv` when present,
+   - prior unchecked `tsp impact` dependants and commits landed since the last TSP run.
+   Classify `Prior TSP check` using the closed vocabulary with concrete `--prior-tsp-evidence`:
+   - `unseen-change`: a commit or code path changed after or outside the last TSP run's fingerprint/scope.
+   - `not-in-prior-run`: a prior TSP run existed, was checked, and did not cover this surface or file.
+   - `no-prior-run`: no prior TSP plan or review index exists for this repository.
+   - `already-known`: already captured in a prior TSP plan or review (cite the prior row ID, commit, or fingerprint).
+4. **Issue triage (human-confirmation gate).** Check whether the defect is already tracked before deciding:
+   - Search existing issues with `gh issue list --state all --search "<keywords>"` (when `gh` and a remote are available) and inspect `rejected`/`wontfix` rows in the plan.
+   - Classify `Issue decision` using the closed vocabulary with concrete `--issue-evidence`:
+     - `create-issue`: real, untracked defect. Record the duplicate search result and proposed issue title/summary. **Never execute `gh issue create` automatically**: present the root cause, prior-TSP result, and proposed issue to the human and wait for explicit confirmation before opening any GitHub issue.
+     - `already-tracked`: cite the existing issue (`#N` or URL) and the search/lookup output.
+     - `wontfix`: cite the recorded `wontfix` decision, plan row, or explicit technical rationale.
+     - `not-an-issue`: explain with concrete evidence why no issue should be opened.
+5. **Record and verify mechanically.** Execute in order:
+   - `tsp plan add-evidence ...` (record the base reproduction / diagnostic observation),
+   - `tsp plan add-finding ... --causality pre-existing --evidence <id>`,
+   - `tsp plan add-diagnostic --finding <id> --root-cause "<why>" --prior-tsp <status> --prior-tsp-evidence "<detail>" --issue-decision <decision> --issue-evidence "<detail>" --evidence <id> --backing "<detail>"`.
+   Then run `tsp plan check --base <ref>` and `tsp plan gaps`. Both fail closed if any `pre-existing` finding lacks a valid row in `## Pre-existing diagnostics` or carries placeholders (`-`, `TBD`, `TODO`, `N/A`, `none`, `unknown`, `revisado`, or bare `pre-existing` as `Root cause`).
+
 ## 7. Finish by Writing the Plan
 
 The plan is the record a later reviewer and `tsp plan gaps` read, so it is written before the chat summary: `tsp plan init` when the repository has none (`--micro` for a single function), one `tsp plan add-finding` row per defect — `--id`, `--location path:line`, `--severity`, `--data-safe`, `--evidence`, `--status`, `--verdict-by`, `--reason`, plus `--test` for a settled status — and `tsp plan check` then `tsp plan gaps` until nothing is owed. A settled row (`confirmed`, `fixed`, `gap-closed`) is accepted only over an evidence row that was run and recorded: `tsp plan admit --execute --record <id>` writes the `Digest` and `Mode` that `plan check` reads back, and `open` is the honest status for a claim whose command cannot run.
@@ -64,7 +92,7 @@ Attach a bare, single-line `--reproduction` command to every confirmed finding; 
 
 A row that names a `Pinning test` claims that test fails on this code: `tsp plan check --pins` runs each one and refuses a row whose test passes, because a witness that passes pins nothing.
 
-On a change, say whether each defect came with it: `--causality introduced` for a line this work changed, `pre-existing` for one already there, and `tsp plan check --base <ref>` refuses an `introduced` finding whose file the change does not touch.
+On a change, say whether each defect came with it: `--causality introduced` for a line this work changed, `pre-existing` for one already there. `tsp plan check --base <ref>` refuses an `introduced` finding whose file the change does not touch, and both `tsp plan check --base <ref>` and `tsp plan gaps` refuse a `pre-existing` finding that has no valid row in `## Pre-existing diagnostics` (recorded with `tsp plan add-diagnostic` per §6e).
 
 ## 8. Repair Round
 

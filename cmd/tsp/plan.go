@@ -39,13 +39,20 @@ func runPlan(args []string) int {
 	location := fs.String("location", "", "the `path:line` the finding cites (add-finding)")
 	severity := fs.String("severity", "", "consequence class (add-finding)")
 	dataSafe := fs.String("data-safe", "", "whether data is safe (add-finding)")
-	evidence := fs.String("evidence", "", "Evidence ledger ids the finding cites (add-finding)")
+	evidence := fs.String("evidence", "", "Evidence ledger ids the finding or diagnostic cites (add-finding, add-diagnostic)")
 	test := fs.String("test", "", "pinning test, required when the status is confirmed or fixed (add-finding, settle)")
 	status := fs.String("status", "", "one of "+plan.FindingsStatusList+" (add-finding, settle)")
 	verdictBy := fs.String("verdict-by", "", "who settled it and when (add-finding, settle)")
 	reason := fs.String("reason", "", "why the verdict stands (add-finding, settle)")
 	fingerprint := fs.String("fingerprint", "", "cited-files fingerprint at verdict, default - (add-finding)")
 	causality := fs.String("causality", "", "whether the defect came with the change: introduced, pre-existing, or unknown, the default (add-finding)")
+	finding := fs.String("finding", "", "finding id in ## Findings with causality pre-existing (add-diagnostic)")
+	rootCause := fs.String("root-cause", "", "why the unrelated failure exists; refuses placeholders or bare pre-existing (add-diagnostic)")
+	priorTSP := fs.String("prior-tsp", "", "one of "+plan.PriorTSPStatusList+" (add-diagnostic)")
+	priorTSPEvidence := fs.String("prior-tsp-evidence", "", "backing detail for the prior-TSP unseen-change check (add-diagnostic)")
+	issueDecision := fs.String("issue-decision", "", "one of "+plan.IssueDecisionList+" (add-diagnostic)")
+	issueEvidence := fs.String("issue-evidence", "", "duplicate-check search, issue reference, or rationale (add-diagnostic)")
+	backing := fs.String("backing", "", "concrete backing detail such as git blame, base reproduction, or search output (add-diagnostic)")
 	claim := fs.String("claim", "", "what the observation establishes (add-evidence)")
 	executed := fs.String("executed", "", "what was executed, as prose a human reads (add-evidence)")
 	admitCommand := fs.String("admit", "", "the one bare command plan admit runs for this row (add-evidence)")
@@ -375,10 +382,48 @@ func runPlan(args []string) int {
 		notePlan("add-evidence", effectivePath, nil)
 		fmt.Printf("added %s to %s at line %d\n", rowID, effectivePath, line)
 		return 0
+	case "add-diagnostic":
+		return runPlanAddDiagnostic(root, effectivePath, plan.Diagnostic{
+			Finding:          *finding,
+			RootCause:        *rootCause,
+			PriorTSP:         *priorTSP,
+			PriorTSPEvidence: *priorTSPEvidence,
+			IssueDecision:    *issueDecision,
+			IssueEvidence:    *issueEvidence,
+			Evidence:         *evidence,
+			Backing:          *backing,
+		})
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		return 2
 	}
+}
+
+func runPlanAddDiagnostic(root, effectivePath string, d plan.Diagnostic) int {
+	for _, req := range []struct{ flag, value string }{
+		{"finding", d.Finding}, {"root-cause", d.RootCause}, {"prior-tsp", d.PriorTSP},
+		{"prior-tsp-evidence", d.PriorTSPEvidence}, {"issue-decision", d.IssueDecision},
+		{"issue-evidence", d.IssueEvidence}, {"evidence", d.Evidence}, {"backing", d.Backing},
+	} {
+		if strings.TrimSpace(req.value) == "" {
+			fmt.Fprintf(os.Stderr, "plan add-diagnostic: --%s is required\n", req.flag)
+			return 2
+		}
+	}
+	if refuseIgnoredPlanWrite(root, "add-diagnostic", effectivePath) {
+		return 1
+	}
+	line, err := plan.AddDiagnostic(effectivePath, d)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "plan add-diagnostic:", err)
+		if errors.Is(err, plan.ErrUsage) {
+			return 2
+		}
+		return 1
+	}
+	notePlan("add-diagnostic", effectivePath, nil)
+	fmt.Printf("added diagnostic for %s to %s at line %d\n", strings.TrimSpace(d.Finding), effectivePath, line)
+	return 0
 }
 
 // runPlanAdmit decides every row of the plan's Evidence ledger. Without --record it reads the plan and
