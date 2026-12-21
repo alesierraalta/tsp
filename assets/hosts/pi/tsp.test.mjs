@@ -4458,6 +4458,146 @@ test("issue 737 round-2 (5): exact summary length prevents mid-quote truncation 
   }
 });
 
+test("issue 737 round-3 (1): unreadable (chmod 000) tracked held-before file gets unhashed sentinel, not empty string", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-737-r3-1-"));
+  const { chmodSync } = await import("node:fs");
+  const { repoProbe } = await import("./tsp.ts");
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    const trackedPath = join(dir, "src/secret_test.go");
+    writeFileSync(trackedPath, "package src // secret\n");
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["add", "src/secret_test.go"], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+    // Dirty it then make it unreadable
+    writeFileSync(trackedPath, "package src // parent dirty secret\n");
+    chmodSync(trackedPath, 0o000);
+    const snap = repoProbe.state(dir);
+    assert.ok(snap, "state should succeed");
+    const d = snap.files.get("src/secret_test.go");
+    assert.ok(d !== undefined && d !== "", `unreadable file must not digest to empty string, got ${JSON.stringify(d)}`);
+    assert.match(d, /^unhashed:unreadable:/);
+  } finally {
+    try { chmodSync(join(dir, "src/secret_test.go"), 0o644); } catch { /* ignore */ }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("issue 737 round-3 (2): git config error (exit 128) on core.ignorecase fails closed", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-737-r3-2-"));
+  const { repoProbe } = await import("./tsp.ts");
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    const childPath = join(dir, "src/child_new_test.go");
+    writeFileSync(join(dir, "src/a.go"), "package src\n");
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["add", "src/a.go"], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+    writeFileSync(childPath, "package src // child\n");
+    // Corrupt .git/config so `git config --bool --get core.ignorecase` exits 128
+    writeFileSync(join(dir, ".git/config"), "[core\n\tbroken syntax\n");
+    const done = repoProbe.restore(dir, ["src/child_new_test.go"]);
+    assert.deepEqual(done, [], "repoProbe.restore must fail closed when git config exits 128");
+    assert.equal(existsSync(childPath), true, "file must remain untouched on git config error");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("issue 737 round-3 (3): formatUnverifiedSummary keeps undo script line even when earlier lines exceed cap", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-737-r3-3-"));
+  const { createHash } = await import("node:crypto");
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/a.go"), "package src\n");
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["add", "src/a.go"], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+    const sha = (s) => createHash("sha1").update(s).digest("hex");
+    let files = new Map([["src/a.go", "1"]]);
+    // 25 dirty held-before files so backup lines alone push summary over MAX_SUMMARY_CHARS
+    for (let i = 0; i < 25; i++) {
+      const rel = `src/held_${i}_padding_padding_padding_test.go`;
+      const bytes = `package src // held ${i}\n`;
+      writeFileSync(join(dir, rel), bytes);
+      files.set(rel, sha(bytes));
+    }
+    const added = [];
+    for (let i = 0; i < 6; i++) {
+      added.push(`src/child_added_${i}_padding_padding_test.go`);
+    }
+    const h = offerHarness({
+      cwd: dir,
+      probe: { state: () => ({ head: "base", files: new Map(files) }), committed: () => [] },
+      spawnPi: async () => {
+        const next = new Map(files);
+        for (const [k] of files) {
+          if (k.startsWith("src/held_")) {
+            const edited = `package src // child edited ${k}\n`;
+            writeFileSync(join(dir, k), edited);
+            next.set(k, sha(edited));
+          }
+        }
+        for (const rel of added) {
+          const bytes = `package src // ${rel}\n`;
+          writeFileSync(join(dir, rel), bytes);
+          next.set(rel, sha(bytes));
+        }
+        files = next;
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    const summary = h.sent[0] ?? "";
+    assert.match(summary, /undo script: \/[^\n]+undo\.sh/, `undo script line must survive capping: ${summary}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("issue 737 round-3 (4): summary prints backup path when repoProbe.restore moves a child-created file", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-737-r3-4-"));
+  const { createHash } = await import("node:crypto");
+  const { repoProbe } = await import("./tsp.ts");
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/a.go"), "package src\n");
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["add", "src/a.go"], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+    const sha = (s) => createHash("sha1").update(s).digest("hex");
+    const childRel = "src/child_moved_test.go";
+    let files = new Map([["src/a.go", "1"]]);
+    const h = offerHarness({
+      cwd: dir,
+      probe: {
+        state: () => ({ head: "base", files: new Map(files) }),
+        committed: () => [],
+        restore: (cwd, paths) => repoProbe.restore(cwd, paths),
+      },
+      spawnPi: async () => {
+        writeFileSync(join(dir, childRel), "package src // child\n");
+        files = new Map([["src/a.go", "1"], [childRel, sha("package src // child\n")]]);
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    const summary = h.sent[0] ?? "";
+    assert.equal(existsSync(join(dir, childRel)), false, "child-created file should be moved out of worktree");
+    assert.match(summary, /tsp-timeout-backup-/, `summary must print backup path for moved file: ${summary}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a non-timeout failure never restores anything (#701 S2)", async () => {
   const run = probeTimeoutRun({ restore: (paths) => paths });
   const h = offerHarness({ probe: run.probe, spawnPi: async () => { run.childWrites(); return { code: 2, timedOut: false, aborted: false }; } });

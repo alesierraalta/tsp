@@ -1492,8 +1492,21 @@ function isAbsentFromHead(worktreeRoot: string, repoRel: string): boolean | unde
   const exact = gitOut(worktreeRoot, ["ls-tree", "-r", "--name-only", "HEAD", "--", repoRel]);
   if (exact === undefined) return undefined;
   if (exact.trim() !== "") return false;
-  const ignoreCase = gitOut(worktreeRoot, ["config", "--bool", "--get", "core.ignorecase"]);
-  if (ignoreCase !== undefined && ignoreCase.trim().toLowerCase() === "true") {
+  let ignoreCase = false;
+  try {
+    const icOut = execFileSync("git", ["-C", worktreeRoot, "config", "--bool", "--get", "core.ignorecase"], {
+      cwd: tmpdir(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
+    });
+    ignoreCase = icOut.trim().toLowerCase() === "true";
+  } catch (err: unknown) {
+    const status = (err as { status?: number })?.status;
+    if (status === 1) {
+      ignoreCase = false;
+    } else {
+      return undefined;
+    }
+  }
+  if (ignoreCase) {
     const listing = gitOut(worktreeRoot, ["ls-tree", "-r", "-z", "--name-only", "HEAD"]);
     if (listing === undefined) return undefined;
     const targetLower = repoRel.toLowerCase();
@@ -1602,7 +1615,13 @@ function cleanUpChildTests(
       try { restored.push(...probe.restore(worktree, safeChildOwn)); } catch { /* leave un-restored */ }
     }
     const left = safeChildOwn.filter((path) => !restored.includes(path));
-    if (restored.length > 0) lines.unshift(`- restored from the before snapshot: ${formatSummaryList(restored, "none")}`);
+    if (restored.length > 0) {
+      lines.unshift(`- restored from the before snapshot: ${formatSummaryList(restored, "none")}`);
+      for (const path of restored) {
+        const dest = lastMovedBackups.get(`${worktree}\0${path}`);
+        if (dest !== undefined) lines.push(`- moved to backup: ${dest}`);
+      }
+    }
     if (left.length > 0) {
       const undoCmds: string[] = [];
       for (const path of left) {
@@ -1700,8 +1719,17 @@ function formatVerifiedSummary(redcheck: RedcheckFacts, check: CheckFacts): stri
 
 function formatUnverifiedSummary(reason: string, unverifiedTests: readonly string[], extra: readonly string[] = []): string {
   const header = `TSP summary: not verified: ${stripControls(reason).trim() || "incomplete run"}`;
-  const lines = [header, `- test files left unverified: ${formatSummaryList(unverifiedTests, "none")}`, ...extra];
-  return capChars(lines.join("\n"), MAX_SUMMARY_CHARS);
+  const unverifiedLine = `- test files left unverified: ${formatSummaryList(unverifiedTests, "none")}`;
+  const isPinned = (line: string): boolean => line.includes("undo script:") || line.includes("- moved to backup:");
+  const pinned = extra.filter(isPinned);
+  const rest = extra.filter((line) => !isPinned(line));
+  if (pinned.length === 0) {
+    return capChars([header, unverifiedLine, ...rest].join("\n"), MAX_SUMMARY_CHARS);
+  }
+  const fixedTail = `\n${pinned.join("\n")}`;
+  const budget = Math.max(0, MAX_SUMMARY_CHARS - fixedTail.length);
+  const body = capChars([header, unverifiedLine, ...rest].join("\n"), budget);
+  return `${body}${fixedTail}`;
 }
 
 export interface OfferOptions {
@@ -1808,13 +1836,18 @@ function worktreesOf(cwd: string): readonly WorktreeInfo[] {
  * (so an oversized dirty file that is later deleted never compares equal to a missing file, #726 D1b).
  */
 function digest(path: string): string {
+  let st;
   try {
-    const st = lstatSync(path);
-    if (!st.isFile()) return "unhashed:nonfile";
-    if (st.size > MAX_CAPTURED_TEST_BYTES) return `oversize:${st.size}:${st.mtimeMs}`;
-    return createHash("sha1").update(readFileSync(path)).digest("hex");
+    st = lstatSync(path);
   } catch {
     return "";
+  }
+  if (!st.isFile()) return "unhashed:nonfile";
+  if (st.size > MAX_CAPTURED_TEST_BYTES) return `oversize:${st.size}:${st.mtimeMs}`;
+  try {
+    return createHash("sha1").update(readFileSync(path)).digest("hex");
+  } catch {
+    return `unhashed:unreadable:${st.size}:${st.mtimeMs}`;
   }
 }
 
@@ -1827,6 +1860,8 @@ export function cwdPath(prefix: string, path: string): string | undefined {
   if (prefix === "") return path;
   return path.startsWith(prefix) ? path.slice(prefix.length) : undefined;
 }
+
+const lastMovedBackups = new Map<string, string>();
 
 export const repoProbe: RepoProbe = {
   state(cwd, opts) {
@@ -1881,7 +1916,11 @@ export const repoProbe: RepoProbe = {
         if (gitOut(worktreeRoot, ["checkout", "HEAD", "--", repoRel]) !== undefined && existsSync(abs)) done.push(path);
         continue;
       }
-      if (moveIntoBackup(backupDirRef, repoRel, abs) !== undefined && !existsSync(abs)) done.push(path);
+      const dest = moveIntoBackup(backupDirRef, repoRel, abs);
+      if (dest !== undefined && !existsSync(abs)) {
+        lastMovedBackups.set(`${cwd}\0${path}`, dest);
+        done.push(path);
+      }
     }
     return done;
   },
