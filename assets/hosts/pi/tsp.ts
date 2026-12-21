@@ -11,7 +11,7 @@
 import { Buffer } from "node:buffer";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -1394,12 +1394,60 @@ function isInsideWorktree(cwd: string, targetPath: string): boolean {
   }
 }
 
-/** Writes `saved` to a backup dir under the OS temp dir (never inside the worktree) and returns its path. */
+function ensureBackupDir(backupDirRef: { dir: string | undefined }): string | undefined {
+  try {
+    if (backupDirRef.dir === undefined) {
+      backupDirRef.dir = mkdtempSync(join(tmpdir(), "tsp-timeout-backup-"));
+      try { chmodSync(backupDirRef.dir, 0o700); } catch { /* best effort on non-POSIX */ }
+    }
+    return backupDirRef.dir;
+  } catch {
+    return undefined;
+  }
+}
+
+function uniqueBackupDest(dir: string, repoRel: string): string {
+  const base = join(dir, repoRel);
+  if (!existsSync(base)) return base;
+  for (let i = 1; ; i++) {
+    const candidate = `${base}.${i}`;
+    if (!existsSync(candidate)) return candidate;
+  }
+}
+
+/** Writes `saved` to a backup dir under the OS temp dir (mirroring repo-relative layout, never overwriting). */
 function writeBackupCopy(backupDirRef: { dir: string | undefined }, relPath: string, saved: Buffer): string | undefined {
   try {
-    if (backupDirRef.dir === undefined) backupDirRef.dir = mkdtempSync(join(tmpdir(), "tsp-timeout-backup-"));
-    const dest = join(backupDirRef.dir, relPath.replace(/[\\/]/g, "__"));
-    writeFileSync(dest, saved);
+    const dir = ensureBackupDir(backupDirRef);
+    if (dir === undefined) return undefined;
+    const dest = uniqueBackupDest(dir, relPath);
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, saved, { flag: "wx" });
+    return dest;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Moves `abs` into the run's backup dir under `repoRel`, falling back to verified copy+unlink only on EXDEV. */
+function moveIntoBackup(backupDirRef: { dir: string | undefined }, repoRel: string, abs: string): string | undefined {
+  try {
+    const dir = ensureBackupDir(backupDirRef);
+    if (dir === undefined) return undefined;
+    const dest = uniqueBackupDest(dir, repoRel);
+    mkdirSync(dirname(dest), { recursive: true });
+    try {
+      renameSync(abs, dest);
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException)?.code !== "EXDEV") throw err;
+      const srcBuf = readFileSync(abs);
+      const srcHash = createHash("sha1").update(srcBuf).digest("hex");
+      copyFileSync(abs, dest);
+      const dstBuf = readFileSync(dest);
+      const dstHash = createHash("sha1").update(dstBuf).digest("hex");
+      if (dstBuf.length !== srcBuf.length || dstHash !== srcHash) return undefined;
+      unlinkSync(abs);
+    }
     return dest;
   } catch {
     return undefined;
@@ -1407,19 +1455,108 @@ function writeBackupCopy(backupDirRef: { dir: string | undefined }, relPath: str
 }
 
 /**
+ * Canonicalizes `rawPath` to a safe repo-root-relative path.
+ * Rejects absolute paths, any `..` segment, and any existing ancestor segment (including dangling symlinks)
+ * that is a symbolic link.
+ */
+function safeRepoRelPath(worktreeRoot: string, cwdPrefix: string, rawPath: string): string | undefined {
+  if (rawPath === "" || isAbsolute(rawPath) || rawPath.startsWith("/") || rawPath.startsWith("\\")) return undefined;
+  const parts = rawPath.split(/[\\/]+/);
+  if (parts.includes("..")) return undefined;
+  const clean = parts.filter((p) => p !== "" && p !== ".");
+  if (clean.length === 0) return undefined;
+  const prefix = cwdPrefix.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  const repoRel = prefix === "" ? clean.join("/") : `${prefix}/${clean.join("/")}`;
+  const repoParts = repoRel.split("/");
+  if (repoParts.includes("..")) return undefined;
+  let cur = worktreeRoot;
+  for (const seg of repoParts) {
+    cur = join(cur, seg);
+    try {
+      if (lstatSync(cur).isSymbolicLink()) return undefined;
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") break;
+      return undefined;
+    }
+  }
+  return repoRel;
+}
+
+/**
+ * Fail-closed check for whether `repoRel` is absent from HEAD.
+ * Returns `true` only when HEAD^{tree} is valid and ls-tree proves absence (case-insensitively when
+ * core.ignorecase is true). Returns `false` if present in HEAD, or `undefined` on any git error.
+ */
+function isAbsentFromHead(worktreeRoot: string, repoRel: string): boolean | undefined {
+  if (gitOut(worktreeRoot, ["rev-parse", "--verify", "--quiet", "HEAD^{tree}"]) === undefined) return undefined;
+  const exact = gitOut(worktreeRoot, ["ls-tree", "-r", "--name-only", "HEAD", "--", repoRel]);
+  if (exact === undefined) return undefined;
+  if (exact.trim() !== "") return false;
+  let ignoreCase = false;
+  try {
+    const icOut = execFileSync("git", ["-C", worktreeRoot, "config", "--bool", "--get", "core.ignorecase"], {
+      cwd: tmpdir(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
+    });
+    ignoreCase = icOut.trim().toLowerCase() === "true";
+  } catch (err: unknown) {
+    const status = (err as { status?: number })?.status;
+    if (status === 1) {
+      ignoreCase = false;
+    } else {
+      return undefined;
+    }
+  }
+  if (ignoreCase) {
+    const listing = gitOut(worktreeRoot, ["ls-tree", "-r", "-z", "--name-only", "HEAD"]);
+    if (listing === undefined) return undefined;
+    const targetLower = repoRel.toLowerCase();
+    for (const entry of listing.split("\0")) {
+      if (entry === "") continue;
+      if (entry.toLowerCase() === targetLower) return false;
+    }
+  }
+  return true;
+}
+
+/** Repo-root-relative paths that `git status` reports as rename (`R`) or copy (`C`) destinations. */
+function statusRenameCopyDests(cwd: string): Set<string> {
+  const dests = new Set<string>();
+  const out = gitOut(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+  if (out === undefined) return dests;
+  const parts = out.split("\0");
+  for (let i = 0; i < parts.length; i++) {
+    const entry = parts[i];
+    if (entry.length < 4) continue;
+    const status = entry.slice(0, 2);
+    if (status[0] === "R" || status[0] === "C") {
+      dests.add(entry.slice(3));
+      i++; // skip source path
+    }
+  }
+  return dests;
+}
+
+/**
  * The timeout path's cleanup: NEVER writes into or deletes a file that was dirty/untracked at child start (#726).
  * - For `heldBefore` files the child changed or removed: saves the child-start bytes to a backup dir under the
  *   OS temp dir and reports the backup path (or "left as the child left it" if not captured).
- * - For `childOwn` files: restores via `probe.restore` (#701) only when `heldBefore` has no changed/vanished file
- *   (any risk of a rename pairing => restore nothing, report all). Undo hints never emit `rm -f`.
+ * - For `childOwn` files: restores via `probe.restore` (#701) only when `heldBefore` has no vanished file and
+ *   the file is not a suspected rename/copy destination. Undo hints NEVER emit `rm`: for a provably absent-from-HEAD
+ *   file inside the worktree they emit `mkdir -p && mv --` into the run's backup dir. When the summary would
+ *   exceed `MAX_SUMMARY_CHARS`, the full commands are written to `<backup>/undo.sh`.
  */
+interface RestoreMovedEntry { path: string; dest: string; backupDir: string }
+interface RestoreResult { restored: readonly string[]; moved: readonly RestoreMovedEntry[] }
+interface CleanupResult { lines: string[]; moved: RestoreMovedEntry[]; undoScript?: string }
+
 function cleanUpChildTests(
   worktree: string,
   probe: RepoProbe,
   before: ReadonlyMap<string, string> | undefined,
   unverified: readonly string[],
   beforeContents?: ReadonlyMap<string, Buffer>,
-): string[] {
+  baseHeaderLength = 256,
+): CleanupResult {
   const childOwn = unverified.filter((path) => before !== undefined && !before.has(path));
   const heldBefore = unverified.filter((path) => before === undefined || before.has(path));
   const lines: string[] = [];
@@ -1442,25 +1579,102 @@ function cleanUpChildTests(
   }
 
   const nowStates = testFileStates(worktree, probe);
-  const heldBeforeVanished = heldBefore.some((path) => {
-    if (nowStates === undefined || !nowStates.has(path)) return true;
-    return nowStates.get(path) === "";
+  const unbackedSet = new Set(unbacked);
+  const heldBeforeChanged = heldBefore.some((path) => {
+    if (!unbackedSet.has(path)) return false;
+    if (before === undefined || nowStates === undefined || !nowStates.has(path)) return true;
+    const nowDigest = nowStates.get(path);
+    const prevDigest = before.get(path);
+    return nowDigest === undefined || nowDigest === "" || prevDigest === undefined || nowDigest !== prevDigest;
   });
-  const restored: string[] = [];
-  if (!heldBeforeVanished) {
-    if (childOwn.length > 0 && probe.restore !== undefined) {
-      try { restored.push(...probe.restore(worktree, childOwn)); } catch { /* leave un-restored */ }
+  const cwdPrefixOut = gitOut(worktree, ["rev-parse", "--show-prefix"]);
+  const cwdPrefix = cwdPrefixOut === undefined ? undefined : cwdPrefixOut.trim();
+  const worktreeRoot = gitOut(worktree, ["rev-parse", "--show-toplevel"])?.trim() || worktree;
+  const heldDigests = new Set<string>();
+  if (before !== undefined) {
+    for (const path of heldBefore) {
+      const d = before.get(path);
+      if (d !== undefined && d !== "") heldDigests.add(d);
     }
-    const left = childOwn.filter((path) => !restored.includes(path));
-    if (restored.length > 0) lines.unshift(`- restored from the before snapshot: ${formatSummaryList(restored, "none")}`);
-    if (left.length > 0) {
-      const undo = left.map((path) => `git -C ${shellQuote(worktree)} checkout HEAD -- ${shellQuote(path)}`).join(" ; ");
-      lines.push(`- could not restore: ${formatSummaryList(left, "none")}; undo with: ${undo}`);
-    }
-  } else if (childOwn.length > 0) {
-    lines.push(`- not restored, left as the child left it: ${formatSummaryList(childOwn, "none")}`);
   }
-  return lines;
+  const renameCopyDests = statusRenameCopyDests(worktree);
+  const suspectedRename: string[] = [];
+  const safeChildOwn: string[] = [];
+  for (const path of childOwn) {
+    const curDigest = nowStates?.get(path) ?? "";
+    const repoRel = cwdPrefix === undefined ? undefined : safeRepoRelPath(worktreeRoot, cwdPrefix, path);
+    if ((curDigest !== "" && heldDigests.has(curDigest)) || (repoRel !== undefined && renameCopyDests.has(repoRel))) {
+      suspectedRename.push(path);
+    } else {
+      safeChildOwn.push(path);
+    }
+  }
+  if (suspectedRename.length > 0) {
+    lines.push(`- not restored, left as the child left it: ${formatSummaryList(suspectedRename, "none")}`);
+  }
+
+  const restored: string[] = [];
+  const moved: RestoreMovedEntry[] = [];
+  let undoScript: string | undefined;
+  if (!heldBeforeChanged) {
+    if (safeChildOwn.length > 0 && probe.restore !== undefined) {
+      try {
+        const res = probe.restore(worktree, safeChildOwn);
+        if (Array.isArray(res)) {
+          restored.push(...res);
+        } else {
+          restored.push(...res.restored);
+          moved.push(...res.moved);
+        }
+      } catch { /* leave un-restored */ }
+    }
+    const left = safeChildOwn.filter((path) => !restored.includes(path));
+    if (restored.length > 0) {
+      lines.unshift(`- restored from the before snapshot: ${formatSummaryList(restored, "none")}`);
+    }
+    if (left.length > 0) {
+      const undoCmds: string[] = [];
+      for (const path of left) {
+        const repoRel = cwdPrefix === undefined ? undefined : safeRepoRelPath(worktreeRoot, cwdPrefix, path);
+        if (repoRel === undefined) {
+          undoCmds.push(`git -C ${shellQuote(worktree)} checkout HEAD -- ${shellQuote(path)}`);
+          continue;
+        }
+        const absent = isAbsentFromHead(worktreeRoot, repoRel);
+        if (absent === true) {
+          const dir = ensureBackupDir(backupDirRef);
+          if (dir !== undefined) {
+            const abs = resolve(worktreeRoot, repoRel);
+            const dest = join(dir, repoRel);
+            undoCmds.push(`mkdir -p -- ${shellQuote(dirname(dest))} && mv -- ${shellQuote(abs)} ${shellQuote(dest)}`);
+            continue;
+          }
+        }
+        undoCmds.push(`git -C ${shellQuote(worktree)} checkout HEAD -- ${shellQuote(path)}`);
+      }
+      const undoLine = `- could not restore: ${formatSummaryList(left, "none")}; undo with: ${undoCmds.join(" ; ")}`;
+      const projectedLength = baseHeaderLength + 1 + [...lines, undoLine].join("\n").length;
+      if (projectedLength > MAX_SUMMARY_CHARS) {
+        const dir = ensureBackupDir(backupDirRef);
+        if (dir !== undefined) {
+          const scriptPath = join(dir, "undo.sh");
+          try {
+            writeFileSync(scriptPath, `#!/bin/sh\nset -e\n${undoCmds.join("\n")}\n`, { mode: 0o700 });
+            undoScript = scriptPath;
+          } catch {
+            lines.push(`- could not restore: ${formatSummaryList(left, "none")}`);
+          }
+        } else {
+          lines.push(`- could not restore: ${formatSummaryList(left, "none")}`);
+        }
+      } else {
+        lines.push(undoLine);
+      }
+    }
+  } else if (safeChildOwn.length > 0) {
+    lines.push(`- not restored, left as the child left it: ${formatSummaryList(safeChildOwn, "none")}`);
+  }
+  return { lines, moved, ...(undoScript === undefined ? {} : { undoScript }) };
 }
 
 /**
@@ -1513,10 +1727,40 @@ function formatVerifiedSummary(redcheck: RedcheckFacts, check: CheckFacts): stri
   return capChars([...facts, ...openFindingsLines(check, room)].join("\n"), MAX_SUMMARY_CHARS);
 }
 
-function formatUnverifiedSummary(reason: string, unverifiedTests: readonly string[], extra: readonly string[] = []): string {
+function formatUnverifiedSummary(
+  reason: string,
+  unverifiedTests: readonly string[],
+  extra: readonly string[] = [],
+  structured?: { moved?: readonly RestoreMovedEntry[]; undoScript?: string },
+): string {
   const header = `TSP summary: not verified: ${stripControls(reason).trim() || "incomplete run"}`;
-  const lines = [header, `- test files left unverified: ${formatSummaryList(unverifiedTests, "none")}`, ...extra];
-  return capChars(lines.join("\n"), MAX_SUMMARY_CHARS);
+  const unverifiedLine = `- test files left unverified: ${formatSummaryList(unverifiedTests, "none")}`;
+  const moved = structured?.moved ?? [];
+  const undoLine = structured?.undoScript === undefined ? undefined : `- undo script: ${structured.undoScript}`;
+
+  const movedLines = moved.map((m) => `- moved to backup: ${m.dest}`);
+  const byDir = new Map<string, number>();
+  for (const m of moved) byDir.set(m.backupDir, (byDir.get(m.backupDir) ?? 0) + 1);
+  const collapsedMoved = [...byDir.entries()].map(
+    ([dir, count]) => `- moved ${count} ${count === 1 ? "file" : "files"} to backup: ${dir}`,
+  );
+
+  const baseBody = [header, unverifiedLine, ...extra].join("\n");
+  const tailFull = [...movedLines, ...(undoLine === undefined ? [] : [undoLine])];
+  const full = tailFull.length > 0 ? `${baseBody}\n${tailFull.join("\n")}` : baseBody;
+  if (full.length <= MAX_SUMMARY_CHARS) return full;
+
+  const mandatory = [header, ...(undoLine === undefined ? [] : [undoLine])];
+  const mandatoryText = mandatory.join("\n");
+  if (mandatoryText.length >= MAX_SUMMARY_CHARS) return mandatoryText;
+
+  const tailCollapsed = [...collapsedMoved, ...(undoLine === undefined ? [] : [undoLine])];
+  const collapsedText = tailCollapsed.length > 0 ? `\n${tailCollapsed.join("\n")}` : "";
+  const remaining = MAX_SUMMARY_CHARS - collapsedText.length;
+  if (remaining >= header.length) {
+    return `${capChars(baseBody, remaining)}${collapsedText}`;
+  }
+  return mandatoryText;
 }
 
 export interface OfferOptions {
@@ -1546,8 +1790,8 @@ export interface WorktreeInfo { path: string; prunable: boolean }
 export interface RepoProbe {
   state(cwd: string, opts?: { timeoutMs?: number }): RepoSnapshot | undefined;
   committed(cwd: string, from: string, to: string): readonly string[];
-  /** Puts each path back as HEAD holds it (removing one HEAD lacks); returns the paths it restored. */
-  restore?(cwd: string, paths: readonly string[]): readonly string[];
+  /** Puts each path back as HEAD holds it (moving one HEAD lacks to backup); returns restored paths or structured result. */
+  restore?(cwd: string, paths: readonly string[]): readonly string[] | RestoreResult;
   /** The worktree root that holds a directory, or undefined outside any repository. */
   toplevel?(dir: string): string | undefined;
   /** The git directory this clone shares with its linked worktrees. */
@@ -1623,13 +1867,18 @@ function worktreesOf(cwd: string): readonly WorktreeInfo[] {
  * (so an oversized dirty file that is later deleted never compares equal to a missing file, #726 D1b).
  */
 function digest(path: string): string {
+  let st;
   try {
-    const st = lstatSync(path);
-    if (!st.isFile()) return "unhashed:nonfile";
-    if (st.size > MAX_CAPTURED_TEST_BYTES) return `oversize:${st.size}:${st.mtimeMs}`;
-    return createHash("sha1").update(readFileSync(path)).digest("hex");
+    st = lstatSync(path);
   } catch {
     return "";
+  }
+  if (!st.isFile()) return "unhashed:nonfile";
+  if (st.size > MAX_CAPTURED_TEST_BYTES) return `oversize:${st.size}:${st.mtimeMs}`;
+  try {
+    return createHash("sha1").update(readFileSync(path)).digest("hex");
+  } catch {
+    return `unhashed:unreadable:${st.size}:${st.mtimeMs}`;
   }
 }
 
@@ -1679,23 +1928,31 @@ export const repoProbe: RepoProbe = {
   },
   restore(cwd, paths) {
     const done: string[] = [];
+    const moved: RestoreMovedEntry[] = [];
+    const cwdPrefixOut = gitOut(cwd, ["rev-parse", "--show-prefix"]);
+    if (cwdPrefixOut === undefined) return { restored: done, moved };
+    const cwdPrefix = cwdPrefixOut.trim();
+    const worktreeRoot = gitOut(cwd, ["rev-parse", "--show-toplevel"])?.trim();
+    if (!worktreeRoot) return { restored: done, moved };
+    const backupDirRef: { dir: string | undefined } = { dir: undefined };
     for (const path of paths) {
+      const repoRel = safeRepoRelPath(worktreeRoot, cwdPrefix, path);
+      if (repoRel === undefined) continue;
       if (!isInsideWorktree(cwd, path)) continue;
-      const abs = resolve(cwd, path);
-      // Decide tracked vs untracked from HEAD so a staged `git mv` source still restores from HEAD (#726 defect 2).
-      const inHead = gitOut(cwd, ["cat-file", "-e", `HEAD:${path}`]) !== undefined;
-      if (inHead) {
-        if (gitOut(cwd, ["checkout", "HEAD", "--", path]) !== undefined && existsSync(abs)) done.push(path);
+      const abs = resolve(worktreeRoot, repoRel);
+      const absent = isAbsentFromHead(worktreeRoot, repoRel);
+      if (absent === undefined) continue;
+      if (!absent) {
+        if (gitOut(worktreeRoot, ["checkout", "HEAD", "--", repoRel]) !== undefined && existsSync(abs)) done.push(path);
         continue;
       }
-      try {
-        unlinkSync(abs);
-        if (!existsSync(abs)) done.push(path);
-      } catch {
-        // ENOENT or permission error: do not report as restored.
+      const dest = moveIntoBackup(backupDirRef, repoRel, abs);
+      if (dest !== undefined && !existsSync(abs) && backupDirRef.dir !== undefined) {
+        moved.push({ path, dest, backupDir: backupDirRef.dir });
+        done.push(path);
       }
     }
-    return done;
+    return { restored: done, moved };
   },
   toplevel(dir) {
     const at = nearestDir(dir);
@@ -2523,15 +2780,19 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       const unverified = unverifiedTestFiles(worktree, probe, testsBefore);
       // Only a timeout leaves a child's half-finished edits behind for the caller to mistake as its own (#701).
       // Pre-existing dirty files edited by the child are reverted to their child-start content (#726).
-      const cleanup = childResult.timedOut && !childResult.aborted
-        ? cleanUpChildTests(worktree, probe, testsBefore, unverified, testsBeforeContents)
-        : [];
       const failReason = childResult.aborted
         ? "aborted"
         : childResult.timedOut
           ? `timeout after ${childTimeoutMs}ms`
           : `child exited ${childResult.code ?? "unknown"}`;
-      const summary = formatUnverifiedSummary(failReason, unverified, cleanup);
+      const baseHeaderLength = formatUnverifiedSummary(failReason, unverified).length;
+      const cleanup = childResult.timedOut && !childResult.aborted
+        ? cleanUpChildTests(worktree, probe, testsBefore, unverified, testsBeforeContents, baseHeaderLength)
+        : { lines: [], moved: [] };
+      const summary = formatUnverifiedSummary(failReason, unverified, cleanup.lines, {
+        moved: cleanup.moved,
+        ...(cleanup.undoScript === undefined ? {} : { undoScript: cleanup.undoScript }),
+      });
       ctx.ui.notify(notice(summary), "warning");
       deliverSummary(ctx, summary, q);
       return;
