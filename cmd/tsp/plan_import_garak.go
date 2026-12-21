@@ -75,6 +75,15 @@ func runPlanImportGarak(root, effectivePath string, fs *flag.FlagSet, opts *plan
 		return 1
 	}
 
+	// A dry run refuses a report the plan already imported with the same exact error the write refuses
+	// under its lock; a plan it cannot read is previewed, the same way the id preview reads the plan.
+	if !opts.write {
+		if evID, imported, err := plan.GarakReportImported(effectivePath, rep.ReportSHA256); err == nil && imported {
+			fmt.Fprintln(os.Stderr, "plan import-garak:", plan.GarakReimportError(opts.report, rep.ReportSHA256, evID))
+			return 1
+		}
+	}
+
 	reportShown := shownPath(root, opts.report)
 	hitlogShown := ""
 	if opts.hitlog != "" {
@@ -106,7 +115,7 @@ func runPlanImportGarak(root, effectivePath string, fs *flag.FlagSet, opts *plan
 			row.EvidenceID = ""
 			rowsWrite[i] = row
 		}
-		writeRes, err = plan.AppendSecurityCoverage(effectivePath, &evWrite, rowsWrite)
+		writeRes, err = plan.AppendGarakCoverage(effectivePath, opts.report, rep.ReportSHA256, &evWrite, rowsWrite)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "plan import-garak:", err)
 			if errors.Is(err, plan.ErrUsage) {

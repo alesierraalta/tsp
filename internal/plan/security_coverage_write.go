@@ -88,20 +88,9 @@ func nextNumber(table tableScan, prefix string) int {
 // coverage rows in a single locked, atomic transaction. Before any byte moves on disk, the candidate
 // document is validated through CheckDocument; any refusal leaves the plan file byte-for-byte unchanged.
 func AppendSecurityCoverage(path string, evidence *Evidence, rows []SecurityCoverage) (AppendSecurityCoverageResult, error) {
-	if len(rows) == 0 {
-		return AppendSecurityCoverageResult{}, usagef("no security coverage rows to append")
+	if err := validateCoverageAppend(evidence, rows); err != nil {
+		return AppendSecurityCoverageResult{}, err
 	}
-	if evidence != nil {
-		if err := evidence.checkValues(); err != nil {
-			return AppendSecurityCoverageResult{}, err
-		}
-	}
-	for i, r := range rows {
-		if err := r.checkValues(); err != nil {
-			return AppendSecurityCoverageResult{}, fmt.Errorf("coverage row %d: %w", i+1, err)
-		}
-	}
-
 	target := canonicalPath(path)
 	lock, err := LockPlanWithin(target, lockWait)
 	if err != nil {
@@ -109,6 +98,138 @@ func AppendSecurityCoverage(path string, evidence *Evidence, rows []SecurityCove
 	}
 	defer UnlockPlan(lock)
 	return appendSecurityCoverage(target, evidence, rows)
+}
+
+// garakImportMarker is the Reproduction text import-garak writes into every Evidence ledger row it
+// creates. The marker is what makes a report citation attributable to this importer: a hand-written
+// ledger row that happens to cite the same digest is not an import the plan already made.
+const garakImportMarker = "tsp plan import-garak"
+
+// checkGarakDigest refuses a digest that is not the exact shape the ledger cites, so a malformed key
+// can never silently match nothing and let a duplicate import through.
+func checkGarakDigest(digest string) error {
+	if !digestRe.MatchString("sha256:" + digest) {
+		return usagef("garak report sha256 %s is not a sha256 digest", quote(digest))
+	}
+	return nil
+}
+
+// GarakReportImported reports whether the plan at path already holds an Evidence ledger row written
+// by import-garak (its Reproduction carries the importer's marker) that cites reportSHA256, and the
+// id of the first such row when one does. It is read-only: the dry run calls it to refuse a report the
+// plan already imported, and the writer calls it again under the plan lock so the refusal and the
+// append share one lock.
+func GarakReportImported(path, reportSHA256 string) (evidenceID string, imported bool, err error) {
+	if err := checkGarakDigest(reportSHA256); err != nil {
+		return "", false, err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", false, err
+	}
+	id, imported := garakImportedReport(string(raw), reportSHA256)
+	return id, imported, nil
+}
+
+// garakImportedReport reads the Evidence ledger the checker reads and returns the id of the first
+// import-garak row that cites digest anywhere in the row: the importer cites the digest in Inputs and
+// repeats it in Observed, and a row that carries it in any other cell claims the import just the same.
+func garakImportedReport(doc, digest string) (string, bool) {
+	header, rows := Table(doc, "Evidence ledger")
+	if header == nil {
+		return "", false
+	}
+	repro := columnIndex(header, "reproduction")
+	for _, row := range rows {
+		if !strings.Contains(cell(row, repro), garakImportMarker) {
+			continue
+		}
+		for _, c := range row {
+			if citesDigest(c, digest) {
+				return cell(row, 0), true
+			}
+		}
+	}
+	return "", false
+}
+
+// citesDigest reports whether s cites exactly digest after a sha256: prefix. A longer hex run after
+// the prefix is a different digest, not this one.
+func citesDigest(s, digest string) bool {
+	needle := "sha256:" + digest
+	for start := 0; start < len(s); start++ {
+		at := strings.Index(s[start:], needle)
+		if at < 0 {
+			return false
+		}
+		end := start + at + len(needle)
+		if end >= len(s) || !isHexByte(s[end]) {
+			return true
+		}
+		start += at
+	}
+	return false
+}
+
+func isHexByte(b byte) bool {
+	switch {
+	case b >= '0' && b <= '9', b >= 'a' && b <= 'f', b >= 'A' && b <= 'F':
+		return true
+	}
+	return false
+}
+
+// GarakReimportError is the exact refusal a garak import owes a report the plan already imported: it
+// names the report, the digest that was already cited, and the Evidence ledger row that cited it.
+func GarakReimportError(reportPath, reportSHA256, evidenceID string) error {
+	return fmt.Errorf("%s (sha256:%s) was already imported as %s; nothing written", reportPath, reportSHA256, evidenceID)
+}
+
+// AppendGarakCoverage is AppendSecurityCoverage for one garak report import. Under the same plan lock
+// the write holds, it refuses a report the plan already imported — an Evidence ledger row written by
+// import-garak already cites the report's sha256 — and any refusal, like every other check in the
+// transaction, leaves the plan byte-for-byte unchanged. A different report (a different digest)
+// imports normally with fresh ids.
+func AppendGarakCoverage(path, reportPath, reportSHA256 string, evidence *Evidence, rows []SecurityCoverage) (AppendSecurityCoverageResult, error) {
+	if err := checkGarakDigest(reportSHA256); err != nil {
+		return AppendSecurityCoverageResult{}, err
+	}
+	if err := validateCoverageAppend(evidence, rows); err != nil {
+		return AppendSecurityCoverageResult{}, err
+	}
+	target := canonicalPath(path)
+	lock, err := LockPlanWithin(target, lockWait)
+	if err != nil {
+		return AppendSecurityCoverageResult{}, err
+	}
+	defer UnlockPlan(lock)
+	id, imported, err := GarakReportImported(target, reportSHA256)
+	if err != nil {
+		return AppendSecurityCoverageResult{}, err
+	}
+	if imported {
+		return AppendSecurityCoverageResult{}, GarakReimportError(reportPath, reportSHA256, id)
+	}
+	return appendSecurityCoverage(target, evidence, rows)
+}
+
+// validateCoverageAppend refuses, before the plan is read or locked, every invocation that carries no
+// rows or values no coverage row may hold.
+func validateCoverageAppend(evidence *Evidence, rows []SecurityCoverage) error {
+	if len(rows) == 0 {
+		return usagef("no security coverage rows to append")
+	}
+	if evidence != nil {
+		if err := evidence.checkValues(); err != nil {
+			return err
+		}
+	}
+	for i, r := range rows {
+		if err := r.checkValues(); err != nil {
+			return fmt.Errorf("coverage row %d: %w", i+1, err)
+		}
+	}
+	return nil
 }
 
 func (c SecurityCoverage) checkValues() error {

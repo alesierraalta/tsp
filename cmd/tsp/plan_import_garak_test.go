@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +21,16 @@ func garakFixture(t *testing.T, name string) string {
 		t.Fatal(err)
 	}
 	return abs
+}
+
+func fileSHA256(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 func initGarakTestPlan(t *testing.T, bin string) (dir, planPath string) {
@@ -184,6 +197,80 @@ func TestPlanImportGarakWriteUpdatesPlanAndShowsInGaps(t *testing.T) {
 	}
 	if strings.Contains(gapsOut, "encoding.InjectBase64") {
 		t.Fatalf("covered probe should not be listed as incomplete:\n%s", gapsOut)
+	}
+}
+
+func TestPlanImportGarakRefusesReimportingTheSameReport(t *testing.T) {
+	bin := buildCLI(t)
+	dir, planPath := initGarakTestPlan(t, bin)
+	report := garakFixture(t, "valid_mixed.report.jsonl")
+	digest := fileSHA256(t, report)
+
+	out, stderr, code := runCLISplit(t, dir, bin, "plan", "import-garak", "--path", planPath, "--report", report, "--write")
+	if code != 0 || stderr != "" {
+		t.Fatalf("first --write exited %d stderr=%q stdout=%q", code, stderr, out)
+	}
+	first, err := os.ReadFile(planPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Importing the same report again must refuse with one exact error and leave the plan untouched.
+	_, stderr, code = runCLISplit(t, dir, bin, "plan", "import-garak", "--path", planPath, "--report", report, "--write")
+	wantErr := fmt.Sprintf("plan import-garak: %s (sha256:%s) was already imported as E1; nothing written\n", report, digest)
+	if code != 1 || stderr != wantErr {
+		t.Fatalf("second --write = exit %d stderr %q, want exit 1 stderr %q", code, stderr, wantErr)
+	}
+	second, err := os.ReadFile(planPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstSHA := sha256.Sum256(first)
+	secondSHA := sha256.Sum256(second)
+	if firstSHA != secondSHA || !bytes.Equal(first, second) {
+		t.Fatal("refused second import changed the plan file")
+	}
+
+	// The duplicate must not have duplicated the owed probe in plan gaps.
+	gapsOut, _, _ := runCLISplit(t, dir, bin, "plan", "gaps", "--path", planPath)
+	if strings.Contains(gapsOut, "C3") {
+		t.Fatalf("refused re-import duplicated coverage rows, plan gaps shows C3:\n%s", gapsOut)
+	}
+
+	// The dry run refuses the same report with the same error and prints nothing on stdout.
+	out, stderr, code = runCLISplit(t, dir, bin, "plan", "import-garak", "--path", planPath, "--report", report)
+	if code != 1 || stderr != wantErr || out != "" {
+		t.Fatalf("dry run re-import = exit %d stderr %q stdout %q, want exit 1 stderr %q empty stdout", code, stderr, out, wantErr)
+	}
+	if !bytes.Equal(first, second) {
+		t.Fatal("refused dry run changed the plan file")
+	}
+
+	// A different report still imports with fresh ids.
+	out, stderr, code = runCLISplit(t, dir, bin, "plan", "import-garak", "--path", planPath, "--report", garakFixture(t, "hostile.report.jsonl"), "--write", "--json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("different report --write exited %d stderr=%q stdout=%q", code, stderr, out)
+	}
+	var doc struct {
+		Written  bool `json:"written"`
+		Evidence struct {
+			ID string `json:"id"`
+		} `json:"evidence"`
+		Coverage []struct {
+			ID string `json:"id"`
+		} `json:"coverage"`
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatalf("invalid json output: %v\n%s", err, out)
+	}
+	if !doc.Written || doc.Evidence.ID != "E2" {
+		t.Fatalf("different report must import as E2, got %+v", doc)
+	}
+	if len(doc.Coverage) != 2 || doc.Coverage[0].ID != "C3" || doc.Coverage[1].ID != "C4" {
+		t.Fatalf("different report must import with fresh coverage ids C3 and C4, got %+v", doc.Coverage)
+	}
+	if chkOut, chkErr, chkCode := runCLISplit(t, dir, bin, "plan", "check", "--path", planPath); chkCode != 0 {
+		t.Fatalf("plan check after both imports exited %d\n%s\n%s", chkCode, chkOut, chkErr)
 	}
 }
 
