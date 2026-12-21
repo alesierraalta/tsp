@@ -3471,6 +3471,10 @@ function probeRunWritesTest() {
 // A worktree that already holds one edited test file (pre-existing, the user's) and one source file; the fake child
 // then adds a new test, rewrites a clean tracked one is not needed, and touches the pre-existing edit again.
 function probeTimeoutRun({ restore } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-701-probe-"));
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, "src/a.go"), "package src\n");
+  writeFileSync(join(dir, "src/user_test.go"), "package src // user before\n");
   let files = new Map([["src/a.go", "1"], ["src/user_test.go", "u1"]]);
   const restored = [];
   const probe = {
@@ -3478,8 +3482,13 @@ function probeTimeoutRun({ restore } = {}) {
     committed: () => [],
     ...(restore === undefined ? {} : { restore: (cwd, paths) => { restored.push({ cwd, paths: [...paths] }); return restore(paths); } }),
   };
-  const childWrites = () => { files = new Map([...files, ["src/a_test.go", "2"], ["src/user_test.go", "u2"]]); };
-  return { probe, restored, childWrites };
+  const childWrites = () => {
+    writeFileSync(join(dir, "src/a_test.go"), "package src // child\n");
+    writeFileSync(join(dir, "src/user_test.go"), "package src // user after child\n");
+    files = new Map([...files, ["src/a_test.go", "2"], ["src/user_test.go", "u2"]]);
+  };
+  const cleanup = () => rmSync(dir, { recursive: true, force: true });
+  return { cwd: dir, probe, restored, childWrites, cleanup };
 }
 
 test("the child timeout is configurable by TSP_CHILD_TIMEOUT_MS and the summary honours the value used (#701 S1-S4)", async () => {
@@ -3506,33 +3515,44 @@ test("the child timeout is configurable by TSP_CHILD_TIMEOUT_MS and the summary 
 
 test("a timeout restores only the test files the child changed and says so; pre-existing edits stay untouched (#701 S2-S4)", async () => {
   const run = probeTimeoutRun({ restore: (paths) => paths });
-  const h = offerHarness({
-    probe: run.probe,
-    spawnPi: async () => { run.childWrites(); return { code: null, timedOut: true, aborted: false }; },
-  });
-  await h.run("change a", [["edit", "src/a.go"]]);
-  assert.equal(run.restored.length, 1);
-  assert.deepEqual(run.restored[0].paths, ["src/a_test.go"], "only the file the tree did not hold before the run is restored");
-  assert.match(h.sent[0], /test files left unverified: .*src\/a_test\.go/);
-  assert.match(h.sent[0], /restored from the before snapshot: src\/a_test\.go/);
-  assert.match(h.sent[0], /not restored.*src\/user_test\.go/s, "a file that held edits before the run is named, never rewritten");
-  assert.ok(!h.sent[0].includes("undo with"), "nothing is left to undo by hand for the restored file");
-  assert.match(h.sent[0], /not verified: timeout after 600000ms/);
+  try {
+    const h = offerHarness({
+      cwd: run.cwd,
+      probe: run.probe,
+      spawnPi: async () => { run.childWrites(); return { code: null, timedOut: true, aborted: false }; },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    assert.equal(run.restored.length, 1);
+    assert.deepEqual(run.restored[0].paths, ["src/a_test.go"], "only the file the tree did not hold before the run is restored");
+    assert.match(h.sent[0], /test files left unverified: .*src\/a_test\.go/);
+    assert.match(h.sent[0], /restored from the before snapshot: src\/a_test\.go/);
+    assert.match(h.sent[0], /not restored.*src__user_test\.go|not restored.*src\/user_test\.go/s, "a file that held edits before the run is named, never rewritten");
+    assert.ok(!h.sent[0].includes("undo with"), "nothing is left to undo by hand for the restored file");
+    assert.match(h.sent[0], /not verified: timeout after 600000ms/);
+  } finally {
+    run.cleanup();
+  }
 });
 
 test("a timeout whose restore is impossible or fails prints the exact undo command (#701 S2-S4)", async () => {
   for (const restore of [undefined, () => []]) {
     const run = probeTimeoutRun(restore === undefined ? {} : { restore });
-    const h = offerHarness({
-      probe: run.probe,
-      spawnPi: async () => { run.childWrites(); return { code: null, timedOut: true, aborted: false }; },
-    });
-    await h.run("change a", [["edit", "src/a.go"]]);
-    assert.match(h.sent[0], /not verified: timeout after 600000ms/);
-    assert.match(h.sent[0], /undo with: .*git -C '\/repo' checkout HEAD -- 'src\/a_test\.go'/s);
-    assert.ok(!h.sent[0].includes("rm -f --"), "undo command must never rm -f a file that might hold the only copy (#726)");
-    assert.ok(!h.sent[0].includes("restored from the before snapshot"));
-    assert.ok(!/undo with:[^\n]*user_test/.test(h.sent[0]), "the undo command never touches a pre-existing edit");
+    try {
+      const h = offerHarness({
+        cwd: run.cwd,
+        probe: run.probe,
+        spawnPi: async () => { run.childWrites(); return { code: null, timedOut: true, aborted: false }; },
+      });
+      await h.run("change a", [["edit", "src/a.go"]]);
+      assert.match(h.sent[0], /not verified: timeout after 600000ms/);
+      const escapedCwd = run.cwd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      assert.match(h.sent[0], new RegExp(`undo with: .*git -C '${escapedCwd}' checkout HEAD -- 'src/a_test\\.go'`, "s"));
+      assert.ok(!h.sent[0].includes("rm -f --"), "undo command must never rm -f a file that might hold the only copy (#726)");
+      assert.ok(!h.sent[0].includes("restored from the before snapshot"));
+      assert.ok(!/undo with:[^\n]*user_test/.test(h.sent[0]), "the undo command never touches a pre-existing edit");
+    } finally {
+      run.cleanup();
+    }
   }
 });
 
@@ -4203,6 +4223,236 @@ test("issue 737 (g): long undo exceeding summary cap writes undo.sh instead of t
     const script = readFileSync(pathMatch[1], "utf8");
     assert.doesNotMatch(script, /\brm\b/, "undo.sh must never contain rm");
     assert.match(script, /mv --/, "undo.sh must move files into backup dir");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("issue 737 round-2 (1): writeBackupCopy preserves both a/b_test.go and a__b_test.go without overwrite", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-737-r2-1-"));
+  const { createHash } = await import("node:crypto");
+  try {
+    mkdirSync(join(dir, "a"), { recursive: true });
+    const p1 = "a/b_test.go";
+    const p2 = "a__b_test.go";
+    const bytes1 = "package a // from nested\n";
+    const bytes2 = "package a // from flat\n";
+    writeFileSync(join(dir, p1), bytes1);
+    writeFileSync(join(dir, p2), bytes2);
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    const sha = (s) => createHash("sha1").update(s).digest("hex");
+    let files = new Map([[p1, sha(bytes1)], [p2, sha(bytes2)]]);
+    const h = offerHarness({
+      cwd: dir,
+      probe: { state: () => ({ head: "base", files: new Map(files) }), committed: () => [] },
+      spawnPi: async () => {
+        writeFileSync(join(dir, p1), "child 1\n");
+        writeFileSync(join(dir, p2), "child 2\n");
+        files = new Map([[p1, sha("child 1\n")], [p2, sha("child 2\n")]]);
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    const summary = h.sent[0] ?? "";
+    const saved = [...summary.matchAll(/your version is saved at: ([^\n]+)/g)].map((m) => m[1].trim());
+    assert.equal(saved.length, 2, `expected 2 separate backup paths in summary: ${summary}`);
+    assert.notEqual(saved[0], saved[1], "backup paths must not collide");
+    assert.equal(readFileSync(saved[0], "utf8"), bytes1);
+    assert.equal(readFileSync(saved[1], "utf8"), bytes2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("issue 737 round-2 (2): core.ignorecase=true detects case-different parent dir SRC/Foo_test.go vs HEAD src/Foo_test.go", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-737-r2-2-"));
+  const { createHash } = await import("node:crypto");
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/Foo_test.go"), "package src\n");
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["config", "core.ignorecase", "true"], { cwd: dir });
+    execFileSync("git", ["add", "src/Foo_test.go"], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+    const sha = (s) => createHash("sha1").update(s).digest("hex");
+    let files = new Map();
+    const h = offerHarness({
+      cwd: dir,
+      probe: { state: () => ({ head: "base", files: new Map(files) }), committed: () => [] },
+      spawnPi: async () => {
+        files = new Map([["SRC/Foo_test.go", sha("package src\n")]]);
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    const summary = h.sent[0] ?? "";
+    assert.doesNotMatch(summary, /mv --/, `case-different parent dir under ignorecase must not get mv undo: ${summary}`);
+    assert.doesNotMatch(summary, /\brm\b/, `must never emit rm: ${summary}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("issue 737 round-2 (3): core.ignorecase=true with non-ASCII HEAD name (café vs Café) never emits mv", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-737-r2-3-"));
+  const { createHash } = await import("node:crypto");
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/Café_test.go"), "package src\n");
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["config", "core.ignorecase", "true"], { cwd: dir });
+    execFileSync("git", ["config", "core.quotepath", "true"], { cwd: dir });
+    execFileSync("git", ["add", "src/Café_test.go"], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+    const sha = (s) => createHash("sha1").update(s).digest("hex");
+    let files = new Map();
+    const h = offerHarness({
+      cwd: dir,
+      probe: { state: () => ({ head: "base", files: new Map(files) }), committed: () => [] },
+      spawnPi: async () => {
+        files = new Map([["src/café_test.go", sha("package src\n")]]);
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    const summary = h.sent[0] ?? "";
+    assert.doesNotMatch(summary, /mv --/, `non-ASCII case-different HEAD name must not get mv undo: ${summary}`);
+    assert.doesNotMatch(summary, /\brm\b/, `must never emit rm: ${summary}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("issue 737 round-2 (4): uncapturable (>5 MiB) changed held-before file skips restore/undo for all childOwn", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-737-r2-4-"));
+  const { createHash } = await import("node:crypto");
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    const heldRel = "src/held_test.go";
+    const destRel = "src/moved_edited_test.go";
+    const bigBytes = Buffer.alloc(5 * 1024 * 1024 + 64, "a");
+    const editedDestBytes = "package src // parent dirty + child edit\n";
+    const replacedOldBytes = "package src // brand new file at old path\n";
+    writeFileSync(join(dir, "src/a.go"), "package src\n");
+    writeFileSync(join(dir, heldRel), bigBytes);
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["add", "src/a.go"], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+    const sha = (s) => createHash("sha1").update(s).digest("hex");
+    let files = new Map([["src/a.go", "1"], [heldRel, "oversize:big"]]);
+    const h = offerHarness({
+      cwd: dir,
+      probe: { state: () => ({ head: "base", files: new Map(files) }), committed: () => [] },
+      spawnPi: async () => {
+        writeFileSync(join(dir, destRel), editedDestBytes);
+        writeFileSync(join(dir, heldRel), replacedOldBytes);
+        files = new Map([
+          ["src/a.go", "1"],
+          [heldRel, sha(replacedOldBytes)],
+          [destRel, sha(editedDestBytes)],
+        ]);
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    const summary = h.sent[0] ?? "";
+    assert.doesNotMatch(summary, /mv --/, `uncapturable changed held-before file must block mv undo for all childOwn: ${summary}`);
+    assert.doesNotMatch(summary, /\brm\b/, `must never emit rm: ${summary}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("issue 737 round-2 (4b): captured & edited held-before file still allows restoring childOwn", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-737-r2-4b-"));
+  const { createHash } = await import("node:crypto");
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    const heldRel = "src/held_test.go";
+    const childRel = "src/child_added_test.go";
+    const heldBytes = "package src // parent dirty\n";
+    const childBytes = "package src // child added\n";
+    writeFileSync(join(dir, "src/a.go"), "package src\n");
+    writeFileSync(join(dir, heldRel), heldBytes);
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["add", "src/a.go"], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+    const sha = (s) => createHash("sha1").update(s).digest("hex");
+    let files = new Map([["src/a.go", "1"], [heldRel, sha(heldBytes)]]);
+    const restored = [];
+    const h = offerHarness({
+      cwd: dir,
+      probe: {
+        state: () => ({ head: "base", files: new Map(files) }),
+        committed: () => [],
+        restore: (_cwd, paths) => { restored.push(...paths); return paths; },
+      },
+      spawnPi: async () => {
+        writeFileSync(join(dir, heldRel), "package src // child edited held\n");
+        writeFileSync(join(dir, childRel), childBytes);
+        files = new Map([
+          ["src/a.go", "1"],
+          [heldRel, sha("package src // child edited held\n")],
+          [childRel, sha(childBytes)],
+        ]);
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    const summary = h.sent[0] ?? "";
+    assert.deepEqual(restored, [childRel], "childOwn must be restored when held-before edit is backed up");
+    assert.match(summary, /your version is saved at:/, "held-before backup path must be printed");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("issue 737 round-2 (5): exact summary length prevents mid-quote truncation when header > 256 bytes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-737-r2-5-"));
+  const { createHash } = await import("node:crypto");
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/a.go"), "package src\n");
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["add", "src/a.go"], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+    const sha = (s) => createHash("sha1").update(s).digest("hex");
+    const added = [];
+    for (let i = 0; i < 6; i++) {
+      added.push(`src/long_name_for_header_overflow_check_${i}_xxxxxxxxxxxxxxxxxxxxxxxxxxxx_test.go`);
+    }
+    let files = new Map([["src/a.go", "1"]]);
+    const h = offerHarness({
+      cwd: dir,
+      probe: { state: () => ({ head: "base", files: new Map(files) }), committed: () => [] },
+      spawnPi: async () => {
+        const next = new Map(files);
+        for (const rel of added) {
+          writeFileSync(join(dir, rel), `package src // ${rel}\n`);
+          next.set(rel, sha(`package src // ${rel}\n`));
+        }
+        files = next;
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    const summary = h.sent[0] ?? "";
+    assert.ok(
+      summary.includes("undo.sh") || !summary.endsWith("…"),
+      `summary must use undo.sh instead of truncating mid-command: ${summary}`,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

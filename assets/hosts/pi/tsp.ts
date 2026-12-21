@@ -1406,31 +1406,46 @@ function ensureBackupDir(backupDirRef: { dir: string | undefined }): string | un
   }
 }
 
-/** Writes `saved` to a backup dir under the OS temp dir (never inside the worktree) and returns its path. */
+function uniqueBackupDest(dir: string, repoRel: string): string {
+  const base = join(dir, repoRel);
+  if (!existsSync(base)) return base;
+  for (let i = 1; ; i++) {
+    const candidate = `${base}.${i}`;
+    if (!existsSync(candidate)) return candidate;
+  }
+}
+
+/** Writes `saved` to a backup dir under the OS temp dir (mirroring repo-relative layout, never overwriting). */
 function writeBackupCopy(backupDirRef: { dir: string | undefined }, relPath: string, saved: Buffer): string | undefined {
   try {
     const dir = ensureBackupDir(backupDirRef);
     if (dir === undefined) return undefined;
-    const dest = join(dir, relPath.replace(/[\\/]/g, "__"));
-    writeFileSync(dest, saved);
+    const dest = uniqueBackupDest(dir, relPath);
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, saved, { flag: "wx" });
     return dest;
   } catch {
     return undefined;
   }
 }
 
-/** Moves `abs` into the run's backup dir under `repoRel`, falling back to copy+unlink only on EXDEV. */
+/** Moves `abs` into the run's backup dir under `repoRel`, falling back to verified copy+unlink only on EXDEV. */
 function moveIntoBackup(backupDirRef: { dir: string | undefined }, repoRel: string, abs: string): string | undefined {
   try {
     const dir = ensureBackupDir(backupDirRef);
     if (dir === undefined) return undefined;
-    const dest = join(dir, repoRel);
+    const dest = uniqueBackupDest(dir, repoRel);
     mkdirSync(dirname(dest), { recursive: true });
     try {
       renameSync(abs, dest);
     } catch (err: unknown) {
       if ((err as NodeJS.ErrnoException)?.code !== "EXDEV") throw err;
+      const srcBuf = readFileSync(abs);
+      const srcHash = createHash("sha1").update(srcBuf).digest("hex");
       copyFileSync(abs, dest);
+      const dstBuf = readFileSync(dest);
+      const dstHash = createHash("sha1").update(dstBuf).digest("hex");
+      if (dstBuf.length !== srcBuf.length || dstHash !== srcHash) return undefined;
       unlinkSync(abs);
     }
     return dest;
@@ -1479,18 +1494,12 @@ function isAbsentFromHead(worktreeRoot: string, repoRel: string): boolean | unde
   if (exact.trim() !== "") return false;
   const ignoreCase = gitOut(worktreeRoot, ["config", "--bool", "--get", "core.ignorecase"]);
   if (ignoreCase !== undefined && ignoreCase.trim().toLowerCase() === "true") {
-    const slash = repoRel.lastIndexOf("/");
-    const parent = slash === -1 ? "" : repoRel.slice(0, slash);
-    const base = slash === -1 ? repoRel : repoRel.slice(slash + 1);
-    const args = parent === "" ? ["ls-tree", "--name-only", "HEAD"] : ["ls-tree", "--name-only", "HEAD", "--", `${parent}/`];
-    const listing = gitOut(worktreeRoot, args);
+    const listing = gitOut(worktreeRoot, ["ls-tree", "-r", "-z", "--name-only", "HEAD"]);
     if (listing === undefined) return undefined;
-    const baseLower = base.toLowerCase();
-    for (const line of listing.split("\n")) {
-      const entry = line.trim();
+    const targetLower = repoRel.toLowerCase();
+    for (const entry of listing.split("\0")) {
       if (entry === "") continue;
-      const entryBase = entry.slice(entry.lastIndexOf("/") + 1);
-      if (entryBase.toLowerCase() === baseLower) return false;
+      if (entry.toLowerCase() === targetLower) return false;
     }
   }
   return true;
@@ -1529,6 +1538,7 @@ function cleanUpChildTests(
   before: ReadonlyMap<string, string> | undefined,
   unverified: readonly string[],
   beforeContents?: ReadonlyMap<string, Buffer>,
+  baseHeaderLength = 256,
 ): string[] {
   const childOwn = unverified.filter((path) => before !== undefined && !before.has(path));
   const heldBefore = unverified.filter((path) => before === undefined || before.has(path));
@@ -1552,11 +1562,16 @@ function cleanUpChildTests(
   }
 
   const nowStates = testFileStates(worktree, probe);
-  const heldBeforeVanished = heldBefore.some((path) => {
-    if (nowStates === undefined || !nowStates.has(path)) return true;
-    return nowStates.get(path) === "";
+  const unbackedSet = new Set(unbacked);
+  const heldBeforeChanged = heldBefore.some((path) => {
+    if (!unbackedSet.has(path)) return false;
+    if (before === undefined || nowStates === undefined || !nowStates.has(path)) return true;
+    const nowDigest = nowStates.get(path);
+    const prevDigest = before.get(path);
+    return nowDigest === undefined || nowDigest === "" || prevDigest === undefined || nowDigest !== prevDigest;
   });
-  const cwdPrefix = gitOut(worktree, ["rev-parse", "--show-prefix"])?.trim() ?? "";
+  const cwdPrefixOut = gitOut(worktree, ["rev-parse", "--show-prefix"]);
+  const cwdPrefix = cwdPrefixOut === undefined ? undefined : cwdPrefixOut.trim();
   const worktreeRoot = gitOut(worktree, ["rev-parse", "--show-toplevel"])?.trim() || worktree;
   const heldDigests = new Set<string>();
   if (before !== undefined) {
@@ -1570,7 +1585,7 @@ function cleanUpChildTests(
   const safeChildOwn: string[] = [];
   for (const path of childOwn) {
     const curDigest = nowStates?.get(path) ?? "";
-    const repoRel = safeRepoRelPath(worktreeRoot, cwdPrefix, path);
+    const repoRel = cwdPrefix === undefined ? undefined : safeRepoRelPath(worktreeRoot, cwdPrefix, path);
     if ((curDigest !== "" && heldDigests.has(curDigest)) || (repoRel !== undefined && renameCopyDests.has(repoRel))) {
       suspectedRename.push(path);
     } else {
@@ -1582,7 +1597,7 @@ function cleanUpChildTests(
   }
 
   const restored: string[] = [];
-  if (!heldBeforeVanished) {
+  if (!heldBeforeChanged) {
     if (safeChildOwn.length > 0 && probe.restore !== undefined) {
       try { restored.push(...probe.restore(worktree, safeChildOwn)); } catch { /* leave un-restored */ }
     }
@@ -1591,7 +1606,7 @@ function cleanUpChildTests(
     if (left.length > 0) {
       const undoCmds: string[] = [];
       for (const path of left) {
-        const repoRel = safeRepoRelPath(worktreeRoot, cwdPrefix, path);
+        const repoRel = cwdPrefix === undefined ? undefined : safeRepoRelPath(worktreeRoot, cwdPrefix, path);
         if (repoRel === undefined) {
           undoCmds.push(`git -C ${shellQuote(worktree)} checkout HEAD -- ${shellQuote(path)}`);
           continue;
@@ -1609,7 +1624,7 @@ function cleanUpChildTests(
         undoCmds.push(`git -C ${shellQuote(worktree)} checkout HEAD -- ${shellQuote(path)}`);
       }
       const undoLine = `- could not restore: ${formatSummaryList(left, "none")}; undo with: ${undoCmds.join(" ; ")}`;
-      const projectedLength = [...lines, undoLine].join("\n").length + 256;
+      const projectedLength = baseHeaderLength + 1 + [...lines, undoLine].join("\n").length;
       if (projectedLength > MAX_SUMMARY_CHARS) {
         const dir = ensureBackupDir(backupDirRef);
         if (dir !== undefined) {
@@ -1849,7 +1864,9 @@ export const repoProbe: RepoProbe = {
   },
   restore(cwd, paths) {
     const done: string[] = [];
-    const cwdPrefix = gitOut(cwd, ["rev-parse", "--show-prefix"])?.trim() ?? "";
+    const cwdPrefixOut = gitOut(cwd, ["rev-parse", "--show-prefix"]);
+    if (cwdPrefixOut === undefined) return done;
+    const cwdPrefix = cwdPrefixOut.trim();
     const worktreeRoot = gitOut(cwd, ["rev-parse", "--show-toplevel"])?.trim();
     if (!worktreeRoot) return done;
     const backupDirRef: { dir: string | undefined } = { dir: undefined };
@@ -2694,14 +2711,15 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       const unverified = unverifiedTestFiles(worktree, probe, testsBefore);
       // Only a timeout leaves a child's half-finished edits behind for the caller to mistake as its own (#701).
       // Pre-existing dirty files edited by the child are reverted to their child-start content (#726).
-      const cleanup = childResult.timedOut && !childResult.aborted
-        ? cleanUpChildTests(worktree, probe, testsBefore, unverified, testsBeforeContents)
-        : [];
       const failReason = childResult.aborted
         ? "aborted"
         : childResult.timedOut
           ? `timeout after ${childTimeoutMs}ms`
           : `child exited ${childResult.code ?? "unknown"}`;
+      const baseHeaderLength = formatUnverifiedSummary(failReason, unverified).length;
+      const cleanup = childResult.timedOut && !childResult.aborted
+        ? cleanUpChildTests(worktree, probe, testsBefore, unverified, testsBeforeContents, baseHeaderLength)
+        : [];
       const summary = formatUnverifiedSummary(failReason, unverified, cleanup);
       ctx.ui.notify(notice(summary), "warning");
       deliverSummary(ctx, summary, q);
