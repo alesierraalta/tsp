@@ -1545,6 +1545,10 @@ function statusRenameCopyDests(cwd: string): Set<string> {
  *   file inside the worktree they emit `mkdir -p && mv --` into the run's backup dir. When the summary would
  *   exceed `MAX_SUMMARY_CHARS`, the full commands are written to `<backup>/undo.sh`.
  */
+interface RestoreMovedEntry { path: string; dest: string; backupDir: string }
+interface RestoreResult { restored: readonly string[]; moved: readonly RestoreMovedEntry[] }
+interface CleanupResult { lines: string[]; moved: RestoreMovedEntry[]; undoScript?: string }
+
 function cleanUpChildTests(
   worktree: string,
   probe: RepoProbe,
@@ -1552,7 +1556,7 @@ function cleanUpChildTests(
   unverified: readonly string[],
   beforeContents?: ReadonlyMap<string, Buffer>,
   baseHeaderLength = 256,
-): string[] {
+): CleanupResult {
   const childOwn = unverified.filter((path) => before !== undefined && !before.has(path));
   const heldBefore = unverified.filter((path) => before === undefined || before.has(path));
   const lines: string[] = [];
@@ -1610,21 +1614,23 @@ function cleanUpChildTests(
   }
 
   const restored: string[] = [];
+  const moved: RestoreMovedEntry[] = [];
+  let undoScript: string | undefined;
   if (!heldBeforeChanged) {
     if (safeChildOwn.length > 0 && probe.restore !== undefined) {
-      try { restored.push(...probe.restore(worktree, safeChildOwn)); } catch { /* leave un-restored */ }
+      try {
+        const res = probe.restore(worktree, safeChildOwn);
+        if (Array.isArray(res)) {
+          restored.push(...res);
+        } else {
+          restored.push(...res.restored);
+          moved.push(...res.moved);
+        }
+      } catch { /* leave un-restored */ }
     }
     const left = safeChildOwn.filter((path) => !restored.includes(path));
     if (restored.length > 0) {
       lines.unshift(`- restored from the before snapshot: ${formatSummaryList(restored, "none")}`);
-      for (const path of restored) {
-        const key = `${worktree}\0${path}`;
-        const dest = lastMovedBackups.get(key);
-        if (dest !== undefined) {
-          lastMovedBackups.delete(key);
-          lines.push(`- moved to backup: ${dest}`);
-        }
-      }
     }
     if (left.length > 0) {
       const undoCmds: string[] = [];
@@ -1654,7 +1660,7 @@ function cleanUpChildTests(
           const scriptPath = join(dir, "undo.sh");
           try {
             writeFileSync(scriptPath, `#!/bin/sh\nset -e\n${undoCmds.join("\n")}\n`, { mode: 0o700 });
-            lines.push(`- could not restore: ${formatSummaryList(left, "none")}; undo script: ${scriptPath}`);
+            undoScript = scriptPath;
           } catch {
             lines.push(`- could not restore: ${formatSummaryList(left, "none")}`);
           }
@@ -1668,7 +1674,7 @@ function cleanUpChildTests(
   } else if (safeChildOwn.length > 0) {
     lines.push(`- not restored, left as the child left it: ${formatSummaryList(safeChildOwn, "none")}`);
   }
-  return lines;
+  return { lines, moved, ...(undoScript === undefined ? {} : { undoScript }) };
 }
 
 /**
@@ -1721,34 +1727,40 @@ function formatVerifiedSummary(redcheck: RedcheckFacts, check: CheckFacts): stri
   return capChars([...facts, ...openFindingsLines(check, room)].join("\n"), MAX_SUMMARY_CHARS);
 }
 
-function formatUnverifiedSummary(reason: string, unverifiedTests: readonly string[], extra: readonly string[] = []): string {
+function formatUnverifiedSummary(
+  reason: string,
+  unverifiedTests: readonly string[],
+  extra: readonly string[] = [],
+  structured?: { moved?: readonly RestoreMovedEntry[]; undoScript?: string },
+): string {
   const header = `TSP summary: not verified: ${stripControls(reason).trim() || "incomplete run"}`;
   const unverifiedLine = `- test files left unverified: ${formatSummaryList(unverifiedTests, "none")}`;
-  const isUndoScript = (line: string): boolean => line.includes("undo script:");
-  const isMoved = (line: string): boolean => line.startsWith("- moved to backup: ");
-  const undoLines = extra.filter(isUndoScript);
-  const movedLines = extra.filter(isMoved);
-  const rest = extra.filter((line) => !isUndoScript(line) && !isMoved(line));
+  const moved = structured?.moved ?? [];
+  const undoLine = structured?.undoScript === undefined ? undefined : `- undo script: ${structured.undoScript}`;
 
-  const pinned = [...undoLines];
-  const movedDirMatch = movedLines[0]?.match(/(\/[^\s]*tsp-timeout-backup-[^/\s]+)/);
-  const collapsedMoved = movedLines.length > 0 && movedDirMatch
-    ? `- moved ${movedLines.length} files to backup: ${movedDirMatch[1]}`
-    : movedLines.length > 0
-      ? `- moved ${movedLines.length} files to backup`
-      : undefined;
+  const movedLines = moved.map((m) => `- moved to backup: ${m.dest}`);
+  const byDir = new Map<string, number>();
+  for (const m of moved) byDir.set(m.backupDir, (byDir.get(m.backupDir) ?? 0) + 1);
+  const collapsedMoved = [...byDir.entries()].map(
+    ([dir, count]) => `- moved ${count} ${count === 1 ? "file" : "files"} to backup: ${dir}`,
+  );
 
-  const baseBody = [header, unverifiedLine, ...rest].join("\n");
-  const fullWithMoved = [...[baseBody], ...movedLines, ...pinned].join("\n");
-  if (fullWithMoved.length <= MAX_SUMMARY_CHARS) {
-    return fullWithMoved;
+  const baseBody = [header, unverifiedLine, ...extra].join("\n");
+  const tailFull = [...movedLines, ...(undoLine === undefined ? [] : [undoLine])];
+  const full = tailFull.length > 0 ? `${baseBody}\n${tailFull.join("\n")}` : baseBody;
+  if (full.length <= MAX_SUMMARY_CHARS) return full;
+
+  const mandatory = [header, ...(undoLine === undefined ? [] : [undoLine])];
+  const mandatoryText = mandatory.join("\n");
+  if (mandatoryText.length >= MAX_SUMMARY_CHARS) return mandatoryText;
+
+  const tailCollapsed = [...collapsedMoved, ...(undoLine === undefined ? [] : [undoLine])];
+  const collapsedText = tailCollapsed.length > 0 ? `\n${tailCollapsed.join("\n")}` : "";
+  const remaining = MAX_SUMMARY_CHARS - collapsedText.length;
+  if (remaining >= header.length) {
+    return `${capChars(baseBody, remaining)}${collapsedText}`;
   }
-
-  const tailLines = [...(collapsedMoved === undefined ? [] : [collapsedMoved]), ...pinned];
-  const fixedTail = tailLines.length > 0 ? `\n${tailLines.join("\n")}` : "";
-  const budget = Math.max(header.length, MAX_SUMMARY_CHARS - fixedTail.length);
-  const cappedBody = capChars(baseBody, budget);
-  return `${cappedBody}${fixedTail}`;
+  return mandatoryText;
 }
 
 export interface OfferOptions {
@@ -1778,8 +1790,8 @@ export interface WorktreeInfo { path: string; prunable: boolean }
 export interface RepoProbe {
   state(cwd: string, opts?: { timeoutMs?: number }): RepoSnapshot | undefined;
   committed(cwd: string, from: string, to: string): readonly string[];
-  /** Puts each path back as HEAD holds it (removing one HEAD lacks); returns the paths it restored. */
-  restore?(cwd: string, paths: readonly string[]): readonly string[];
+  /** Puts each path back as HEAD holds it (moving one HEAD lacks to backup); returns restored paths or structured result. */
+  restore?(cwd: string, paths: readonly string[]): readonly string[] | RestoreResult;
   /** The worktree root that holds a directory, or undefined outside any repository. */
   toplevel?(dir: string): string | undefined;
   /** The git directory this clone shares with its linked worktrees. */
@@ -1880,8 +1892,6 @@ export function cwdPath(prefix: string, path: string): string | undefined {
   return path.startsWith(prefix) ? path.slice(prefix.length) : undefined;
 }
 
-const lastMovedBackups = new Map<string, string>();
-
 export const repoProbe: RepoProbe = {
   state(cwd, opts) {
     const timeoutMs = opts?.timeoutMs;
@@ -1917,13 +1927,13 @@ export const repoProbe: RepoProbe = {
     return out.split("\n").map((line) => line.trim()).filter((path) => path !== "");
   },
   restore(cwd, paths) {
-    lastMovedBackups.clear();
     const done: string[] = [];
+    const moved: RestoreMovedEntry[] = [];
     const cwdPrefixOut = gitOut(cwd, ["rev-parse", "--show-prefix"]);
-    if (cwdPrefixOut === undefined) return done;
+    if (cwdPrefixOut === undefined) return { restored: done, moved };
     const cwdPrefix = cwdPrefixOut.trim();
     const worktreeRoot = gitOut(cwd, ["rev-parse", "--show-toplevel"])?.trim();
-    if (!worktreeRoot) return done;
+    if (!worktreeRoot) return { restored: done, moved };
     const backupDirRef: { dir: string | undefined } = { dir: undefined };
     for (const path of paths) {
       const repoRel = safeRepoRelPath(worktreeRoot, cwdPrefix, path);
@@ -1937,12 +1947,12 @@ export const repoProbe: RepoProbe = {
         continue;
       }
       const dest = moveIntoBackup(backupDirRef, repoRel, abs);
-      if (dest !== undefined && !existsSync(abs)) {
-        lastMovedBackups.set(`${cwd}\0${path}`, dest);
+      if (dest !== undefined && !existsSync(abs) && backupDirRef.dir !== undefined) {
+        moved.push({ path, dest, backupDir: backupDirRef.dir });
         done.push(path);
       }
     }
-    return done;
+    return { restored: done, moved };
   },
   toplevel(dir) {
     const at = nearestDir(dir);
@@ -2778,8 +2788,11 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       const baseHeaderLength = formatUnverifiedSummary(failReason, unverified).length;
       const cleanup = childResult.timedOut && !childResult.aborted
         ? cleanUpChildTests(worktree, probe, testsBefore, unverified, testsBeforeContents, baseHeaderLength)
-        : [];
-      const summary = formatUnverifiedSummary(failReason, unverified, cleanup);
+        : { lines: [], moved: [] };
+      const summary = formatUnverifiedSummary(failReason, unverified, cleanup.lines, {
+        moved: cleanup.moved,
+        ...(cleanup.undoScript === undefined ? {} : { undoScript: cleanup.undoScript }),
+      });
       ctx.ui.notify(notice(summary), "warning");
       deliverSummary(ctx, summary, q);
       return;
