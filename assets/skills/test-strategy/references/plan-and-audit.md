@@ -78,7 +78,7 @@ When a run uncovers a real failure that is unrelated to the current change, neve
    - `tsp plan add-evidence ...` (record the base reproduction / diagnostic observation),
    - `tsp plan add-finding ... --causality pre-existing --evidence <id>`,
    - `tsp plan add-diagnostic --finding <id> --root-cause "<why>" --prior-tsp <status> --prior-tsp-evidence "<detail>" --issue-decision <decision> --issue-evidence "<detail>" --evidence <id> --backing "<detail>"`.
-   Then run `tsp plan check --base <ref>` and `tsp plan gaps`. Both fail closed if any `pre-existing` finding lacks a valid row in `## Pre-existing diagnostics` or carries placeholders (`-`, `TBD`, `TODO`, `N/A`, `none`, `unknown`, `revisado`, or bare `pre-existing` as `Root cause`).
+   Then run `tsp plan check --base <ref>` and `tsp plan gaps`. Both fail closed if any `pre-existing` finding lacks a valid row in `## Pre-existing diagnostics` or carries placeholders (`-`, `TBD`, `TODO`, `N/A`, `none`, `unknown`, `revisado`, or bare `pre-existing` as `Root cause`). Bare `tsp plan check` (no `--base`) does not gate this: it validates the diagnostic rows that exist but reports `well formed` when a `pre-existing` finding has no row, so the gates are `tsp plan check --base <ref>` and `tsp plan gaps`.
 
 ## 7. Finish by Writing the Plan
 

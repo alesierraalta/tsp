@@ -264,7 +264,9 @@ plan check [--path <path>] [--report <file|->] [--pins] [--base <ref>] [--replay
             claim whose command cannot run to a Hypothesis or to Status open)
            (--replay: run finding reproductions in the plan directory; a passing command is refused)
            (--base: a row that says introduced must cite a file the change against <ref> touches; a row that
-            says pre-existing must have a valid row in Pre-existing diagnostics; and a change that touches a
+            says pre-existing must have a valid row in Pre-existing diagnostics (without --base, check only
+            validates the diagnostic rows that exist and does not require a row per pre-existing finding;
+            --base and plan gaps are the gates); and a change that touches a
             path .tsp-contracts.json declares published owes one Consumers: line naming them, or none with
             the search that found none)
            (--pins: run the test each settled Findings row names as its witness; a witness that
