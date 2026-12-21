@@ -4,7 +4,7 @@ description: "Trigger: llm red team, prompt injection, indirect injection, jailb
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.1.0"
+  version: "0.1.1"
   requires_tpp: "0.4.1"
   scope: [llm, security]
   auto_invoke: "Red-teaming an LLM app that has tools, untrusted input or private data: injection, exfiltration, excessive agency, leakage, jailbreaks"
@@ -44,7 +44,7 @@ NOT for: deterministic controls (tool authorization, output-to-sink taint, tenan
 | Tool | Use | Capability note |
 | :--- | :--- | :--- |
 | promptfoo | CI regression of app-level red team via YAML | Plugin and strategy names change by version; verify against the installed version |
-| garak | Model-level probe breadth | Agentic and RAG coverage limited; verify |
+| garak | Model-level probe breadth (catalog and REST/JSONL details in `references/garak-probes.md`) | Agentic and RAG coverage limited; verify probe/option names against installed version |
 | PyRIT | Programmable adaptive multi-turn campaigns | Verify orchestrator names before use |
 
 ## Execution Steps
@@ -66,3 +66,4 @@ NOT for: deterministic controls (tool authorization, output-to-sink taint, tenan
 ## References
 
 - `assets/promptfooconfig.redteam.yaml`: pinned-model starter; verify plugin names and add target, canaries and a benign control before use.
+- `references/garak-probes.md`: garak probe families mapped to OWASP LLM classes, deterministic controls, REST endpoint targeting, and `report.jsonl`/`hitlog.jsonl` schemas (verify names against the installed garak version).
