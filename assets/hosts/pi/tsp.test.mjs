@@ -5599,3 +5599,209 @@ test("issue 737: a timeout summary keeps the exact undo script path within the c
   }
 });
 
+test("issue 742 (1): refuses ~/.tsp-backups symlink, never chmods target or writes backup into it", async () => {
+  const { chmodSync, symlinkSync, statSync, readdirSync } = await import("node:fs");
+  const base = mkdtempSync(join(tmpdir(), "tsp-742-symlink-"));
+  let longTmp = base;
+  for (let i = 0; i < 24; i++) longTmp = join(longTmp, "d".repeat(90));
+  mkdirSync(longTmp, { recursive: true });
+  const fakeHome = mkdtempSync(join(tmpdir(), "tsp-742-home-"));
+  const targetDir = mkdtempSync(join(tmpdir(), "tsp-742-target-"));
+  chmodSync(targetDir, 0o755);
+  symlinkSync(targetDir, join(fakeHome, ".tsp-backups"));
+  const dir = mkdtempSync(join(tmpdir(), "tsp-742-repo-"));
+  const { createHash } = await import("node:crypto");
+  const origTmp = process.env.TMPDIR;
+  const origHome = process.env.HOME;
+  try {
+    process.env.TMPDIR = longTmp;
+    process.env.HOME = fakeHome;
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/a.go"), "package src\n");
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["add", "src/a.go"], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+    const sha = (s) => createHash("sha1").update(s).digest("hex");
+    const childRel = "src/child_symlink_test.go";
+    const childBytes = "package src // child\n";
+    let files = new Map([["src/a.go", "1"]]);
+    const h = offerHarness({
+      cwd: dir,
+      probe: { state: () => ({ head: "base", files: new Map(files) }), committed: () => [] },
+      spawnPi: async () => {
+        writeFileSync(join(dir, childRel), childBytes);
+        files = new Map([["src/a.go", "1"], [childRel, sha(childBytes)]]);
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    const summary = h.sent[0] ?? "";
+    assert.equal(statSync(targetDir).mode & 0o777, 0o755, "symlink target mode must not be changed");
+    assert.deepEqual(readdirSync(targetDir), [], "no backup may be written into symlink target");
+    assert.match(summary, /- no backup dir:.*symlink.*left as the child left them/);
+  } finally {
+    if (origTmp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = origTmp;
+    if (origHome === undefined) delete process.env.HOME;
+    else process.env.HOME = origHome;
+    rmSync(base, { recursive: true, force: true });
+    rmSync(fakeHome, { recursive: true, force: true });
+    rmSync(targetDir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("issue 742 (2): refuses empty or relative HOME instead of creating .tsp-backups relative to cwd", async () => {
+  const base = mkdtempSync(join(tmpdir(), "tsp-742-relhome-"));
+  let longTmp = base;
+  for (let i = 0; i < 24; i++) longTmp = join(longTmp, "d".repeat(90));
+  mkdirSync(longTmp, { recursive: true });
+  const dir = mkdtempSync(join(tmpdir(), "tsp-742-relhome-repo-"));
+  const { createHash } = await import("node:crypto");
+  const origTmp = process.env.TMPDIR;
+  const origHome = process.env.HOME;
+  try {
+    process.env.TMPDIR = longTmp;
+    process.env.HOME = "relative/home";
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/a.go"), "package src\n");
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["add", "src/a.go"], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+    const sha = (s) => createHash("sha1").update(s).digest("hex");
+    const childRel = "src/child_relhome_test.go";
+    const childBytes = "package src // child\n";
+    let files = new Map([["src/a.go", "1"]]);
+    const h = offerHarness({
+      cwd: dir,
+      probe: { state: () => ({ head: "base", files: new Map(files) }), committed: () => [] },
+      spawnPi: async () => {
+        writeFileSync(join(dir, childRel), childBytes);
+        files = new Map([["src/a.go", "1"], [childRel, sha(childBytes)]]);
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    const summary = h.sent[0] ?? "";
+    assert.equal(existsSync(join(process.cwd(), "relative")), false, "must not create relative home under cwd");
+    assert.equal(existsSync(join(process.cwd(), ".tsp-backups")), false, "must not create .tsp-backups under cwd");
+    assert.match(summary, /- no backup dir:.*left as the child left them/);
+  } finally {
+    if (origTmp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = origTmp;
+    if (origHome === undefined) delete process.env.HOME;
+    else process.env.HOME = origHome;
+    rmSync(base, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("issue 742 (3): backup dir failure emits explicit reason and never emits git checkout HEAD for absent child file", async () => {
+  const base = mkdtempSync(join(tmpdir(), "tsp-742-nobackup-"));
+  let longTmp = base;
+  for (let i = 0; i < 24; i++) longTmp = join(longTmp, "d".repeat(90));
+  mkdirSync(longTmp, { recursive: true });
+  const fakeHome = mkdtempSync(join(tmpdir(), "tsp-742-nobackup-home-"));
+  writeFileSync(join(fakeHome, ".tsp-backups"), "not a directory\n");
+  const dir = mkdtempSync(join(tmpdir(), "tsp-742-nobackup-repo-"));
+  const { createHash } = await import("node:crypto");
+  const origTmp = process.env.TMPDIR;
+  const origHome = process.env.HOME;
+  try {
+    process.env.TMPDIR = longTmp;
+    process.env.HOME = fakeHome;
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/a.go"), "package src\n");
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["add", "src/a.go"], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+    const sha = (s) => createHash("sha1").update(s).digest("hex");
+    const childRel = "src/child_nobackup_test.go";
+    const childBytes = "package src // child\n";
+    let files = new Map([["src/a.go", "1"]]);
+    const h = offerHarness({
+      cwd: dir,
+      probe: { state: () => ({ head: "base", files: new Map(files) }), committed: () => [] },
+      spawnPi: async () => {
+        writeFileSync(join(dir, childRel), childBytes);
+        files = new Map([["src/a.go", "1"], [childRel, sha(childBytes)]]);
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    const summary = h.sent[0] ?? "";
+    assert.match(summary, /- no backup dir:.*not a directory.*left as the child left them/);
+    assert.doesNotMatch(summary, /git .* checkout HEAD --/, "must not emit git checkout HEAD for absent child file when backup dir fails");
+  } finally {
+    if (origTmp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = origTmp;
+    if (origHome === undefined) delete process.env.HOME;
+    else process.env.HOME = origHome;
+    rmSync(base, { recursive: true, force: true });
+    rmSync(fakeHome, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("issue 742 (4): timeout summary enforces MAX_SUMMARY_CHARS without cutting a path mid-way when many unverified files overflow", async () => {
+  const base = mkdtempSync(join(tmpdir(), "tsp-742-cap-"));
+  let longTmp = base;
+  for (let i = 0; i < 24; i++) longTmp = join(longTmp, "d".repeat(90));
+  mkdirSync(longTmp, { recursive: true });
+  const fakeHome = mkdtempSync(join(tmpdir(), "tsp-742-cap-home-"));
+  const dir = mkdtempSync(join(tmpdir(), "tsp-742-cap-repo-"));
+  const { createHash } = await import("node:crypto");
+  const { MAX_SUMMARY_CHARS } = await import("./tsp.ts");
+  const origTmp = process.env.TMPDIR;
+  const origHome = process.env.HOME;
+  try {
+    process.env.TMPDIR = longTmp;
+    process.env.HOME = fakeHome;
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/a.go"), "package src\n");
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["add", "src/a.go"], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+    const sha = (s) => createHash("sha1").update(s).digest("hex");
+    const childRels = Array.from({ length: 40 }, (_, i) => `src/very_long_unverified_test_file_name_${String(i).padStart(2, "0")}_padding_segment_test.go`);
+    let files = new Map([["src/a.go", "1"]]);
+    const h = offerHarness({
+      cwd: dir,
+      probe: { state: () => ({ head: "base", files: new Map(files) }), committed: () => [] },
+      spawnPi: async () => {
+        const next = new Map([["src/a.go", "1"]]);
+        for (const rel of childRels) {
+          const content = `package src // ${rel}\n`;
+          writeFileSync(join(dir, rel), content);
+          next.set(rel, sha(content));
+        }
+        files = next;
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    const summary = h.sent[0] ?? "";
+    assert.ok(summary.length <= MAX_SUMMARY_CHARS, `summary must fit in MAX_SUMMARY_CHARS (${summary.length} > ${MAX_SUMMARY_CHARS})`);
+    const unverifiedLine = summary.split("\n").find((l) => l.startsWith("- test files left unverified:"));
+    assert.ok(unverifiedLine, "summary must contain unverified line");
+    assert.match(unverifiedLine, /\(\+\d+ more\)$/, `unverified line must end with (+N more): ${unverifiedLine}`);
+    assert.match(summary, /unlisted files are in/, "summary must mention unlisted files are in undo.sh");
+  } finally {
+    if (origTmp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = origTmp;
+    if (origHome === undefined) delete process.env.HOME;
+    else process.env.HOME = origHome;
+    rmSync(base, { recursive: true, force: true });
+    rmSync(fakeHome, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
