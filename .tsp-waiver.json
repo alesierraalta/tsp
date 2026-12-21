@@ -1,8 +1,8 @@
 {
-  "fingerprint": "sha256:d35db8e0d3952c32ed43bf6118a8d497b552f1be8ba5c9d01051fba1f8100e14",
+  "fingerprint": "sha256:76f6ced98cbb3fe587053dc59fb979bb5699ca91222e94e1c52ac36e24db16d2",
   "files": [
-    "cmd/tsp/plan.go"
+    "cmd/tsp/feedback.go"
   ],
-  "reason": "behavior-preserving split of runPlan into one function per plan subcommand; the two new tests characterize existing guard branches and pass on origin/main by design; the existing cmd/tsp suite (655 tests) covers the rest",
-  "recorded": "2026-12-21T15:34:08Z"
+  "reason": "behavior-preserving split of runFeedback into one function per feedback action; the new tests characterize existing branches and pass on origin/main by design; the full cmd/tsp suite passes",
+  "recorded": "2026-12-21T15:49:58Z"
 }
