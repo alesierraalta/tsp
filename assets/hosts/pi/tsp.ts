@@ -1411,7 +1411,8 @@ function writeBackupCopy(backupDirRef: { dir: string | undefined }, relPath: str
  * - For `heldBefore` files the child changed or removed: saves the child-start bytes to a backup dir under the
  *   OS temp dir and reports the backup path (or "left as the child left it" if not captured).
  * - For `childOwn` files: restores via `probe.restore` (#701) only when `heldBefore` has no changed/vanished file
- *   (any risk of a rename pairing => restore nothing, report all). Undo hints never emit `rm -f`.
+ *   (any risk of a rename pairing => restore nothing, report all). Undo hints emit `rm -f` only for a `childOwn`
+ *   path that is absent from HEAD, inside the worktree, and when no `heldBefore` file vanished.
  */
 function cleanUpChildTests(
   worktree: string,
@@ -1454,7 +1455,13 @@ function cleanUpChildTests(
     const left = childOwn.filter((path) => !restored.includes(path));
     if (restored.length > 0) lines.unshift(`- restored from the before snapshot: ${formatSummaryList(restored, "none")}`);
     if (left.length > 0) {
-      const undo = left.map((path) => `git -C ${shellQuote(worktree)} checkout HEAD -- ${shellQuote(path)}`).join(" ; ");
+      const undo = left.map((path) => {
+        const inHead = gitOut(worktree, ["cat-file", "-e", `HEAD:${path}`]) !== undefined;
+        if (!inHead && isInsideWorktree(worktree, path)) {
+          return `rm -f -- ${shellQuote(resolve(worktree, path))}`;
+        }
+        return `git -C ${shellQuote(worktree)} checkout HEAD -- ${shellQuote(path)}`;
+      }).join(" ; ");
       lines.push(`- could not restore: ${formatSummaryList(left, "none")}; undo with: ${undo}`);
     }
   } else if (childOwn.length > 0) {

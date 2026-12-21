@@ -3863,6 +3863,85 @@ test("defect D5a: concurrent write between state read and capture uses sha1(buf)
   }
 });
 
+test("the undo command a timeout prints removes a test file the child added (#726)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-726-undo-"));
+  const { createHash } = await import("node:crypto");
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/a.go"), "package src\n");
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["add", "src/a.go"], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+    const childBytes = "package src // child added\n";
+    const childPath = join(dir, "src/child_new_test.go");
+    let files = new Map([["src/a.go", "1"]]);
+    const h = offerHarness({
+      cwd: dir,
+      probe: { state: () => ({ head: "base", files: new Map(files) }), committed: () => [] },
+      spawnPi: async () => {
+        writeFileSync(childPath, childBytes);
+        files = new Map([...files, ["src/child_new_test.go", createHash("sha1").update(childBytes).digest("hex")]]);
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    const summary = h.sent[0] ?? "";
+    assert.match(summary, /child_new_test\.go/, "the child-added test is named");
+    const undo = summary.match(/undo with: ([^\n]+)/);
+    assert.ok(undo, `expected an undo command in the summary: ${summary}`);
+    try {
+      execFileSync("sh", ["-c", undo[1]], { cwd: dir, stdio: "ignore" });
+    } catch {
+      // An undo command that refuses still has to leave the tree as it was; the assertion below is the oracle.
+    }
+    assert.equal(existsSync(childPath), false, "running the printed undo command must remove the test file the child added");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the undo command never emits rm for a dirty-at-start path or a rename destination (#737)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-737-undo-no-rm-"));
+  const { createHash } = await import("node:crypto");
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    const heldRel = "src/held_test.go";
+    const heldPath = join(dir, heldRel);
+    const heldBeforeBytes = "package src // parent dirty edit\n";
+    const destRel = "src/renamed_test.go";
+    const destPath = join(dir, destRel);
+    writeFileSync(join(dir, "src/a.go"), "package src\n");
+    writeFileSync(heldPath, heldBeforeBytes);
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "t@t"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "t"], { cwd: dir });
+    execFileSync("git", ["add", "src/a.go"], { cwd: dir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+
+    const sha = (s) => createHash("sha1").update(s).digest("hex");
+    let files = new Map([["src/a.go", "1"], [heldRel, sha(heldBeforeBytes)]]);
+    const h = offerHarness({
+      cwd: dir,
+      probe: { state: () => ({ head: "base", files: new Map(files) }), committed: () => [] },
+      spawnPi: async () => {
+        rmSync(heldPath);
+        writeFileSync(destPath, heldBeforeBytes);
+        files = new Map([["src/a.go", "1"], [destRel, sha(heldBeforeBytes)]]);
+        return { code: null, timedOut: true, aborted: false };
+      },
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    const summary = h.sent[0] ?? "";
+    assert.match(summary, /renamed_test\.go/, "the rename destination is named");
+    assert.doesNotMatch(summary, /\brm\b/, `undo must never emit rm for dirty-at-start or rename destination: ${summary}`);
+    assert.equal(existsSync(destPath), true, "the rename destination must remain on disk");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a non-timeout failure never restores anything (#701 S2)", async () => {
   const run = probeTimeoutRun({ restore: (paths) => paths });
   const h = offerHarness({ probe: run.probe, spawnPi: async () => { run.childWrites(); return { code: 2, timedOut: false, aborted: false }; } });
