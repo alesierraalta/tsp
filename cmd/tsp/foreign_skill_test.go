@@ -186,7 +186,7 @@ func TestForeignSkillOverwrittenAfterInitialSync(t *testing.T) {
 	tspHome := filepath.Join(home, ".tsp")
 	run := func(args ...string) (string, int) {
 		t.Helper()
-		return runCLIEnv(t, bin, []string{"HOME=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, ".config"), "TPP_HOME=" + tspHome}, args...)
+		return runCLIEnv(t, bin, []string{"HOME=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, ".config"), "TPP_HOME=" + tspHome, "CLAUDE_CONFIG_DIR=", "PI_CODING_AGENT_DIR="}, args...)
 	}
 
 	// The user installed tsp first, so state.json records go-testing on every host.
@@ -294,7 +294,7 @@ func TestForeignSkillRecordedEarlierExplainsWhyUpdatesStopped(t *testing.T) {
 	tspHome := filepath.Join(home, ".tsp")
 	run := func(args ...string) (string, int) {
 		t.Helper()
-		return runCLIEnv(t, bin, []string{"HOME=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, ".config"), "TPP_HOME=" + tspHome}, args...)
+		return runCLIEnv(t, bin, []string{"HOME=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, ".config"), "TPP_HOME=" + tspHome, "CLAUDE_CONFIG_DIR=", "PI_CODING_AGENT_DIR="}, args...)
 	}
 	if out, code := run("sync"); code != 0 {
 		t.Fatalf("initial sync exited %d:\n%s", code, out)
@@ -340,7 +340,7 @@ func TestForeignSkillNeverRecordedKeepsThePlainLine(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out, code := runCLIEnv(t, bin, []string{"HOME=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, ".config")}, "sync")
+	out, code := runCLIEnv(t, bin, []string{"HOME=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, ".config"), "CLAUDE_CONFIG_DIR=", "PI_CODING_AGENT_DIR="}, "sync")
 	if code != 0 {
 		t.Fatalf("sync exited %d:\n%s", code, out)
 	}
@@ -385,6 +385,8 @@ func TestForeignSkillDryRunPrintsOneLine(t *testing.T) {
 		"HOME=" + home,
 		"XDG_CONFIG_HOME=" + filepath.Join(home, ".config"),
 		"TPP_HOME=" + filepath.Join(home, ".tsp"),
+		"CLAUDE_CONFIG_DIR=",
+		"PI_CODING_AGENT_DIR=",
 	}, "sync", "--dry-run", "--config-dir", claudeDir)
 	if code != 0 {
 		t.Fatalf("sync --dry-run exited %d:\n%s", code, out)
