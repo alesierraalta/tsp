@@ -641,3 +641,45 @@ func TestGoTestFilesAreNotMeasured(t *testing.T) {
 		}
 	}
 }
+
+// Go's contract excludes only *_test.go: a production Go file under tests/ or named foo.test.go is
+// still source the probe must measure, just as the surface probe measures tests/helper.go.
+func TestGoSourceOutsideGoTestNamingIsMeasured(t *testing.T) {
+	for _, rel := range []string{"tests/helper.go", "pkg/helper.test.go"} {
+		t.Run(rel, func(t *testing.T) {
+			r := newRepo(t, map[string]string{rel: "package helper\n\n" + sprawlingGoFunc + "\n"})
+			r.status = "?? " + rel + "\x00"
+			rep, err := Run(context.Background(), Options{Cwd: r.dir, MaxComplexity: 5, MaxFunctionLines: 5, DupWindow: 99, Deps: r.deps()})
+			if err != nil {
+				t.Fatalf("run: %v, want Go file %s measured", err, rel)
+			}
+			for _, f := range rep.Findings {
+				if f.Rule == RuleComplexity && f.File == rel {
+					return
+				}
+			}
+			t.Fatalf("findings = %+v, want a complexity finding for %s", rep.Findings, rel)
+		})
+	}
+}
+
+// A new copy is reported even when it is inserted before the copy that already existed: the touched
+// occurrence can be the earlier one, and the pair is still the same copied block.
+func TestDuplicationReportsACopyInsertedBeforeAnExistingCopy(t *testing.T) {
+	block := "const value = compute(input);\nstore(value);\nupdate(value);\nflush(value);\nlog(value);\nprint(value);\n"
+	baseBody := "function run() {\n}\n" + block
+	body := block + "function run() {\n}\n" + block
+	r := newRepo(t, map[string]string{"web/app.js": body})
+	r.baseFiles = map[string]string{"web/app.js": baseBody}
+	r.hunks["web/app.js"] = "diff --git a/web/app.js b/web/app.js\n--- a/web/app.js\n+++ b/web/app.js\n@@ -0,0 +1,6 @@\n+const value = compute(input);\n"
+	rep, err := Run(context.Background(), Options{Cwd: r.dir, Base: "main", MaxComplexity: 99, MaxFunctionLines: 99, MaxFileLines: 99, DupWindow: 6, Deps: r.deps()})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	for _, f := range rep.Findings {
+		if f.Rule == RuleDuplication && f.File == "web/app.js" && f.Line >= 1 && f.Line <= 6 {
+			return
+		}
+	}
+	t.Fatalf("findings = %+v, want a duplication finding for the copy inserted at web/app.js:1", rep.Findings)
+}
