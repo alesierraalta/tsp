@@ -1,25 +1,8 @@
 {
-  "fingerprint": "sha256:fecc59cb4ddcdb8c7d2a95f26402bdd2700d37a6a3ebb1b004aa059a9d6a1c72",
+  "fingerprint": "sha256:d35db8e0d3952c32ed43bf6118a8d497b552f1be8ba5c9d01051fba1f8100e14",
   "files": [
-    "assets/hosts/pi/tsp.ts",
-    "cmd/tsp/bench.go",
-    "cmd/tsp/bench_adjudicate.go",
-    "cmd/tsp/bench_gate.go",
-    "cmd/tsp/bind.go",
-    "cmd/tsp/check.go",
-    "cmd/tsp/doctor.go",
-    "cmd/tsp/feature.go",
-    "cmd/tsp/feedback.go",
-    "cmd/tsp/findings.go",
-    "cmd/tsp/main.go",
-    "cmd/tsp/plan.go",
-    "cmd/tsp/probe.go",
-    "cmd/tsp/redcheck.go",
-    "cmd/tsp/shell.go",
-    "cmd/tsp/status.go",
-    "cmd/tsp/sync.go",
-    "cmd/tsp/tui.go"
+    "cmd/tsp/plan.go"
   ],
-  "reason": "pure move of declarations from main.go into per-command files (216 identical declaration hashes against origin/main); the only test edit re-points a source-reading host test to the split files and a comment, no behavior changed",
-  "recorded": "2026-12-20T00:28:32Z"
+  "reason": "behavior-preserving split of runPlan into one function per plan subcommand; the two new tests characterize existing guard branches and pass on origin/main by design; the existing cmd/tsp suite (655 tests) covers the rest",
+  "recorded": "2026-12-21T15:34:08Z"
 }
