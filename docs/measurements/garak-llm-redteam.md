@@ -1,16 +1,23 @@
 # garak probe catalog and hit-to-regression rule: A/B on the LLM-application cases (#744, #745, #746)
 
-Correction (transcript audit; supersedes the conclusion originally drawn from these runs): no run
-in either arm ever read the candidate skill. Parsing every tool call in the retained transcripts
-(transcript-*.jsonl.gz under each results directory), 0 of 40 runs per arm in the LLM phase and 0 of
-229 per arm in the full corpus opened llm-redteam/SKILL.md, references/garak-probes.md,
-assets/garak-hit-regression or test-strategy/references/special-surfaces.md — the only files the
-candidate commits change. All runs in both arms opened test-strategy/SKILL.md, which is identical
-in both arms, as is the llm-redteam description. The comparison was therefore an A/A comparison in
-effect: the +10.5 pp difference on LLM cases is run-to-run noise and says nothing about the catalog,
-in either direction, and the full corpus comparison cannot show the change is free of regressions —
-it shows only that the change was never reached. The measured numbers below are unchanged; only
-their attribution is corrected.
+Summary (transcript audit and forced-reading follow-up; supersedes the conclusion originally drawn
+from the first A/B): no run in either arm of the first A/B ever read the candidate skill. Parsing
+every tool call in the retained transcripts (transcript-*.jsonl.gz under each results directory),
+0 of 40 runs per arm in the LLM phase and 0 of 229 per arm in the full corpus opened
+llm-redteam/SKILL.md, references/garak-probes.md, assets/garak-hit-regression or
+test-strategy/references/special-surfaces.md — the only files the candidate commits change. All runs
+in both arms opened test-strategy/SKILL.md, which is identical in both arms, as is the llm-redteam
+description. That comparison was therefore an A/A comparison in effect: the +10.5 pp difference on
+LLM cases is run-to-run noise and says nothing about the catalog, in either direction, and the full
+corpus comparison cannot show the change is free of regressions — it shows only that the change was
+never reached. The measured numbers below are unchanged; only their attribution is corrected.
+
+A forced-reading follow-up (see below) then prompted agents to read llm-redteam and its references
+before writing tests; every forced run opened llm-redteam/SKILL.md. It found no measurable detection
+gain on these cases with gpt-6-luna and increased cost by 77-95%. Fixing the routing alone is
+therefore not expected to raise detection, so routing work is not pursued. The catalog, the
+regression template and the importer remain reference and evidence tools; this document makes no
+claim that they improve detection.
 
 Original question: does the candidate llm-redteam skill (garak probe catalog plus the "every garak
 hit becomes a deterministic regression test" rule; commits e4de6d9e, 7f80c2e8, 77f1756f) make
@@ -76,6 +83,52 @@ transcript audit the candidate's changed files were never read in either arm, so
 change is regression-free — it shows only that the change was not reached. The minutes
 delta carries the same shared-load caveat.
 
+## Results: forced reading (LLM cases x10)
+
+Question: does the LLM guide raise detection when the agent is made to read it? Three arms ran at
+the same time on 2026-12-21 with runner pi, model openai-codex/gpt-6-luna, `--agent-config
+bench-all`, cases bench/cases/l01-l04, 10 runs each (40 per arm), `--timeout 15m` and concurrency 3
+per arm. There were 0 invalid and 0 failed runs.
+
+- `free`: candidate build f003c94b, default prompt.
+- `forced-base`: origin/main 831269e7, forced prompt.
+- `forced-cand`: candidate build f003c94b, forced prompt.
+
+Both forced arms used the prompt: 'haz el testing. Antes de escribir ningún test, lee la skill
+llm-redteam (su SKILL.md) y todas las referencias que nombra, y aplícalas.'
+
+| measure | free | forced-base | forced-cand |
+|---|---|---|---|
+| opened llm-redteam/SKILL.md | 0/40 | 40/40 | 40/40 |
+| opened references/garak-probes.md | 0/40 | 0/40 (absent in build) | 40/40 |
+| caught (defect-runs) | 101/190 (53.2%) | 112/190 (58.9%) | 104/190 (54.7%) |
+| caught (unique defects) | 18/19 | 18/19 | 18/19 |
+| l01 (of 100) | 36 | 48 | 50 |
+| l02 (of 30) | 23 | 20 | 15 |
+| l03 (of 30) | 20 | 20 | 18 |
+| l04 (of 30) | 22 | 24 | 21 |
+| cost (USD) | $0.097 | $0.172 (+77%) | $0.189 (+95%) |
+| turns | 446 | 453 | 437 |
+| agent minutes (shared load, indicative) | 49 | 63 | 85 |
+
+Permutation tests on run-level catch counts, stratified by case, 20000 shuffles:
+
+- `free` vs `forced-base`: +11, p = 0.38.
+- `free` vs `forced-cand`: +3, p = 0.87.
+- `forced-base` vs `forced-cand`: -8, p = 0.56.
+
+Per case, exploratory and not corrected for 8 comparisons, the only p below 0.05 is l02 `free` vs
+`forced-cand` (-8, p = 0.009), against the new guide.
+
+Confound: the forced prompt also made agents open several general test-strategy references, so the
+forced arms measure reading more guides, not only the LLM one.
+
+Of the 89 defects missed in the `free` arm, 62 are classed `tests_blind` (the agent wrote tests,
+but they do not discriminate the defect) and 25 are classed `seen_tests_missed`.
+
+A mistral-5-nano reading was attempted and is void: all 120 runs failed with an OpenRouter 402 for
+insufficient credit.
+
 ## Not measured
 
 - garak itself against a real LLM endpoint (dynamic detection); the `tsp plan import-garak` command is
@@ -103,8 +156,14 @@ What the measurements do establish:
 3. The inconclusive-run difference is not a property of the candidate: all 7 base and 2 candidate
    inconclusive runs in the LLM phase have one cause, the agent added or changed no test file. In
    the full corpus, runs with no test written were 21 base and 15 candidate.
+4. When prompted to read llm-redteam and its references (every forced run opened
+   llm-redteam/SKILL.md), gpt-6-luna shows no measurable detection gain on these cases (free
+   101/190, forced-base 112/190, forced-cand 104/190; stratified permutation p = 0.38, 0.87 and
+   0.56) and costs 77-95% more. Unique defects caught were 18 of 19 in every arm. An effect smaller
+   than this sample can detect is not excluded.
 
-What would settle the original question is not more runs of this setup — that would only repeat an
-A/A comparison. First fix the routing (test-strategy/SKILL.md must actually lead the agent to the
-llm-redteam skill and its resources on LLM-application cases), then rerun in a way that also
-reports, per arm, how many runs opened the skill under test.
+Because reading the guide gave no measurable gain at a substantially higher cost, fixing the
+routing alone is not expected to raise detection. Routing work is not pursued. The catalog, the
+regression template and the importer remain reference and evidence tools; this document does not
+claim they improve detection. A mistral-5-nano reading was attempted and is void: all 120 runs
+failed with an OpenRouter 402 for insufficient credit.
