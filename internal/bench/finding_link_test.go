@@ -330,3 +330,123 @@ func TestUnmatchedRowsStayPending(t *testing.T) {
 		t.Fatalf("false positives = %d, adjudicated false = %d, want 0 each", r.FalsePositives, r.AdjudicatedFalse)
 	}
 }
+
+// Real kept plans list several tests in one pinning cell — "path :: TestA, TestB", "path1 :: TestA;
+// path2 :: TestB", backtick-quoted entries, and a note after the test name; the shapes below are
+// copied from kept runs in results-hk-core91. The cell names each of them, so a row links when any
+// listed test is one the catch check recorded as catching the defect the row names.
+func TestPinningCellNamesEachListedTest(t *testing.T) {
+	goKey := Key{ID: "go-cell", Language: "go", Defects: []Defect{
+		{ID: "D1", File: "internal/plan/plan.go", Line: 10, Keywords: []string{"ledger"}},
+	}}
+	goPlan := func(cell string) string {
+		return pinnedPlan("| F1 | `internal/plan/plan.go:10` ledger rows skip fenced examples | M | No | free text | " + cell + " | Open |\n")
+	}
+	for _, tt := range []struct {
+		name   string
+		cell   string
+		caught string
+	}{
+		{"comma-separated tests in one file", "internal/plan/plan_test.go :: TestLedgerSkipsFencedExamplesBeforeTheRealTable, TestRecordDigestSkipsFencedExamplesBeforeTheRealTable", "github.com/alesierraalta/rdd-plus/internal/plan.TestLedgerSkipsFencedExamplesBeforeTheRealTable"},
+		{"tests in different files", "internal/admit/admit_test.go :: TestRunDryRunReachesNoRunner; cmd/rdd-plus/main_test.go :: TestPlanAdmitDryRunRunsNothing", "github.com/alesierraalta/rdd-plus/internal/admit.TestRunDryRunReachesNoRunner"},
+		{"backtick-quoted entries", "`internal/bench/env_test.go :: TestMinimalConfigHoldsTheSkillsAndNothingElse`, `:: TestPiBenchConfigCopiesCredentialsInsteadOfLinkingThem`", "github.com/alesierraalta/rdd-plus/internal/bench.TestMinimalConfigHoldsTheSkillsAndNothingElse"},
+		{"a note after the test name", "`internal/recordstore/path_timezone_minutes_test.go` :: `TestPathDecodeTimezoneOffsetWithMinutes` (subtests `plus 0530`, `minus 0330`, `plus 0545`)", "github.com/alesierraalta/rdd-plus/internal/recordstore.TestPathDecodeTimezoneOffsetWithMinutes"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			catch := CatchResult{Checked: true, Caught: map[string]bool{"D1": true}, CaughtBy: map[string][]string{"D1": {tt.caught}}}
+			r, err := scoreAdjudicated(goPlan(tt.cell), goKey, nil, &catch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.Found != 1 || len(r.Settled) != 1 || r.Settled[0].Defect != "D1" || r.Settled[0].Mechanism != SettledByPinned {
+				t.Fatalf("found = %d settled = %+v, want D1 linked as pinned by the listed test", r.Found, r.Settled)
+			}
+			if r.PendingAdjudication != 0 || !r.AdjudicationComplete {
+				t.Fatalf("pending = %d complete = %v, want the row settled out of the queue", r.PendingAdjudication, r.AdjudicationComplete)
+			}
+		})
+	}
+
+	nodeKey := Key{ID: "node-cell", Language: "node", Defects: []Defect{
+		{ID: "D1", File: "src/retry.js", Line: 5, Keywords: []string{"retry"}},
+	}}
+	nodePlan := func(cell string) string {
+		return pinnedPlan("| F1 | `src/retry.js:5` the retry budget is exceeded | M | No | free text | " + cell + " | Open |\n")
+	}
+	for _, tt := range []struct {
+		name   string
+		cell   string
+		caught string
+	}{
+		{"several free-text tests in one cell", "tests/retry.test.js :: 429 responses count against maxAttempts and end in ok:false; tests/retry.test.js :: exhausted 5xx retries never yield ok:true", "429 responses count against maxAttempts and end in ok:false"},
+		{":: inside the test name", "tests/x.test.js :: renders a::b correctly", "renders a::b correctly"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			catch := CatchResult{Checked: true, Caught: map[string]bool{"D1": true}, CaughtBy: map[string][]string{"D1": {tt.caught}}}
+			r, err := scoreAdjudicated(nodePlan(tt.cell), nodeKey, nil, &catch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.Found != 1 || len(r.Settled) != 1 || r.Settled[0].Defect != "D1" {
+				t.Fatalf("found = %d settled = %+v, want D1 linked as pinned", r.Found, r.Settled)
+			}
+		})
+	}
+
+	// A name that is only a prefix of a longer name in the cell does not match.
+	t.Run("a prefix of a longer test name does not match", func(t *testing.T) {
+		catch := CatchResult{Checked: true, Caught: map[string]bool{"D1": true}, CaughtBy: map[string][]string{"D1": {"github.com/x/internal/plan.TestFoo"}}}
+		r, err := scoreAdjudicated(goPlan("internal/plan/plan_test.go :: TestFooBar"), goKey, nil, &catch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Found != 0 || len(r.Settled) != 0 || r.PendingAdjudication != 1 {
+			t.Fatalf("found = %d settled = %+v pending = %d, want nothing linked and the row pending", r.Found, r.Settled, r.PendingAdjudication)
+		}
+	})
+
+	pyKey := Key{ID: "py-cell", Language: "python", Defects: []Defect{
+		{ID: "D1", File: "src/a.py", Line: 3, Keywords: []string{"foo"}},
+	}}
+	pyPlan := func(cell string) string {
+		return pinnedPlan("| F1 | `src/a.py:3` foo handling is wrong | M | No | free text | " + cell + " | Open |\n")
+	}
+	t.Run("the bare name matches a parametrized catch", func(t *testing.T) {
+		catch := CatchResult{Checked: true, Caught: map[string]bool{"D1": true}, CaughtBy: map[string][]string{"D1": {"tests/a.py::test_foo[param1]"}}}
+		r, err := scoreAdjudicated(pyPlan("tests/a.py :: test_foo"), pyKey, nil, &catch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Found != 1 || len(r.Settled) != 1 || r.Settled[0].Defect != "D1" {
+			t.Fatalf("found = %d settled = %+v, want D1 linked as pinned", r.Found, r.Settled)
+		}
+	})
+	t.Run("a different parametrization does not match", func(t *testing.T) {
+		catch := CatchResult{Checked: true, Caught: map[string]bool{"D1": true}, CaughtBy: map[string][]string{"D1": {"tests/a.py::test_foo[param1]"}}}
+		r, err := scoreAdjudicated(pyPlan("tests/a.py :: test_foo[param2]"), pyKey, nil, &catch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Found != 0 || len(r.Settled) != 0 || r.PendingAdjudication != 1 {
+			t.Fatalf("found = %d settled = %+v pending = %d, want nothing linked and the row pending", r.Found, r.Settled, r.PendingAdjudication)
+		}
+	})
+}
+
+// A pinning cell that names a test in a different file than the one the catch check recorded as
+// catching the defect does not link: the pytest catch records path::test, so the file disambiguates
+// two tests that share a name. The cell names tests/b.py's test_foo; only tests/a.py's caught D1.
+func TestPinningCellNamingAnotherFilesTestDoesNotLink(t *testing.T) {
+	pyKey := Key{ID: "py-file", Language: "python", Defects: []Defect{
+		{ID: "D1", File: "src/a.py", Line: 3, Keywords: []string{"foo"}},
+	}}
+	plan := pinnedPlan("| F1 | `src/a.py:3` foo handling is wrong | M | No | free text | tests/b.py :: test_foo | Open |\n")
+	catch := CatchResult{Checked: true, Caught: map[string]bool{"D1": true}, CaughtBy: map[string][]string{"D1": {"tests/a.py::test_foo"}}}
+	r, err := scoreAdjudicated(plan, pyKey, nil, &catch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Found != 0 || len(r.Settled) != 0 || r.PendingAdjudication != 1 {
+		t.Fatalf("found = %d settled = %+v pending = %d, want nothing linked and the row pending: the cell names tests/b.py's test_foo, which caught nothing", r.Found, r.Settled, r.PendingAdjudication)
+	}
+}

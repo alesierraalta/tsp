@@ -671,7 +671,7 @@ func credit(rows [][]string, claims rowClaims, key Key, byID map[string]*DefectR
 		for id := range claims.credited[i] {
 			dr := byID[id]
 			m := matchDefect(text, claims.linked[i], defectByID(key, id))
-			if catch != nil && namesCatchingTest(pinningTestName(row, pinCol), *catch, id, key.Language) {
+			if catch != nil && namesCatchingTest(pinningCell(row, pinCol), *catch, id, key.Language) {
 				if named := matchDefect(rowTextWithoutCell(row, pinCol), claims.linked[i], defectByID(key, id)); named.kind != "" {
 					if !dr.Found {
 						dr.Found, dr.MatchedBy, dr.Row = true, SettledByPinned, text

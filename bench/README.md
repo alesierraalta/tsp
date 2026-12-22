@@ -367,7 +367,9 @@ defect without linked evidence is recorded as `unlinked` and does not count, wha
 empty ledger makes every citation dangling.
 
 A row also links when its own text names the defect and its pinning-test cell names a test the
-catch check recorded as catching that defect. The line-or-keyword match is evaluated without the
+catch check recorded as catching that defect. The cell may list several tests — `path :: TestA,
+TestB` — and the row links when any listed test is one the catch check recorded as catching that
+defect. The line-or-keyword match is evaluated without the
 pinning-test cell, so a test name cannot both name the defect and prove it; the ledger linkage and
 the `unlinked:<kind>` labels keep matching the whole row. A row linked this way is settled as true
 by the scorer and leaves the adjudication queue, recorded in the run's `settled` list with
@@ -441,8 +443,9 @@ same — printed as `none [lower, upper]`. With no settled rows the ratio behave
 nothing pending it covers all rows. `bench compare` refuses to compare two readings recorded under
 different metrics versions: version 1 counted an unmatched finding as a false positive, version 2
 does not, and version 3 adds the pinning-test linkage to `found` and the precision bounds, so an
-old `found` is never silently compared with a new one. `caught` is unchanged by version 3 and stays
-comparable.
+old `found` is never silently compared with a new one. The refusal covers the whole pair — even
+`caught`, which version 3 leaves unchanged: to compare a reading recorded under an older version
+with a newer one, rescore the older reading first, so both readings carry the same metrics version.
 
 ### Clean negative controls
 

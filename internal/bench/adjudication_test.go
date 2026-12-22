@@ -393,3 +393,109 @@ func TestARecordedFalseDecisionMovesBothPrecisionBounds(t *testing.T) {
 		t.Fatalf("bounds = %v/%v, want 0.25 and 0.75: the false decision removes row 2's settlement from the true count and adds a false row to the denominator", r.PrecisionLower, r.PrecisionUpper)
 	}
 }
+
+// The adjudication invariant over several inputs: every finding row is accounted for exactly once —
+// settled by evidence, decided true or false by a human or a model, out of scope, or still pending —
+// and adjudication_complete says whether anything is still pending. A row that evidence settled and a
+// decision also names is counted once, as the decision; a row whose pinning test caught two defects
+// is one settled row, not two.
+func TestAdjudicationInvariantSettledDecidedPendingOutOfScope(t *testing.T) {
+	check := func(t *testing.T, r Result) {
+		t.Helper()
+		settledRows := map[int]bool{}
+		for _, s := range r.Settled {
+			settledRows[s.Row] = true
+		}
+		decidedTrue := r.AdjudicatedTrue - len(settledRows)
+		accounted := len(settledRows) + decidedTrue + r.AdjudicatedFalse + r.OutOfScope + r.PendingAdjudication
+		if accounted != r.FindingRows {
+			t.Fatalf("settled %d + decided true %d + decided false %d + out of scope %d + pending %d = %d, want the %d finding rows", len(settledRows), decidedTrue, r.AdjudicatedFalse, r.OutOfScope, r.PendingAdjudication, accounted, r.FindingRows)
+		}
+		if r.AdjudicationComplete != (r.PendingAdjudication == 0) {
+			t.Fatalf("adjudication complete = %v with %d pending rows", r.AdjudicationComplete, r.PendingAdjudication)
+		}
+	}
+
+	// Evidence settles two of the kept n02 rows and leaves one pending.
+	t.Run("settled rows leave the queue", func(t *testing.T) {
+		r, err := scoreAdjudicated(n02KeptPlan, n02KeptKey, nil, &keptN02Catch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(t, r)
+	})
+
+	// A decision on a row evidence also settled wins: the row is counted once, as the decision.
+	for _, tt := range []struct {
+		name    string
+		verdict string
+		defect  string
+	}{
+		{"a true decision on a settled row", VerdictDefect, "D1"},
+		{"a false decision on a settled row", VerdictFalsePositive, ""},
+		{"an out-of-scope decision on a settled row", VerdictOutOfScope, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			adj := adjudicationFor(t, n02KeptPlan, n02KeptKey, 2, tt.verdict, tt.defect)
+			r, err := scoreAdjudicated(n02KeptPlan, n02KeptKey, &adj, &keptN02Catch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(t, r)
+		})
+	}
+
+	// Every row decided: nothing settled, nothing pending, the queue complete.
+	t.Run("all rows decided", func(t *testing.T) {
+		adj := adjudicationFor(t, n02KeptPlan, n02KeptKey, 1, VerdictDefect, "D2")
+		adj.Decisions = append(adj.Decisions,
+			decision(2, findingFingerprint(t, n02KeptPlan, 2), VerdictFalsePositive, "", "not a defect"),
+			decision(3, findingFingerprint(t, n02KeptPlan, 3), VerdictOutOfScope, "", "outside the key"))
+		r, err := scoreAdjudicated(n02KeptPlan, n02KeptKey, &adj, &keptN02Catch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(t, r)
+		if !r.AdjudicationComplete {
+			t.Fatal("adjudication complete = false, want true with every row decided")
+		}
+	})
+
+	// One row whose pinning test caught two defects is one settled row, not two.
+	t.Run("one row settling two defects counts once", func(t *testing.T) {
+		key := Key{ID: "multi", Language: "node", Defects: []Defect{
+			{ID: "D1", File: "src/a.js", Line: 10, Keywords: []string{"alpha"}},
+			{ID: "D2", File: "src/a.js", Line: 20, Keywords: []string{"beta"}},
+		}}
+		catch := CatchResult{Checked: true, Caught: map[string]bool{"D1": true, "D2": true}, CaughtBy: map[string][]string{"D1": {"catches both"}, "D2": {"catches both"}}}
+		plan := pinnedPlan("| F1 | `src/a.js:10` alpha and `src/a.js:20` beta are both broken | M | No | free text | tests/a.test.js :: catches both | Open |\n")
+		r, err := scoreAdjudicated(plan, key, nil, &catch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(r.Settled) != 2 {
+			t.Fatalf("settled = %+v, want one row settling two defects", r.Settled)
+		}
+		check(t, r)
+		if r.AdjudicatedTrue != 1 {
+			t.Fatalf("adjudicated true = %d, want 1: the row is one claim", r.AdjudicatedTrue)
+		}
+	})
+
+	// A clean control has no keyed defect: its rows stay unmatched and pending until decided.
+	t.Run("a clean control", func(t *testing.T) {
+		key := Key{ID: "c01-clean", Control: "clean", Language: "node"}
+		plan := pinnedPlan("| F1 | src/a.js:1 invented claim | M | No | free text | tests/a.test.js :: nothing | Open |\n| F2 | src/a.js:2 another invented claim | M | No | free text | tests/a.test.js :: nothing | Open |\n")
+		r, err := scoreAdjudicated(plan, key, nil, &CatchResult{Checked: true, Caught: map[string]bool{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(t, r)
+		adj := adjudicationFor(t, plan, key, 1, VerdictFalsePositive, "")
+		r, err = scoreAdjudicated(plan, key, &adj, &CatchResult{Checked: true, Caught: map[string]bool{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(t, r)
+	})
+}
