@@ -1091,7 +1091,8 @@ benchmark's JavaScript cases run instead of skipping, and it runs
 `node --test assets/hosts/pi/tsp.test.mjs` for the Pi extension. It checks `gofmt`, `go vet`, the build,
 `make skill-selftest` and the tests of the whole module — the same commands `make vet`, `make build` and
 `make test` run locally, except that CI runs the module's tests in parallel cells rather than as one
-`go test ./...`.
+`go test ./...`. The corpus and release workflows also install Python 3 and `pytest==9.2.0` so
+`TestCorpusSuitesAreGreenOnEveryVariant` runs the Python corpus cases.
 
 `.github/workflows/ci.yml` spreads the suite over thirteen cells because testing is nearly all of a
 round: three shards of the 43 small packages, three slices of `cmd/tsp`'s tests, six cells of
