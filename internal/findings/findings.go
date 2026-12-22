@@ -75,15 +75,19 @@ func (e *NoRecordError) Error() string { return e.reason }
 func NoRecord(err error) bool { var n *NoRecordError; return errors.As(err, &n) }
 
 func load(dir string) (*registry, string, string, error) {
-	top, e := git(dir, "rev-parse", "--show-toplevel")
+	return loadWithGit(dir, git)
+}
+
+func loadWithGit(dir string, gitFn func(dir string, args ...string) (string, error)) (*registry, string, string, error) {
+	top, e := gitFn(dir, "rev-parse", "--show-toplevel")
 	if e != nil {
 		return nil, "", "", e
 	}
-	branch, e := git(top, "symbolic-ref", "--short", "HEAD")
+	branch, e := gitFn(top, "symbolic-ref", "--short", "HEAD")
 	if e != nil {
 		return nil, "", "", &NoRecordError{"detached HEAD: findings require a branch"}
 	}
-	common, e := git(top, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	common, e := gitFn(top, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if e != nil {
 		return nil, "", "", e
 	}
@@ -360,7 +364,12 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 	if endedOn(r.Loop, start) {
 		r.Loop.Closed = false
 	}
+	prevRounds := 0
+	if open(r.Loop) {
+		prevRounds = len(r.Loop.Rounds)
+	}
 	r.Loop = advance(r.Loop, base, start, rep.Suite, created, uncollectedLines(rep.Uncollected))
+	recordCoverage(top, start, base, prevRounds, since != "", r.Loop)
 	if e = save(r, path); e != nil {
 		return failure(e)
 	}

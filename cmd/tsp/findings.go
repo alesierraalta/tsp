@@ -16,10 +16,10 @@ import (
 
 // runRedcheck tells a testing agent which of its new tests pin nothing: they pass on the code HEAD holds.
 // findingsHelp is the findings command's own usage: its subcommands and the flags each documents.
-const findingsHelp = "Usage of findings:\n  tsp findings record [--cwd <dir>] [--suite <cmd>] [--since <rev>] [--class <familia>] [--timeout <duration>]\n  tsp findings check [--cwd <dir>] [--timeout <duration>]\n  tsp findings next [--cwd <dir>] [--timeout <duration>] [--json]\n  tsp findings verdict F<n> rejected|wontfix --reason <why> | verdict F<n> clear [--cwd <dir>]\nSupported suites: go test, pytest, node --test, jest, vitest run (also npx), cargo test.\nCargo witnesses must be in recognized test files (e.g. tests/), not inline unit tests.\n--class remembers the class of the witnesses this round pins for this repository; a record without it remembers nothing.\nrecord exits 0 when witnesses are recorded, 1 when none are found, 2 on error, or 3 when a commit is required (no round recorded).\nnext answers what the TSP loop owes now: fix, tsp, done or stop (exit 1, 1, 0, 3; 2 cannot judge; 4 when the --json document could not be written).\n"
+const findingsHelp = "Usage of findings:\n  tsp findings record [--cwd <dir>] [--suite <cmd>] [--since <rev>] [--class <familia>] [--timeout <duration>]\n  tsp findings check [--cwd <dir>] [--timeout <duration>]\n  tsp findings next [--cwd <dir>] [--timeout <duration>] [--json]\n  tsp findings coverage [--cwd <dir>] [--base <ref>] [--json]\n  tsp findings verdict F<n> rejected|wontfix --reason <why> | verdict F<n> clear [--cwd <dir>]\nSupported suites: go test, pytest, node --test, jest, vitest run (also npx), cargo test.\nCargo witnesses must be in recognized test files (e.g. tests/), not inline unit tests.\n--class remembers the class of the witnesses this round pins for this repository; a record without it remembers nothing.\nrecord exits 0 when witnesses are recorded, 1 when none are found, 2 on error, or 3 when a commit is required (no round recorded).\nnext answers what the TSP loop owes now: fix, tsp, done or stop (exit 1, 1, 0, 3; 2 cannot judge; 4 when the --json document could not be written).\ncoverage answers whether the last recorded round covers the committed production diff at HEAD against its base: covered, not_covered, unknown or nothing_to_cover (exit 0, 1, 2, 3; 4 when the --json document could not be written); uncommitted production changes are listed in uncommitted_files without deciding the state.\n"
 
 func runFindings(args []string) int {
-	if len(args) == 0 || (args[0] != "record" && args[0] != "check" && args[0] != "next" && args[0] != "verdict") {
+	if len(args) == 0 || (args[0] != "record" && args[0] != "check" && args[0] != "next" && args[0] != "coverage" && args[0] != "verdict") {
 		fmt.Fprint(os.Stderr, findingsHelp)
 		if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 			return 0
@@ -28,8 +28,11 @@ func runFindings(args []string) int {
 	}
 	fs := flag.NewFlagSet("findings "+args[0], flag.ContinueOnError)
 	cwd := fs.String("cwd", ".", "directory inside the repository")
-	timeout := fs.Duration("timeout", 5*time.Minute, "cap for each suite run")
-	var suite, since, class, reason, id, decision string
+	var timeout *time.Duration
+	if args[0] != "coverage" {
+		timeout = fs.Duration("timeout", 5*time.Minute, "cap for each suite run")
+	}
+	var suite, since, class, base, reason, id, decision string
 	flags := args[1:]
 	if args[0] == "verdict" {
 		fs.StringVar(&reason, "reason", "", "why the finding is closed")
@@ -38,8 +41,11 @@ func runFindings(args []string) int {
 		}
 	}
 	asJSON := false
-	if args[0] == "next" {
+	if args[0] == "next" || args[0] == "coverage" {
 		fs.BoolVar(&asJSON, "json", false, "print the answer as one JSON object")
+	}
+	if args[0] == "coverage" {
+		fs.StringVar(&base, "base", "", "base branch or commit to compare against (default: origin/HEAD, origin/main, origin/master, main, master)")
 	}
 	if args[0] == "record" {
 		fs.StringVar(&suite, "suite", "", "test command: go test, pytest, node --test, jest, vitest run (also npx), cargo test (tests/ witnesses, not inline unit tests); default: inferred")
@@ -62,7 +68,7 @@ func runFindings(args []string) int {
 		}
 		return code
 	}
-	if fs.NArg() != 0 || *timeout <= 0 {
+	if fs.NArg() != 0 || (timeout != nil && *timeout <= 0) {
 		fmt.Fprint(os.Stderr, findingsHelp)
 		return 2
 	}
@@ -86,6 +92,21 @@ func runFindings(args []string) int {
 			return code
 		}
 		return next
+	case "coverage":
+		answer, covCode := findings.Coverage(*cwd, base)
+		if !asJSON {
+			fmt.Print(answer.Text())
+			return covCode
+		}
+		body, err := json.Marshal(answer)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "tsp findings:", err)
+			return 2
+		}
+		if code := writeJSONDocument("tsp findings", os.Stdout, body); code != 0 {
+			return code
+		}
+		return covCode
 	default:
 		out, code = findings.Check(*cwd, *timeout)
 	}

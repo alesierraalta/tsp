@@ -83,6 +83,28 @@ type Round struct {
 	// Uncollected names the changed inputs no recorded suite reached: the round judged around them.
 	Uncollected []string  `json:"uncollected,omitempty"`
 	At          time.Time `json:"recorded_at"`
+	// Coverage stores the git mode and object ids of production paths differing between the
+	// branch's merge-base and the recorded commit. Optional so older binaries ignore it and
+	// older registries without it answer unknown.
+	Coverage *CoverageRecord `json:"coverage,omitempty"`
+}
+
+// CoverageEntry records one production path's git mode and object id at merge-base and at the
+// recorded commit. An empty mode/oid means the path did not exist on that side.
+type CoverageEntry struct {
+	BaseMode string `json:"base_mode,omitempty"`
+	BaseOID  string `json:"base_oid,omitempty"`
+	HeadMode string `json:"head_mode,omitempty"`
+	HeadOID  string `json:"head_oid,omitempty"`
+}
+
+// CoverageRecord holds the plumbing entries captured for a recorded round.
+type CoverageRecord struct {
+	BaseRef   string                   `json:"base_ref,omitempty"`
+	MergeBase string                   `json:"merge_base,omitempty"`
+	Entries   map[string]CoverageEntry `json:"entries"`
+	// Scoped marks a round whose covered scope is narrower than the full branch diff.
+	Scoped bool `json:"scoped,omitempty"`
 }
 
 // Answer is what the loop owes now, as next prints it.

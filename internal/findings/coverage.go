@@ -1,0 +1,593 @@
+package findings
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/alesierraalta/tsp/internal/bench"
+	"github.com/alesierraalta/tsp/internal/check"
+	"github.com/alesierraalta/tsp/internal/gate"
+)
+
+// Coverage states returned by Coverage.
+const (
+	CoverageCovered        = "covered"
+	CoverageNotCovered     = "not_covered"
+	CoverageNothingToCover = "nothing_to_cover"
+	CoverageUnknown        = "unknown"
+)
+
+// Exit codes for Coverage (4 is reserved by the CLI for JSON write failure).
+const (
+	ExitCovered        = 0
+	ExitNotCovered     = 1
+	ExitUnknown        = 2
+	ExitNothingToCover = 3
+)
+
+// CoverageAnswer is what `tsp findings coverage` reports for the committed code at HEAD.
+type CoverageAnswer struct {
+	State            string   `json:"state"`
+	Exit             int      `json:"exit"`
+	Gate             string   `json:"gate"`
+	GateReason       string   `json:"gate_reason"`
+	Base             string   `json:"base,omitempty"`
+	MergeBase        string   `json:"merge_base,omitempty"`
+	Branch           string   `json:"branch,omitempty"`
+	Round            int      `json:"round,omitempty"`
+	UncoveredFiles   []string `json:"uncovered_files"`
+	UncommittedFiles []string `json:"uncommitted_files"`
+	Waiver           bool     `json:"waiver"`
+	WaiverReason     string   `json:"waiver_reason,omitempty"`
+	OptOut           bool     `json:"opt_out"`
+	Reason           string   `json:"reason"`
+	Message          string   `json:"message"`
+}
+
+// Text renders CoverageAnswer for human readers, quoting file names.
+func (a CoverageAnswer) Text() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s: %s\n", a.State, a.Reason)
+	if a.Gate != "" || a.GateReason != "" {
+		fmt.Fprintf(&b, "gate: %s (%s)\n", a.Gate, a.GateReason)
+	}
+	if len(a.UncoveredFiles) > 0 {
+		fmt.Fprintf(&b, "uncovered: %s\n", quotePaths(a.UncoveredFiles))
+	}
+	if len(a.UncommittedFiles) > 0 {
+		fmt.Fprintf(&b, "uncommitted: %s\n", quotePaths(a.UncommittedFiles))
+	}
+	if a.Waiver {
+		fmt.Fprintf(&b, "waiver: %s\n", a.WaiverReason)
+	}
+	if a.OptOut {
+		b.WriteString("opt-out: .no-testing-gate is present\n")
+	}
+	if a.Message != "" && a.Message != a.Reason {
+		fmt.Fprintf(&b, "%s\n", a.Message)
+	}
+	return b.String()
+}
+
+func quotePaths(paths []string) string {
+	out := make([]string, len(paths))
+	for i, p := range paths {
+		out[i] = strconv.Quote(p)
+	}
+	return strings.Join(out, ", ")
+}
+
+func gitCov(dir string, args ...string) (string, error) {
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = bench.RepoFreeEnv(os.Environ())
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return "", fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
+	}
+	return string(out), nil
+}
+
+func resolveBase(top, explicit string) (string, error) {
+	if explicit != "" {
+		if strings.HasPrefix(explicit, "-") {
+			return "", fmt.Errorf("base %q must not start with '-'", explicit)
+		}
+		if _, err := gitCov(top, "rev-parse", "--verify", "--quiet", explicit+"^{commit}"); err != nil {
+			return "", fmt.Errorf("base %q does not resolve to a commit", explicit)
+		}
+		return explicit, nil
+	}
+	if sym, err := gitCov(top, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"); err == nil {
+		if ref := strings.TrimSpace(sym); ref != "" {
+			if _, err := gitCov(top, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
+				return ref, nil
+			}
+		}
+	}
+	for _, ref := range []string{"origin/main", "origin/master", "main", "master"} {
+		if _, err := gitCov(top, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
+			return ref, nil
+		}
+	}
+	return "", errors.New("no base branch found (tried origin/HEAD, origin/main, origin/master, main, master); pass --base <ref>")
+}
+
+func mergeBaseOf(top, a, b string) (string, error) {
+	out, err := gitCov(top, "merge-base", a, b)
+	if err != nil {
+		return "", err
+	}
+	mb := strings.TrimSpace(out)
+	if mb == "" {
+		return "", fmt.Errorf("no merge-base between %s and %s", a, b)
+	}
+	return mb, nil
+}
+
+func isAncestor(top, anc, desc string) bool {
+	if anc == "" || desc == "" {
+		return false
+	}
+	_, err := gitCov(top, "merge-base", "--is-ancestor", anc, desc)
+	return err == nil
+}
+
+// diffTree reads production path mode/oid pairs between two commits via git plumbing.
+func diffTree(top, from, to string) (map[string]CoverageEntry, error) {
+	out, err := gitCov(top, "diff-tree", "-r", "--no-renames", "--raw", "-z", from, to)
+	if err != nil {
+		return nil, err
+	}
+	entries := map[string]CoverageEntry{}
+	fields := strings.Split(out, "\x00")
+	for i := 0; i+1 < len(fields); i += 2 {
+		meta, path := fields[i], fields[i+1]
+		if path == "" || !strings.HasPrefix(meta, ":") {
+			continue
+		}
+		if !gate.IsProductionSource(path) {
+			continue
+		}
+		parts := strings.Fields(meta[1:])
+		if len(parts) < 5 {
+			return nil, fmt.Errorf("unexpected diff-tree record for %q", path)
+		}
+		e := CoverageEntry{BaseMode: parts[0], HeadMode: parts[1], BaseOID: parts[2], HeadOID: parts[3]}
+		if e.BaseMode == "000000" {
+			e.BaseMode, e.BaseOID = "", ""
+		}
+		if e.HeadMode == "000000" {
+			e.HeadMode, e.HeadOID = "", ""
+		}
+		entries[path] = e
+	}
+	return entries, nil
+}
+
+func lsTree(top, ref, path string) (mode, oid string, err error) {
+	out, err := gitCov(top, "ls-tree", "-z", ref, "--", path)
+	if err != nil {
+		return "", "", err
+	}
+	if out == "" {
+		return "", "", nil
+	}
+	entry := strings.TrimSuffix(out, "\x00")
+	header, _, ok := strings.Cut(entry, "\t")
+	if !ok {
+		return "", "", fmt.Errorf("unexpected ls-tree output for %q", path)
+	}
+	parts := strings.Fields(header)
+	if len(parts) < 3 {
+		return "", "", fmt.Errorf("unexpected ls-tree header for %q", path)
+	}
+	return parts[0], parts[2], nil
+}
+
+func isRegularMode(mode string) bool { return mode == "100644" || mode == "100755" }
+
+func mergedMode(recBase, recHead, curBase string) (string, bool) {
+	switch {
+	case curBase == recBase:
+		return recHead, true
+	case recHead == recBase:
+		return curBase, true
+	case recHead == curBase:
+		return recHead, true
+	}
+	return "", false
+}
+
+// threeWayMatchesHead checks whether a clean textual three-way merge of recorded base,
+// recorded head and current base reproduces the current HEAD blob byte-for-byte with matching mode.
+func threeWayMatchesHead(top string, rec CoverageEntry, curBaseMode, curBaseOID, curHeadMode, curHeadOID string) bool {
+	if curBaseMode == rec.BaseMode && curBaseOID == rec.BaseOID {
+		return false
+	}
+	if !isRegularMode(rec.BaseMode) || !isRegularMode(rec.HeadMode) || !isRegularMode(curBaseMode) || !isRegularMode(curHeadMode) {
+		return false
+	}
+	wantMode, ok := mergedMode(rec.BaseMode, rec.HeadMode, curBaseMode)
+	if !ok || curHeadMode != wantMode {
+		return false
+	}
+	recBase, err := gitCov(top, "cat-file", "blob", rec.BaseOID)
+	if err != nil {
+		return false
+	}
+	recHead, err := gitCov(top, "cat-file", "blob", rec.HeadOID)
+	if err != nil {
+		return false
+	}
+	curBase, err := gitCov(top, "cat-file", "blob", curBaseOID)
+	if err != nil {
+		return false
+	}
+	curHead, err := gitCov(top, "cat-file", "blob", curHeadOID)
+	if err != nil {
+		return false
+	}
+	for _, b := range []string{recBase, recHead, curBase, curHead} {
+		if strings.IndexByte(b, 0) >= 0 {
+			return false
+		}
+	}
+	tmp, err := os.MkdirTemp("", "tsp-merge-*")
+	if err != nil {
+		return false
+	}
+	defer os.RemoveAll(tmp)
+	pHead := filepath.Join(tmp, "head")
+	pBase := filepath.Join(tmp, "base")
+	pOther := filepath.Join(tmp, "other")
+	if os.WriteFile(pHead, []byte(recHead), 0o600) != nil || os.WriteFile(pBase, []byte(recBase), 0o600) != nil || os.WriteFile(pOther, []byte(curBase), 0o600) != nil {
+		return false
+	}
+	cmd := exec.Command("git", "merge-file", "-p", pHead, pBase, pOther)
+	cmd.Env = bench.RepoFreeEnv(os.Environ())
+	var merged bytes.Buffer
+	cmd.Stdout = &merged
+	if err := cmd.Run(); err != nil {
+		return false
+	}
+	return merged.String() == curHead
+}
+
+func uncommittedProdFiles(top string) []string {
+	out, err := gitCov(top, "-c", "core.quotepath=false", "status", "--porcelain", "-z", "-uall")
+	if err != nil || out == "" {
+		return []string{}
+	}
+	seen := map[string]bool{}
+	add := func(p string) {
+		if p != "" && gate.IsProductionSource(p) {
+			seen[p] = true
+		}
+	}
+	fields := strings.Split(out, "\x00")
+	for i := 0; i < len(fields); i++ {
+		entry := fields[i]
+		if len(entry) < 4 {
+			continue
+		}
+		add(entry[3:])
+		if strings.ContainsAny(entry[:2], "RC") && i+1 < len(fields) {
+			i++
+			add(fields[i])
+		}
+	}
+	return sortedEntryKeys(seen)
+}
+
+func captureBranchCoverage(top, commit, explicitBase string) (*CoverageRecord, error) {
+	baseRef, err := resolveBase(top, explicitBase)
+	if err != nil {
+		return nil, err
+	}
+	mb, err := mergeBaseOf(top, baseRef, commit)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := diffTree(top, mb, commit)
+	if err != nil {
+		return nil, err
+	}
+	return &CoverageRecord{BaseRef: baseRef, MergeBase: mb, Entries: entries}, nil
+}
+
+// recordCoverage stores the branch's plumbing entries for a newly appended round, or updates
+// the open round's coverage when re-recorded at a new commit (covering only what record judged).
+func recordCoverage(top, start, since string, prevCount int, explicitSince bool, l *Loop) {
+	if l == nil || len(l.Rounds) == 0 {
+		return
+	}
+	idx := len(l.Rounds) - 1
+	cov, err := captureBranchCoverage(top, start, "")
+	if err != nil {
+		return
+	}
+	// Re-recording on an open round without Pending ran RedCheckAt(top, suite, last.Base).
+	if len(l.Rounds) <= prevCount {
+		last := &l.Rounds[idx]
+		if last.Coverage != nil && last.Coverage.Scoped {
+			return
+		}
+		if last.Base != "" && !lapsed(top, last.Base) && isAncestor(top, last.Base, cov.MergeBase) {
+			last.Coverage = cov
+			return
+		}
+		if last.Coverage != nil && last.Base != "" && !lapsed(top, last.Base) {
+			if !extendCoverage(top, last.Base, start, cov, last.Coverage) {
+				cov.Scoped = true
+				last.Coverage = cov
+			}
+			return
+		}
+		cov.Scoped = true
+		last.Coverage = cov
+		return
+	}
+	if idx == 0 {
+		if explicitSince && !isAncestor(top, since, cov.MergeBase) {
+			cov.Scoped = true
+		}
+		l.Rounds[idx].Coverage = cov
+		return
+	}
+	// A later round opened by Pending only attacks the production files changed between prev.End
+	// and the round's own End (the pinned Pending commit), never files committed afterwards.
+	prev := l.Rounds[idx-1]
+	if prev.Coverage == nil || prev.Coverage.Scoped || lapsed(top, prev.End) {
+		cov.Scoped = true
+		l.Rounds[idx].Coverage = cov
+		return
+	}
+	roundEnd := l.Rounds[idx].End
+	if roundEnd == "" {
+		roundEnd = start
+	}
+	roundCov := cov
+	if roundEnd != start {
+		roundCov, err = captureBranchCoverage(top, roundEnd, "")
+		if err != nil {
+			cov.Scoped = true
+			l.Rounds[idx].Coverage = cov
+			return
+		}
+	}
+	merged := cloneCoverage(prev.Coverage)
+	if !extendCoverage(top, prev.End, roundEnd, roundCov, merged) {
+		cov.Scoped = true
+		l.Rounds[idx].Coverage = cov
+		return
+	}
+	l.Rounds[idx].Coverage = merged
+}
+
+func cloneCoverage(src *CoverageRecord) *CoverageRecord {
+	dst := &CoverageRecord{BaseRef: src.BaseRef, MergeBase: src.MergeBase, Scoped: src.Scoped, Entries: make(map[string]CoverageEntry, len(src.Entries))}
+	for k, v := range src.Entries {
+		dst.Entries[k] = v
+	}
+	return dst
+}
+
+func extendCoverage(top, from, to string, latest, target *CoverageRecord) bool {
+	touched, err := diffTree(top, from, to)
+	if err != nil {
+		return false
+	}
+	if target.Entries == nil {
+		target.Entries = map[string]CoverageEntry{}
+	}
+	for path := range touched {
+		if e, ok := latest.Entries[path]; ok {
+			target.Entries[path] = e
+		} else {
+			delete(target.Entries, path)
+		}
+	}
+	target.BaseRef, target.MergeBase = latest.BaseRef, latest.MergeBase
+	return true
+}
+
+func sortedEntryKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func uncoveredPaths(top string, rec *CoverageRecord, curDiff map[string]CoverageEntry) ([]string, error) {
+	union := make(map[string]struct{}, len(rec.Entries)+len(curDiff))
+	for p := range rec.Entries {
+		union[p] = struct{}{}
+	}
+	for p := range curDiff {
+		union[p] = struct{}{}
+	}
+	var uncovered []string
+	for _, p := range sortedEntryKeys(union) {
+		recEntry, inRec := rec.Entries[p]
+		curEntry, inCur := curDiff[p]
+		if !inRec {
+			uncovered = append(uncovered, p)
+			continue
+		}
+		if !inCur {
+			mode, oid, err := lsTree(top, "HEAD", p)
+			if err != nil {
+				return nil, err
+			}
+			curEntry = CoverageEntry{BaseMode: mode, BaseOID: oid, HeadMode: mode, HeadOID: oid}
+		}
+		if curEntry.HeadMode == recEntry.HeadMode && curEntry.HeadOID == recEntry.HeadOID {
+			continue
+		}
+		if threeWayMatchesHead(top, recEntry, curEntry.BaseMode, curEntry.BaseOID, curEntry.HeadMode, curEntry.HeadOID) {
+			continue
+		}
+		uncovered = append(uncovered, p)
+	}
+	return uncovered, nil
+}
+
+func recordCommand(dir string) string { return "tsp findings record --cwd " + dir }
+
+func coverageCommand(dir string) string {
+	return "tsp findings coverage --cwd " + dir + " --base <ref>"
+}
+
+// headWaiverReader reads .tsp-waiver.json from the working tree (so an uncommitted waiver just
+// written by `tsp check --no-test-needed` is still reported) while reading production files from
+// HEAD's committed blobs, never from uncommitted working-tree edits.
+func headWaiverReader(top string, curDiff map[string]CoverageEntry) func(string) (string, error) {
+	return func(p string) (string, error) {
+		rel, err := filepath.Rel(top, p)
+		if err != nil {
+			return "", err
+		}
+		rel = filepath.ToSlash(rel)
+		if rel == check.WaiverName {
+			b, err := os.ReadFile(p)
+			return string(b), err
+		}
+		entry, ok := curDiff[rel]
+		if !ok || entry.HeadOID == "" {
+			return "", os.ErrNotExist
+		}
+		return gitCov(top, "cat-file", "blob", entry.HeadOID)
+	}
+}
+
+// Coverage answers whether the last recorded TSP round covers the committed production diff at HEAD
+// against the base branch. It is strictly read-only: it never creates, locks or modifies the registry.
+func Coverage(dir, explicitBase string) (CoverageAnswer, int) {
+	ans := CoverageAnswer{
+		State:            CoverageUnknown,
+		Exit:             ExitUnknown,
+		UncoveredFiles:   []string{},
+		UncommittedFiles: []string{},
+	}
+	setUnknown := func(reason, msg string) (CoverageAnswer, int) {
+		ans.State, ans.Exit, ans.Reason, ans.Message = CoverageUnknown, ExitUnknown, reason, msg
+		return ans, ExitUnknown
+	}
+
+	top, err := gitCov(dir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return setUnknown("not a git repository", "run this command inside a git repository")
+	}
+	top = strings.TrimSpace(top)
+	ans.UncommittedFiles = uncommittedProdFiles(top)
+
+	gs, gateErr := check.ResolveGate(top, check.Deps{})
+	ans.Gate, ans.GateReason, ans.OptOut = gs.Decision.Level, gs.Decision.Reason, gs.OptOut
+	if gateErr != nil {
+		if ans.GateReason == "" {
+			ans.GateReason = gateErr.Error()
+		}
+		return setUnknown(gateErr.Error(), gateErr.Error())
+	}
+
+	r, _, _, loadErr := loadWithGit(top, func(d string, args ...string) (string, error) {
+		out, err := gitCov(d, args...)
+		return strings.TrimSpace(out), err
+	})
+	if loadErr != nil {
+		if NoRecord(loadErr) {
+			return setUnknown(loadErr.Error(), "switch to a branch, run TSP, then run `"+recordCommand(dir)+"`")
+		}
+		return setUnknown(loadErr.Error(), "inspect or repair the findings registry; coverage cannot be confirmed while it is unreadable")
+	}
+	ans.Branch = r.Branch
+
+	baseRef, err := resolveBase(top, strings.TrimSpace(explicitBase))
+	if err != nil {
+		return setUnknown(err.Error(), "pass the base branch: `"+coverageCommand(dir)+"`")
+	}
+	ans.Base = baseRef
+
+	mb, err := mergeBaseOf(top, baseRef, "HEAD")
+	if err != nil {
+		return setUnknown(err.Error(), "no common ancestor with "+baseRef+": pass the right base with `"+coverageCommand(dir)+"`")
+	}
+	ans.MergeBase = mb
+
+	curDiff, err := diffTree(top, mb, "HEAD")
+	if err != nil {
+		return setUnknown("could not read the branch production diff: "+err.Error(), "fix the git error and run `tsp findings coverage --cwd "+dir+"` again")
+	}
+	curFiles := sortedEntryKeys(curDiff)
+	if len(curFiles) > 0 {
+		if reason, ok := check.Waived(top, curFiles, check.Deps{ReadFile: headWaiverReader(top, curDiff)}); ok {
+			ans.Waiver, ans.WaiverReason = true, reason
+		}
+	}
+	if len(curFiles) == 0 {
+		ans.State, ans.Exit = CoverageNothingToCover, ExitNothingToCover
+		ans.Reason = "no production source changed against " + baseRef
+		ans.Message = "nothing to cover: no production source changed against " + baseRef
+		return ans, ExitNothingToCover
+	}
+	if r.Loop == nil || len(r.Loop.Rounds) == 0 {
+		ans.State, ans.Exit, ans.UncoveredFiles = CoverageNotCovered, ExitNotCovered, curFiles
+		ans.Reason = "no TSP round is recorded for branch " + r.Branch
+		ans.Message = coverageDebtMessage(ans, dir, 0, curFiles)
+		return ans, ExitNotCovered
+	}
+
+	last := r.Loop.Rounds[len(r.Loop.Rounds)-1]
+	ans.Round = last.N
+	if last.Coverage == nil {
+		reason := "the last recorded round has no stored coverage entries"
+		return setUnknown(reason, reason+"; run TSP and then `"+recordCommand(dir)+"`")
+	}
+	if last.Coverage.Scoped {
+		reason := fmt.Sprintf("round %d only covered a partial scope, so full branch coverage cannot be confirmed", last.N)
+		return setUnknown(reason, reason+"; run TSP on the full branch and then `"+recordCommand(dir)+"`")
+	}
+
+	uncovered, err := uncoveredPaths(top, last.Coverage, curDiff)
+	if err != nil {
+		return setUnknown("could not inspect git tree entries: "+err.Error(), "fix the git error and run `tsp findings coverage --cwd "+dir+"` again")
+	}
+	if len(uncovered) == 0 {
+		ans.State, ans.Exit = CoverageCovered, ExitCovered
+		ans.Reason = fmt.Sprintf("round %d covers the current production diff against %s", last.N, baseRef)
+		ans.Message = fmt.Sprintf("covered by round %d", last.N)
+		return ans, ExitCovered
+	}
+	ans.State, ans.Exit, ans.UncoveredFiles = CoverageNotCovered, ExitNotCovered, uncovered
+	ans.Reason = fmt.Sprintf("production files changed since round %d: %s", last.N, quotePaths(uncovered))
+	ans.Message = coverageDebtMessage(ans, dir, last.N, uncovered)
+	return ans, ExitNotCovered
+}
+
+func coverageDebtMessage(ans CoverageAnswer, dir string, round int, files []string) string {
+	suffix := ""
+	if ans.Waiver {
+		suffix = " (waived via " + check.WaiverName + ": " + ans.WaiverReason + ")"
+	} else if ans.OptOut {
+		suffix = " (.no-testing-gate is present)"
+	}
+	if round > 0 {
+		return fmt.Sprintf("production files changed since round %d (%s): run TSP, commit the changes, then run `%s`%s", round, quotePaths(files), recordCommand(dir), suffix)
+	}
+	return fmt.Sprintf("uncovered production files (%s): run TSP, commit the changes, then run `%s`%s", quotePaths(files), recordCommand(dir), suffix)
+}

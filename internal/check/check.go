@@ -809,6 +809,44 @@ func rangeWaived(root string, files []string, d Deps) (string, bool) {
 	return w.Reason, true
 }
 
+// GateStatus reports the repository's effective gate level and reason and whether .no-testing-gate
+// is present.
+type GateStatus struct {
+	Decision Decision
+	OptOut   bool
+}
+
+// ResolveGate reads the repository's declared gate and runtime signal and reports whether
+// .no-testing-gate is present. It fails closed when the declaration cannot be read or when a
+// required gate contradicts .no-testing-gate.
+func ResolveGate(root string, d Deps) (GateStatus, error) {
+	if d.ReadFile == nil {
+		d.ReadFile = readFile
+	}
+	if d.Gentle == nil {
+		d.Gentle = mode.VerifiedGentleSignal
+	}
+	declared, err := plan.DeclaredGate(root, d.ReadFile)
+	if err != nil {
+		return GateStatus{}, fmt.Errorf("the plan declaration could not be read: %w", err)
+	}
+	dec := decideGate(declared, d.Gentle())
+	_, optOutErr := d.ReadFile(filepath.Join(root, optOutName))
+	optOut := optOutErr == nil
+	if dec.Level == DecisionRequired && optOut {
+		return GateStatus{Decision: dec, OptOut: true}, errors.New("the repository declares gate " + plan.GateAlways + " in " + plan.ConfigName + " and carries " + optOutName + ": the two answers contradict, so the check cannot say whether to gate. Remove " + optOutName + " or declare gate " + plan.GateAsk + " or " + plan.GateNever)
+	}
+	return GateStatus{Decision: dec, OptOut: optOut}, nil
+}
+
+// Waived reports whether a valid .tsp-waiver.json covers exactly the given production files.
+func Waived(root string, files []string, d Deps) (string, bool) {
+	if d.ReadFile == nil {
+		d.ReadFile = readFile
+	}
+	return waived(root, files, d)
+}
+
 func waived(root string, files []string, d Deps) (string, bool) {
 	raw, err := d.ReadFile(filepath.Join(root, WaiverName))
 	if err != nil {

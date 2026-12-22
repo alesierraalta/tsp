@@ -34,6 +34,7 @@ func TestEveryJSONWriterAnswersTheArtifactCode(t *testing.T) {
 		{"status", "status:", []string{"status", "--json"}},
 		{"check", "check:", []string{"check", "--json"}},
 		{"findings next", "tsp findings:", []string{"findings", "next", "--json"}},
+		{"findings coverage", "tsp findings:", []string{"findings", "coverage", "--json"}},
 		{"redcheck", "tsp redcheck:", []string{"redcheck", "--json"}},
 		{"plan count", "plan count:", []string{"plan", "count", "--path", fixture.plan, "--json"}},
 		{"plan import-garak", "plan import-garak:", []string{"plan", "import-garak", "--path", fixture.plan, "--report", fixture.garakReport, "--json"}},
