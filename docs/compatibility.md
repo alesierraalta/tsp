@@ -10,7 +10,7 @@ this page does not name is not a contract, even when it has worked for a long ti
 | Party | Reads from tsp | Where it lives |
 | --- | --- | --- |
 | Host hooks: Claude Stop, Gemini AfterAgent, Codex Stop, and Pi's Stop hook (payload read from the pi-hooks package, never watched firing) | `tsp gate` on stdin, and the exit code | `assets/hosts/`, wired by `tsp sync` |
-| The Pi extension | `check --json`, `redcheck --json`, `findings next --json`, `status --json`, `doctor --json`, and the exit code of each | `assets/hosts/pi/` |
+| The Pi extension | `check --json`, `redcheck --json`, `findings next --json`, `findings push-guard -- <git-args...>`, `status --json`, `doctor --json`, and the exit code of each | `assets/hosts/pi/` |
 | Hosts that take skills only: OpenCode, Antigravity | the embedded skills `tsp sync` writes; neither fires a hook, so neither runs `tsp gate` | `assets/skills/` |
 | CI and operator scripts | command names, flags, exit codes, `--json` documents | any repository |
 | The operator | `.tsp.json`, `.tsp-arch.json`, `.tsp-contracts.json`, `.no-testing-gate`, environment variables, the state root | the worktree and the config directory |
@@ -82,8 +82,8 @@ are stable for that command:
 | Code | Meaning | Named by |
 | --- | --- | --- |
 | 0 | clean, or done | every command |
-| 1 | something was found and is owed: debt, findings, survivors, a broken combination, unchecked dependants, an unrequested difference, a failed environment, a refused row | `check`, `redcheck`, `probe`, `verify`, `rehearse`, `mutate`, `replay`, `matrix`, `impact`, `scan`, `killmatrix`, `findings record`, `plan add-finding`, `plan add-evidence`, `plan admit`, `plan import-garak`, `doctor` |
-| 2 | usage error, or nothing could be judged or measured | dispatch, and the commands above for their unjudgeable arm |
+| 1 | something was found and is owed: debt, findings, survivors, a broken combination, unchecked dependants, an unrequested difference, a failed environment, a refused row, a blocked push | `check`, `redcheck`, `probe`, `verify`, `rehearse`, `mutate`, `replay`, `matrix`, `impact`, `scan`, `killmatrix`, `findings record`, `findings push-guard`, `plan add-finding`, `plan add-evidence`, `plan admit`, `plan import-garak`, `doctor` |
+| 2 | usage error, or nothing could be judged or measured | dispatch, and the commands above for their unjudgeable arm (`findings push-guard` returns 2 on internal error) |
 | 3 | the human decides: `stop`, a commit is required first, or nothing to cover | `findings next` (stop), `findings record` (commit required), `findings coverage` (nothing to cover), `killmatrix` (the matrix did not finish) |
 | 4 | the machine-readable document could not be written | every `--json` command, `bench score`, `bench adjudicate` and `bench run`'s record; see below |
 

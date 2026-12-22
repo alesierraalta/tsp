@@ -85,8 +85,9 @@ func quotePaths(paths []string) string {
 }
 
 func gitCov(dir string, args ...string) (string, error) {
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = bench.RepoFreeEnv(os.Environ())
+	env := envWithoutGitWrapper(bench.RepoFreeEnv(os.Environ()))
+	cmd := exec.Command(realGitBin(envPath(env)), append([]string{"-C", dir}, args...)...)
+	cmd.Env = env
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -100,33 +101,39 @@ func gitCov(dir string, args ...string) (string, error) {
 	return string(out), nil
 }
 
-func resolveBase(top, explicit string) (string, error) {
+type covGitFunc func(dir string, args ...string) (string, error)
+
+func resolveBaseWith(top, explicit string, runGit covGitFunc) (string, error) {
 	if explicit != "" {
 		if strings.HasPrefix(explicit, "-") {
 			return "", fmt.Errorf("base %q must not start with '-'", explicit)
 		}
-		if _, err := gitCov(top, "rev-parse", "--verify", "--quiet", explicit+"^{commit}"); err != nil {
+		if _, err := runGit(top, "rev-parse", "--verify", "--quiet", explicit+"^{commit}"); err != nil {
 			return "", fmt.Errorf("base %q does not resolve to a commit", explicit)
 		}
 		return explicit, nil
 	}
-	if sym, err := gitCov(top, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"); err == nil {
+	if sym, err := runGit(top, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"); err == nil {
 		if ref := strings.TrimSpace(sym); ref != "" {
-			if _, err := gitCov(top, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
+			if _, err := runGit(top, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
 				return ref, nil
 			}
 		}
 	}
 	for _, ref := range []string{"origin/main", "origin/master", "main", "master"} {
-		if _, err := gitCov(top, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
+		if _, err := runGit(top, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
 			return ref, nil
 		}
 	}
 	return "", errors.New("no base branch found (tried origin/HEAD, origin/main, origin/master, main, master); pass --base <ref>")
 }
 
-func mergeBaseOf(top, a, b string) (string, error) {
-	out, err := gitCov(top, "merge-base", a, b)
+func resolveBase(top, explicit string) (string, error) {
+	return resolveBaseWith(top, explicit, gitCov)
+}
+
+func mergeBaseOfWith(top, a, b string, runGit covGitFunc) (string, error) {
+	out, err := runGit(top, "merge-base", a, b)
 	if err != nil {
 		return "", err
 	}
@@ -135,6 +142,10 @@ func mergeBaseOf(top, a, b string) (string, error) {
 		return "", fmt.Errorf("no merge-base between %s and %s", a, b)
 	}
 	return mb, nil
+}
+
+func mergeBaseOf(top, a, b string) (string, error) {
+	return mergeBaseOfWith(top, a, b, gitCov)
 }
 
 func isAncestor(top, anc, desc string) bool {
@@ -146,8 +157,8 @@ func isAncestor(top, anc, desc string) bool {
 }
 
 // diffTree reads production path mode/oid pairs between two commits via git plumbing.
-func diffTree(top, from, to string) (map[string]CoverageEntry, error) {
-	out, err := gitCov(top, "diff-tree", "-r", "--no-renames", "--raw", "-z", from, to)
+func diffTreeWith(top, from, to string, runGit covGitFunc) (map[string]CoverageEntry, error) {
+	out, err := runGit(top, "diff-tree", "-r", "--no-renames", "--raw", "-z", from, to)
 	if err != nil {
 		return nil, err
 	}
@@ -177,8 +188,12 @@ func diffTree(top, from, to string) (map[string]CoverageEntry, error) {
 	return entries, nil
 }
 
-func lsTree(top, ref, path string) (mode, oid string, err error) {
-	out, err := gitCov(top, "ls-tree", "-z", ref, "--", path)
+func diffTree(top, from, to string) (map[string]CoverageEntry, error) {
+	return diffTreeWith(top, from, to, gitCov)
+}
+
+func lsTreeWith(top, ref, path string, runGit covGitFunc) (mode, oid string, err error) {
+	out, err := runGit(top, "ls-tree", "-z", ref, "--", path)
 	if err != nil {
 		return "", "", err
 	}
@@ -213,7 +228,7 @@ func mergedMode(recBase, recHead, curBase string) (string, bool) {
 
 // threeWayMatchesHead checks whether a clean textual three-way merge of recorded base,
 // recorded head and current base reproduces the current HEAD blob byte-for-byte with matching mode.
-func threeWayMatchesHead(top string, rec CoverageEntry, curBaseMode, curBaseOID, curHeadMode, curHeadOID string) bool {
+func threeWayMatchesHeadWith(top string, rec CoverageEntry, curBaseMode, curBaseOID, curHeadMode, curHeadOID string, runGit covGitFunc) bool {
 	if curBaseMode == rec.BaseMode && curBaseOID == rec.BaseOID {
 		return false
 	}
@@ -224,19 +239,19 @@ func threeWayMatchesHead(top string, rec CoverageEntry, curBaseMode, curBaseOID,
 	if !ok || curHeadMode != wantMode {
 		return false
 	}
-	recBase, err := gitCov(top, "cat-file", "blob", rec.BaseOID)
+	recBase, err := runGit(top, "cat-file", "blob", rec.BaseOID)
 	if err != nil {
 		return false
 	}
-	recHead, err := gitCov(top, "cat-file", "blob", rec.HeadOID)
+	recHead, err := runGit(top, "cat-file", "blob", rec.HeadOID)
 	if err != nil {
 		return false
 	}
-	curBase, err := gitCov(top, "cat-file", "blob", curBaseOID)
+	curBase, err := runGit(top, "cat-file", "blob", curBaseOID)
 	if err != nil {
 		return false
 	}
-	curHead, err := gitCov(top, "cat-file", "blob", curHeadOID)
+	curHead, err := runGit(top, "cat-file", "blob", curHeadOID)
 	if err != nil {
 		return false
 	}
@@ -256,8 +271,9 @@ func threeWayMatchesHead(top string, rec CoverageEntry, curBaseMode, curBaseOID,
 	if os.WriteFile(pHead, []byte(recHead), 0o600) != nil || os.WriteFile(pBase, []byte(recBase), 0o600) != nil || os.WriteFile(pOther, []byte(curBase), 0o600) != nil {
 		return false
 	}
-	cmd := exec.Command("git", "merge-file", "-p", pHead, pBase, pOther)
-	cmd.Env = bench.RepoFreeEnv(os.Environ())
+	env := envWithoutGitWrapper(bench.RepoFreeEnv(os.Environ()))
+	cmd := exec.Command(realGitBin(envPath(env)), "merge-file", "-p", pHead, pBase, pOther)
+	cmd.Env = env
 	var merged bytes.Buffer
 	cmd.Stdout = &merged
 	if err := cmd.Run(); err != nil {
@@ -266,8 +282,8 @@ func threeWayMatchesHead(top string, rec CoverageEntry, curBaseMode, curBaseOID,
 	return merged.String() == curHead
 }
 
-func uncommittedProdFiles(top string) []string {
-	out, err := gitCov(top, "-c", "core.quotepath=false", "status", "--porcelain", "-z", "-uall")
+func uncommittedProdFilesWith(top string, runGit covGitFunc) []string {
+	out, err := runGit(top, "-c", "core.quotepath=false", "status", "--porcelain", "-z", "-uall")
 	if err != nil || out == "" {
 		return []string{}
 	}
@@ -413,7 +429,7 @@ func sortedEntryKeys[V any](m map[string]V) []string {
 	return keys
 }
 
-func uncoveredPaths(top string, rec *CoverageRecord, curDiff map[string]CoverageEntry) ([]string, error) {
+func uncoveredPathsWith(top string, rec *CoverageRecord, curDiff map[string]CoverageEntry, runGit covGitFunc) ([]string, error) {
 	union := make(map[string]struct{}, len(rec.Entries)+len(curDiff))
 	for p := range rec.Entries {
 		union[p] = struct{}{}
@@ -430,7 +446,7 @@ func uncoveredPaths(top string, rec *CoverageRecord, curDiff map[string]Coverage
 			continue
 		}
 		if !inCur {
-			mode, oid, err := lsTree(top, "HEAD", p)
+			mode, oid, err := lsTreeWith(top, "HEAD", p, runGit)
 			if err != nil {
 				return nil, err
 			}
@@ -439,7 +455,7 @@ func uncoveredPaths(top string, rec *CoverageRecord, curDiff map[string]Coverage
 		if curEntry.HeadMode == recEntry.HeadMode && curEntry.HeadOID == recEntry.HeadOID {
 			continue
 		}
-		if threeWayMatchesHead(top, recEntry, curEntry.BaseMode, curEntry.BaseOID, curEntry.HeadMode, curEntry.HeadOID) {
+		if threeWayMatchesHeadWith(top, recEntry, curEntry.BaseMode, curEntry.BaseOID, curEntry.HeadMode, curEntry.HeadOID, runGit) {
 			continue
 		}
 		uncovered = append(uncovered, p)
@@ -456,7 +472,7 @@ func coverageCommand(dir string) string {
 // headWaiverReader reads .tsp-waiver.json from the working tree (so an uncommitted waiver just
 // written by `tsp check --no-test-needed` is still reported) while reading production files from
 // HEAD's committed blobs, never from uncommitted working-tree edits.
-func headWaiverReader(top string, curDiff map[string]CoverageEntry) func(string) (string, error) {
+func headWaiverReaderWith(top string, curDiff map[string]CoverageEntry, runGit covGitFunc) func(string) (string, error) {
 	return func(p string) (string, error) {
 		rel, err := filepath.Rel(top, p)
 		if err != nil {
@@ -471,13 +487,17 @@ func headWaiverReader(top string, curDiff map[string]CoverageEntry) func(string)
 		if !ok || entry.HeadOID == "" {
 			return "", os.ErrNotExist
 		}
-		return gitCov(top, "cat-file", "blob", entry.HeadOID)
+		return runGit(top, "cat-file", "blob", entry.HeadOID)
 	}
 }
 
 // Coverage answers whether the last recorded TSP round covers the committed production diff at HEAD
 // against the base branch. It is strictly read-only: it never creates, locks or modifies the registry.
 func Coverage(dir, explicitBase string) (CoverageAnswer, int) {
+	return coverageWithGit(dir, explicitBase, gitCov)
+}
+
+func coverageWithGit(dir, explicitBase string, runGit covGitFunc) (CoverageAnswer, int) {
 	ans := CoverageAnswer{
 		State:            CoverageUnknown,
 		Exit:             ExitUnknown,
@@ -489,12 +509,12 @@ func Coverage(dir, explicitBase string) (CoverageAnswer, int) {
 		return ans, ExitUnknown
 	}
 
-	top, err := gitCov(dir, "rev-parse", "--show-toplevel")
+	top, err := runGit(dir, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return setUnknown("not a git repository", "run this command inside a git repository")
 	}
 	top = strings.TrimSpace(top)
-	ans.UncommittedFiles = uncommittedProdFiles(top)
+	ans.UncommittedFiles = uncommittedProdFilesWith(top, runGit)
 
 	gs, gateErr := check.ResolveGate(top, check.Deps{})
 	ans.Gate, ans.GateReason, ans.OptOut = gs.Decision.Level, gs.Decision.Reason, gs.OptOut
@@ -506,7 +526,7 @@ func Coverage(dir, explicitBase string) (CoverageAnswer, int) {
 	}
 
 	r, _, _, loadErr := loadWithGit(top, func(d string, args ...string) (string, error) {
-		out, err := gitCov(d, args...)
+		out, err := runGit(d, args...)
 		return strings.TrimSpace(out), err
 	})
 	if loadErr != nil {
@@ -517,25 +537,25 @@ func Coverage(dir, explicitBase string) (CoverageAnswer, int) {
 	}
 	ans.Branch = r.Branch
 
-	baseRef, err := resolveBase(top, strings.TrimSpace(explicitBase))
+	baseRef, err := resolveBaseWith(top, strings.TrimSpace(explicitBase), runGit)
 	if err != nil {
 		return setUnknown(err.Error(), "pass the base branch: `"+coverageCommand(dir)+"`")
 	}
 	ans.Base = baseRef
 
-	mb, err := mergeBaseOf(top, baseRef, "HEAD")
+	mb, err := mergeBaseOfWith(top, baseRef, "HEAD", runGit)
 	if err != nil {
 		return setUnknown(err.Error(), "no common ancestor with "+baseRef+": pass the right base with `"+coverageCommand(dir)+"`")
 	}
 	ans.MergeBase = mb
 
-	curDiff, err := diffTree(top, mb, "HEAD")
+	curDiff, err := diffTreeWith(top, mb, "HEAD", runGit)
 	if err != nil {
 		return setUnknown("could not read the branch production diff: "+err.Error(), "fix the git error and run `tsp findings coverage --cwd "+dir+"` again")
 	}
 	curFiles := sortedEntryKeys(curDiff)
 	if len(curFiles) > 0 {
-		if reason, ok := check.Waived(top, curFiles, check.Deps{ReadFile: headWaiverReader(top, curDiff)}); ok {
+		if reason, ok := check.Waived(top, curFiles, check.Deps{ReadFile: headWaiverReaderWith(top, curDiff, runGit)}); ok {
 			ans.Waiver, ans.WaiverReason = true, reason
 		}
 	}
@@ -563,7 +583,7 @@ func Coverage(dir, explicitBase string) (CoverageAnswer, int) {
 		return setUnknown(reason, reason+"; run TSP on the full branch and then `"+recordCommand(dir)+"`")
 	}
 
-	uncovered, err := uncoveredPaths(top, last.Coverage, curDiff)
+	uncovered, err := uncoveredPathsWith(top, last.Coverage, curDiff, runGit)
 	if err != nil {
 		return setUnknown("could not inspect git tree entries: "+err.Error(), "fix the git error and run `tsp findings coverage --cwd "+dir+"` again")
 	}

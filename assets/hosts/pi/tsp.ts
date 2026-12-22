@@ -11,7 +11,7 @@
 import { Buffer } from "node:buffer";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -148,13 +148,17 @@ export function telemetrySession(id: unknown): string | undefined {
   return typeof id === "string" && RUN_ID_RE.test(id) ? id : undefined;
 }
 
+export const TSP_BIN = "tsp";
+export const PUBLISH_GUARD_FEATURE = "publish-guard";
+export const GIT_WRAPPER_MARKER = "# tsp-git-wrapper-v1";
+
 /** Sends one host event to `tsp telemetry record` on stdin. It resolves silently on every failure: a missing tsp, a
  * refused event or telemetry switched off must never surface in the session. */
 export function sendTelemetry(record: TelemetryRecord, opts: ExecOpts): Promise<void> {
   return new Promise((resolve) => {
     let child: ReturnType<typeof execFile>;
     try {
-      child = execFile("tsp", ["telemetry", "record"], { cwd: opts.cwd, env: opts.env as NodeJS.ProcessEnv, encoding: "utf8" }, () => resolve());
+      child = execFile(TSP_BIN, ["telemetry", "record"], { cwd: opts.cwd, env: opts.env as NodeJS.ProcessEnv, encoding: "utf8" }, () => resolve());
     } catch {
       resolve();
       return;
@@ -189,7 +193,7 @@ const MAX_CHILD_OUTPUT = 64 * 1024 * 1024;
 /** One tpp child without a shell; a non-zero exit is data — only a binary that never started rejects. */
 export function execTpp(argv: readonly string[], opts: ExecOpts): Promise<ExecResult> {
   return new Promise((resolve, reject) => {
-    execFile("tsp", [...argv], { cwd: opts.cwd, env: opts.env as NodeJS.ProcessEnv, encoding: "utf8", maxBuffer: MAX_CHILD_OUTPUT }, (error, stdout, stderr) => {
+    execFile(TSP_BIN, [...argv], { cwd: opts.cwd, env: opts.env as NodeJS.ProcessEnv, encoding: "utf8", maxBuffer: MAX_CHILD_OUTPUT }, (error, stdout, stderr) => {
       if (error && typeof (error as { code?: unknown }).code !== "number") return reject(error);
       resolve({ stdout: String(stdout), stderr: String(stderr), code: error ? Number((error as { code?: unknown }).code) : 0 });
     });
@@ -1052,9 +1056,9 @@ const STALE_CHECK = /flag provided but not defined|unknown flag|invalid option/i
 const AUTO_RUN_FEATURE = "auto-run";
 const HEADLESS_LOOP_FEATURE = "headless-loop";
 const FEEDBACK_FEATURE = "feedback";
-interface Features { autoRun: boolean; headlessLoop: boolean; feedback: boolean }
+interface Features { autoRun: boolean; headlessLoop: boolean; feedback: boolean; publishGuard: boolean }
 async function readFeatures(cwd: string, env: Readonly<Record<string, string | undefined>>, exec: ExecTpp): Promise<Features> {
-  const shipped: Features = { autoRun: true, headlessLoop: false, feedback: false };
+  const shipped: Features = { autoRun: true, headlessLoop: false, feedback: false, publishGuard: true };
   let result: ExecResult;
   try {
     result = await exec(["status", "--json"], { cwd, env: { ...env } });
@@ -1073,7 +1077,362 @@ async function readFeatures(cwd: string, env: Readonly<Record<string, string | u
     const entry = report.features.find((item) => (item as { id?: unknown }).id === id) as { enabled?: unknown } | undefined;
     return entry === undefined ? fallback : entry.enabled === true;
   };
-  return { autoRun: on(AUTO_RUN_FEATURE, shipped.autoRun), headlessLoop: on(HEADLESS_LOOP_FEATURE, shipped.headlessLoop), feedback: on(FEEDBACK_FEATURE, shipped.feedback) };
+  return {
+    autoRun: on(AUTO_RUN_FEATURE, shipped.autoRun),
+    headlessLoop: on(HEADLESS_LOOP_FEATURE, shipped.headlessLoop),
+    feedback: on(FEEDBACK_FEATURE, shipped.feedback),
+    publishGuard: on(PUBLISH_GUARD_FEATURE, shipped.publishGuard),
+  };
+}
+
+/** Resolves TSP's state root matching internal/state/state.go: TSP_HOME, TPP_HOME, RDD_PLUS_HOME, else OS config dir/tsp. */
+export function tspStateRoot(
+  env: Readonly<Record<string, string | undefined>>,
+  home: string = homedir(),
+  platform: NodeJS.Platform = process.platform,
+): string {
+  for (const key of ["TSP_HOME", "TPP_HOME", "RDD_PLUS_HOME"]) {
+    const value = env[key];
+    if (value !== undefined && value !== "") return value;
+  }
+  if (platform === "darwin") return join(home, "Library", "Application Support", "tsp");
+  const xdg = env.XDG_CONFIG_HOME;
+  return join(xdg !== undefined && xdg !== "" ? xdg : join(home, ".config"), "tsp");
+}
+
+/** Directory owned by tsp that holds the session-local POSIX sh git wrapper. */
+export function gitWrapperDir(
+  env: Readonly<Record<string, string | undefined>>,
+  home: string = homedir(),
+  platform: NodeJS.Platform = process.platform,
+): string {
+  return join(tspStateRoot(env, home, platform), "git-wrapper");
+}
+
+/** Renders a string as one POSIX single-quoted shell word (survives spaces, quotes, $, backticks and newlines). */
+export function posixQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+/** Reads publish-guard from <state root>/state.json without spawning a child; missing or unreadable keeps default true. */
+export function readPublishGuardEnabled(
+  env: Readonly<Record<string, string | undefined>>,
+  home: string = homedir(),
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  try {
+    const raw = readFileSync(join(tspStateRoot(env, home, platform), "state.json"), "utf8");
+    const parsed = JSON.parse(raw) as { features?: Record<string, { enabled?: unknown }> };
+    const entry = parsed?.features?.[PUBLISH_GUARD_FEATURE];
+    if (entry !== undefined && typeof entry.enabled === "boolean") return entry.enabled;
+  } catch {
+    // Missing or unreadable state keeps the shipped default (enabled).
+  }
+  return true;
+}
+
+/** Finds an executable regular file named `name` on POSIX PATH, skipping any tsp git wrapper when searching for git. */
+export function resolveBinaryOnPath(name: string, pathEnv: string | undefined): string | undefined {
+  if (name.includes("/")) return name;
+  if (pathEnv === undefined || pathEnv === "") return undefined;
+  for (const rawDir of pathEnv.split(":")) {
+    const dir = rawDir === "" ? "." : rawDir;
+    const candidate = join(dir, name);
+    try {
+      const st = statSync(candidate);
+      if (!st.isFile()) continue;
+      accessSync(candidate, fsConstants.X_OK);
+      if (name === "git") {
+        const fd = openSync(candidate, "r");
+        try {
+          const buf = Buffer.alloc(64);
+          const n = readSync(fd, buf, 0, 64, 0);
+          if (buf.subarray(0, n).toString("utf8").includes(GIT_WRAPPER_MARKER)) continue;
+        } finally {
+          closeSync(fd);
+        }
+      }
+      return candidate;
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+}
+
+/** Generates the POSIX sh git wrapper that checks `tsp findings push-guard` before pushes and execs real git otherwise. */
+export function buildGitWrapper(opts: { wrapperDir: string; tspPath: string }): string {
+  return `#!/bin/sh
+${GIT_WRAPPER_MARKER}
+set -f
+tsp_bin=${posixQuote(opts.tspPath)}
+embedded_dir=${posixQuote(opts.wrapperDir)}
+case "$0" in
+  */*) self_dir="\${0%/*}" ;;
+  *) self_dir=. ;;
+esac
+[ -n "$self_dir" ] || self_dir=/
+
+is_tsp_wrapper() {
+  { IFS= read -r _l1 && [ "$_l1" = "#!/bin/sh" ] && IFS= read -r _l2 && [ "$_l2" = ${posixQuote(GIT_WRAPPER_MARKER)} ]; } < "$1" 2>/dev/null
+}
+
+real_git=''
+clean_path=''
+old_ifs=$IFS
+path_in="\${PATH:-}"
+if [ -n "$path_in" ]; then
+  while :; do
+    case "$path_in" in
+      *:*)
+        d="\${path_in%%:*}"
+        path_in="\${path_in#*:}"
+        more=1
+        ;;
+      *)
+        d="$path_in"
+        more=0
+        ;;
+    esac
+    [ -n "$d" ] || d=.
+    if [ "$d" != "$self_dir" ] && [ "$d" != "$embedded_dir" ]; then
+      if [ -f "$d/git" ] && [ -x "$d/git" ] && is_tsp_wrapper "$d/git"; then
+        :
+      else
+        if [ -z "$clean_path" ]; then
+          clean_path="$d"
+        else
+          clean_path="$clean_path:$d"
+        fi
+        if [ -z "$real_git" ] && [ -f "$d/git" ] && [ -x "$d/git" ]; then
+          real_git="$d/git"
+        fi
+      fi
+    fi
+    [ "$more" = 1 ] || break
+  done
+fi
+IFS=$old_ifs
+set +f
+
+if [ -z "$real_git" ]; then
+  printf 'tsp: real git not found on PATH\\n' >&2
+  exit 127
+fi
+
+has_push=0
+for arg in "$@"; do
+  if [ "$arg" = "push" ]; then
+    has_push=1
+    break
+  fi
+done
+
+if [ "$has_push" = 0 ]; then
+  exec "$real_git" "$@"
+fi
+
+warn_once() {
+  if [ -e "$1" ]; then
+    return 0
+  fi
+  if ( set -C; : > "$1" ) 2>/dev/null; then
+    printf '%s\\n' "$2" >&2
+  elif [ ! -e "$1" ]; then
+    printf '%s\\n' "$2" >&2
+  fi
+}
+
+tsp_ok=0
+case "$tsp_bin" in
+  */*)
+    [ -f "$tsp_bin" ] && [ -x "$tsp_bin" ] && tsp_ok=1
+    ;;
+  *)
+    set -f
+    old_ifs=$IFS
+    tsp_path_in="$clean_path"
+    if [ -n "$tsp_path_in" ]; then
+      while :; do
+        case "$tsp_path_in" in
+          *:*)
+            d="\${tsp_path_in%%:*}"
+            tsp_path_in="\${tsp_path_in#*:}"
+            more=1
+            ;;
+          *)
+            d="$tsp_path_in"
+            more=0
+            ;;
+        esac
+        [ -n "$d" ] || d=.
+        if [ -f "$d/$tsp_bin" ] && [ -x "$d/$tsp_bin" ]; then
+          tsp_ok=1
+          break
+        fi
+        [ "$more" = 1 ] || break
+      done
+    fi
+    IFS=$old_ifs
+    set +f
+    ;;
+esac
+
+warn_dir="$embedded_dir"
+
+if [ "$tsp_ok" = 0 ]; then
+  warn_once "$warn_dir/.warned-missing-tsp" "tsp: warning — tsp binary not found ($tsp_bin); allowing push without coverage guard"
+  exec "$real_git" "$@"
+fi
+
+guard_err=$(PATH="$clean_path" "$tsp_bin" findings push-guard -- "$@" </dev/null 2>&1 >/dev/null)
+rc=$?
+
+case "$rc" in
+  0)
+    [ -n "$guard_err" ] && printf '%s\\n' "$guard_err" >&2
+    exec "$real_git" "$@"
+    ;;
+  1)
+    [ -n "$guard_err" ] && printf '%s\\n' "$guard_err" >&2
+    exit 1
+    ;;
+  126|127)
+    warn_once "$warn_dir/.warned-missing-tsp" "tsp: warning — tsp binary could not be executed ($tsp_bin); allowing push without coverage guard"
+    exec "$real_git" "$@"
+    ;;
+  2)
+    case "$guard_err" in
+      *"Usage of findings:"*|*"usage: tsp"*|*"unknown subcommand"*|*"unknown command"*)
+        warn_once "$warn_dir/.warned-old-tsp" "tsp: warning — installed tsp does not support findings push-guard; allowing push (run tsp update)"
+        exec "$real_git" "$@"
+        ;;
+      *)
+        [ -n "$guard_err" ] && printf '%s\\n' "$guard_err" >&2
+        exit 2
+        ;;
+    esac
+    ;;
+  *)
+    [ -n "$guard_err" ] && printf '%s\\n' "$guard_err" >&2
+    exit "$rc"
+    ;;
+esac
+`;
+}
+
+/** Places `dir` first in a POSIX PATH string, deduplicating any existing occurrence of `dir`. */
+export function prependPathOnce(currentPath: string | undefined, dir: string): string {
+  if (currentPath === undefined || currentPath === "") return dir;
+  const parts = currentPath.split(":").filter((p) => p !== dir);
+  return [dir, ...parts].join(":");
+}
+
+/** Removes every occurrence of `dir` from a POSIX PATH string. */
+export function stripPathDir(currentPath: string | undefined, dir: string): string {
+  if (currentPath === undefined || currentPath === "") return "";
+  return currentPath.split(":").filter((p) => p !== dir).join(":");
+}
+
+const activeWrapperDirs = new Set<string>();
+function gitEnvWithoutWrapper(): NodeJS.ProcessEnv | undefined {
+  if (activeWrapperDirs.size === 0) return undefined;
+  const current = process.env.PATH;
+  if (current === undefined) return undefined;
+  const parts = current.split(":");
+  const filtered = parts.filter((p) => !activeWrapperDirs.has(p));
+  if (filtered.length === parts.length) return undefined;
+  return { ...process.env, PATH: filtered.join(":") };
+}
+
+export interface InstallGitWrapperResult {
+  installed: boolean;
+  skipped: boolean; // true on Windows or when publish-guard is disabled
+  wrote: boolean;
+  dir: string;
+  path: string;
+  error?: string;
+}
+
+/** Writes the POSIX sh git wrapper atomically (mode 0755) when missing or different, and puts its directory first on env.PATH. */
+export function installGitWrapper(opts: {
+  env: Record<string, string | undefined>;
+  tspBin?: string;
+  platform?: NodeJS.Platform;
+  home?: string;
+}): InstallGitWrapperResult {
+  const platform = opts.platform ?? process.platform;
+  if (platform === "win32") {
+    return { installed: false, skipped: true, wrote: false, dir: "", path: "" };
+  }
+  const home = opts.home ?? homedir();
+  const dir = gitWrapperDir(opts.env, home, platform);
+  const file = join(dir, "git");
+  if (!readPublishGuardEnabled(opts.env, home, platform)) {
+    activeWrapperDirs.delete(dir);
+    try {
+      if (opts.env.PATH !== undefined && opts.env.PATH.split(":").includes(dir)) {
+        opts.env.PATH = stripPathDir(opts.env.PATH, dir);
+      }
+    } catch {
+      // Unwritable PATH when feature is off needs no error.
+    }
+    return { installed: false, skipped: true, wrote: false, dir, path: file };
+  }
+
+  const tspBin = opts.tspBin ?? TSP_BIN;
+  const tspPath = resolveBinaryOnPath(tspBin, opts.env.PATH) ?? tspBin;
+  const content = buildGitWrapper({ wrapperDir: dir, tspPath });
+  let wrote = false;
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o755 });
+    let needsWrite = true;
+    try {
+      const existing = readFileSync(file, "utf8");
+      const st = statSync(file);
+      if (existing === content && (st.mode & 0o777) === 0o755) needsWrite = false;
+    } catch {
+      needsWrite = true;
+    }
+    if (needsWrite) {
+      const tmp = join(dir, `.git.tmp.${process.pid}.${randomBytes(4).toString("hex")}`);
+      try {
+        writeFileSync(tmp, content, { mode: 0o755 });
+        chmodSync(tmp, 0o755);
+        renameSync(tmp, file);
+        wrote = true;
+      } catch (err) {
+        try { unlinkSync(tmp); } catch { /* ignore cleanup error */ }
+        throw err;
+      }
+    }
+  } catch (err) {
+    return {
+      installed: false,
+      skipped: false,
+      wrote: false,
+      dir,
+      path: file,
+      error: `tsp publish-guard could not write git wrapper (${file}): ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  try {
+    const nextPath = prependPathOnce(opts.env.PATH, dir);
+    if (opts.env.PATH !== nextPath) opts.env.PATH = nextPath;
+  } catch (err) {
+    return {
+      installed: false,
+      skipped: false,
+      wrote,
+      dir,
+      path: file,
+      error: `tsp publish-guard could not update PATH: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  activeWrapperDirs.add(dir);
+  return { installed: true, skipped: false, wrote, dir, path: file };
 }
 
 export interface Verdict {
@@ -1538,7 +1897,7 @@ function isAbsentFromHead(worktreeRoot: string, repoRel: string): boolean | unde
   let ignoreCase = false;
   try {
     const icOut = execFileSync("git", ["-C", worktreeRoot, "config", "--bool", "--get", "core.ignorecase"], {
-      cwd: tmpdir(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
+      cwd: tmpdir(), env: gitEnvWithoutWrapper(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
     });
     ignoreCase = icOut.trim().toLowerCase() === "true";
   } catch (err: unknown) {
@@ -1891,7 +2250,7 @@ export interface RepoProbe {
 function gitOut(cwd: string, args: readonly string[], timeoutMs?: number): string | undefined {
   try {
     return execFileSync("git", ["-C", cwd, ...args], {
-      cwd: tmpdir(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
+      cwd: tmpdir(), env: gitEnvWithoutWrapper(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
       ...(timeoutMs === undefined ? {} : { timeout: timeoutMs }),
     });
   } catch {
@@ -2059,7 +2418,7 @@ export function headAt(cwd: string): string {
     // own working directory on Windows, so resolving git from inside a checkout would let the checkout
     // decide which git answers merely because a turn started in it.
     const out = execFileSync("git", ["-C", cwd, "rev-parse", "HEAD"], {
-      cwd: tmpdir(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
+      cwd: tmpdir(), env: gitEnvWithoutWrapper(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
     }).trim();
     return /^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(out) ? out : "";
   } catch {
@@ -2601,8 +2960,15 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     pi.sendUserMessage(prompt);
     persist();
   };
+  let guardNotified = false; // a publish-guard install or PATH failure is reported once per session
+  const targetEnv = (opts.env ?? process.env) as Record<string, string | undefined>;
   pi.on("session_start", (event, ctx) => {
     restore(ctx);
+    const guard = installGitWrapper({ env: targetEnv });
+    if (guard.error !== undefined && !guardNotified) {
+      guardNotified = true;
+      ctx.ui.notify(notice(guard.error), "warning");
+    }
     // The session that owns a chat tells every process it spawns which session they belong to (#681): a delegated
     // subagent inherits this environment — the guard GENTLE_PI_AGENTS_CHILD arrives the same way — and Pi overwrites
     // only its own PI_* variables. A child never claims one: its runs belong to the session above it.

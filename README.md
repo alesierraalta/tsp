@@ -648,7 +648,14 @@ from TSP_HOME's local installation state. Classify paths as managed (installed b
 
 Opt into feedback with `tsp feature enable feedback`. Use `--preview` to see one anonymized
 record and the two local-only files never publishable. While feedback is off, `tsp feedback --file`
-refuses and the Stop hook stops offering it. The first `tsp feedback --pending` establishes a baseline
+refuses and the Stop hook stops offering it. The publish guard (`publish-guard`, on by default on
+Unix; no-op on Windows) installs a session-local POSIX `sh` `git` wrapper under
+`<state root>/git-wrapper/git` and places that directory first on the Pi session's `PATH`. Before any
+`git push`, it runs `tsp findings push-guard -- <git-args...>`, blocking uncovered or unverified
+commits when TSP is required (exit 1) and printing one warning line otherwise (exit 0); non-push
+commands exec the real `git` unchanged. Toggle it with `tsp feature disable publish-guard` /
+`tsp feature enable publish-guard`. Known limits: git aliases that expand to `push`, invoking `git`
+by absolute path (such as `/usr/bin/git`), or clearing `PATH` via `env -i` bypass the wrapper. The first `tsp feedback --pending` establishes a baseline
 now at that exact report snapshot, so existing reports are not treated as pending. Later calls show
 appended reports and one exact snapshot token; review the full batch before acknowledging that token
 with `tsp feedback --mark-reviewed <token>`. Reports appended after that snapshot remain pending.
