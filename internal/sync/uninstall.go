@@ -167,7 +167,91 @@ func planUninstall(st *state.State, components []manifest.Component, files map[s
 			}
 		}
 	}
+	plan.report.Actions = append(plan.report.Actions, planGitWrapperActions()...)
 	return plan, nil
+}
+
+const gitWrapperMarker = "# tsp-git-wrapper-v1"
+
+func planGitWrapperActions() []UninstallAction {
+	root, err := state.Root()
+	if err != nil {
+		return nil
+	}
+	wrapperRoot := filepath.Join(root, "git-wrapper")
+	entries, err := os.ReadDir(wrapperRoot)
+	if err != nil {
+		return nil
+	}
+	var actions []UninstallAction
+	addOwned := func(dir string) {
+		items, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		for _, it := range items {
+			if it.IsDir() {
+				continue
+			}
+			p := filepath.Join(dir, it.Name())
+			switch {
+			case it.Name() == "git":
+				data, err := os.ReadFile(p)
+				if err == nil && strings.Contains(string(data[:min(len(data), 64)]), gitWrapperMarker) {
+					actions = append(actions, UninstallAction{
+						Class:  UninstallRemove,
+						Host:   "pi",
+						Path:   p,
+						Reason: "tsp publish-guard git wrapper",
+					})
+				}
+			case it.Name() == ".warned-missing-tsp" || it.Name() == ".warned-old-tsp" || strings.HasPrefix(it.Name(), ".git.tmp."):
+				actions = append(actions, UninstallAction{
+					Class:  UninstallRemove,
+					Host:   "pi",
+					Path:   p,
+					Reason: "tsp publish-guard wrapper state",
+				})
+			}
+		}
+	}
+	addOwned(wrapperRoot)
+	for _, e := range entries {
+		if e.IsDir() && len(e.Name()) == 12 && isHexLower(e.Name()) {
+			addOwned(filepath.Join(wrapperRoot, e.Name()))
+		}
+	}
+	return actions
+}
+
+func isHexLower(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func removeEmptyWrapperDirs(removed []string) {
+	root, err := state.Root()
+	if err != nil {
+		return
+	}
+	wrapperRoot := filepath.Join(root, "git-wrapper")
+	seen := map[string]bool{}
+	for _, p := range removed {
+		d := filepath.Dir(p)
+		if seen[d] {
+			continue
+		}
+		seen[d] = true
+		if d != wrapperRoot && filepath.Dir(d) == wrapperRoot && len(filepath.Base(d)) == 12 && isHexLower(filepath.Base(d)) {
+			_ = os.Remove(d)
+		}
+	}
+	_ = os.Remove(wrapperRoot)
 }
 
 // homeOf is the home directory a config dir lives under, which is where the opt-in Pi host
@@ -400,6 +484,7 @@ func applyUninstall(plan *uninstallPlan, st *state.State) (bool, error) {
 		}
 		st.Hosts[name] = hostState
 	}
+	removeEmptyWrapperDirs(plan.report.Removed)
 	return stateDirty, nil
 }
 

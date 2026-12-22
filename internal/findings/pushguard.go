@@ -2,11 +2,14 @@ package findings
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/alesierraalta/tsp/internal/check"
 	"github.com/alesierraalta/tsp/internal/feature"
@@ -23,220 +26,14 @@ const (
 	ExitPushError = 2
 )
 
-// ParsedGitPush is what ParseGitPushArgs extracts from a raw git invocation's argv.
-type ParsedGitPush struct {
-	IsPush   bool
-	Dir      string
-	GitDir   string
-	WorkTree string
-	Skip     bool // delete-only, tags-only, dry-run or help
-	All      bool // --all, --branches or --mirror
-	Refspecs []string
-}
+// PushGuardTimeout caps the total wall-clock time a single push-guard decision may spend in git
+// subprocesses. Local plumbing reads finish in tens of milliseconds; 10s leaves large headroom
+// under load while preventing a hung git process from blocking a session indefinitely.
+const PushGuardTimeout = 10 * time.Second
 
-var gitGlobalValueFlags = map[string]bool{
-	"-C":             true,
-	"-c":             true,
-	"--git-dir":      true,
-	"--work-tree":    true,
-	"--namespace":    true,
-	"--config-env":   true,
-	"--attr-source":  true,
-	"--super-prefix": true,
-}
+var pushGuardTimeout = PushGuardTimeout
 
-var gitGlobalInfoFlags = map[string]bool{
-	"-v":          true,
-	"--version":   true,
-	"-h":          true,
-	"--help":      true,
-	"--html-path": true,
-	"--man-path":  true,
-	"--info-path": true,
-}
-
-var pushValueFlags = map[string]bool{
-	"--repo":         true,
-	"--receive-pack": true,
-	"--exec":         true,
-	"--upload-pack":  true,
-	"--push-option":  true,
-	"-o":             true,
-}
-
-// ParseGitPushArgs parses git's global options and, when the subcommand is push, parses push flags
-// and refspecs without calling git.
-func ParseGitPushArgs(args []string) ParsedGitPush {
-	dir := "."
-	var gitDir, workTree string
-	i := 0
-	for i < len(args) {
-		a := args[i]
-		if a == "--" {
-			i++
-			break
-		}
-		if a == "-" || !strings.HasPrefix(a, "-") {
-			break
-		}
-		if strings.HasPrefix(a, "--") {
-			name, val, hasEq := strings.Cut(a, "=")
-			if gitGlobalInfoFlags[name] {
-				return ParsedGitPush{}
-			}
-			if name == "--exec-path" && !hasEq {
-				return ParsedGitPush{}
-			}
-			if gitGlobalValueFlags[name] {
-				if !hasEq {
-					if i+1 >= len(args) {
-						return ParsedGitPush{}
-					}
-					i++
-					val = args[i]
-				}
-				switch name {
-				case "--git-dir":
-					gitDir = val
-				case "--work-tree":
-					workTree = val
-				}
-			}
-			i++
-			continue
-		}
-		// Short option cluster (e.g. -C dir, -Cdir, -pC dir, -c k=v, -h, -v).
-		cluster := a[1:]
-		for j := 0; j < len(cluster); j++ {
-			ch := cluster[j]
-			if ch == 'h' || ch == 'v' {
-				return ParsedGitPush{}
-			}
-			if ch == 'C' || ch == 'c' {
-				var val string
-				if j+1 < len(cluster) {
-					val = cluster[j+1:]
-				} else {
-					if i+1 >= len(args) {
-						return ParsedGitPush{}
-					}
-					i++
-					val = args[i]
-				}
-				if ch == 'C' {
-					dir = joinGitDir(dir, val)
-				}
-				break
-			}
-		}
-		i++
-	}
-	if i >= len(args) || args[i] != "push" {
-		return ParsedGitPush{}
-	}
-	return parsePushSubcommand(args[i+1:], dir, gitDir, workTree)
-}
-
-func joinGitDir(base, next string) string {
-	if next == "" {
-		return base
-	}
-	if filepath.IsAbs(next) {
-		return filepath.Clean(next)
-	}
-	if base == "" || base == "." {
-		return filepath.Clean(next)
-	}
-	return filepath.Clean(filepath.Join(base, next))
-}
-
-func parsePushSubcommand(args []string, dir, gitDir, workTree string) ParsedGitPush {
-	parsed := ParsedGitPush{
-		IsPush:   true,
-		Dir:      dir,
-		GitDir:   gitDir,
-		WorkTree: workTree,
-	}
-	var all, tags, del, dryRun, help, hasRepo bool
-	var pos []string
-	afterDoubleDash := false
-
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if afterDoubleDash {
-			pos = append(pos, a)
-			continue
-		}
-		if a == "--" {
-			afterDoubleDash = true
-			continue
-		}
-		if a == "-" || !strings.HasPrefix(a, "-") {
-			pos = append(pos, a)
-			continue
-		}
-		if strings.HasPrefix(a, "--") {
-			name, _, hasEq := strings.Cut(a, "=")
-			switch name {
-			case "--all", "--branches", "--mirror":
-				all = true
-			case "--no-all", "--no-branches", "--no-mirror":
-				all = false
-			case "--tags":
-				tags = true
-			case "--no-tags":
-				tags = false
-			case "--delete":
-				del = true
-			case "--no-delete":
-				del = false
-			case "--dry-run":
-				dryRun = true
-			case "--no-dry-run":
-				dryRun = false
-			case "--help":
-				help = true
-			case "--repo":
-				hasRepo = true
-				if !hasEq && i+1 < len(args) {
-					i++
-				}
-			default:
-				if pushValueFlags[name] && !hasEq && i+1 < len(args) {
-					i++
-				}
-			}
-			continue
-		}
-		cluster := a[1:]
-		for j := 0; j < len(cluster); j++ {
-			switch cluster[j] {
-			case 'd':
-				del = true
-			case 'n':
-				dryRun = true
-			case 'h':
-				help = true
-			case 'o':
-				if j+1 >= len(cluster) && i+1 < len(args) {
-					i++
-				}
-				j = len(cluster) // rest of cluster is the -o value
-			}
-		}
-	}
-
-	if hasRepo && len(pos) == 1 {
-		parsed.Refspecs = pos
-	} else if len(pos) > 1 {
-		parsed.Refspecs = pos[1:]
-	}
-	parsed.All = all
-	if help || dryRun || del || (tags && !all && len(parsed.Refspecs) == 0) {
-		parsed.Skip = true
-	}
-	return parsed
-}
+const maxAliasHops = 16
 
 // realGitBin returns the first git executable on PATH whose directory does not hold tsp's git
 // wrapper marker, falling back to "git". Go's exec.Command resolves LookPath against the parent
@@ -314,7 +111,7 @@ func isTSPWrapperDir(dir string) bool {
 	return n > 0 && strings.Contains(string(buf[:n]), GitWrapperMarker)
 }
 
-func gitPushExec(parsed ParsedGitPush, args ...string) (string, error) {
+func gitPushExecCtx(ctx context.Context, parsed ParsedGitPush, args ...string) (string, error) {
 	prefix := []string{"-C", parsed.Dir}
 	if parsed.GitDir != "" {
 		prefix = append(prefix, "--git-dir", parsed.GitDir)
@@ -322,16 +119,21 @@ func gitPushExec(parsed ParsedGitPush, args ...string) (string, error) {
 	if parsed.WorkTree != "" {
 		prefix = append(prefix, "--work-tree", parsed.WorkTree)
 	}
+	prefix = append(prefix, parsed.ConfigArgs...)
 	// Preserve repository env vars (e.g. GIT_DIR, GIT_WORK_TREE) so PushGuard inspects the same
 	// repository that git push itself will push. Sibling worktrees use Coverage() (gitCov), which
 	// strips repo env vars via RepoFreeEnv.
 	env := envWithoutGitWrapper(os.Environ())
-	cmd := exec.Command(realGitBin(envPath(env)), append(prefix, args...)...)
+	cmd := exec.CommandContext(ctx, realGitBin(envPath(env)), append(prefix, args...)...)
+	cmd.WaitDelay = 500 * time.Millisecond
 	cmd.Env = env
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
 			msg = err.Error()
@@ -341,10 +143,86 @@ func gitPushExec(parsed ParsedGitPush, args ...string) (string, error) {
 	return string(out), nil
 }
 
+// resolveAlias follows git alias.<subcmd> chains (including inline -c overrides and shell aliases)
+// until it resolves to a push command, a non-push built-in, or an undefined alias.
+func resolveAlias(ctx context.Context, parsed ParsedGitPush) (ParsedGitPush, error) {
+	visited := map[string]bool{}
+	cur := parsed
+	for hops := 0; hops < maxAliasHops; hops++ {
+		if cur.IsPush {
+			return cur, nil
+		}
+		if cur.Subcmd == "" || isCommonGitBuiltin(cur.Subcmd) {
+			return ParsedGitPush{}, nil
+		}
+		key := strings.ToLower(cur.Subcmd)
+		if visited[key] {
+			return ParsedGitPush{}, nil
+		}
+		visited[key] = true
+
+		val, err := gitPushExecCtx(ctx, cur, "config", "--get", "alias."+cur.Subcmd)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ParsedGitPush{}, ctx.Err()
+			}
+			// Exit 1 means no alias configured for this command.
+			return ParsedGitPush{}, nil
+		}
+		body := strings.TrimRight(val, "\r\n")
+		if strings.HasPrefix(body, "!") {
+			kind, expanded := parseShellAlias(body, cur.SubcmdArgs)
+			switch kind {
+			case shellAliasOpaquePush:
+				return ParsedGitPush{
+					IsPush:     true,
+					Dir:        cur.Dir,
+					GitDir:     cur.GitDir,
+					WorkTree:   cur.WorkTree,
+					ConfigArgs: cur.ConfigArgs,
+				}, nil
+			case shellAliasGit:
+				next := ParseGitPushArgs(expanded)
+				next.Dir = joinGitDir(cur.Dir, next.Dir)
+				if next.GitDir == "" {
+					next.GitDir = cur.GitDir
+				}
+				if next.WorkTree == "" {
+					next.WorkTree = cur.WorkTree
+				}
+				next.ConfigArgs = append(append([]string(nil), cur.ConfigArgs...), next.ConfigArgs...)
+				cur = next
+				continue
+			default:
+				return ParsedGitPush{}, nil
+			}
+		}
+
+		tokens, ok := splitGitAliasArgs(body)
+		if !ok || len(tokens) == 0 {
+			return ParsedGitPush{}, nil
+		}
+		combined := make([]string, 0, len(tokens)+len(cur.SubcmdArgs))
+		combined = append(combined, tokens...)
+		combined = append(combined, cur.SubcmdArgs...)
+		next := ParseGitPushArgs(combined)
+		next.Dir = joinGitDir(cur.Dir, next.Dir)
+		if next.GitDir == "" {
+			next.GitDir = cur.GitDir
+		}
+		if next.WorkTree == "" {
+			next.WorkTree = cur.WorkTree
+		}
+		next.ConfigArgs = append(append([]string(nil), cur.ConfigArgs...), next.ConfigArgs...)
+		cur = next
+	}
+	return ParsedGitPush{}, nil
+}
+
 type worktreeBranchMap map[string]string // branch name (without refs/heads/) -> worktree path
 
-func readWorktreeBranches(parsed ParsedGitPush) (worktreeBranchMap, error) {
-	out, err := gitPushExec(parsed, "worktree", "list", "--porcelain")
+func readWorktreeBranchesCtx(ctx context.Context, parsed ParsedGitPush) (worktreeBranchMap, error) {
+	out, err := gitPushExecCtx(ctx, parsed, "worktree", "list", "--porcelain")
 	if err != nil {
 		return nil, err
 	}
@@ -362,47 +240,102 @@ func readWorktreeBranches(parsed ParsedGitPush) (worktreeBranchMap, error) {
 }
 
 type pushTarget struct {
-	label      string
-	dir        string // non-empty when we should ask Coverage(dir, "")
-	unknownWhy string // non-empty when target cannot be judged against any worktree HEAD
+	label       string
+	dir         string // worktree dir (for HEAD) or top dir (for branch+commit)
+	branch      string // non-empty when judging a non-HEAD commit against this branch's round
+	commit      string // non-empty commit ref/sha to judge when branch is set
+	localSHA    string // resolved local commit SHA for staleness note comparison
+	trackingRef string // refs/remotes/<remote>/<branch> when known
+	unknownWhy  string // non-empty when target cannot be judged against any worktree or round
 }
 
-func resolvePushTargets(parsed ParsedGitPush, top string) ([]pushTarget, error) {
-	wtBranches, err := readWorktreeBranches(parsed)
+func configGet(ctx context.Context, parsed ParsedGitPush, key string) string {
+	out, err := gitPushExecCtx(ctx, parsed, "config", "--get", key)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+func resolveEffectiveRemote(ctx context.Context, parsed ParsedGitPush, headBranch string) string {
+	if parsed.Remote != "" {
+		return parsed.Remote
+	}
+	if headBranch != "" {
+		if r := configGet(ctx, parsed, "branch."+headBranch+".pushRemote"); r != "" {
+			return r
+		}
+	}
+	if r := configGet(ctx, parsed, "remote.pushDefault"); r != "" {
+		return r
+	}
+	if headBranch != "" {
+		if r := configGet(ctx, parsed, "branch."+headBranch+".remote"); r != "" {
+			return r
+		}
+	}
+	return "origin"
+}
+
+func trackingRefFor(remote, branch string) string {
+	if remote == "" || branch == "" || strings.Contains(remote, "/") || strings.Contains(remote, ":") {
+		return ""
+	}
+	return "refs/remotes/" + remote + "/" + branch
+}
+
+func resolvePushTargetsCtx(ctx context.Context, parsed ParsedGitPush, top string) ([]pushTarget, error) {
+	wtBranches, err := readWorktreeBranchesCtx(ctx, parsed)
 	if err != nil {
 		return nil, err
 	}
 	headSHA := ""
-	if out, err := gitPushExec(parsed, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err == nil {
+	if out, err := gitPushExecCtx(ctx, parsed, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err == nil {
 		headSHA = strings.TrimSpace(out)
+	} else if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	headBranch := ""
-	if out, err := gitPushExec(parsed, "symbolic-ref", "--quiet", "--short", "HEAD"); err == nil {
+	if out, err := gitPushExecCtx(ctx, parsed, "symbolic-ref", "--quiet", "--short", "HEAD"); err == nil {
 		headBranch = strings.TrimSpace(out)
+	} else if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	remote := resolveEffectiveRemote(ctx, parsed, headBranch)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 
-	resolveBranch := func(name string) pushTarget {
+	resolveBranch := func(name, dstBranch string) pushTarget {
+		if dstBranch == "" {
+			dstBranch = name
+		}
+		tRef := trackingRefFor(remote, dstBranch)
+		branchSHA := ""
+		if out, err := gitPushExecCtx(ctx, parsed, "rev-parse", "--verify", "--quiet", "refs/heads/"+name+"^{commit}"); err == nil {
+			branchSHA = strings.TrimSpace(out)
+		}
 		if headBranch != "" && name == headBranch {
-			return pushTarget{label: name, dir: top}
+			return pushTarget{label: name, dir: top, localSHA: headSHA, trackingRef: tRef}
 		}
 		if wt, ok := wtBranches[name]; ok {
-			return pushTarget{label: name, dir: wt}
+			return pushTarget{label: name, dir: wt, localSHA: branchSHA, trackingRef: tRef}
 		}
-		if headSHA != "" {
-			if out, err := gitPushExec(parsed, "rev-parse", "--verify", "--quiet", "refs/heads/"+name+"^{commit}"); err == nil {
-				if strings.TrimSpace(out) == headSHA {
-					return pushTarget{label: name, dir: top}
-				}
-			}
+		if headSHA != "" && branchSHA == headSHA {
+			return pushTarget{label: name, dir: top, localSHA: headSHA, trackingRef: tRef}
 		}
 		return pushTarget{
-			label:      name,
-			unknownWhy: fmt.Sprintf("branch %q is not checked out in any worktree and is not the same commit as HEAD", name),
+			label:       name,
+			dir:         top,
+			branch:      name,
+			commit:      "refs/heads/" + name,
+			localSHA:    branchSHA,
+			trackingRef: tRef,
 		}
 	}
 
 	allBranches := func() ([]pushTarget, error) {
-		out, err := gitPushExec(parsed, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+		out, err := gitPushExecCtx(ctx, parsed, "for-each-ref", "--format=%(refname:short)", "refs/heads")
 		if err != nil {
 			return nil, err
 		}
@@ -410,10 +343,105 @@ func resolvePushTargets(parsed ParsedGitPush, top string) ([]pushTarget, error) 
 		for _, line := range strings.Split(out, "\n") {
 			name := strings.TrimSpace(line)
 			if name != "" {
-				outTargets = append(outTargets, resolveBranch(name))
+				outTargets = append(outTargets, resolveBranch(name, name))
 			}
 		}
 		return outTargets, nil
+	}
+
+	resolveRefspecs := func(refspecs []string) ([]pushTarget, error) {
+		var targets []pushTarget
+		for i := 0; i < len(refspecs); i++ {
+			raw := refspecs[i]
+			// Git treats `push <remote> tag <name>` as refs/tags/<name>:refs/tags/<name>.
+			if raw == "tag" && i+1 < len(refspecs) {
+				i++
+				continue
+			}
+			rs := strings.TrimPrefix(raw, "+")
+			src, dst, hasColon := strings.Cut(rs, ":")
+			if hasColon && src == "" {
+				if dst != "" {
+					// Deletion refspec (:dst).
+					continue
+				}
+				// Matching refspec (: or +:) pushes every matching local branch.
+				matched, err := allBranches()
+				if err != nil {
+					return nil, err
+				}
+				targets = append(targets, matched...)
+				continue
+			}
+			dstIsTagOnly := dst == "" || strings.HasPrefix(dst, "refs/tags/")
+			if strings.HasPrefix(src, "refs/tags/") && dstIsTagOnly {
+				continue
+			}
+			dstBranch := ""
+			switch {
+			case strings.HasPrefix(dst, "refs/heads/"):
+				dstBranch = strings.TrimPrefix(dst, "refs/heads/")
+			case dst != "" && !strings.HasPrefix(dst, "refs/"):
+				dstBranch = dst
+			case dst == "":
+				dstBranch = headBranch
+			}
+			if src == "" || src == "HEAD" || src == "@" {
+				targets = append(targets, pushTarget{label: "HEAD", dir: top, localSHA: headSHA, trackingRef: trackingRefFor(remote, dstBranch)})
+				continue
+			}
+			if strings.HasPrefix(src, "refs/heads/") {
+				bName := strings.TrimPrefix(src, "refs/heads/")
+				if dst == "" {
+					dstBranch = bName
+				}
+				targets = append(targets, resolveBranch(bName, dstBranch))
+				continue
+			}
+			// Check if it names a local branch or tag.
+			_, isBranchErr := gitPushExecCtx(ctx, parsed, "show-ref", "--verify", "--quiet", "refs/heads/"+src)
+			_, isTagErr := gitPushExecCtx(ctx, parsed, "show-ref", "--verify", "--quiet", "refs/tags/"+src)
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if isBranchErr == nil {
+				if dst == "" {
+					dstBranch = src
+				}
+				targets = append(targets, resolveBranch(src, dstBranch))
+				continue
+			}
+			if isTagErr == nil && dstIsTagOnly {
+				continue
+			}
+			// Arbitrary revision/commit expression: judge as HEAD if it equals HEAD, or against
+			// the destination branch's recorded round when destination is a branch.
+			if out, err := gitPushExecCtx(ctx, parsed, "rev-parse", "--verify", "--quiet", src+"^{commit}"); err == nil {
+				srcSHA := strings.TrimSpace(out)
+				if headSHA != "" && srcSHA == headSHA {
+					targets = append(targets, pushTarget{label: src, dir: top, localSHA: srcSHA, trackingRef: trackingRefFor(remote, dstBranch)})
+					continue
+				}
+				if dstBranch != "" {
+					targets = append(targets, pushTarget{
+						label:       src,
+						dir:         top,
+						branch:      dstBranch,
+						commit:      srcSHA,
+						localSHA:    srcSHA,
+						trackingRef: trackingRefFor(remote, dstBranch),
+					})
+					continue
+				}
+			} else if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			targets = append(targets, pushTarget{
+				label:      src,
+				unknownWhy: fmt.Sprintf("refspec %q is not checked out as HEAD in any worktree", src),
+			})
+		}
+		return targets, nil
 	}
 
 	if parsed.All {
@@ -421,86 +449,107 @@ func resolvePushTargets(parsed ParsedGitPush, top string) ([]pushTarget, error) 
 	}
 
 	if len(parsed.Refspecs) == 0 {
-		return []pushTarget{{label: "HEAD", dir: top}}, nil
-	}
-
-	var targets []pushTarget
-	for i := 0; i < len(parsed.Refspecs); i++ {
-		raw := parsed.Refspecs[i]
-		// Git treats `push <remote> tag <name>` as refs/tags/<name>:refs/tags/<name>.
-		if raw == "tag" && i+1 < len(parsed.Refspecs) {
-			i++
-			continue
+		// Mirror remote pushes all refs.
+		if strings.EqualFold(configGet(ctx, parsed, "remote."+remote+".mirror"), "true") {
+			return allBranches()
 		}
-		rs := strings.TrimPrefix(raw, "+")
-		src, dst, hasColon := strings.Cut(rs, ":")
-		if hasColon && src == "" {
-			if dst != "" {
-				// Deletion refspec (:dst).
-				continue
-			}
-			// Matching refspec (: or +:) pushes every matching local branch.
-			matched, err := allBranches()
-			if err != nil {
-				return nil, err
-			}
-			targets = append(targets, matched...)
-			continue
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		dstIsTagOnly := dst == "" || strings.HasPrefix(dst, "refs/tags/")
-		if strings.HasPrefix(src, "refs/tags/") && dstIsTagOnly {
-			continue
-		}
-		if src == "" || src == "HEAD" || src == "@" {
-			targets = append(targets, pushTarget{label: "HEAD", dir: top})
-			continue
-		}
-		if strings.HasPrefix(src, "refs/heads/") {
-			targets = append(targets, resolveBranch(strings.TrimPrefix(src, "refs/heads/")))
-			continue
-		}
-		// Check if it names a local branch or tag.
-		_, isBranchErr := gitPushExec(parsed, "show-ref", "--verify", "--quiet", "refs/heads/"+src)
-		_, isTagErr := gitPushExec(parsed, "show-ref", "--verify", "--quiet", "refs/tags/"+src)
-		if isBranchErr == nil {
-			targets = append(targets, resolveBranch(src))
-			continue
-		}
-		if isTagErr == nil && dstIsTagOnly {
-			continue
-		}
-		// Arbitrary revision/commit expression: judge as HEAD only if it resolves to the same commit.
-		if headSHA != "" {
-			if out, err := gitPushExec(parsed, "rev-parse", "--verify", "--quiet", src+"^{commit}"); err == nil {
-				if strings.TrimSpace(out) == headSHA {
-					targets = append(targets, pushTarget{label: src, dir: top})
-					continue
+		// Configured remote.<remote>.push refspecs override push.default.
+		if out, err := gitPushExecCtx(ctx, parsed, "config", "--get-all", "remote."+remote+".push"); err == nil {
+			var specs []string
+			for _, line := range strings.Split(out, "\n") {
+				if s := strings.TrimSpace(line); s != "" {
+					specs = append(specs, s)
 				}
 			}
+			if len(specs) > 0 {
+				return resolveRefspecs(specs)
+			}
+		} else if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		targets = append(targets, pushTarget{
-			label:      src,
-			unknownWhy: fmt.Sprintf("refspec %q is not checked out as HEAD in any worktree", src),
-		})
+		switch strings.ToLower(configGet(ctx, parsed, "push.default")) {
+		case "matching":
+			return allBranches()
+		case "nothing":
+			return nil, nil
+		default:
+			return []pushTarget{{label: "HEAD", dir: top, localSHA: headSHA, trackingRef: trackingRefFor(remote, headBranch)}}, nil
+		}
 	}
-	return targets, nil
+
+	return resolveRefspecs(parsed.Refspecs)
+}
+
+func staleTrackingNote(ctx context.Context, parsed ParsedGitPush, t pushTarget) string {
+	if t.trackingRef == "" || t.localSHA == "" {
+		return ""
+	}
+	out, err := gitPushExecCtx(ctx, parsed, "rev-parse", "--verify", "--quiet", t.trackingRef+"^{commit}")
+	if err != nil {
+		return ""
+	}
+	if strings.TrimSpace(out) != t.localSHA {
+		return ""
+	}
+	short := t.localSHA
+	if len(short) > 8 {
+		short = short[:8]
+	}
+	return fmt.Sprintf("Note: local tracking ref %s already points to %s, but it may be stale (the remote ref may have been deleted or moved).", t.trackingRef, short)
+}
+
+func deadlineAnswer(top string) (string, int) {
+	reason := fmt.Sprintf("push-guard deadline exceeded (%s)", pushGuardTimeout)
+	if top != "" {
+		gs, gateErr := check.ResolveGate(top, check.Deps{})
+		if gateErr == nil && gs.Decision.Level != "" {
+			ans := CoverageAnswer{
+				State:      CoverageUnknown,
+				Gate:       gs.Decision.Level,
+				GateReason: gs.Decision.Reason,
+				OptOut:     gs.OptOut,
+				Reason:     reason,
+			}
+			if gs.OptOut && gs.Decision.Level != check.DecisionRequired {
+				return "", ExitPushAllow
+			}
+			if gs.Decision.Level == check.DecisionRequired {
+				return formatBlockUnknown(ans, top), ExitPushBlock
+			}
+			return fmt.Sprintf("tsp: warning — TSP coverage could not be verified (%s)\n", reason), ExitPushAllow
+		}
+	}
+	return fmt.Sprintf("tsp: publish-guard internal error: %s\n", reason), ExitPushError
 }
 
 // PushGuard decides whether a git invocation may proceed based on tsp findings coverage and the
 // repository's gate. It returns the message to write to stderr (empty when silent) and an exit
 // code: ExitPushAllow (0), ExitPushBlock (1) or ExitPushError (2).
 func PushGuard(args []string) (string, int) {
+	ctx, cancel := context.WithTimeout(context.Background(), pushGuardTimeout)
+	defer cancel()
+
 	parsed := ParseGitPushArgs(args)
-	if !parsed.IsPush || parsed.Skip {
-		return "", ExitPushAllow
+	if !parsed.IsPush {
+		if parsed.Subcmd == "" || isCommonGitBuiltin(parsed.Subcmd) {
+			return "", ExitPushAllow
+		}
+		resolved, err := resolveAlias(ctx, parsed)
+		if err != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return deadlineAnswer("")
+			}
+			return fmt.Sprintf("tsp: publish-guard internal error: %v\n", err), ExitPushError
+		}
+		if !resolved.IsPush {
+			return "", ExitPushAllow
+		}
+		parsed = resolved
 	}
-	// If the directory is not a git repository (or cannot be entered), stay silent and let git speak.
-	topOut, err := gitPushExec(parsed, "rev-parse", "--show-toplevel")
-	if err != nil {
-		return "", ExitPushAllow
-	}
-	top := strings.TrimSpace(topOut)
-	if top == "" {
+	if parsed.Skip {
 		return "", ExitPushAllow
 	}
 
@@ -512,8 +561,24 @@ func PushGuard(args []string) (string, int) {
 		return "", ExitPushAllow
 	}
 
-	targets, err := resolvePushTargets(parsed, top)
+	// If the directory is not a git repository (or cannot be entered), stay silent and let git speak.
+	topOut, err := gitPushExecCtx(ctx, parsed, "rev-parse", "--show-toplevel")
 	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return deadlineAnswer("")
+		}
+		return "", ExitPushAllow
+	}
+	top := strings.TrimSpace(topOut)
+	if top == "" {
+		return "", ExitPushAllow
+	}
+
+	targets, err := resolvePushTargetsCtx(ctx, parsed, top)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return deadlineAnswer(top)
+		}
 		return fmt.Sprintf("tsp: publish-guard internal error: %v\n", err), ExitPushError
 	}
 	if len(targets) == 0 {
@@ -527,9 +592,17 @@ func PushGuard(args []string) (string, int) {
 	warnDir := top
 	usePushExec := parsed.GitDir != "" || parsed.WorkTree != "" || os.Getenv("GIT_DIR") != "" || os.Getenv("GIT_WORK_TREE") != ""
 
+	runPushGit := func(_ string, args ...string) (string, error) {
+		return gitPushExecCtx(ctx, parsed, args...)
+	}
+
 	for _, t := range targets {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return deadlineAnswer(top)
+		}
 		var ans CoverageAnswer
-		if t.unknownWhy != "" {
+		switch {
+		case t.unknownWhy != "":
 			gs, gateErr := check.ResolveGate(top, check.Deps{})
 			ans = CoverageAnswer{
 				State:      CoverageUnknown,
@@ -541,12 +614,18 @@ func PushGuard(args []string) (string, int) {
 			if gateErr != nil && ans.GateReason == "" {
 				ans.GateReason = gateErr.Error()
 			}
-		} else if usePushExec && t.dir == top {
-			ans, _ = coverageWithGit(t.dir, "", func(_ string, args ...string) (string, error) {
-				return gitPushExec(parsed, args...)
+		case t.branch != "" && t.commit != "":
+			ans, _ = coverageForRefCtx(ctx, t.dir, t.branch, t.commit, "", runPushGit)
+		case usePushExec && t.dir == top:
+			ans, _ = coverageForRefCtx(ctx, t.dir, "", "HEAD", "", runPushGit)
+		default:
+			ans, _ = coverageForRefCtx(ctx, t.dir, "", "HEAD", "", func(d string, args ...string) (string, error) {
+				return gitCovCtx(ctx, d, args...)
 			})
-		} else {
-			ans, _ = Coverage(t.dir, "")
+		}
+
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return deadlineAnswer(top)
 		}
 
 		// Fail closed if we already resolved a git repository yet Coverage could not determine its gate.
@@ -567,7 +646,7 @@ func PushGuard(args []string) (string, int) {
 			continue
 		case CoverageNotCovered:
 			if ans.Gate == check.DecisionRequired {
-				return formatBlockNotCovered(ans, targetDir(t, top)), ExitPushBlock
+				return formatBlockNotCovered(ans, targetDir(t, top), staleTrackingNote(ctx, parsed, t)), ExitPushBlock
 			}
 			warnDir = targetDir(t, top)
 			for _, f := range ans.UncoveredFiles {
@@ -614,7 +693,14 @@ func targetDir(t pushTarget, fallback string) string {
 	return fallback
 }
 
-func formatBlockNotCovered(ans CoverageAnswer, dir string) string {
+func waiverInstruction(base string) string {
+	if base != "" {
+		return fmt.Sprintf("Only the user can waive this, by running `tsp check --base %s --no-test-needed \"<reason>\"` and committing `%s`.", shellQuote(base), check.WaiverName)
+	}
+	return fmt.Sprintf("Only the user can waive this, by running `tsp check --base <ref> --no-test-needed \"<reason>\"` and committing `%s`.", check.WaiverName)
+}
+
+func formatBlockNotCovered(ans CoverageAnswer, dir, staleNote string) string {
 	what := quotePaths(ans.UncoveredFiles)
 	scope := "Not covered: " + what
 	if ans.Round > 0 {
@@ -622,13 +708,19 @@ func formatBlockNotCovered(ans CoverageAnswer, dir string) string {
 	} else if ans.Branch != "" {
 		scope = fmt.Sprintf("Not covered (no TSP round recorded for branch %s): %s", ans.Branch, what)
 	}
-	return strings.Join([]string{
+	lines := []string{
 		"tsp: push blocked — production files are not covered by a TSP run.",
 		scope,
+	}
+	if staleNote != "" {
+		lines = append(lines, staleNote)
+	}
+	lines = append(lines,
 		"Why it matters: this repository requires TSP coverage before publishing, so changed code does not ship without defect witnesses.",
 		fmt.Sprintf("Next: run TSP on this branch, commit the changes, then run `%s`", recordCommand(dir)),
-		fmt.Sprintf("Only the user can waive this, by running `tsp check --no-test-needed \"<reason>\"` and committing `%s`.", check.WaiverName),
-	}, "\n") + "\n"
+		waiverInstruction(ans.Base),
+	)
+	return strings.Join(lines, "\n") + "\n"
 }
 
 func formatBlockUnknown(ans CoverageAnswer, dir string) string {
@@ -636,7 +728,7 @@ func formatBlockUnknown(ans CoverageAnswer, dir string) string {
 	if reason == "" {
 		reason = "coverage could not be determined"
 	}
-	next := fmt.Sprintf("fix the issue above, then run `tsp findings coverage --cwd %s`", dir)
+	next := fmt.Sprintf("fix the issue above, then run `tsp findings coverage --cwd %s`", shellQuote(dir))
 	lower := strings.ToLower(reason)
 	switch {
 	case strings.Contains(lower, "detached head") || strings.Contains(lower, "no stored coverage") || strings.Contains(lower, "partial scope"):
@@ -651,6 +743,6 @@ func formatBlockUnknown(ans CoverageAnswer, dir string) string {
 		"Reason: " + reason,
 		"Why it matters: this repository requires TSP coverage before publishing, and an unverified state cannot be assumed covered.",
 		"Next: " + next,
-		fmt.Sprintf("Only the user can waive this, by running `tsp check --no-test-needed \"<reason>\"` and committing `%s`.", check.WaiverName),
+		waiverInstruction(ans.Base),
 	}, "\n") + "\n"
 }

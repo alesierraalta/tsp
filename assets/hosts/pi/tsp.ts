@@ -3,10 +3,12 @@
 //
 // Detection reads this session's registered tools (pi.getAllTools()), never PATH: exact
 // Gentle-owned tool names or whole gentle-pi/gentle-ai source path segments. When Gentle is
-// observed, the spawned `tsp doctor` child gets the process-scoped observation through
-// child_process.execFile's env — no process.env mutation, no file. That observation is session
-// UX evidence for mode selection, not authentication or security authority. Gentle review
-// authority is never called; UI writes are guarded by ctx.hasUI.
+// observed, the spawned `doctor` and `check` children get the observation through
+// child_process.execFile's env, and the session's per-config git wrapper passes the canonical
+// TSP_GENTLE_OBSERVATION variable ONLY to its `tsp findings push-guard` child (unsetting any
+// inherited one there when Gentle is not observed) — never to `git` and never via process.env
+// mutation. That observation is session UX evidence for mode selection, not authentication or
+// security authority. Gentle review authority is never called; UI writes are guarded by ctx.hasUI.
 
 import { Buffer } from "node:buffer";
 import { execFile, execFileSync, spawn } from "node:child_process";
@@ -22,6 +24,7 @@ import { truncateToWidth } from "@earendil-works/pi-tui";
 
 /** Protocol with internal/mode (Go); mode.VerifiedGentleSignal accepts only this exact pair. */
 export const GENTLE_OBSERVATION_ENV = "TPP_GENTLE_OBSERVATION";
+const CANONICAL_GENTLE_OBSERVATION_ENV = "TSP_GENTLE_OBSERVATION";
 export const GENTLE_OBSERVATION_VALUE = "pi-session-gentle-active";
 
 export interface RegisteredTool {
@@ -1100,13 +1103,37 @@ export function tspStateRoot(
   return join(xdg !== undefined && xdg !== "" ? xdg : join(home, ".config"), "tsp");
 }
 
-/** Directory owned by tsp that holds the session-local POSIX sh git wrapper. */
+/** Parent directory owned by tsp that holds per-configuration POSIX sh git wrapper directories. */
 export function gitWrapperDir(
   env: Readonly<Record<string, string | undefined>>,
   home: string = homedir(),
   platform: NodeJS.Platform = process.platform,
 ): string {
   return join(tspStateRoot(env, home, platform), "git-wrapper");
+}
+
+const WRAPPER_HASH_RE = /^[0-9a-f]{12}$/;
+
+/** True when `candidate` is the old flat wrapper dir or a per-config hashed wrapper subdir under `root`. */
+function isWrapperDirUnder(candidate: string, root: string): boolean {
+  const normCand = candidate.replace(/\/+$/, "");
+  const normRoot = root.replace(/\/+$/, "");
+  if (normCand === "" || normRoot === "") return false;
+  if (normCand === normRoot) return true;
+  if (normCand.startsWith(normRoot + "/")) {
+    const rest = normCand.slice(normRoot.length + 1);
+    return WRAPPER_HASH_RE.test(rest);
+  }
+  return false;
+}
+
+/** Strips the old flat wrapper dir, any hashed wrapper subdir under `root`, and active dirs from PATH. */
+function stripWrapperDirs(currentPath: string | undefined, root: string): string {
+  if (currentPath === undefined || currentPath === "") return "";
+  return currentPath
+    .split(":")
+    .filter((p) => !isWrapperDirUnder(p, root) && !activeWrapperDirs.has(p))
+    .join(":");
 }
 
 /** Renders a string as one POSIX single-quoted shell word (survives spaces, quotes, $, backticks and newlines). */
@@ -1160,8 +1187,11 @@ export function resolveBinaryOnPath(name: string, pathEnv: string | undefined): 
   return undefined;
 }
 
-/** Generates the POSIX sh git wrapper that checks `tsp findings push-guard` before pushes and execs real git otherwise. */
-export function buildGitWrapper(opts: { wrapperDir: string; tspPath: string }): string {
+/** Generates the POSIX sh git wrapper that checks `tsp findings push-guard` before pushes and potential aliases, and execs real git otherwise. */
+export function buildGitWrapper(opts: { wrapperDir: string; tspPath: string; gentleObserved?: boolean }): string {
+  const gentleBlock = opts.gentleObserved
+    ? `${CANONICAL_GENTLE_OBSERVATION_ENV}=${posixQuote(GENTLE_OBSERVATION_VALUE)}\n  export ${CANONICAL_GENTLE_OBSERVATION_ENV}\n  `
+    : `unset ${CANONICAL_GENTLE_OBSERVATION_ENV} ${GENTLE_OBSERVATION_ENV}\n  `;
   return `#!/bin/sh
 ${GIT_WRAPPER_MARKER}
 set -f
@@ -1220,17 +1250,62 @@ if [ -z "$real_git" ]; then
   exit 127
 fi
 
-has_push=0
-for arg in "$@"; do
-  if [ "$arg" = "push" ]; then
-    has_push=1
-    break
-  fi
-done
+# Extract git's subcommand without altering "$@". Returns empty for info/no subcommand.
+find_subcmd() {
+  subcmd=''
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --)
+        shift
+        [ $# -gt 0 ] && subcmd="$1"
+        return
+        ;;
+      -v|--version|-h|--help|--html-path|--man-path|--info-path|--exec-path)
+        return
+        ;;
+      -C|-c|--git-dir|--work-tree|--namespace|--config-env|--attr-source|--super-prefix)
+        [ $# -ge 2 ] || return
+        shift 2
+        ;;
+      --git-dir=*|--work-tree=*|--namespace=*|--config-env=*|--attr-source=*|--super-prefix=*|--exec-path=*|--list-cmds=*)
+        shift
+        ;;
+      -p|--paginate|-P|--no-pager|--bare|--no-replace-objects|--literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs|--no-optional-locks|--no-lazy-fetch|--no-advice|--no-literal-pathspecs|--no-glob-pathspecs|--no-icase-pathspecs|--no-paginate)
+        shift
+        ;;
+      -C*|-c*)
+        shift
+        ;;
+      -?*)
+        # Short cluster (e.g. -pC dir) or unknown global flag.
+        case "$1" in
+          -*[hv]*) return ;;
+          -*C|-*c)
+            [ $# -ge 2 ] || return
+            shift 2
+            ;;
+          *)
+            shift
+            ;;
+        esac
+        ;;
+      *)
+        subcmd="$1"
+        return
+        ;;
+    esac
+  done
+}
 
-if [ "$has_push" = 0 ]; then
-  exec "$real_git" "$@"
-fi
+find_subcmd "$@"
+
+# Common git built-ins shadow aliases in git itself, so skip tsp completely for them.
+# Keep this list aligned with commonGitBuiltins in internal/findings/pushguard_args.go.
+case "$subcmd" in
+  ""|add|am|apply|archive|bisect|blame|branch|bundle|cat-file|check-attr|check-ignore|checkout|cherry|cherry-pick|clean|clone|commit|commit-tree|config|count-objects|describe|diff|diff-files|diff-index|diff-tree|fetch|fmt-merge-msg|for-each-ref|format-patch|fsck|gc|grep|hash-object|help|index-pack|init|log|ls-files|ls-remote|ls-tree|maintenance|merge|merge-base|merge-file|mktree|mv|name-rev|notes|pack-refs|prune|pull|range-diff|read-tree|rebase|reflog|remote|rerere|reset|restore|rev-list|rev-parse|revert|rm|shortlog|show|show-ref|sparse-checkout|stash|status|stripspace|submodule|switch|symbolic-ref|tag|unpack-objects|update-index|update-ref|var|verify-commit|verify-tag|version|whatchanged|worktree|write-tree)
+    exec "$real_git" "$@"
+    ;;
+esac
 
 warn_once() {
   if [ -e "$1" ]; then
@@ -1243,7 +1318,9 @@ warn_once() {
   fi
 }
 
-guard_err=$(PATH="$clean_path" "$tsp_bin" findings push-guard -- "$@" </dev/null 2>&1 >/dev/null)
+guard_err=$( (
+  ${gentleBlock}PATH="$clean_path" exec "$tsp_bin" findings push-guard -- "$@"
+) </dev/null 2>&1 >/dev/null )
 rc=$?
 
 case "$rc" in
@@ -1279,19 +1356,6 @@ esac
 `;
 }
 
-/** Places `dir` first in a POSIX PATH string, deduplicating any existing occurrence of `dir`. */
-export function prependPathOnce(currentPath: string | undefined, dir: string): string {
-  if (currentPath === undefined || currentPath === "") return dir;
-  const parts = currentPath.split(":").filter((p) => p !== dir);
-  return [dir, ...parts].join(":");
-}
-
-/** Removes every occurrence of `dir` from a POSIX PATH string. */
-export function stripPathDir(currentPath: string | undefined, dir: string): string {
-  if (currentPath === undefined || currentPath === "") return "";
-  return currentPath.split(":").filter((p) => p !== dir).join(":");
-}
-
 const activeWrapperDirs = new Set<string>();
 function gitEnvWithoutWrapper(): NodeJS.ProcessEnv | undefined {
   if (activeWrapperDirs.size === 0) return undefined;
@@ -1312,10 +1376,11 @@ export interface InstallGitWrapperResult {
   error?: string;
 }
 
-/** Writes the POSIX sh git wrapper atomically (mode 0755) when missing or different, and puts its directory first on env.PATH. */
+/** Writes the POSIX sh git wrapper atomically (mode 0755) into a per-configuration hashed directory, and puts that directory first on env.PATH (replacing any prior flat or hashed wrapper directory). */
 export function installGitWrapper(opts: {
   env: Record<string, string | undefined>;
   tspBin?: string;
+  gentleObserved?: boolean;
   platform?: NodeJS.Platform;
   home?: string;
 }): InstallGitWrapperResult {
@@ -1324,23 +1389,27 @@ export function installGitWrapper(opts: {
     return { installed: false, skipped: true, wrote: false, dir: "", path: "" };
   }
   const home = opts.home ?? homedir();
-  const dir = gitWrapperDir(opts.env, home, platform);
-  const file = join(dir, "git");
+  const root = gitWrapperDir(opts.env, home, platform);
   if (!readPublishGuardEnabled(opts.env, home, platform)) {
-    activeWrapperDirs.delete(dir);
     try {
-      if (opts.env.PATH !== undefined && opts.env.PATH.split(":").includes(dir)) {
-        opts.env.PATH = stripPathDir(opts.env.PATH, dir);
+      if (opts.env.PATH !== undefined) {
+        const cleaned = stripWrapperDirs(opts.env.PATH, root);
+        if (cleaned !== opts.env.PATH) opts.env.PATH = cleaned;
       }
     } catch {
       // Unwritable PATH when feature is off needs no error.
     }
-    return { installed: false, skipped: true, wrote: false, dir, path: file };
+    return { installed: false, skipped: true, wrote: false, dir: root, path: join(root, "git") };
   }
 
   const tspBin = opts.tspBin ?? TSP_BIN;
+  const gentleObserved = opts.gentleObserved === true;
   const tspPath = resolveBinaryOnPath(tspBin, opts.env.PATH) ?? tspBin;
-  const content = buildGitWrapper({ wrapperDir: dir, tspPath });
+  const hashSource = buildGitWrapper({ wrapperDir: "", tspPath, gentleObserved });
+  const hash = createHash("sha256").update(hashSource).digest("hex").slice(0, 12);
+  const dir = join(root, hash);
+  const file = join(dir, "git");
+  const content = buildGitWrapper({ wrapperDir: dir, tspPath, gentleObserved });
   let wrote = false;
   try {
     mkdirSync(dir, { recursive: true, mode: 0o755 });
@@ -1376,7 +1445,8 @@ export function installGitWrapper(opts: {
   }
 
   try {
-    const nextPath = prependPathOnce(opts.env.PATH, dir);
+    const rest = stripWrapperDirs(opts.env.PATH, root);
+    const nextPath = rest === "" ? dir : `${dir}:${rest}`;
     if (opts.env.PATH !== nextPath) opts.env.PATH = nextPath;
   } catch (err) {
     return {
@@ -1390,6 +1460,7 @@ export function installGitWrapper(opts: {
   }
 
   activeWrapperDirs.add(dir);
+  activeWrapperDirs.add(root);
   return { installed: true, skipped: false, wrote, dir, path: file };
 }
 
@@ -2919,14 +2990,21 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     persist();
   };
   let guardNotified = false; // a publish-guard install or PATH failure is reported once per session
+  let lastGentleObserved: boolean | undefined;
   const targetEnv = (opts.env ?? process.env) as Record<string, string | undefined>;
-  pi.on("session_start", (event, ctx) => {
-    restore(ctx);
-    const guard = installGitWrapper({ env: targetEnv });
-    if (guard.error !== undefined && !guardNotified) {
+  const ensureGitWrapper = (ctx: ExtensionContext, install = false) => {
+    const observed = observesGentleSession(pi.getAllTools());
+    if (!install && (lastGentleObserved === undefined || observed === lastGentleObserved)) return;
+    const guard = installGitWrapper({ env: targetEnv, gentleObserved: observed });
+    if (guard.installed || guard.skipped) lastGentleObserved = observed;
+    if (guard.error !== undefined && !guardNotified && ctx.hasUI) {
       guardNotified = true;
       ctx.ui.notify(notice(guard.error), "warning");
     }
+  };
+  pi.on("session_start", (event, ctx) => {
+    restore(ctx);
+    ensureGitWrapper(ctx, true);
     // The session that owns a chat tells every process it spawns which session they belong to (#681): a delegated
     // subagent inherits this environment — the guard GENTLE_PI_AGENTS_CHILD arrives the same way — and Pi overwrites
     // only its own PI_* variables. A child never claims one: its runs belong to the session above it.
@@ -3060,6 +3138,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     return best;
   };
   pi.on("before_agent_start", (event, ctx) => {
+    ensureGitWrapper(ctx);
     edited.clear();
     resetUsage();
     turnHead = head(ctx.cwd);

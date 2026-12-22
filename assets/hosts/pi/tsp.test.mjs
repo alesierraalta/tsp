@@ -8,7 +8,7 @@ const { execFileSync, spawn, spawnSync } = childProcess;
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 // The extension imports pi-tui's column helpers the way its docs prescribe (docs/extensions.md, Available
 // Imports: pi maps the import to its own bundled copy). A plain `node --test` run of this file has no package
@@ -110,8 +110,6 @@ const { default: tppExtension,
   posixQuote,
   buildGitWrapper,
   installGitWrapper,
-  prependPathOnce,
-  stripPathDir,
   readPublishGuardEnabled,
 } = await import("./tsp.ts");
 
@@ -6006,7 +6004,8 @@ test("publish-guard: wrapper content, mode 0755, atomic write, idempotence, and 
     const first = installGitWrapper({ env, platform: "linux" });
     assert.equal(first.installed, true);
     assert.equal(first.wrote, true);
-    assert.equal(first.dir, join(tspHome, "git-wrapper"));
+    assert.equal(dirname(first.dir), join(tspHome, "git-wrapper"));
+    assert.match(first.dir, /\/git-wrapper\/[0-9a-f]{12}$/);
     assert.equal(statSync(first.path).mode & 0o777, 0o755);
     assert.deepEqual(readdirSync(first.dir), ["git"], "no leftover temp files");
     const body = readFileSync(first.path, "utf8");
@@ -6052,8 +6051,9 @@ test("publish-guard: session_start installs on reload/resume, respects feature o
     const envOn = { TSP_HOME: homeOn, PATH: "/usr/bin:/bin" };
     const hOn = offerHarness({ env: envOn });
     await hOn.start("startup");
-    const wrapDir = gitWrapperDir(envOn);
-    assert.equal(envOn.PATH.split(":")[0], wrapDir);
+    const wrapRoot = gitWrapperDir(envOn);
+    const wrapDir = envOn.PATH.split(":")[0];
+    assert.equal(dirname(wrapDir), wrapRoot);
     assert.equal(existsSync(join(wrapDir, "git")), true);
     await hOn.start("reload");
     await hOn.start("resume");
@@ -6328,6 +6328,96 @@ test("publish-guard: relative PATH entry or relative tspBin embeds an absolute p
     assert.equal(res2.status, 1, `expected block from other cwd, got ${res2.status} stderr=${res2.stderr}`);
   } finally {
     process.chdir(prevCwd);
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("publish-guard F37: per-config wrapper dirs isolate sessions, scope Gentle observation to push-guard only, and refresh PATH on late detection", async () => {
+  const base = makeTempDir("tsp-pg-f37-");
+  try {
+    const tspHome = join(base, "state");
+    const fakeBin = join(base, "fake-bin");
+    const tspDirA = join(base, "tsp-a");
+    const tspDirB = join(base, "tsp-b");
+    mkdirSync(fakeBin, { recursive: true });
+    mkdirSync(tspDirA, { recursive: true });
+    mkdirSync(tspDirB, { recursive: true });
+
+    const gitEnvLog = join(base, "git-env.log");
+    const tspEnvLog = join(base, "tsp-env.log");
+    writeExec(join(fakeBin, "git"), `#!/bin/sh
+printf 'GIT_OBS=%s LEGACY=%s\\n' "\${TSP_GENTLE_OBSERVATION-<unset>}" "\${TPP_GENTLE_OBSERVATION-<unset>}" >> ${posixQuote(gitEnvLog)}
+exit 0
+`);
+    writeExec(join(tspDirA, "tsp"), `#!/bin/sh
+printf 'TSP_A_OBS=%s LEGACY=%s ARGS=%s\\n' "\${TSP_GENTLE_OBSERVATION-<unset>}" "\${TPP_GENTLE_OBSERVATION-<unset>}" "$*" >> ${posixQuote(tspEnvLog)}
+exit 0
+`);
+    writeExec(join(tspDirB, "tsp"), `#!/bin/sh
+printf 'TSP_B_OBS=%s LEGACY=%s ARGS=%s\\n' "\${TSP_GENTLE_OBSERVATION-<unset>}" "\${TPP_GENTLE_OBSERVATION-<unset>}" "$*" >> ${posixQuote(tspEnvLog)}
+exit 0
+`);
+
+    const wrapperRoot = gitWrapperDir({ TSP_HOME: tspHome });
+    // Session A: Gentle observed, tspA.
+    const envA = { TSP_HOME: tspHome, PATH: `${tspDirA}:${fakeBin}:/usr/bin:/bin` };
+    const instA = installGitWrapper({ env: envA, gentleObserved: true, platform: "linux" });
+    // Session B: Gentle NOT observed, tspB.
+    const envB = { TSP_HOME: tspHome, PATH: `${tspDirB}:${fakeBin}:/usr/bin:/bin` };
+    const instB = installGitWrapper({ env: envB, gentleObserved: false, platform: "linux" });
+
+    assert.equal(dirname(instA.dir), wrapperRoot, "session A wrapper lives in hashed subdir");
+    assert.equal(dirname(instB.dir), wrapperRoot, "session B wrapper lives in hashed subdir");
+    assert.notEqual(instA.dir, instB.dir, "distinct configs must not overwrite each other");
+    assert.equal(existsSync(instA.path), true);
+    assert.equal(existsSync(instB.path), true);
+    assert.equal(envA.TSP_GENTLE_OBSERVATION, undefined, "session env must not gain observation var");
+    assert.equal(envB.TSP_GENTLE_OBSERVATION, undefined, "session env must not gain observation var");
+
+    // Wrapper A sets canonical observation ONLY for push-guard, never for git.
+    rmSync(gitEnvLog, { force: true });
+    rmSync(tspEnvLog, { force: true });
+    spawnSync(instA.path, ["push", "origin", "feat"], { env: { ...envA }, encoding: "utf8" });
+    assert.match(readFileSync(tspEnvLog, "utf8"), /TSP_A_OBS=pi-session-gentle-active/);
+    assert.match(readFileSync(gitEnvLog, "utf8"), /GIT_OBS=<unset> LEGACY=<unset>/);
+
+    // Wrapper B removes inherited observation ONLY for push-guard, never mutating git's env.
+    rmSync(gitEnvLog, { force: true });
+    rmSync(tspEnvLog, { force: true });
+    spawnSync(instB.path, ["push", "origin", "feat"], {
+      env: { ...envB, TSP_GENTLE_OBSERVATION: "pi-session-gentle-active", TPP_GENTLE_OBSERVATION: "pi-session-gentle-active" },
+      encoding: "utf8",
+    });
+    assert.match(readFileSync(tspEnvLog, "utf8"), /TSP_B_OBS=<unset> LEGACY=<unset>/);
+    assert.match(readFileSync(gitEnvLog, "utf8"), /GIT_OBS=pi-session-gentle-active LEGACY=pi-session-gentle-active/);
+
+    // Plain built-in commands never spawn tsp, while unknown subcommands (possible aliases) do.
+    rmSync(tspEnvLog, { force: true });
+    spawnSync(instA.path, ["status"], { env: { ...envA }, encoding: "utf8" });
+    spawnSync(instA.path, ["commit", "-m", "push"], { env: { ...envA }, encoding: "utf8" });
+    assert.equal(existsSync(tspEnvLog), false, "plain built-ins must not spawn tsp");
+    spawnSync(instA.path, ["p", "origin", "feat"], { env: { ...envA }, encoding: "utf8" });
+    assert.match(readFileSync(tspEnvLog, "utf8"), /ARGS=findings push-guard -- p origin feat/);
+
+    // Stripping old flat wrapper dir and hashed wrapper dirs keeps PATH from growing on refresh.
+    const lateHome = join(base, "late");
+    const lateRoot = gitWrapperDir({ TSP_HOME: lateHome });
+    const tools = [];
+    const lateEnv = { TSP_HOME: lateHome, PATH: `${lateRoot}:${tspDirA}:${fakeBin}:/usr/bin:/bin` };
+    const h = offerHarness({ env: lateEnv, tools });
+    await h.start("startup");
+    const firstDir = lateEnv.PATH.split(":")[0];
+    assert.equal(dirname(firstDir), lateRoot);
+    assert.ok(!lateEnv.PATH.split(":").includes(lateRoot), "old flat wrapper dir must be stripped");
+
+    // Gentle becomes observable after session_start; next turn refreshes wrapper without growing PATH.
+    tools.push({ name: "gentle_odd_phase" });
+    await h.run("hi", []);
+    const secondDir = lateEnv.PATH.split(":")[0];
+    assert.equal(dirname(secondDir), lateRoot);
+    assert.notEqual(secondDir, firstDir, "wrapper dir must change when Gentle becomes observable");
+    assert.equal(lateEnv.PATH.split(":").filter((p) => p === lateRoot || dirname(p) === lateRoot).length, 1, "PATH must hold exactly one wrapper dir");
+  } finally {
     rmSync(base, { recursive: true, force: true });
   }
 });

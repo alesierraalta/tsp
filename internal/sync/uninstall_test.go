@@ -521,3 +521,55 @@ func TestUninstallRefusesAnUnrecordedPiExtensionThatDiffers(t *testing.T) {
 		t.Fatalf("--force did not snapshot the extension: %+v", forced.BackedUp)
 	}
 }
+
+func TestUninstallRemovesOwnedGitWrapperDirs(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("TSP_HOME", root)
+	wrapperRoot := filepath.Join(root, "git-wrapper")
+	hashedDir := filepath.Join(wrapperRoot, "0123456789ab")
+	if err := os.MkdirAll(hashedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	flatGit := filepath.Join(wrapperRoot, "git")
+	hashedGit := filepath.Join(hashedDir, "git")
+	warnFile := filepath.Join(hashedDir, ".warned-old-tsp")
+	foreignFile := filepath.Join(wrapperRoot, "keep-me.txt")
+	wrapperBody := []byte("#!/bin/sh\n# tsp-git-wrapper-v1\n")
+	for _, f := range []struct {
+		path string
+		body []byte
+	}{
+		{flatGit, wrapperBody},
+		{hashedGit, wrapperBody},
+		{warnFile, nil},
+		{foreignFile, []byte("user file")},
+	} {
+		if err := os.WriteFile(f.path, f.body, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dry, err := Uninstall(UninstallOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("dry-run uninstall: %v", err)
+	}
+	if _, err := os.Stat(hashedGit); err != nil {
+		t.Fatalf("dry-run removed wrapper: %v", err)
+	}
+	if len(dry.Actions) == 0 {
+		t.Fatalf("dry-run planned no action for git-wrapper")
+	}
+
+	report, err := Uninstall(UninstallOptions{})
+	if err != nil {
+		t.Fatalf("uninstall: %v", err)
+	}
+	for _, gone := range []string{flatGit, hashedGit, warnFile, hashedDir} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Errorf("expected %s removed, err=%v (removed=%v)", gone, err, report.Removed)
+		}
+	}
+	if data, err := os.ReadFile(foreignFile); err != nil || string(data) != "user file" {
+		t.Fatalf("uninstall touched foreign file: %q, %v", data, err)
+	}
+}
