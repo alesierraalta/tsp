@@ -3205,6 +3205,8 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   const legacyDeclined = new Set<string>(); // paths declined in an older persisted state without `worktrees`
   let legacyRan = false; // older persisted state had `ran: true` without `worktrees`
   let sessionBaselined = false; // true once initial baseline was captured for existing roots
+  let sessionStartMs = Date.now(); // start of this session, for the foreign-commit rule (#757)
+  let sessionStartKnown = true; // false after a resume/fork: the original start is unknown, so fall back to asking
   let coverageUnavailable = false; // true once `tsp findings coverage --json` proved missing/too old
   let coverageUnavailableSaid = false; // that notice is said once per session
   let turnHead = ""; // the commit this turn started from: what --since reads the work unit against
@@ -3611,6 +3613,15 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     // Capture initial baselines at session start so pre-existing changes are not attributed to the session,
     // while changes made after startup (even before turn 1) are detected.
     const reason = (event as { reason?: unknown }).reason;
+    // #757: track the session start for the foreign-commit rule. A "new" or "startup" session has a
+    // reliable start (extension load time, refreshed here). A resume or fork does not: the original
+    // start is unknown, so fall back to asking rather than skipping the user's own commits.
+    if (reason === "new" || reason === "startup") {
+      sessionStartMs = Date.now();
+      sessionStartKnown = true;
+    } else if (reason !== undefined) {
+      sessionStartKnown = false;
+    }
     if (reason !== "fork" && !sessionBaselined) baselineExistingRoots(ctx);
     // A loop that was waiting on a run when the session was reloaded resumes here, once, instead of stalling.
     // A new session has nothing to resume, and a fork is an alternative history: it keeps the state, not the send.
@@ -3765,6 +3776,70 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         if (meta?.uncommittedKey !== undefined && meta.uncommittedKey !== "") group.uncommittedKey = meta.uncommittedKey;
       }
     };
+    /** #757: a commit in fromHead..toHead is FOREIGN only when BOTH (a) it is reachable from a
+     * remote-tracking ref, and (b) it is not the case that its committer email is the repository's
+     * user.email AND its committer date is at or after the start of this session. Every other commit
+     * is the session's own. The owed paths are the files touched by the non-foreign commits; for a
+     * merge commit, only the files that differ from all its parents (what `git log -c --name-only`
+     * lists, a conflict resolution). If git fails or anything cannot be parsed, every path is owed.
+     * A resumed session falls back to asking, never to skipping. */
+    const offeredCommittedPaths = (root: string, fromHead: string, toHead: string, paths: readonly string[]): readonly string[] => {
+      if (paths.length === 0) return paths;
+      // A resumed or forked session does not know its original start: fall back to asking, never to skipping.
+      if (!sessionStartKnown) return paths;
+      // The repository's user.email; without it the email half of condition (b) cannot be evaluated.
+      const userEmail = gitOut(root, ["config", "user.email"], WORKTREE_PROBE_TIMEOUT_MS)?.trim();
+      if (userEmail === undefined || userEmail === "") return paths;
+      // Git %ct is seconds since epoch; Date.now() is milliseconds. Floor so a one-second rounding
+      // can never push an own commit (date >= real start) below the threshold and make it foreign.
+      const sessionStartSec = Math.floor(sessionStartMs / 1000);
+      // Command 1: each commit's sha, committer email, committer date, and the files it touched.
+      // %x1e (record separator) starts each commit; %x1f (unit separator) splits the fields.
+      // With -z and --name-only, git emits per commit: RS sha US email US date NUL NL file1 NUL file2 NUL ...
+      const logOut = gitOut(root, ["log", "-c", "--name-only", "-z", "--format=%x1e%H%x1f%ce%x1f%ct", `${fromHead}..${toHead}`], WORKTREE_PROBE_TIMEOUT_MS);
+      if (logOut === undefined) return paths;
+      // Command 2: commits in the range NOT reachable from any remote-tracking ref. The complement
+      // (present in the log but absent here) is reachable from a remote: condition (a).
+      const notRemoteOut = gitOut(root, ["rev-list", `${fromHead}..${toHead}`, "--not", "--remotes"], WORKTREE_PROBE_TIMEOUT_MS);
+      if (notRemoteOut === undefined) return paths;
+      const notRemote = new Set(notRemoteOut.split("\n").filter((s) => s.trim() !== ""));
+      const owed = new Set<string>();
+      const SHA_RE = /^[0-9a-f]{40}$|^[0-9a-f]{64}$/;
+      let commitCount = 0;
+      // Split on the record separator; the first chunk is empty (before the first RS).
+      for (const chunk of logOut.split("\x1e")) {
+        if (chunk === "") continue;
+        commitCount += 1;
+        // Each chunk: sha US email US date NUL NL file1 NUL file2 NUL ...
+        const nulParts = chunk.split("\0");
+        const header = nulParts[0];
+        if (header === undefined) return paths;
+        const fields = header.split("\x1f");
+        if (fields.length !== 3) return paths;
+        const [sha, email, dateStr] = fields;
+        if (!SHA_RE.test(sha)) return paths;
+        const date = Number.parseInt(dateStr, 10);
+        if (!Number.isFinite(date)) return paths;
+        // Files: skip the leading NL that git puts before the first file name.
+        const files: string[] = [];
+        for (let i = 1; i < nulParts.length; i++) {
+          const f = nulParts[i];
+          if (f === undefined || f === "") continue;
+          const stripped = f.startsWith("\n") ? f.slice(1) : f;
+          if (stripped !== "") files.push(stripped);
+        }
+        const reachableFromRemote = !notRemote.has(sha);
+        const emailMatches = email === userEmail;
+        const dateAtOrAfterStart = date >= sessionStartSec;
+        const isForeign = reachableFromRemote && !(emailMatches && dateAtOrAfterStart);
+        if (!isForeign) {
+          for (const f of files) owed.add(f);
+        }
+      }
+      // No commits parsed from the range: cannot determine ownership, so offer everything.
+      if (commitCount === 0) return paths;
+      return paths.filter((p) => owed.has(p));
+    };
     const compareRoot = (root: string, snapshot: RepoSnapshot, now: RepoSnapshot) => {
       snaps.set(root, now);
       const wt = getWtRecord(root);
@@ -3824,12 +3899,16 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
             bs.baselineHead = now.head;
             bs.baselineCommitted = cKey;
           } else {
-            for (const path of committedPaths) {
+            // #757: a merge or pull brings commits the user did not make; only offer the paths that are
+            // the session's own change (conflict resolutions, the user's commits around the merge).
+            const offeredPaths = offeredCommittedPaths(root, snapshot.head, now.head, committedPaths);
+            for (const path of offeredPaths) {
               add(root, snapshot.head, path, { snap: now, committed: true, committedKey: cKey, uncommittedKey: uKey });
             }
-            if (!committedPaths.some(isSourcePath)) {
-              // The commit(s) changed no production source (docs, config only): they owe nothing, and adopting
-              // them as the baseline keeps idle turns after them from re-reading the diff on every turn.
+            if (!offeredPaths.some(isSourcePath)) {
+              // The commit(s) changed no production source (docs, config only, or code merged in from
+              // another branch): they owe nothing, and adopting them as the baseline keeps idle turns
+              // after them from re-reading the diff on every turn.
               bs.baselineHead = now.head;
               bs.baselineCommitted = cKey;
             }

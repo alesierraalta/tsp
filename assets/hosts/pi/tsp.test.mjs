@@ -6990,6 +6990,378 @@ test("#757: declined A, commit different B, restore dirty A in one turn — B mu
   }
 });
 
+// #757: a commit in fromHead..toHead is FOREIGN only when BOTH (a) it is reachable from a
+// remote-tracking ref and (b) it is not the case that its committer email is the repository's
+// user.email AND its committer date is at or after the start of this session. Every other commit
+// is the session's own. The owed paths are the files touched by the non-foreign commits; for a
+// merge commit, only the files that differ from all its parents (`git log -c --name-only`).
+
+// 1. Fast-forward pull of foreign commits: 0 offers.
+test("#757: fast-forward pull of foreign commits offers nothing", async () => {
+  const g = tempGitRepo("tsp-757-ff-");
+  const remote = join(g.base, "remote");
+  try {
+    g.git(g.base, "init", "-q", "--bare", "-b", "main", remote);
+    g.git(g.repo, "remote", "add", "origin", remote);
+    g.git(g.repo, "push", "-q", "origin", "main");
+
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/foreign.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") }),
+      },
+    });
+    await h.start("startup");
+    await h.run("baseline", []);
+    assert.equal(h.asked.length, 0);
+
+    // Someone else pushes a commit with a different email.
+    const clone2 = join(g.base, "clone2");
+    g.git(g.base, "clone", "-q", remote, clone2);
+    g.git(clone2, "config", "user.email", "other@example.test");
+    g.git(clone2, "config", "user.name", "Other");
+    g.write(clone2, "src/foreign.js", "export const foreign = 1;\n");
+    g.git(clone2, "add", "-A");
+    g.git(clone2, "commit", "-qm", "foreign commit");
+    g.git(clone2, "push", "-q", "origin", "main");
+
+    // Fast-forward pull brings the foreign commit.
+    g.git(g.repo, "pull", "-q", "origin", "main");
+    await h.run("after ff pull", []);
+    assert.equal(h.asked.length, 0, "fast-forward pull of foreign commits must not offer anything");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// 2. True merge of a foreign, fetched branch: 0 offers.
+test("#757: true merge of a foreign fetched branch offers nothing", async () => {
+  const g = tempGitRepo("tsp-757-merge-");
+  const remote = join(g.base, "remote");
+  try {
+    g.git(g.base, "init", "-q", "--bare", "-b", "main", remote);
+    g.git(g.repo, "remote", "add", "origin", remote);
+    g.git(g.repo, "push", "-q", "origin", "main");
+
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/foreign.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") }),
+      },
+    });
+    await h.start("startup");
+    await h.run("baseline", []);
+    assert.equal(h.asked.length, 0);
+
+    // Someone else creates a feature branch with a foreign commit and pushes it.
+    const clone2 = join(g.base, "clone2");
+    g.git(g.base, "clone", "-q", remote, clone2);
+    g.git(clone2, "config", "user.email", "other@example.test");
+    g.git(clone2, "config", "user.name", "Other");
+    g.git(clone2, "checkout", "-qb", "feature");
+    g.write(clone2, "src/foreign.js", "export const foreign = 1;\n");
+    g.git(clone2, "add", "-A");
+    g.git(clone2, "commit", "-qm", "foreign feature commit");
+    g.git(clone2, "push", "-q", "origin", "feature");
+
+    // Fetch and true-merge the foreign branch.
+    g.git(g.repo, "fetch", "-q", "origin");
+    g.git(g.repo, "merge", "-q", "--no-ff", "origin/feature", "-m", "merge foreign feature");
+    await h.run("after merge", []);
+    assert.equal(h.asked.length, 0, "true merge of a foreign fetched branch must not offer anything");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// 3. Rebase onto an updated base with only previously judged own code: no foreign file is offered.
+test("#757: rebase onto updated base does not offer foreign base commits", async () => {
+  const g = tempGitRepo("tsp-757-rebase-");
+  const remote = join(g.base, "remote");
+  try {
+    g.git(g.base, "init", "-q", "--bare", "-b", "main", remote);
+    g.git(g.repo, "remote", "add", "origin", remote);
+    g.git(g.repo, "push", "-q", "origin", "main");
+
+    // User works on a feature branch with their own commit, already baselined.
+    g.git(g.repo, "checkout", "-qb", "feat");
+    g.write(g.repo, "src/mine.js", "export const mine = 1;\n");
+    g.commit(g.repo, "my own commit");
+
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/foreign.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") }),
+      },
+    });
+    await h.start("startup");
+    await h.run("baseline on feat", []);
+    assert.equal(h.asked.length, 0);
+
+    // Someone else pushes a foreign commit to remote main.
+    const clone2 = join(g.base, "clone2");
+    g.git(g.base, "clone", "-q", remote, clone2);
+    g.git(clone2, "config", "user.email", "other@example.test");
+    g.git(clone2, "config", "user.name", "Other");
+    g.write(clone2, "src/foreign.js", "export const foreign = 1;\n");
+    g.git(clone2, "add", "-A");
+    g.git(clone2, "commit", "-qm", "foreign commit on main");
+    g.git(clone2, "push", "-q", "origin", "main");
+
+    // Rebase the user's branch onto the updated base.
+    g.git(g.repo, "fetch", "-q", "origin");
+    g.git(g.repo, "rebase", "-q", "origin/main");
+    await h.run("after rebase", []);
+    const foreignOffered = h.calls.some((c) => c.argv[0] === "check" && c.argv.includes("src/foreign.js"));
+    assert.equal(foreignOffered, false, "rebase must not offer the foreign base commit's file");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// 4. `commit mine && git pull --rebase` in one turn: 1 offer, names mine.js and not the foreign file.
+test("#757: commit mine then pull --rebase in one turn offers only mine.js", async () => {
+  const g = tempGitRepo("tsp-757-rebase-own-");
+  const remote = join(g.base, "remote");
+  try {
+    g.git(g.base, "init", "-q", "--bare", "-b", "main", remote);
+    g.git(g.repo, "remote", "add", "origin", remote);
+    g.git(g.repo, "push", "-q", "origin", "main");
+
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/mine.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") }),
+      },
+    });
+    await h.start("startup");
+    await h.run("baseline", []);
+    assert.equal(h.asked.length, 0);
+
+    // Someone else pushes a foreign commit to remote main.
+    const clone2 = join(g.base, "clone2");
+    g.git(g.base, "clone", "-q", remote, clone2);
+    g.git(clone2, "config", "user.email", "other@example.test");
+    g.git(clone2, "config", "user.name", "Other");
+    g.write(clone2, "src/foreign.js", "export const foreign = 1;\n");
+    g.git(clone2, "add", "-A");
+    g.git(clone2, "commit", "-qm", "foreign commit");
+    g.git(clone2, "push", "-q", "origin", "main");
+
+    // ONE turn: commit mine, then pull --rebase (brings foreign commit, rebases mine on top).
+    g.write(g.repo, "src/mine.js", "export const mine = 1;\n");
+    g.commit(g.repo, "my own commit");
+    g.git(g.repo, "pull", "-q", "--rebase", "origin", "main");
+    await h.run("commit + pull --rebase", []);
+    assert.equal(h.asked.length, 1, "the user's own commit must be offered");
+    const check = h.calls.find((c) => c.argv[0] === "check" && c.argv.includes("src/mine.js"));
+    assert.ok(check !== undefined, "the check names mine.js");
+    const foreignCheck = h.calls.find((c) => c.argv[0] === "check" && c.argv.includes("src/foreign.js"));
+    assert.equal(foreignCheck, undefined, "the check must not name the foreign file");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// 5. commit, then pull that creates a merge, in one turn: 1 offer, naming only mine.js.
+test("#757: commit then pull that creates a merge in one turn offers only mine.js", async () => {
+  const g = tempGitRepo("tsp-757-merge-own-");
+  const remote = join(g.base, "remote");
+  try {
+    g.git(g.base, "init", "-q", "--bare", "-b", "main", remote);
+    g.git(g.repo, "remote", "add", "origin", remote);
+    g.git(g.repo, "push", "-q", "origin", "main");
+
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/mine.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") }),
+      },
+    });
+    await h.start("startup");
+    await h.run("baseline", []);
+    assert.equal(h.asked.length, 0);
+
+    // Someone else pushes a foreign commit to remote main.
+    const clone2 = join(g.base, "clone2");
+    g.git(g.base, "clone", "-q", remote, clone2);
+    g.git(clone2, "config", "user.email", "other@example.test");
+    g.git(clone2, "config", "user.name", "Other");
+    g.write(clone2, "src/foreign.js", "export const foreign = 1;\n");
+    g.git(clone2, "add", "-A");
+    g.git(clone2, "commit", "-qm", "foreign commit");
+    g.git(clone2, "push", "-q", "origin", "main");
+
+    // ONE turn: commit mine, then pull (creates a merge since histories diverged).
+    g.write(g.repo, "src/mine.js", "export const mine = 1;\n");
+    g.commit(g.repo, "my own commit");
+    g.git(g.repo, "pull", "-q", "--no-rebase", "origin", "main");
+    await h.run("commit + pull (merge)", []);
+    assert.equal(h.asked.length, 1, "the user's own commit must be offered");
+    const check = h.calls.find((c) => c.argv[0] === "check" && c.argv.includes("src/mine.js"));
+    assert.ok(check !== undefined, "the check names mine.js");
+    const foreignCheck = h.calls.find((c) => c.argv[0] === "check" && c.argv.includes("src/foreign.js"));
+    assert.equal(foreignCheck, undefined, "the check must not name the foreign file");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// 6. Merge of a local, unpublished branch written during the session: 1 offer.
+test("#757: merge of a local unpublished branch written during the session offers its files", async () => {
+  const g = tempGitRepo("tsp-757-local-branch-");
+  try {
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/feature.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") }),
+      },
+    });
+    await h.start("startup");
+    await h.run("baseline", []);
+    assert.equal(h.asked.length, 0);
+
+    // A local, unpublished branch written during the session.
+    g.git(g.repo, "checkout", "-qb", "feature");
+    g.write(g.repo, "src/feature.js", "export const feature = 1;\n");
+    g.commit(g.repo, "feature work");
+    g.git(g.repo, "checkout", "-q", "main");
+    g.git(g.repo, "merge", "-q", "--no-ff", "feature", "-m", "merge feature");
+    await h.run("after merge", []);
+    assert.equal(h.asked.length, 1, "the local branch's files must be offered");
+    const check = h.calls.find((c) => c.argv[0] === "check" && c.argv.includes("src/feature.js"));
+    assert.ok(check !== undefined, "the check names src/feature.js");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// 7. Commit and push to the tracked base in one turn (remote ref already contains it): 1 offer.
+test("#757: commit and push to tracked base in one turn still offers the commit", async () => {
+  const g = tempGitRepo("tsp-757-push-");
+  const remote = join(g.base, "remote");
+  try {
+    g.git(g.base, "init", "-q", "--bare", "-b", "main", remote);
+    g.git(g.repo, "remote", "add", "origin", remote);
+    g.git(g.repo, "push", "-q", "origin", "main");
+
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/mine.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") }),
+      },
+    });
+    await h.start("startup");
+    await h.run("baseline", []);
+    assert.equal(h.asked.length, 0);
+
+    // ONE turn: commit mine, then push to the tracked base (remote ref now contains it).
+    g.write(g.repo, "src/mine.js", "export const mine = 1;\n");
+    g.commit(g.repo, "my own commit");
+    g.git(g.repo, "push", "-q", "origin", "main");
+    await h.run("commit + push", []);
+    assert.equal(h.asked.length, 1, "a commit pushed to the tracked base is still the session's own");
+    const check = h.calls.find((c) => c.argv[0] === "check" && c.argv.includes("src/mine.js"));
+    assert.ok(check !== undefined, "the check names mine.js");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// 8. Conflict resolved with content that matches neither side: 1 offer.
+test("#757: conflict resolved with content matching neither side is offered", async () => {
+  const g = tempGitRepo("tsp-757-conflict-");
+  const remote = join(g.base, "remote");
+  try {
+    g.git(g.base, "init", "-q", "--bare", "-b", "main", remote);
+    g.git(g.repo, "remote", "add", "origin", remote);
+    g.git(g.repo, "push", "-q", "origin", "main");
+
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/a.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") }),
+      },
+    });
+    await h.start("startup");
+    await h.run("baseline", []);
+    assert.equal(h.asked.length, 0);
+
+    // Someone else changes src/a.js on a branch and pushes it.
+    const clone2 = join(g.base, "clone2");
+    g.git(g.base, "clone", "-q", remote, clone2);
+    g.git(clone2, "config", "user.email", "other@example.test");
+    g.git(clone2, "config", "user.name", "Other");
+    g.git(clone2, "checkout", "-qb", "side");
+    g.write(clone2, "src/a.js", "export const a = 100;\n");
+    g.git(clone2, "add", "-A");
+    g.git(clone2, "commit", "-qm", "side change");
+    g.git(clone2, "push", "-q", "origin", "side");
+
+    // User changes src/a.js differently on main and commits.
+    g.write(g.repo, "src/a.js", "export const a = 200;\n");
+    g.commit(g.repo, "main change");
+
+    // Pull creates a merge with a conflict on src/a.js.
+    g.git(g.repo, "fetch", "-q", "origin");
+    try { g.git(g.repo, "merge", "-q", "origin/side", "-m", "merge side"); } catch { /* conflict expected */ }
+    // Resolve with content matching neither side.
+    g.write(g.repo, "src/a.js", "export const a = 999;\n");
+    g.git(g.repo, "add", "src/a.js");
+    g.git(g.repo, "commit", "-qm", "resolve with unique content");
+    await h.run("after conflict resolution", []);
+    assert.equal(h.asked.length, 1, "a conflict resolved with content matching neither side must be offered");
+    const check = h.calls.find((c) => c.argv[0] === "check" && c.argv.includes("src/a.js"));
+    assert.ok(check !== undefined, "the check names src/a.js");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// 9. Repository without remotes: behaves as before this change (all committed paths offered).
+test("#757: repository without remotes behaves as before", async () => {
+  const g = tempGitRepo("tsp-757-no-remote-");
+  try {
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/mine.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") }),
+      },
+    });
+    await h.start("startup");
+    await h.run("baseline", []);
+    assert.equal(h.asked.length, 0);
+
+    // A plain commit in a repository with no remotes: offered as before.
+    g.write(g.repo, "src/mine.js", "export const mine = 1;\n");
+    g.commit(g.repo, "my own commit");
+    await h.run("after commit", []);
+    assert.equal(h.asked.length, 1, "a plain commit with no remotes must be offered");
+    const check = h.calls.find((c) => c.argv[0] === "check" && c.argv.includes("src/mine.js"));
+    assert.ok(check !== undefined, "the check names mine.js");
+  } finally {
+    g.cleanup();
+  }
+});
+
 // Amend and rebase without content change must not ask again
 test("#756: amend and rebase without production content change do not ask again", async () => {
   const g = tempGitRepo("tsp-756-amend-rebase-");
@@ -7229,6 +7601,59 @@ test("#756: the loop's own fix and commit turns do not cause an endless offer ch
     // Next normal idle turn after loop finished must NOT raise offer on the loop's own commit!
     await h.run("thanks", []);
     assert.equal(h.asked.length, 0, "loop's own commit must not cause an endless chain");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// Mutation M4a: updateBaselineToSnap must actually update the baseline after a fix run. The loop
+// answers "fix" (round continues) — NOT "done"/"stop" — so markWorktreeJudged is not called on that
+// path and only updateBaselineToSnap can pin the loop's own commit as the new baseline. The test reads
+// the persisted tsp-state entry written by persist() right after updateBaselineToSnap: baselineHead
+// must equal the post-fix HEAD.
+test("updateBaselineToSnap pins baselineHead to the post-fix HEAD after a fix round answered 'fix'", async () => {
+  const g = tempGitRepo("tsp-mut-baseline-");
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    const nextAnswers = [
+      { stdout: JSON.stringify({ next: "fix", round: 1, max_rounds: 3, tree: "t1", items: [{ id: "F1" }], reason: "1 open", review: "r1", message: "fix F1" }), stderr: "", code: 1 },
+      { stdout: JSON.stringify({ next: "fix", round: 2, max_rounds: 3, tree: "t2", items: [{ id: "F2" }], reason: "1 open", review: "r2", message: "fix F2" }), stderr: "", code: 1 },
+    ];
+    const entries = [];
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      entries,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("covered", { round: 1, merge_base: g.git(g.repo, "merge-base", "main", "HEAD") }),
+        record: { stdout: "recorded", stderr: "", code: 0 },
+        get next() { return nextAnswers.shift() ?? nextAnswers[0]; },
+      },
+    });
+    await h.start("startup");
+    await h.run("haz el TSP", []);
+    assert.ok(h.sent[0].startsWith(FIX_LEAD), "sends fix request");
+
+    // Fix turn: the loop edits and commits, then answers "fix" (round continues, NOT done/stop).
+    // updateBaselineToSnap is called; markWorktreeJudged is NOT (answer is "fix", not "done"/"stop").
+    g.write(g.repo, "src/a.js", "export const a = 2;\n");
+    g.commit(g.repo, "fix F1");
+    const fixHead = g.git(g.repo, "rev-parse", "HEAD");
+    await h.run(h.sent[0], []);
+
+    // Read the last persisted tsp-state entry from this fix turn. persist() ran after
+    // updateBaselineToSnap, so baselineHead must equal the post-fix HEAD.
+    const stateEntries = entries.filter((e) => e.customType === "tsp-state");
+    assert.ok(stateEntries.length > 0, "state was persisted");
+    const lastState = stateEntries[stateEntries.length - 1].data;
+    const wtKeys = Object.keys(lastState.worktrees ?? {});
+    assert.ok(wtKeys.length > 0, "worktrees were persisted");
+    const wt = lastState.worktrees[wtKeys[0]];
+    const branchNames = Object.keys(wt.branches ?? {});
+    assert.ok(branchNames.length > 0, "branches were persisted");
+    const bs = wt.branches[branchNames[0]];
+    assert.equal(bs.baselineHead, fixHead, "baselineHead must be pinned to the post-fix HEAD by updateBaselineToSnap (markWorktreeJudged did not run for answer 'fix')");
   } finally {
     g.cleanup();
   }
