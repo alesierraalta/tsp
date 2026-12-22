@@ -20,6 +20,7 @@ type AgentResult struct {
 	ErrorText             string        `json:"error_text,omitempty"`
 	Tokens                Tokens        `json:"tokens,omitzero"`
 	Profile               StreamProfile `json:"profile,omitzero"`
+	Resources             RunResources  `json:"resources,omitzero"`
 	OutsideWorkspacePaths []string      `json:"outside_workspace_paths,omitempty"`
 	SkillReads            []string      `json:"skill_reads"`
 	Raw                   string        `json:"-"` // tail of the raw stream, written to agent.log for diagnosis

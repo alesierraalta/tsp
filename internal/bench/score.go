@@ -69,6 +69,7 @@ type Result struct {
 	Profile               StreamProfile   `json:"profile,omitzero"`
 	Phases                Phases          `json:"phases,omitzero"`
 	Retries               Retries         `json:"retries,omitzero"`
+	Resources             RunResources    `json:"resources,omitzero"`
 	Escalated             bool            `json:"escalated,omitempty"` // scored on a rerun with Options.EscalateModel; cost and turns count both
 	Sessions              []SessionResult `json:"sessions,omitempty"`
 	Rounds                []RoundResult   `json:"rounds,omitempty"` // one entry per round when Options.Rounds is above 1

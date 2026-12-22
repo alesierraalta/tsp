@@ -31,6 +31,9 @@ func Rescore(results string, lookup func(caseName string) (string, error), suite
 	agg := Aggregate{TS: time.Now().UTC().Format(time.RFC3339), Out: filepath.Join(results, "rescored"), Model: provenance.Model,
 		RescoredFrom: results, RunTS: orig.TS, SkillVersion: provenance.SkillVersion, Corpus: provenance.Corpus, Runs: provenance.Runs,
 		Provenance: provenance}
+	// A rescore keeps what the original run recorded: the machine was measured at its start and is
+	// not re-measured now.
+	agg.Machine = orig.Machine
 	for _, old := range orig.Cases {
 		res := old
 		agg.CostUSD += old.CostUSD

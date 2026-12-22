@@ -27,8 +27,9 @@ func codexAgent(ctx context.Context, ws string, key Key, opts Options) (AgentRes
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	started := time.Now()
-	err := runBounded(cmd)
+	resources, err := runBoundedMeasured(cmd)
 	ar := parseCodexStream(bytes.NewReader(out.Bytes()), runnerSkillScope(RunnerCodex, ws, opts.ConfigDir))
+	ar.Resources = resources
 	ar.DurationMS = time.Since(started).Milliseconds()
 	ar.Raw = tail(out.String(), 64*1024) + "\n--- stderr ---\n" + tail(errb.String(), 4*1024)
 	ar.Transcript = out.Bytes()

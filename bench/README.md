@@ -317,6 +317,20 @@ attempt that has one, and API time adds up. The aggregate's `profile` rolls the 
 with how many runs recorded it — and `summary.md` prints them in a Run profile section. `bench
 rescore` recovers the profile from kept transcripts the same way it recovers tokens.
 
+Each `result.json` also carries a `resources` reading of the agent's process tree, on Linux only:
+`peak_rss_bytes`, the highest sum of the live tree's resident set seen while the run was sampled
+(every 250 ms; shared pages count once per process, so the sum is an upper estimate), and
+`cpu_seconds`, user plus system of the finished command from its rusage, which folds in every
+descendant it waited for — a detached process the command never waited for is missed. The tree is
+identified by the run mark every process it started inherits, so the harness's own process and other
+concurrent runs are never counted. Every other platform, and a run whose `/proc` cannot be read,
+leaves both fields out, never zero. Over retries, sessions and rounds the peak takes the maximum and
+CPU seconds add up. The aggregate's `resources` rolls the cases up — median and maximum peak RSS,
+total and median CPU seconds, each with how many runs recorded it — and `summary.md` prints them in
+the Run profile section beside the `machine` the reading ran on: CPU count, total memory and the
+load average at its start, because a loaded machine makes seconds incomparable. `bench rescore`
+keeps what the original run recorded.
+
 Each `result.json` also carries a `phases` breakdown of where the case-run's time went:
 `queue_wait_seconds` (from scheduling to the unit's start), `scaffold_seconds` (including its suite
 run), `agent_seconds`, `retry_wait_seconds`, `catch_check_seconds`, `scoring_seconds`, and

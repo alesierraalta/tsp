@@ -34,8 +34,9 @@ func agyAgent(ctx context.Context, ws string, key Key, opts Options) (AgentResul
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	started := time.Now()
-	err := runBounded(cmd)
+	resources, err := runBoundedMeasured(cmd)
 	ar := parseAgyStream(bytes.NewReader(out.Bytes()), runnerSkillScope(RunnerAgy, ws, opts.ConfigDir))
+	ar.Resources = resources
 	ar.OutsideWorkspacePaths = outsideWorkspacePaths(ws, ar.OutsideWorkspacePaths, agyOwnedRoots(opts, tmp)...)
 	if ar.DurationMS == 0 {
 		ar.DurationMS = time.Since(started).Milliseconds()

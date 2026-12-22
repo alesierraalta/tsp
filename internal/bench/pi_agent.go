@@ -31,8 +31,9 @@ func piAgent(ctx context.Context, ws string, key Key, opts Options) (AgentResult
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	started := time.Now()
-	err := runBounded(cmd)
+	resources, err := runBoundedMeasured(cmd)
 	ar := parsePiStream(bytes.NewReader(out.Bytes()), runnerSkillScope(RunnerPi, ws, opts.ConfigDir))
+	ar.Resources = resources
 	// Pi's stream carries no duration; the run's own clock is the only measure of it.
 	ar.DurationMS = time.Since(started).Milliseconds()
 	ar.Raw = tail(out.String(), 64*1024) + "\n--- stderr ---\n" + tail(errb.String(), 4*1024)

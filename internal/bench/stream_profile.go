@@ -212,7 +212,9 @@ func medianOf(values []float64) float64 {
 // so instead of printing a zero.
 func runProfileSection(agg Aggregate) string {
 	p := agg.Profile
-	if p.ToolCallsRecorded == 0 && p.PeakContextRecorded == 0 && p.TTFTRecorded == 0 {
+	r := agg.Resources
+	if p.ToolCallsRecorded == 0 && p.PeakContextRecorded == 0 && p.TTFTRecorded == 0 &&
+		r.PeakRSSRecorded == 0 && r.CPURecorded == 0 && agg.Machine == nil {
 		return "\n## Run profile\n\nnot recorded\n"
 	}
 	total := len(agg.Cases)
@@ -251,6 +253,22 @@ func runProfileSection(agg Aggregate) string {
 	} else {
 		fmt.Fprintf(&b, "time to first token (recorded: %d/%d runs): median %s s\n",
 			p.TTFTRecorded, total, formatProfileFloat(*p.TTFTMedian))
+	}
+	if r.PeakRSSRecorded == 0 {
+		b.WriteString("peak RSS: not recorded\n")
+	} else {
+		fmt.Fprintf(&b, "peak RSS (recorded: %d/%d runs): median %s bytes · max %d bytes\n",
+			r.PeakRSSRecorded, total, formatProfileFloat(*r.PeakRSSMedian), *r.PeakRSSMax)
+	}
+	if r.CPURecorded == 0 {
+		b.WriteString("CPU seconds: not recorded\n")
+	} else {
+		fmt.Fprintf(&b, "CPU seconds (recorded: %d/%d runs): total %s s · median %s s\n",
+			r.CPURecorded, total, formatProfileFloat(*r.CPUTotal), formatProfileFloat(*r.CPUMedian))
+	}
+	if m := agg.Machine; m != nil {
+		fmt.Fprintf(&b, "machine at start: %d CPUs · %d bytes RAM · load average %s\n",
+			m.CPUs, m.MemoryBytes, formatProfileFloat(m.LoadAverage))
 	}
 	return b.String()
 }

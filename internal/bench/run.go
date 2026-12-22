@@ -280,6 +280,11 @@ type Aggregate struct {
 	// Time rolls up the per-run phases: wall clock, effective parallelism, concurrency, the
 	// median/p90/maximum of unit total and agent seconds, and seconds by phase summed.
 	Time TimeTotals `json:"time,omitzero"`
+	// Resources rolls up the per-run process-tree readings: median and maximum peak RSS, total and
+	// median CPU seconds, each with how many runs recorded it.
+	Resources ResourceTotals `json:"resources,omitzero"`
+	// Machine is the machine the reading ran on, recorded once at its start.
+	Machine *MachineInfo `json:"machine,omitempty"`
 }
 
 // CorpusCase is one case of a corpus: its name, the bounded request it is asked for, and the ids of
@@ -350,6 +355,7 @@ func Run(opts Options) (Aggregate, int) {
 	wallStarted := phaseNow()
 	opts = normalizeOptions(opts)
 	agg := Aggregate{TS: time.Now().UTC().Format(time.RFC3339), Out: opts.Out, Model: opts.Model, DryRun: opts.DryRun, Runs: opts.Runs, Prior: opts.Prior}
+	agg.Machine = readMachineInfo()
 	caseDirs, found := resolveCaseDirs(opts)
 	if !found {
 		return agg, 1
@@ -703,6 +709,7 @@ func finalizeAggregate(agg *Aggregate) {
 	}
 	agg.SkillReadsRecorded, agg.SkillReads = tallySkillReads(agg.Cases)
 	agg.Profile = tallyRunProfile(agg.Cases)
+	agg.Resources = tallyResources(agg.Cases)
 	agg.Recall, agg.RecallCaught = 0, 0
 	if agg.Defects > 0 {
 		agg.Recall = float64(agg.Found) / float64(agg.Defects)
@@ -1019,6 +1026,7 @@ func runAgentIn(logDir, ws string, key Key, runOpts, opts Options, res *Result, 
 		}
 		res.Tokens.Add(ar.Tokens)
 		res.Profile.Merge(ar.Profile)
+		res.Resources.Merge(ar.Resources)
 		res.SkillReads = mergeSkillReads(res.SkillReads, ar.SkillReads)
 		writeAgentLog(logDir, attempt, ar, err)
 		if (opts.Runner == "" || opts.Runner == RunnerClaude) && len(ar.Transcript) > 0 {
@@ -1168,6 +1176,7 @@ func merge(res, scored Result) Result {
 	scored.SkillReads = res.SkillReads
 	scored.Tokens = res.Tokens
 	scored.Profile = res.Profile
+	scored.Resources = res.Resources
 	scored.Phases = res.Phases
 	scored.Retries = res.Retries
 	scored.Rounds = res.Rounds
@@ -1487,8 +1496,9 @@ func claudeAgent(ctx context.Context, ws string, key Key, opts Options) (AgentRe
 	cmd.Stdin = strings.NewReader("")
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
-	err := runBounded(cmd)
+	resources, err := runBoundedMeasured(cmd)
 	ar := parseStream(bytes.NewReader(out.Bytes()), runnerSkillScope(RunnerClaude, ws, opts.ConfigDir))
+	ar.Resources = resources
 	ar.Raw = tail(out.String(), 64*1024) + "\n--- stderr ---\n" + tail(errb.String(), 4*1024)
 	ar.Transcript = out.Bytes()
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
