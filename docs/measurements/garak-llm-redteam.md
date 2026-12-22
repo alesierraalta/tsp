@@ -1,11 +1,20 @@
 # garak probe catalog and hit-to-regression rule: A/B on the LLM-application cases (#744, #745, #746)
 
-Does the candidate llm-redteam skill (garak probe catalog plus the "every garak hit becomes a
-deterministic regression test" rule; commits e4de6d9e, 7f80c2e8, 77f1756f) make test-strategy catch
-more LLM-application defects, and does it regress anything else? On the four new LLM cases it caught
-more on every case (+10.5 pp over 44 case-runs per arm) for about 9-11% more cost and turns, with no
-detectable regression on the rest of the corpus; but this sample does not statistically establish the
-gain.
+Correction (transcript audit; supersedes the conclusion originally drawn from these runs): no run
+in either arm ever read the candidate skill. Parsing every tool call in the retained transcripts
+(transcript-*.jsonl.gz under each results directory), 0 of 40 runs per arm in the LLM phase and 0 of
+229 per arm in the full corpus opened llm-redteam/SKILL.md, references/garak-probes.md,
+assets/garak-hit-regression or test-strategy/references/special-surfaces.md — the only files the
+candidate commits change. All runs in both arms opened test-strategy/SKILL.md, which is identical
+in both arms, as is the llm-redteam description. The comparison was therefore an A/A comparison in
+effect: the +10.5 pp difference on LLM cases is run-to-run noise and says nothing about the catalog,
+in either direction, and the full corpus comparison cannot show the change is free of regressions —
+it shows only that the change was never reached. The measured numbers below are unchanged; only
+their attribution is corrected.
+
+Original question: does the candidate llm-redteam skill (garak probe catalog plus the "every garak
+hit becomes a deterministic regression test" rule; commits e4de6d9e, 7f80c2e8, 77f1756f) make
+test-strategy catch more LLM-application defects, and does it regress anything else?
 
 ## Setup
 
@@ -60,7 +69,9 @@ Minutes are wall time under shared load (the arms ran concurrently), so treat th
 | agent minutes (non-LLM) | 185.5 | 155.0 (-16.4%) |
 
 Per case (non-LLM): candidate better on 28, worse on 24, equal on 163, sign test p = 0.68; z test over
-the 322 non-LLM defect-runs p = 0.66. No detectable regression on the rest of the corpus. The minutes
+the 322 non-LLM defect-runs p = 0.66. No regression is detectable in this comparison, but per the
+transcript audit the candidate's changed files were never read in either arm, so it cannot show the
+change is regression-free — it shows only that the change was not reached. The minutes
 delta carries the same shared-load caveat.
 
 ## Not measured
@@ -73,12 +84,25 @@ delta carries the same shared-load caveat.
 
 ## Verdict
 
-The candidate catches more LLM-application defects on every case (+10.5 pp, 48.3% to 58.9%) for
-~9-11% more cost and turns, and causes no regression on the rest of the corpus; but with this sample
-the LLM gain is NOT statistically established (CI includes 0, p = 0.16). What would settle it:
-~3x more runs - the standard two-proportion power calculation (alpha = 0.05 two-sided, 80% power,
-p1 = 0.483 vs p2 = 0.589) needs ~350 defect-runs per arm, about 75 case-runs per arm at the current
-4.75 defect-runs per case-run (~1.7x the current 209 defect-runs / 44 case-runs), and adjusting for
-the observed within-run correlation (design effect ~2.2) raises this to ~3-4x; more LLM cases,
-because runs within a case are one cluster and more runs of the same 4 cases cannot narrow a
-case-clustered interval; and a second model, because the interval is conditional on the model.
+The headline attribution is withdrawn. The transcript audit shows both arms read the same
+instructions — test-strategy/SKILL.md, identical in both arms — and neither arm ever opened any file
+the candidate commits change, so the LLM-phase comparison is an A/A comparison in effect: the
++10.5 pp difference (48.3% to 58.9%) is run-to-run noise and says nothing about the catalog, in
+either direction. The full corpus comparison likewise cannot show the change is free of regressions;
+it shows only that the change was not reached.
+
+What the measurements do establish:
+
+1. The size of A/A noise at this sample size: a +10.5 pp swing between two identical instruction
+   sets, with bootstrap 95% CI [-3.3, +23.4] and permutation p = 0.16.
+2. A routing defect: test-strategy/SKILL.md line 63 says "Read `references/special-surfaces.md` for
+   RAG, LLM, IaC or auth", and no run on an LLM application followed it — 0 of 40 runs per arm
+   opened special-surfaces.md.
+3. The inconclusive-run difference is not a property of the candidate: all 7 base and 2 candidate
+   inconclusive runs in the LLM phase have one cause, the agent added or changed no test file. In
+   the full corpus, runs with no test written were 21 base and 15 candidate.
+
+What would settle the original question is not more runs of this setup — that would only repeat an
+A/A comparison. First fix the routing (test-strategy/SKILL.md must actually lead the agent to the
+llm-redteam skill and its resources on LLM-application cases), then rerun in a way that also
+reports, per arm, how many runs opened the skill under test.
