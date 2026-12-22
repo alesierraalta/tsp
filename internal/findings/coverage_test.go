@@ -66,7 +66,7 @@ func covRegistryFiles(t *testing.T) map[string][]byte {
 	return out
 }
 
-func assertRegistryUnchanged(t *testing.T, before map[string][]byte) {
+func assertCoverageWroteNothing(t *testing.T, before map[string][]byte) {
 	t.Helper()
 	after := covRegistryFiles(t)
 	if len(after) != len(before) {
@@ -103,7 +103,7 @@ func askCoverage(t *testing.T, dir, base string) (findings.CoverageAnswer, int) 
 	t.Helper()
 	before := covRegistryFiles(t)
 	ans, code := findings.Coverage(dir, base)
-	assertRegistryUnchanged(t, before)
+	assertCoverageWroteNothing(t, before)
 	if ans.Exit != code {
 		t.Fatalf("exit mismatch: ans.Exit=%d code=%d state=%s", ans.Exit, code, ans.State)
 	}
