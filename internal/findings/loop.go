@@ -83,6 +83,20 @@ type Round struct {
 	// Uncollected names the changed inputs no recorded suite reached: the round judged around them.
 	Uncollected []string  `json:"uncollected,omitempty"`
 	At          time.Time `json:"recorded_at"`
+	// Coverage stores the normalized production diff fingerprint against the branch base when this
+	// round was recorded. Optional so older binaries ignore it and older registries without it are
+	// handled honestly.
+	Coverage *CoverageRecord `json:"coverage,omitempty"`
+}
+
+// CoverageRecord holds the normalized per-file production diff fingerprints captured at record time.
+type CoverageRecord struct {
+	BaseRef   string            `json:"base_ref,omitempty"`
+	MergeBase string            `json:"merge_base,omitempty"`
+	Digest    string            `json:"digest"`
+	Files     map[string]string `json:"files"`
+	// Scoped marks a round whose covered scope is known or suspected to be narrower than the full branch diff.
+	Scoped bool `json:"scoped,omitempty"`
 }
 
 // Answer is what the loop owes now, as next prints it.

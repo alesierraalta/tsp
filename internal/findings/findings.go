@@ -360,7 +360,12 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 	if endedOn(r.Loop, start) {
 		r.Loop.Closed = false
 	}
+	prevRounds := 0
+	if open(r.Loop) {
+		prevRounds = len(r.Loop.Rounds)
+	}
 	r.Loop = advance(r.Loop, base, start, rep.Suite, created, uncollectedLines(rep.Uncollected))
+	recordCoverage(top, start, base, prevRounds, since != "", r.Loop)
 	if e = save(r, path); e != nil {
 		return failure(e)
 	}
