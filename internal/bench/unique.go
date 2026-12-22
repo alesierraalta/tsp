@@ -11,7 +11,7 @@ import (
 type UniqueCounts struct {
 	Defects      int      // distinct (case, defect id) over valid runs
 	Found        int      // distinct defects found in at least one valid run (reported)
-	Confirmed    int      // distinct defects confirmed by an adjudication decision
+	Confirmed    int      // distinct defects confirmed by an adjudication decision or an evidence settlement
 	Caught       int      // distinct defects some test distinguished in at least one valid run
 	DefectRuns   int      // keyed defects over valid runs: the sample size behind the numbers above
 	Controls     int      // clean-control runs measured

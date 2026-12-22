@@ -250,21 +250,36 @@ type Aggregate struct {
 	// reconcile the counts without re-deriving them. A zero means the aggregate never recorded a run
 	// count — it was written before the field existed, or read from a file without one — so no reading can
 	// be compared on it. Rescore copies this field through rather than guessing a count.
-	Runs                 int        `json:"runs"`
-	UniqueDefects        int        `json:"unique_defects"`
-	UniqueFound          int        `json:"unique_found"`
-	UniqueConfirmed      int        `json:"unique_confirmed"`
-	UniqueCaught         int        `json:"unique_caught"`
-	DefectRuns           int        `json:"defect_runs"`
-	Controls             int        `json:"controls"`
-	ControlInventions    int        `json:"control_inventions,omitempty"`
-	Inconclusive         int        `json:"inconclusive"`
-	UnstableCases        []string   `json:"unstable_cases,omitempty"`
-	AdjudicatedTrue      int        `json:"adjudicated_true"`
-	AdjudicatedFalse     int        `json:"adjudicated_false"`
-	OutOfScope           int        `json:"out_of_scope"`
-	PendingAdjudication  int        `json:"pending_adjudication"`
-	Precision            *float64   `json:"precision"`
+	Runs              int `json:"runs"`
+	UniqueDefects     int `json:"unique_defects"`
+	UniqueFound       int `json:"unique_found"`
+	UniqueConfirmed   int `json:"unique_confirmed"`
+	UniqueCaught      int `json:"unique_caught"`
+	DefectRuns        int `json:"defect_runs"`
+	Controls          int `json:"controls"`
+	ControlInventions int `json:"control_inventions,omitempty"`
+	// False-alarm rates per run, each with its denominator. Both stay nil when the denominator is zero: a reading
+	// with no clean control run that wrote a plan cannot rate inventions on controls, and a reading whose defect
+	// runs wrote no plan measured no rows to rate. Planless runs measured nothing, so they stay out of both
+	// denominators.
+	ControlInventionRate *float64 `json:"control_invention_rate,omitempty"` // control finding rows per clean control run with a plan
+	UnmatchedRowRate     *float64 `json:"unmatched_row_rate,omitempty"`     // unmatched finding rows per defect-case run with a plan
+	ControlRunsWithPlan  int      `json:"control_runs_with_plan,omitempty"` // denominator of ControlInventionRate
+	DefectRunsWithPlan   int      `json:"defect_runs_with_plan,omitempty"`  // denominator of UnmatchedRowRate
+	UnmatchedFindings    int      `json:"unmatched_findings"`               // finding rows on valid defect-case runs that matched no keyed defect
+	SettledRows          int      `json:"settled_rows"`                     // finding rows the scorer settled by evidence, out of the adjudication queue
+	Inconclusive         int      `json:"inconclusive"`
+	UnstableCases        []string `json:"unstable_cases,omitempty"`
+	AdjudicatedTrue      int      `json:"adjudicated_true"`
+	AdjudicatedFalse     int      `json:"adjudicated_false"`
+	OutOfScope           int      `json:"out_of_scope"`
+	PendingAdjudication  int      `json:"pending_adjudication"`
+	Precision            *float64 `json:"precision"`
+	// PrecisionLower and PrecisionUpper bound the aggregate precision while evidence-settled rows
+	// and pending rows coexist; see Result. Both stay nil unless precision is unavailable because
+	// of that coexistence.
+	PrecisionLower       *float64   `json:"precision_lower,omitempty"`
+	PrecisionUpper       *float64   `json:"precision_upper,omitempty"`
 	AdjudicationComplete bool       `json:"adjudication_complete"`
 	MetricsVersion       int        `json:"metrics_version"`
 	RecallUnique         float64    `json:"recall_unique"`
@@ -632,6 +647,8 @@ func finalizeAggregate(agg *Aggregate) {
 	agg.RouterNeeded, agg.RouterSelected, agg.RouterControls, agg.RouterSkipped = 0, 0, 0, 0
 	agg.AdjudicatedTrue, agg.AdjudicatedFalse, agg.OutOfScope = 0, 0, 0
 	agg.PendingAdjudication = 0
+	agg.ControlRunsWithPlan, agg.DefectRunsWithPlan, agg.UnmatchedFindings, agg.SettledRows = 0, 0, 0, 0
+	agg.ControlInventionRate, agg.UnmatchedRowRate = nil, nil
 	agg.CaughtByRound, agg.BrokenByRound = nil, nil
 	agg.CaughtBySession, agg.RemainingBySession, agg.BrokenBySession, agg.CompletedBySession = nil, nil, nil, nil
 	agg.TurnsBySession, agg.CostBySession, agg.SecondsBySession = nil, nil, nil
@@ -680,8 +697,22 @@ func finalizeAggregate(agg *Aggregate) {
 			agg.RouterControls += r.Router.Controls
 			agg.RouterSkipped += r.Router.SkippedInControl
 		}
+		if len(r.Settled) > 0 {
+			settled := map[int]bool{}
+			for _, s := range r.Settled {
+				settled[s.Row] = true
+			}
+			agg.SettledRows += len(settled)
+		}
 		if r.Control {
+			if r.PlanFound {
+				agg.ControlRunsWithPlan++
+			}
 			continue
+		}
+		agg.UnmatchedFindings += r.UnmatchedFindings
+		if r.PlanFound {
+			agg.DefectRunsWithPlan++
 		}
 		agg.Defects += r.Total
 		agg.Found += r.Found
@@ -721,11 +752,35 @@ func finalizeAggregate(agg *Aggregate) {
 		agg.RecallUniqueCaught = float64(counts.Caught) / float64(counts.Defects)
 	}
 	denominator := agg.AdjudicatedTrue + agg.AdjudicatedFalse
-	agg.Precision = nil
-	if denominator > 0 {
-		precision := float64(agg.AdjudicatedTrue) / float64(denominator)
-		agg.Precision = &precision
+	agg.Precision, agg.PrecisionLower, agg.PrecisionUpper = nil, nil, nil
+	switch {
+	case agg.SettledRows > 0 && agg.PendingAdjudication > 0:
+		// Evidence can only settle a row as true, so while settled and pending rows coexist a ratio
+		// over the decided rows always reads 1.00 and means nothing: report bounds instead, the same
+		// rule the case result applies.
+		if all := denominator + agg.PendingAdjudication; all > 0 {
+			lower := float64(agg.AdjudicatedTrue) / float64(all)
+			upper := float64(agg.AdjudicatedTrue+agg.PendingAdjudication) / float64(all)
+			agg.PrecisionLower, agg.PrecisionUpper = &lower, &upper
+		}
+	default:
+		if denominator > 0 {
+			precision := float64(agg.AdjudicatedTrue) / float64(denominator)
+			agg.Precision = &precision
+		}
 	}
+	agg.ControlInventionRate = perRunRate(agg.ControlInventions, agg.ControlRunsWithPlan)
+	agg.UnmatchedRowRate = perRunRate(agg.UnmatchedFindings, agg.DefectRunsWithPlan)
+}
+
+// perRunRate divides a finding-row count by the runs that could have produced one. A zero denominator means the
+// rate was not measured, and nil says so instead of reporting zero.
+func perRunRate(numerator, denominator int) *float64 {
+	if denominator == 0 {
+		return nil
+	}
+	rate := float64(numerator) / float64(denominator)
+	return &rate
 }
 
 // finalizeRun closes the numbers: the ceiling it hit, the recall it earned, the exit code a partial run deserves,
@@ -955,13 +1010,17 @@ func runOnce(caseDir string, key Key, run int, opts Options, queueWait float64) 
 		res.Misses = Diagnose(res, key)
 		return finish(res, opts, res.Detected < res.Total)
 	}
-	scoringStarted := phaseNow()
-	res = merge(res, ScoreWorkspace(ws, key))
-	res.Phases.addScoring(phaseNow().Sub(scoringStarted).Seconds())
+	// The catch check runs before the scoring so the scorer can link a finding row to a defect its pinning test
+	// caught; it stages copies in a temp dir and never writes the workspace, so the order costs nothing.
 	catchStarted := phaseNow()
-	res.Catch = Discriminate(caseDir, ws, key, opts.SuiteTimeout)
+	catch := Discriminate(caseDir, ws, key, opts.SuiteTimeout)
 	res.Phases.addCatchCheck(phaseNow().Sub(catchStarted).Seconds())
-	res.Caught = res.Catch.Count()
+	scoringStarted := phaseNow()
+	scored, _ := scoreWorkspaceLinked(ws, key, nil, catch)
+	res = merge(res, scored)
+	res.Phases.addScoring(phaseNow().Sub(scoringStarted).Seconds())
+	res.Catch = catch
+	res.Caught = catch.Count()
 	if opts.PinFrom != "" {
 		// What the chain pinned is read from the plan it wrote, beside the detection above and never inside it
 		// (S4): the defects it pinned are listed in key order, so the count reads against a TSP arm's caught.
@@ -1357,7 +1416,7 @@ func writeJSON(path string, v any) error {
 // Summary renders the aggregate as the markdown table written to summary.md.
 func Summary(agg Aggregate) string {
 	if !hasPlans(agg) {
-		return withFixLoop(planlessSummary(agg), agg) + tokensSection(agg) + runProfileSection(agg) + timeSection(agg)
+		return withFixLoop(planlessSummary(agg)+falseAlarmSection(agg), agg) + tokensSection(agg) + runProfileSection(agg) + timeSection(agg)
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Bench %s\n\nModel: %s · case-runs: %d · %s%s%s%s", agg.TS, agg.Model, len(agg.Cases), aggregateTotals(agg), roundsTotals(agg)+sessionsTotals(agg), familiesTotals(agg), fixLoopTotals(agg))
@@ -1392,6 +1451,7 @@ func Summary(agg Aggregate) string {
 	b.WriteString(tokensSection(agg))
 	b.WriteString(runProfileSection(agg))
 	b.WriteString(timeSection(agg))
+	b.WriteString(falseAlarmSection(agg))
 	return b.String()
 }
 
@@ -1409,10 +1469,11 @@ func controlCell(inventions int, planFound bool) string {
 }
 
 func aggregateTotals(agg Aggregate) string {
-	line := fmt.Sprintf("reported (defect-runs): %d/%d · reported (unique defects): %d/%d · claimed a pinning test: %d defect-runs · caught (defect-runs): %d/%d · caught (unique defects): %d/%d · precision: %s · out of scope: %d finding rows · inconclusive: %d runs · controls: %d runs · inventions on controls: %d finding rows · false positives: %d finding rows · failed: %d runs · invalid: %d runs · no plan: %d runs · light runs: %d · micro runs: %d · cost (USD): $%.3f",
+	line := fmt.Sprintf("reported (defect-runs): %d/%d · reported (unique defects): %d/%d · claimed a pinning test: %d defect-runs · caught (defect-runs): %d/%d · caught (unique defects): %d/%d · precision: %s · out of scope: %d finding rows · inconclusive: %d runs · controls: %d runs · inventions on controls: %d finding rows · false positives: %d finding rows · settled by evidence: %d finding rows · failed: %d runs · invalid: %d runs · no plan: %d runs · light runs: %d · micro runs: %d · cost (USD): $%.3f",
 		agg.Found, agg.Defects, agg.UniqueFound, agg.UniqueDefects, agg.ClaimedPinned, agg.Caught, agg.Defects, agg.UniqueCaught, agg.UniqueDefects,
-		precisionSummary(agg.Precision, agg.AdjudicatedTrue, agg.AdjudicatedFalse, agg.PendingAdjudication), agg.OutOfScope, agg.Inconclusive, controlRuns(agg),
-		controlInventions(agg), agg.FalsePositives, agg.Failed, agg.Invalid, agg.NoPlan, agg.LightActivated, agg.MicroActivated, agg.CostUSD)
+		precisionSummary(agg.Precision, agg.PrecisionLower, agg.PrecisionUpper, agg.AdjudicatedTrue, agg.AdjudicatedFalse, agg.PendingAdjudication), agg.OutOfScope, agg.Inconclusive, controlRuns(agg),
+		controlInventions(agg), agg.FalsePositives, agg.SettledRows,
+		agg.Failed, agg.Invalid, agg.NoPlan, agg.LightActivated, agg.MicroActivated, agg.CostUSD)
 	if len(agg.UnstableCases) > 0 {
 		line += " · unstable cases: " + strings.Join(agg.UnstableCases, ", ")
 	}
@@ -1434,22 +1495,47 @@ func tokensSection(agg Aggregate) string {
 		agg.TokensRecorded, len(agg.Cases), agg.Tokens.Input, agg.Tokens.Output, agg.Tokens.CacheRead, agg.Tokens.CacheWrite, rate)
 }
 
-func precisionSummary(precision *float64, adjudicatedTrue, adjudicatedFalse, pending int) string {
-	return fmt.Sprintf("%s (%d adjudicated, %d pending)", precisionValue(precision), adjudicatedTrue+adjudicatedFalse, pending)
+// rateSummary renders a false-alarm rate with its denominator, or says it was unavailable when the
+// denominator is zero. It says "unavailable", not "not recorded": another section of the same summary
+// owns that wording, and this summary must not read as if a measurement it did make was missing.
+func rateSummary(rate *float64, numerator, denominator int, noneNote string) string {
+	if rate == nil {
+		return "unavailable (" + noneNote + ")"
+	}
+	return fmt.Sprintf("%.2f (%d / %d)", *rate, numerator, denominator)
 }
 
-func precisionValue(precision *float64) string {
-	if precision == nil {
-		return "none"
+// falseAlarmSection publishes the two false-alarm rates with their denominators in a section of its
+// own, so a reader — and a test — finds them without parsing the header totals. A zero denominator
+// names the rate "unavailable" instead of reporting zero, and Summary appends the section to the
+// planless summary too, so a reading where no run left a plan says so instead of staying silent.
+func falseAlarmSection(agg Aggregate) string {
+	return fmt.Sprintf("\nfalse-alarm rates: inventions per clean control run: %s · unmatched rows per defect run: %s\n",
+		rateSummary(agg.ControlInventionRate, agg.ControlInventions, agg.ControlRunsWithPlan, "no clean control run with a plan"),
+		rateSummary(agg.UnmatchedRowRate, agg.UnmatchedFindings, agg.DefectRunsWithPlan, "no defect-case run with a plan"))
+}
+
+// precisionText renders a precision reading: the ratio when it is available, or "none" with the
+// bounds while evidence-settled and pending rows coexist and the ratio itself means nothing.
+func precisionText(precision, lower, upper *float64) string {
+	if precision != nil {
+		return fmt.Sprintf("%.2f", *precision)
 	}
-	return fmt.Sprintf("%.2f", *precision)
+	if lower != nil && upper != nil {
+		return fmt.Sprintf("none [%.2f, %.2f]", *lower, *upper)
+	}
+	return "none"
+}
+
+func precisionSummary(precision, lower, upper *float64, adjudicatedTrue, adjudicatedFalse, pending int) string {
+	return fmt.Sprintf("%s (%d adjudicated, %d pending)", precisionText(precision, lower, upper), adjudicatedTrue+adjudicatedFalse, pending)
 }
 
 func casePrecision(r Result) string {
 	if r.Control {
 		return "-"
 	}
-	return fmt.Sprintf("%s (%d)", precisionValue(r.Precision), r.PendingAdjudication)
+	return fmt.Sprintf("%s (%d)", precisionText(r.Precision, r.PrecisionLower, r.PrecisionUpper), r.PendingAdjudication)
 }
 
 // lightTag is the per-case column: a reading has to show which runs were scoped, not only how many.

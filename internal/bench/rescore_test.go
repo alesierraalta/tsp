@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -633,5 +634,167 @@ func TestRescoreKeepsRunNotRecordedWhenATranscriptIsUnreadable(t *testing.T) {
 	wantTotal := Tokens{Recorded: true, Input: 109, CacheRead: 29, CacheWrite: 4, Output: 2}
 	if got.TokensRecorded != 2 || got.Tokens != wantTotal {
 		t.Fatalf("aggregate tokens = %+v recorded %d, want c3 and c4 only: %+v recorded 2", got.Tokens, got.TokensRecorded, wantTotal)
+	}
+}
+
+// A rescore without a kept workspace re-reads the plan the run kept beside its result.json. When the
+// case fixture ships its own plan at the same path — a source-referenced case materializes the
+// project's own docs/testing/test-plan.md — scoring that whole document would credit the fixture's
+// rows to the run, while the run's own workspace scoring credits only the rows it added (planCredit).
+// The rescore must read the same way: only the rows the kept plan added over the fixture's plan are
+// credited, with the adjudication renumbered onto them.
+func TestRescoreWithoutWorkspaceCreditsOnlyRowsAddedOverTheFixturePlan(t *testing.T) {
+	caseDir, key := shellCase(t)
+	key.Language = "node"
+	for i := range key.Defects {
+		key.Defects[i].Keywords = []string{key.Defects[i].ID}
+	}
+	if err := writeJSON(filepath.Join(caseDir, KeyFile), key); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Base(caseDir)
+	// The fixture ships its own plan holding a row that names D1.
+	fixtureRow := "| F1 | src.txt:1 D1 fixture row | M | yes | E1 | open | me | - | - |\n"
+	fixturePlan := plan(fixtureRow, "| E1 | c | cmd | i | o | m | r | observado |\n")
+	planDir := filepath.Join(caseDir, FixtureDir, "docs", "testing")
+	if err := os.MkdirAll(planDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(planDir, "test-plan.md"), []byte(fixturePlan), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	results := t.TempDir()
+	runDir := filepath.Join(results, name, "1")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The kept plan holds the fixture's rows plus one row the run added, naming D2.
+	addedRow := "| F2 | src.txt:2 D2 added by the run | M | yes | E1 | open | me | - | - |\n"
+	kept := strings.Replace(fixturePlan, fixtureRow, fixtureRow+addedRow, 1)
+	if err := os.WriteFile(filepath.Join(runDir, "test-plan.md"), []byte(kept), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(filepath.Join(results, "aggregate.json"), Aggregate{TS: "t0", Model: "m", Runs: 1,
+		Cases: []Result{{Case: name, Run: 1, Total: len(key.Defects), PlanFound: true, PlanPath: PlanPath,
+			Catch: CatchResult{Checked: true, Caught: map[string]bool{"D1": true, "D2": true}}}}}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Rescore(results, func(string) (string, error) { return caseDir, nil }, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := got.Cases[0]
+	if c.FindingRows != 1 || c.Found != 1 {
+		t.Fatalf("rescored without workspace = finding rows %d found %d, want 1 and 1: only the row the run added over the fixture's plan is credited", c.FindingRows, c.Found)
+	}
+	if c.Defects[0].Found || !c.Defects[1].Found {
+		t.Fatalf("defects = %+v, want D1 (the fixture's own row) uncredited and D2 (the added row) found", c.Defects)
+	}
+}
+
+// A fixture plan that exists but cannot be read offers no baseline the rescore can trust: like
+// planCredit does for a workspace with no baseline it can read, the rescore credits nothing and says
+// why in a note, instead of crediting the whole kept document.
+func TestRescoreWithoutWorkspaceCreditsNothingWhenTheFixturePlanCannotBeRead(t *testing.T) {
+	caseDir, key := shellCase(t)
+	key.Language = "node"
+	for i := range key.Defects {
+		key.Defects[i].Keywords = []string{key.Defects[i].ID}
+	}
+	if err := writeJSON(filepath.Join(caseDir, KeyFile), key); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Base(caseDir)
+	// The fixture's plan path is a directory: it exists and cannot be read as a plan.
+	if err := os.MkdirAll(filepath.Join(caseDir, FixtureDir, "docs", "testing", "test-plan.md"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	results := t.TempDir()
+	runDir := filepath.Join(results, name, "1")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	kept := plan("| F1 | src.txt:1 D1 kept row | M | yes | E1 | open | me | - | - |\n", "| E1 | c | cmd | i | o | m | r | observado |\n")
+	if err := os.WriteFile(filepath.Join(runDir, "test-plan.md"), []byte(kept), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(filepath.Join(results, "aggregate.json"), Aggregate{TS: "t0", Model: "m", Runs: 1,
+		Cases: []Result{{Case: name, Run: 1, Total: len(key.Defects), PlanFound: true, PlanPath: PlanPath,
+			Catch: CatchResult{Checked: true, Caught: map[string]bool{"D1": true}}}}}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Rescore(results, func(string) (string, error) { return caseDir, nil }, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := got.Cases[0]
+	if c.FindingRows != 0 || c.Found != 0 {
+		t.Fatalf("finding rows = %d found = %d, want 0 and 0: a baseline that cannot be read credits nothing", c.FindingRows, c.Found)
+	}
+	if !strings.Contains(strings.Join(c.Notes, "; "), "no plan credit was counted") {
+		t.Fatalf("notes = %v, want the note saying no plan credit was counted", c.Notes)
+	}
+}
+
+// A rescore without a kept workspace reads the fixture's plan at the path the run declared (the
+// result's PlanPath), not only the default one. Rescoring the same record twice re-reads the kept
+// plan and the recorded catch and gives the same per-case answers: the rescore is deterministic.
+func TestRescoreWithoutWorkspaceReadsTheDeclaredPlanPathAndRepeats(t *testing.T) {
+	caseDir, key := shellCase(t)
+	key.Language = "node"
+	for i := range key.Defects {
+		key.Defects[i].Keywords = []string{key.Defects[i].ID}
+	}
+	if err := writeJSON(filepath.Join(caseDir, KeyFile), key); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Base(caseDir)
+	const declared = "docs/custom-plan.md"
+	// The fixture ships its own plan at the path the run declared.
+	fixtureRow := "| F1 | src.txt:1 D1 fixture row | M | yes | E1 | open | me | - | - |\n"
+	fixturePlan := plan(fixtureRow, "| E1 | c | cmd | i | o | m | r | observado |\n")
+	planDir := filepath.Join(caseDir, FixtureDir, "docs")
+	if err := os.MkdirAll(planDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(planDir, "custom-plan.md"), []byte(fixturePlan), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	results := t.TempDir()
+	runDir := filepath.Join(results, name, "1")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The kept plan holds the fixture's rows plus one row the run added, naming D2.
+	addedRow := "| F2 | src.txt:2 D2 added by the run | M | yes | E1 | open | me | - | - |\n"
+	kept := strings.Replace(fixturePlan, fixtureRow, fixtureRow+addedRow, 1)
+	if err := os.WriteFile(filepath.Join(runDir, "test-plan.md"), []byte(kept), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(filepath.Join(results, "aggregate.json"), Aggregate{TS: "t0", Model: "m", Runs: 1,
+		Cases: []Result{{Case: name, Run: 1, Total: len(key.Defects), PlanFound: true, PlanPath: declared,
+			Catch: CatchResult{Checked: true, Caught: map[string]bool{"D1": true, "D2": true}}}}}); err != nil {
+		t.Fatal(err)
+	}
+	lookup := func(string) (string, error) { return caseDir, nil }
+	first, err := Rescore(results, lookup, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := first.Cases[0]
+	if c.FindingRows != 1 || c.Found != 1 {
+		t.Fatalf("rescored at the declared path = finding rows %d found %d, want 1 and 1: only the row the run added over the fixture's plan at %s is credited", c.FindingRows, c.Found, declared)
+	}
+	if c.Defects[0].Found || !c.Defects[1].Found {
+		t.Fatalf("defects = %+v, want D1 (the fixture's own row) uncredited and D2 (the added row) found", c.Defects)
+	}
+	// Rescoring twice re-reads the same record and kept plan and gives the same per-case answers
+	// (the aggregate's own timestamp is the rescore time, not part of the answer).
+	second, err := Rescore(results, lookup, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(first.Cases, second.Cases) {
+		t.Fatalf("rescoring twice gave different per-case answers:\nfirst  = %+v\nsecond = %+v", first.Cases, second.Cases)
 	}
 }
