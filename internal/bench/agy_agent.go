@@ -106,9 +106,11 @@ func parseAgyStream(r io.Reader, scope skillScope) AgentResult {
 			reads.markRecognized()
 		case "step_update":
 			reads.markRecognized()
+			out.Profile.recordToolCalls()
 			if ev.Step.Type == "tool" && ev.Step.State == "DONE" {
 				out.Turns++
 				reads.addToolCall(ev.Step.ToolName, ev.Step.Args)
+				out.Profile.recordToolCall(ev.Step.ToolName)
 				for _, p := range extractPathCandidates(ev.Step.Args) {
 					if !slices.Contains(out.OutsideWorkspacePaths, p) {
 						out.OutsideWorkspacePaths = append(out.OutsideWorkspacePaths, p)

@@ -274,6 +274,9 @@ type Aggregate struct {
 	Misses             map[string]int `json:"misses,omitempty"`
 	SkillReadsRecorded int            `json:"skill_reads_recorded"`
 	SkillReads         map[string]int `json:"skill_reads"`
+	// Profile rolls up the per-run stream profiles: tool call totals by tool, median and maximum
+	// peak context, and median time to first token, each with how many runs recorded it.
+	Profile ProfileTotals `json:"profile,omitzero"`
 }
 
 // CorpusCase is one case of a corpus: its name, the bounded request it is asked for, and the ids of
@@ -693,6 +696,7 @@ func finalizeAggregate(agg *Aggregate) {
 		agg.CacheHitRate = &rate
 	}
 	agg.SkillReadsRecorded, agg.SkillReads = tallySkillReads(agg.Cases)
+	agg.Profile = tallyRunProfile(agg.Cases)
 	agg.Recall, agg.RecallCaught = 0, 0
 	if agg.Defects > 0 {
 		agg.Recall = float64(agg.Found) / float64(agg.Defects)
@@ -990,6 +994,7 @@ func runAgentIn(logDir, ws string, key Key, runOpts, opts Options, res *Result, 
 			res.OutsideWorkspace = true
 		}
 		res.Tokens.Add(ar.Tokens)
+		res.Profile.Merge(ar.Profile)
 		res.SkillReads = mergeSkillReads(res.SkillReads, ar.SkillReads)
 		writeAgentLog(logDir, attempt, ar, err)
 		if (opts.Runner == "" || opts.Runner == RunnerClaude) && len(ar.Transcript) > 0 {
@@ -1134,6 +1139,7 @@ func merge(res, scored Result) Result {
 	scored.OutsideWorkspace, scored.OutsideWorkspacePaths = res.OutsideWorkspace, res.OutsideWorkspacePaths
 	scored.SkillReads = res.SkillReads
 	scored.Tokens = res.Tokens
+	scored.Profile = res.Profile
 	scored.Rounds = res.Rounds
 	scored.Sessions = res.Sessions
 	// The loop is the run's own account of work the scorer never sees: a rescore re-reads the plan and the tests,
@@ -1305,7 +1311,7 @@ func writeJSON(path string, v any) error {
 // Summary renders the aggregate as the markdown table written to summary.md.
 func Summary(agg Aggregate) string {
 	if !hasPlans(agg) {
-		return withFixLoop(planlessSummary(agg), agg) + tokensSection(agg)
+		return withFixLoop(planlessSummary(agg), agg) + tokensSection(agg) + runProfileSection(agg)
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Bench %s\n\nModel: %s · case-runs: %d · %s%s%s%s", agg.TS, agg.Model, len(agg.Cases), aggregateTotals(agg), roundsTotals(agg)+sessionsTotals(agg), familiesTotals(agg), fixLoopTotals(agg))
@@ -1338,6 +1344,7 @@ func Summary(agg Aggregate) string {
 	b.WriteString(routerSection(agg))
 	b.WriteString(skillReadsSection(agg))
 	b.WriteString(tokensSection(agg))
+	b.WriteString(runProfileSection(agg))
 	return b.String()
 }
 

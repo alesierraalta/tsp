@@ -301,6 +301,21 @@ rescore` re-reads each run's `transcript-<n>.jsonl.gz` files and fills in the us
 recorded, writing only under `<results>/rescored/`; a run whose transcript is missing or unreadable
 stays not recorded.
 
+Each `result.json` also carries a `profile`, what the run's own stream reported about its model
+calls and tool use: `time_to_first_token_seconds` and `api_time_seconds` (the claude result event
+reports `ttft_ms` and `duration_api_ms`; pi sums the duration each assistant message reports and
+its stream has no first-token timestamp), `peak_context_tokens`, the largest prompt of one model
+call — input plus cache read plus cache write of a single assistant message, each message id counted
+once — `tool_calls` by tool name, `tool_errors`, how many tool results the stream marked as errors,
+and `compactions`, which no inspected stream marks and so stays absent. codex records tool calls by
+item type only and agy by tool name only; a runner that does not expose a field leaves it out,
+never zero. Over retries, sessions and rounds the counts add up, peak context takes the maximum,
+time to first token keeps the first attempt that has one, and API time adds up. The aggregate's
+`profile` rolls the cases up — `tool_calls` totals by tool, median and maximum peak context, median
+time to first token, each with how many runs recorded it — and `summary.md` prints them in a Run
+profile section. `bench rescore` recovers the profile from kept transcripts the same way it
+recovers tokens.
+
 Each `result.json` also records `skill_reads`, the sorted unique paths (relative to the runner's
 installed skills directory, e.g. `test-strategy/SKILL.md`) opened by read tool calls or shell commands
 during the run. Paths are matched against the runner's configured skills directory (for Pi, including

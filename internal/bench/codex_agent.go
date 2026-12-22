@@ -136,10 +136,12 @@ func parseCodexStream(r io.Reader, scope skillScope) AgentResult {
 			reads.markRecognized()
 		case "item.completed":
 			reads.markRecognized()
+			out.Profile.recordToolCalls()
 			switch ev.Item.Type {
 			case "command_execution":
 				out.Turns++
 				reads.addCommand(ev.Item.Command)
+				out.Profile.recordToolCall(ev.Item.Type)
 			case "agent_message":
 				if text := strings.TrimSpace(ev.Item.Text); text != "" {
 					out.Result = text
@@ -147,6 +149,7 @@ func parseCodexStream(r io.Reader, scope skillScope) AgentResult {
 			case "reasoning", "todo_list", "error":
 			default:
 				out.Turns++
+				out.Profile.recordToolCall(ev.Item.Type)
 			}
 		case "turn.completed":
 			reads.markRecognized()

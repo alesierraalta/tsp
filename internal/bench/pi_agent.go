@@ -88,10 +88,13 @@ type piContentPart struct {
 // the session header carrying the session id, the assistant messages carrying content, usage, and
 // the stop reason, and the turn ends that count turns. The field names are Pi's wire names.
 type piEvent struct {
-	Type                  string          `json:"type"`
-	ID                    string          `json:"id"`
-	ToolName              string          `json:"toolName"`
-	Args                  json.RawMessage `json:"args"`
+	Type     string          `json:"type"`
+	ID       string          `json:"id"`
+	ToolName string          `json:"toolName"`
+	Args     json.RawMessage `json:"args"`
+	Result   struct {
+		IsError *bool `json:"isError"`
+	} `json:"result"`
 	AssistantMessageEvent struct {
 		Type     string        `json:"type"`
 		ToolCall piContentPart `json:"toolCall"`
@@ -102,6 +105,7 @@ type piEvent struct {
 		Usage        *piUsage        `json:"usage"`
 		StopReason   string          `json:"stopReason"`
 		ErrorMessage string          `json:"errorMessage"`
+		DurationMS   *int64          `json:"durationMs"`
 	} `json:"message"`
 }
 
@@ -148,11 +152,15 @@ func parsePiStream(r io.Reader, scope skillScope) AgentResult {
 			if out.SessionID == "" {
 				out.SessionID = ev.ID
 			}
-		case "agent_start", "agent_end", "agent_settled", "turn_start", "message_start", "tool_execution_update", "tool_execution_end":
+		case "agent_start", "agent_end", "agent_settled", "turn_start", "message_start", "tool_execution_update":
 			reads.markRecognized()
 		case "tool_execution_start":
 			reads.markRecognized()
 			reads.addToolCall(ev.ToolName, ev.Args)
+			out.Profile.recordToolCall(ev.ToolName)
+		case "tool_execution_end":
+			reads.markRecognized()
+			out.Profile.toolResult(ev.Result.IsError != nil, ev.Result.IsError != nil && *ev.Result.IsError)
 		case "message_update":
 			reads.markRecognized()
 			if ev.AssistantMessageEvent.Type == "toolcall_end" {
@@ -166,6 +174,7 @@ func parsePiStream(r io.Reader, scope skillScope) AgentResult {
 			if ev.Message.Role != "assistant" {
 				continue
 			}
+			out.Profile.recordToolCalls()
 			for _, part := range ev.Message.Content {
 				if part.Type == "toolCall" {
 					reads.addToolCall(part.Name, part.Arguments)
@@ -175,6 +184,10 @@ func parsePiStream(r io.Reader, scope skillScope) AgentResult {
 			if u != nil {
 				out.CostUSD += u.Cost.Total
 				out.Tokens.Add(Tokens{Recorded: true, Input: u.Input, Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite, Reasoning: u.Reasoning})
+				out.Profile.recordPeak(u.Input + u.CacheRead + u.CacheWrite)
+			}
+			if ev.Message.DurationMS != nil {
+				out.Profile.addAPI(float64(*ev.Message.DurationMS) / 1000)
 			}
 			if ev.Message.StopReason == "error" || ev.Message.StopReason == "aborted" {
 				out.IsError = true

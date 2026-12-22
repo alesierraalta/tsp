@@ -34,10 +34,17 @@ func Rescore(results string, lookup func(caseName string) (string, error), suite
 		res := old
 		agg.CostUSD += old.CostUSD
 		dir := filepath.Join(results, old.Case, fmt.Sprint(max(old.Run, 1)))
-		if !res.Tokens.HasUsage() {
-			// The result predates token recording: recover the usage the run's stream reported from
-			// its kept transcripts. A missing or unreadable transcript leaves it not recorded.
-			res.Tokens = recoverRunTokens(dir, effectiveRunner(orig.Provenance.Runner))
+		if !res.Tokens.HasUsage() || !res.Profile.Recorded() {
+			// The result predates token and profile recording: recover what the run's streams
+			// reported from its kept transcripts. A missing or unreadable transcript leaves it
+			// not recorded: recovery never invents a number.
+			tokens, profile := recoverRunStream(dir, effectiveRunner(orig.Provenance.Runner))
+			if !res.Tokens.HasUsage() {
+				res.Tokens = tokens
+			}
+			if !res.Profile.Recorded() {
+				res.Profile = profile
+			}
 		}
 		if old.Invalid || old.Failed {
 			agg.Cases = append(agg.Cases, res)
@@ -131,14 +138,16 @@ func skillVersionOf(results string) string {
 // transcriptAttempt names the attempt of a kept transcript file, transcript-<n>.jsonl.gz.
 var transcriptAttempt = regexp.MustCompile(`^transcript-(\d+)\.jsonl\.gz$`)
 
-// recoverRunTokens sums the usage a run's kept transcripts report, one attempt at a time with the
-// parser of the runner that produced them, the way the run summed its attempts. A run whose
-// transcripts are missing or unreadable keeps its usage not recorded: recovery never invents a number.
-func recoverRunTokens(dir, runner string) Tokens {
+// recoverRunStream sums the usage and the stream profile a run's kept transcripts report, one
+// attempt at a time with the parser of the runner that produced them, the way the run summed its
+// attempts. A run whose transcripts are missing or unreadable keeps both not recorded: recovery
+// never invents a number.
+func recoverRunStream(dir, runner string) (Tokens, StreamProfile) {
 	var total Tokens
+	var profile StreamProfile
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return total
+		return total, profile
 	}
 	var attempts []int
 	for _, e := range entries {
@@ -159,11 +168,13 @@ func recoverRunTokens(dir, runner string) Tokens {
 			_ = f.Close()
 			continue
 		}
-		total.Add(parseRunnerStream(runner, zr).Tokens)
+		ar := parseRunnerStream(runner, zr)
+		total.Add(ar.Tokens)
+		profile.Merge(ar.Profile)
 		_ = zr.Close()
 		_ = f.Close()
 	}
-	return total
+	return total, profile
 }
 
 // parseRunnerStream reads a kept transcript with the parser of the runner that produced it. agy's
