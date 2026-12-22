@@ -76,6 +76,77 @@ func TestParseTAP(t *testing.T) {
 	}
 }
 
+// TestDecodeTAPName reverses the escaping node's TAP reporter applies to a test name (#778). Every row is a
+// real `node --test --test-reporter=tap` line of node v26.13.0: its tapEscape writes \b \f \t \n \r \v as a
+// backslash and a letter, then doubles every backslash (so a control character prints as two backslashes and a
+// letter), doubles a lone backslash, and writes # as \#. A directive (# SKIP, # TODO, # time=) is an unescaped #
+// and is stripped by the line pattern before decoding, never part of the name.
+func TestDecodeTAPName(t *testing.T) {
+	for _, tc := range []struct{ escaped, want string }{
+		{"\\#12: a \\\\ b", "#12: a \\ b"},                   // test('#12: a \\ b')        -> not ok 1 - \#12: a \\ b
+		{"tab\\\\there", "tab\there"},                        // test('tab\there')          -> not ok 3 - tab\\there (a real tab)
+		{"line\\\\nbreak", "line\nbreak"},                    // test('line\nbreak')        -> not ok 4 - line\\nbreak (a real line break)
+		{"back\\\\slash", "back\\slash"},                     // test('back\\slash')        -> not ok 4 - back\\slash
+		{"hash \\# inside", "hash # inside"},                 // test('hash # inside')      -> ok 5 - hash \# inside
+		{"literal \\\\\\# escape", "literal \\# escape"},     // test('literal \\# escape') -> not ok 5 - literal \\\# escape
+		{"skipped \\# SKIP reason", "skipped # SKIP reason"}, // ok 7 - skipped \# SKIP reason # SKIP not today
+		{"parent \\# suite", "parent # suite"},
+		{"child \\\\ nested", "child \\ nested"},
+		{"\\\\", "\\"},                   // a name of one backslash     -> ok 6 - \\
+		{"a\\\\", "a\\"},                 // a trailing backslash        -> ok - a\\
+		{"a\\\\xb", "a\\xb"},             // backslash before another letter stays
+		{"a\\\\tb", "a\tb"},              // a tab and a backslash+t both print as \\t: the control character wins
+		{"plain name", "plain name"},     // untouched
+		{"odd \\t tail", "odd \\t tail"}, // a lone backslash is kept, never guessed at
+	} {
+		if got := DecodeTAPName(tc.escaped); got != tc.want {
+			t.Errorf("DecodeTAPName(%q) = %q, want %q", tc.escaped, got, tc.want)
+		}
+	}
+}
+
+// TestParseTAPDecodesEscapedNames reads a real node v26.13.0 TAP report whose test names carry #, a backslash,
+// a tab, a line break, a literal \# and a nested suite (#778): the outcomes are keyed by the decoded names the
+// source holds, and the # SKIP directive of a real skipped test is still read as a directive, not as the name.
+func TestParseTAPDecodesEscapedNames(t *testing.T) {
+	out := `TAP version 13
+# Subtest: \#12: a \\ b
+not ok 1 - \#12: a \\ b
+  ---
+  duration_ms: 1.757301
+  ...
+# Subtest: skipped \# SKIP inside
+ok 2 - skipped \# SKIP inside # SKIP not today
+  ---
+  ...
+# Subtest: tab\\there
+not ok 3 - tab\\there
+# Subtest: line\\nbreak
+not ok 4 - line\\nbreak
+# Subtest: literal \\\# escape
+not ok 5 - literal \\\# escape
+# Subtest: parent \# suite
+    # Subtest: child \\ nested
+    not ok 1 - child \\ nested
+    1..1
+not ok 6 - parent \# suite
+1..6
+`
+	got := parseTAP(out)
+	want := map[string]bool{
+		"#12: a \\ b":                    false,
+		"skipped # SKIP inside":          true,
+		"tab\there":                      false,
+		"line\nbreak":                    false,
+		"literal \\# escape":             false,
+		"parent # suite/child \\ nested": false,
+		"parent # suite":                 false,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+}
+
 func TestParseGoJSON(t *testing.T) {
 	out := `{"Action":"run","Package":"p","Test":"TestA"}
 {"Action":"pass","Package":"p","Test":"TestA","Elapsed":0}

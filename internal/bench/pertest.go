@@ -683,6 +683,61 @@ func parseCargo(out string) map[string]bool {
 
 var tapLine = regexp.MustCompile(`^( *)(ok|not ok) \d+ - (.*?)(?: # .*)?$`)
 
+// DecodeTAPName reverses the escaping node's TAP reporter applies to a test name (#778), so an outcome read from
+// the report is keyed by the name the source holds. node's tapEscape (lib/internal/test_runner/reporters/tap.js)
+// writes \b \f \t \n \r \v as a backslash and a letter, then doubles every backslash — so a control character
+// prints as two backslashes and a letter — doubles a lone backslash, and writes # as \#. A directive (# SKIP,
+// # TODO, # time=) is an unescaped # and is stripped by the line pattern before decoding, never part of the name.
+// The mapping is lossy where node's own output collides: a tab and a backslash followed by t both print as \\t,
+// and the control character is the reading kept here.
+func DecodeTAPName(name string) string {
+	var b strings.Builder
+	for i := 0; i < len(name); {
+		if name[i] != '\\' || i+1 >= len(name) {
+			b.WriteByte(name[i])
+			i++
+			continue
+		}
+		switch name[i+1] {
+		case '\\':
+			if i+2 < len(name) && strings.IndexByte("bftnrv", name[i+2]) >= 0 {
+				b.WriteByte(tapControl(name[i+2]))
+				i += 3
+			} else {
+				b.WriteByte('\\')
+				i += 2
+			}
+		case '#':
+			b.WriteByte('#')
+			i += 2
+		default:
+			// A lone backslash node never prints: keep it and the character after it as they are.
+			b.WriteByte('\\')
+			i++
+		}
+	}
+	return b.String()
+}
+
+// tapControl is the control character a TAP escape letter stands for: b backspace, f form feed, t tab,
+// n line feed, r carriage return, v vertical tab.
+func tapControl(letter byte) byte {
+	switch letter {
+	case 'b':
+		return '\b'
+	case 'f':
+		return '\f'
+	case 't':
+		return '\t'
+	case 'n':
+		return '\n'
+	case 'r':
+		return '\r'
+	default:
+		return '\v'
+	}
+}
+
 // parseTAP reads node's TAP output; nested subtests are named parent/child by indentation.
 func parseTAP(out string) map[string]bool {
 	res := map[string]bool{}
@@ -696,7 +751,7 @@ func parseTAP(out string) map[string]bool {
 		if m == nil {
 			continue
 		}
-		indent, ok, name := len(m[1]), m[2] == "ok", strings.TrimSpace(m[3])
+		indent, ok, name := len(m[1]), m[2] == "ok", DecodeTAPName(strings.TrimSpace(m[3]))
 		// Children are printed before their parent: name them once the parent line arrives.
 		var children []frame
 		for len(pending) > 0 && pending[len(pending)-1].indent > indent {
