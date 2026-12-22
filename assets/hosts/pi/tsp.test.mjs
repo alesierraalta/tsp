@@ -98,6 +98,9 @@ const { default: tppExtension,
   CHILD_ENV_GUARD,
   PARENT_SESSION_ENV,
   MAX_DELEGATED_RUNS,
+  BASH_TIMEOUT_CEILING_SECONDS,
+  BASH_TIMEOUT_CEILING_ENV,
+  bashTimeoutCeilingFromEnv,
   rememberDelegatedRun,
   recordDelegatedRun,
   childPiBrief,
@@ -304,6 +307,7 @@ function offerHarness(opts = {}) {
   // shown is what the status line read at the moment each dialog opened: the line exists to show the debt while
   // the question is open, and every later paint happens after the answer has already settled it.
   const asked = [], sent = [], calls = [], notes = [], statuses = [], widgets = [], checkEnvs = [], shown = [], envs = [], recorded = [], piSpawns = [];
+  const boundedTimeouts = [], toolResults = [];
   // findings maps a findings subcommand to the child it answers with; a missing one answers exit 0, no output.
   // check is the pre-offer `tsp check --json` the offer derives its verdict from; the default names one run to plan.
   const exec = async (argv, o) => {
@@ -345,6 +349,25 @@ function offerHarness(opts = {}) {
   // The installed test-strategy skill is faked unless a test needs the real resolution: the offer harness reads no files.
   const skill = skillPath ?? (() => "/pi/agent/skills/test-strategy/SKILL.md");
   tppExtension(pi, { optedOut: () => optedOut, env: delegatedChild ? { ...env, [CHILD_ENV_GUARD]: "1" } : env, exec, head, probe, record, spawnPi: fakeSpawnPi, signal, childTimeoutMs, skillPath: skill });
+  // Wrap the tool handlers to record what the extension changed: the timeout it clamped and the content it appended.
+  const origToolCall = handlers.tool_call;
+  if (origToolCall) {
+    handlers.tool_call = async (event, ctx) => {
+      const before = event.input?.timeout;
+      const result = await origToolCall(event, ctx);
+      if (event.input?.timeout !== before) boundedTimeouts.push({ toolCallId: event.toolCallId, before, after: event.input.timeout });
+      return result;
+    };
+  }
+  const origToolResult = handlers.tool_result;
+  if (origToolResult) {
+    handlers.tool_result = async (event, ctx) => {
+      const result = await origToolResult(event, ctx);
+      const content = result?.content ?? event.content;
+      toolResults.push({ toolCallId: event.toolCallId, content: Array.isArray(content) ? content : [{ type: "text", text: String(content ?? "") }] });
+      return result;
+    };
+  }
   // The cancellable loader the run shows while the child works: the harness presses Escape when a test asks it to.
   const screens = [];
   const pressEscape = () => { for (const screen of screens) if (!screen.finished()) screen.component.handleInput?.("escape"); };
@@ -368,17 +391,19 @@ function offerHarness(opts = {}) {
     await handlers.before_agent_start?.({ type: "before_agent_start", messageType: "user", prompt }, ctx);
     for (const message of usage) await handlers.message_end?.({ type: "message_end", message }, ctx);
     for (let i = 0; i < compactions; i++) await handlers.session_compact?.({ type: "session_compact", reason: "threshold" }, ctx);
-    for (const [toolName, path, isError = false, output = ""] of edits) {
-      const input = toolName === "bash" ? { command: path } : { path };
+    for (const [i, [toolName, path, isError = false, output = "", timeout]] of edits.entries()) {
+      const input = toolName === "bash" ? { command: path, ...(timeout !== undefined ? { timeout } : {}) } : { path };
       const content = output === "" ? [] : [{ type: "text", text: output }];
-      await handlers.tool_result({ type: "tool_result", toolName, input, isError, content }, ctx);
+      const toolCallId = `call-${i}`;
+      await handlers.tool_call?.({ type: "tool_call", toolName, toolCallId, input }, ctx);
+      const result = await handlers.tool_result({ type: "tool_result", toolName, toolCallId, input, isError, content }, ctx);
     }
     // An aborted run skips the actionable boundary, as Pi does.
     const proposal = aborted ? undefined : await beforeSettle();
     await handlers.agent_settled({ type: "agent_settled", aborted }, ctx);
     return proposal;
   };
-  return { asked, sent, calls, checkEnvs, notes, statuses, shown, widgets, entries, envs, recorded, piSpawns, screens, pressEscape, run, start, shutdown, beforeSettle };
+  return { asked, sent, calls, checkEnvs, notes, statuses, shown, widgets, entries, envs, recorded, piSpawns, screens, pressEscape, run, start, shutdown, beforeSettle, boundedTimeouts, toolResults };
 }
 
 // The check's argv: one object of output, the turn's own base commit, and one --paths per path.
@@ -599,6 +624,68 @@ test("no question when the run touched no source: tests, docs, config, failed ed
   await h.run("tests and docs", [["edit", "a_test.go"], ["write", "src/a.test.ts"], ["edit", "tests/x.py"], ["edit", "README.md"], ["write", "config.json"], ["edit", "a.go", true]]);
   await h.run("just reading", []);
   assert.deepEqual(h.asked, []);
+});
+
+// #769: while a TSP run is active, the extension bounds each bash command's timeout to a ceiling (default 10
+// minutes). Pi's bash tool reads the timeout in SECONDS; a model passing 120000 thinking milliseconds gets ~33
+// hours and a hanging test holds the run forever. The ceiling applies when the timeout is missing or larger;
+// a smaller value is kept. Outside a TSP run nothing changes.
+test("bash timeout ceiling: defaults to 10 minutes, one env var changes it", () => {
+  assert.equal(bashTimeoutCeilingFromEnv({}), 600);
+  assert.equal(bashTimeoutCeilingFromEnv({ TSP_BASH_TIMEOUT_CEILING_SECONDS: "30" }), 30);
+  assert.equal(bashTimeoutCeilingFromEnv({ TSP_BASH_TIMEOUT_CEILING_SECONDS: "0" }), 600, "zero is unusable");
+  assert.equal(bashTimeoutCeilingFromEnv({ TSP_BASH_TIMEOUT_CEILING_SECONDS: "abc" }), 600, "non-numeric is unusable");
+  assert.equal(bashTimeoutCeilingFromEnv({ TSP_BASH_TIMEOUT_CEILING_SECONDS: "-5" }), 600, "negative is unusable");
+});
+
+test("bash timeout ceiling: bounds a missing or oversized timeout during a TSP run, keeps a smaller one", async () => {
+  // A TSP run is active: the prompt is "haz el TSP".
+  const h = offerHarness({ env: { TSP_BASH_TIMEOUT_CEILING_SECONDS: "30" } });
+  await h.run("haz el TSP", [["bash", "sleep 120", false, "", 120]]);
+  // The tool_call handler clamped the timeout from 120 to 30 before execution.
+  // The tool_result sees the clamped input.
+  assert.equal(h.boundedTimeouts.length, 1, "one bash call was bounded");
+  assert.equal(h.boundedTimeouts[0].before, 120);
+  assert.equal(h.boundedTimeouts[0].after, 30);
+});
+
+test("bash timeout ceiling: a smaller timeout is kept, a missing one is set", async () => {
+  const h = offerHarness({ env: { TSP_BASH_TIMEOUT_CEILING_SECONDS: "30" } });
+  await h.run("haz el TSP", [
+    ["bash", "sleep 5", false, "", 5],    // smaller than ceiling: kept
+    ["bash", "sleep 120"],                 // missing timeout: set to ceiling
+  ]);
+  assert.equal(h.boundedTimeouts.length, 1, "only the missing timeout was bounded");
+  assert.equal(h.boundedTimeouts[0].before, undefined);
+  assert.equal(h.boundedTimeouts[0].after, 30);
+});
+
+test("bash timeout ceiling: outside a TSP run nothing changes", async () => {
+  const h = offerHarness({ env: { TSP_BASH_TIMEOUT_CEILING_SECONDS: "30" } });
+  await h.run("just a normal turn", [["bash", "sleep 120", false, "", 120]]);
+  assert.equal(h.boundedTimeouts.length, 0, "no bounding outside a TSP run");
+});
+
+test("bash timeout ceiling: when the ceiling is reached the agent is told a test probably hangs", async () => {
+  const h = offerHarness({ env: { TSP_BASH_TIMEOUT_CEILING_SECONDS: "30" } });
+  // Simulate: tool_call bounds the timeout, then tool_result reports a timeout error.
+  await h.run("haz el TSP", [["bash", "sleep 120", true, "Command timed out after 30 seconds"]]);
+  // The tool_result handler should have appended the ceiling message to the content.
+  const result = h.toolResults.find((r) => r.toolCallId === "call-0");
+  assert.ok(result, "tool_result was recorded");
+  const text = result.content.map((c) => c.text ?? "").join("\n");
+  assert.match(text, /did not finish within the 30s ceiling/, "the agent is told the command did not finish in the ceiling time");
+  assert.match(text, /test probably hangs/, "the agent is told a test probably hangs");
+  assert.match(text, /fix that test first/, "the agent is told to fix that test first");
+});
+
+test("bash timeout ceiling: other errors are not repeated", async () => {
+  const h = offerHarness({ env: { TSP_BASH_TIMEOUT_CEILING_SECONDS: "30" } });
+  await h.run("haz el TSP", [["bash", "false", true, "Command failed with exit code 1"]]);
+  const result = h.toolResults.find((r) => r.toolCallId === "call-0");
+  const text = result.content.map((c) => c.text ?? "").join("\n");
+  assert.doesNotMatch(text, /ceiling/, "no ceiling message for a non-timeout error");
+  assert.doesNotMatch(text, /test probably hangs/, "no ceiling message for a non-timeout error");
 });
 
 // A repository the offer reads directly, so a change made by a shell command is seen as well as one made through

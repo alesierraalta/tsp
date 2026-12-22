@@ -162,6 +162,19 @@ const CASES = [
       prompts: ["commit second"],
     },
     want: (r) => offers(r).length === 1 && r.settled >= 2 },
+  // #769: during a TSP run, the extension bounds each bash command's timeout to the ceiling. A scripted bash
+  // command that would sleep far longer (120 seconds) is stopped by a short ceiling (2 seconds) set through the
+  // environment variable, and the tool result tells the agent a test probably hangs.
+  { name: "a bash command that would sleep far longer is stopped by the TSP-run timeout ceiling (#769)",
+    env: { TSP_BASH_TIMEOUT_CEILING_SECONDS: "2" },
+    script: [
+      edit("src/add.js"),
+      { tool: "bash", args: { command: "sleep 120", timeout: 120 }, requiresToolText: "test probably hangs" },
+      text("waited"),
+    ],
+    prompts: ["haz el TSP"], answer: () => "No",
+    want: (r) => r.settled >= 1,
+  },
 
 ];
 

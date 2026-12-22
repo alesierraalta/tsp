@@ -291,9 +291,22 @@ export function childTimeoutFromEnv(env: Readonly<Record<string, string | undefi
   const ms = Number(raw);
   return Number.isSafeInteger(ms) && ms > 0 ? ms : CHILD_TIMEOUT_MS;
 }
+
+/** The bash timeout ceiling: a positive whole number of seconds, or the default when unset or unusable (#769). */
+export function bashTimeoutCeilingFromEnv(env: Readonly<Record<string, string | undefined>>): number {
+  const raw = env[BASH_TIMEOUT_CEILING_ENV]?.trim() ?? "";
+  if (!/^\d+$/.test(raw)) return BASH_TIMEOUT_CEILING_SECONDS;
+  const secs = Number(raw);
+  return Number.isSafeInteger(secs) && secs > 0 ? secs : BASH_TIMEOUT_CEILING_SECONDS;
+}
 export const MAX_SUMMARY_CHARS = 2000;
 const MAX_SUMMARY_FIELD_CHARS = 400;
 export const MAX_AUTO_ATTEMPTS = 2;
+/** Ceiling (seconds) on each bash command's timeout while a TSP run is active (#769): a model that passes 120000
+ * thinking milliseconds gets 10 minutes, not 33 hours. One constant, one env var to change it. */
+export const BASH_TIMEOUT_CEILING_SECONDS = 10 * 60;
+/** The env var that changes the bash timeout ceiling, in whole seconds. Unset or unusable falls back to the default. */
+export const BASH_TIMEOUT_CEILING_ENV = "TSP_BASH_TIMEOUT_CEILING_SECONDS";
 const MAX_TRACKED_WORKTREES = 32;
 const MAX_TRACKED_BRANCHES = 16;
 const MAX_TRACKED_CONTENT = 16;
@@ -495,7 +508,7 @@ export function pendingDelegatedRun(env: Readonly<Record<string, string | undefi
  * check did not accept handed the parent a debt it then read as work, so the child that can still close it is the
  * one told to keep working until the decision is `none`.
  */
-export function childPiBrief(changedPaths: readonly string[], skillFile: string = "", since: string = "", worktree: string = ""): string {
+export function childPiBrief(changedPaths: readonly string[], skillFile: string = "", since: string = "", worktree: string = "", ceilingSeconds: number = BASH_TIMEOUT_CEILING_SECONDS): string {
   const paths = changedPaths.length > 0 ? changedPaths.join(", ") : "(working tree changes)";
   const spec = skillFile === "" ? `${SKILL_NAME}/SKILL.md` : skillFile;
   const gate = `\`tsp check --json --cwd ${worktree === "" ? "." : worktree}${since === "" ? "" : ` --since ${since}`}\``;
@@ -504,6 +517,8 @@ export function childPiBrief(changedPaths: readonly string[], skillFile: string 
     `Before you finish, run ${gate} yourself: it is the gate the run is judged by, so keep working while it ` +
     "reports debt, and stop only when its decision is `none` or when you can say in your last message which debt " +
     "remains and why it cannot be closed. " +
+    `Every bash command you run has its timeout capped at ${ceilingSeconds} seconds (set via $${BASH_TIMEOUT_CEILING_ENV}); ` +
+    "if a command's timeout is missing or larger, set it to that value, because Pi reads it in seconds and a test that hangs would hold this run forever. " +
     "Finish cleanly, and do not run `git commit`: the run that judges this work reads the commit it started from.";
 }
 
@@ -568,6 +583,9 @@ export function childPiEnv(base: Readonly<Record<string, string | undefined>>, r
     env[key] = value;
   }
   env[CHILD_ENV_GUARD] = "1";
+  // #769: the child has no extensions, so it cannot clamp bash timeouts itself; it learns the ceiling from this
+  // variable and from the brief's instruction.
+  env[BASH_TIMEOUT_CEILING_ENV] = String(bashTimeoutCeilingFromEnv(base));
   if (runId !== undefined) env[RUN_ID_ENV] = runId;
   return env;
 }
@@ -3154,6 +3172,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   let errorNotified = false; // a policy that could not be read is reported once, without becoming debt
   let tspRun = false;
   let tspRequested = false; // true only when TSP was explicitly requested (command, prompt, or extension's own round/commit message) — never from reading a skill file
+  const boundedBashCalls = new Set<string>(); // bash toolCallIds whose timeout this extension clamped to the ceiling (#769)
   let feedbackGiven = false; // the agent already submitted this run's feedback itself, so asking again counts it twice
   let feedbackRun = false;
   let fixRun = false;
@@ -3804,7 +3823,36 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     // A headless session still needs it: the repository's requirement reaches the agent through the boundary.
     turn = child || optedOut(ctx.cwd) || feedbackRun || fixRun || tspRun ? undefined : openTurn(ctx.cwd);
   });
+  // #769: while a TSP run is active, bound each bash command's timeout to the ceiling. Pi's bash tool takes the
+  // timeout in SECONDS, and a model that passes 120000 thinking milliseconds gets ~33 hours; a hanging test then
+  // holds the run forever. The ceiling applies when the timeout is missing or larger than it; a smaller value is
+  // kept. Outside a TSP run nothing changes.
+  pi.on("tool_call", (event, ctx) => {
+    if (event.toolName !== "bash" || !tspRun) return;
+    const input = event.input as { command?: unknown; timeout?: unknown };
+    if (typeof input.command !== "string") return;
+    const ceiling = bashTimeoutCeilingFromEnv(env);
+    const current = typeof input.timeout === "number" && Number.isFinite(input.timeout) && input.timeout > 0 ? input.timeout : undefined;
+    if (current === undefined || current > ceiling) {
+      input.timeout = ceiling;
+      boundedBashCalls.add(event.toolCallId);
+    }
+  });
   pi.on("tool_result", (event, ctx) => {
+    // #769: when a bash command this extension clamped to the ceiling did not finish in that time, tell the agent
+    // what happened and what to do first. Other errors (non-zero exit, abort) are not repeated.
+    let patch: { content: unknown[] } | undefined;
+    if (boundedBashCalls.has(event.toolCallId)) {
+      boundedBashCalls.delete(event.toolCallId);
+      if (event.isError) {
+        const ceiling = bashTimeoutCeilingFromEnv(env);
+        const blocks = Array.isArray(event.content) ? event.content : [{ type: "text", text: String(event.content ?? "") }];
+        const text = blocks.map((b) => (b && typeof b === "object" && typeof (b as { text?: unknown }).text === "string" ? (b as { text: string }).text : "")).join("\n");
+        if (/timed out/i.test(text)) {
+          patch = { content: [...blocks, { type: "text", text: `\n\nThe command did not finish within the ${ceiling}s ceiling applied during the TSP run. A test probably hangs — fix that test first.` }] };
+        }
+      }
+    }
     if (typeof event.toolName === "string" && TOOL_NAME_RE.test(event.toolName)) {
       usage.toolCalls += 1;
       if (event.isError) usage.toolErrors += 1;
@@ -3826,6 +3874,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     if (!event.isError && submitsFeedback(event.toolName, event.input, event.content)) feedbackGiven = true;
     const path = (event.input as { path?: unknown }).path;
     if ((event.toolName === "edit" || event.toolName === "write") && !event.isError && typeof path === "string") edited.add(path);
+    return patch;
   });
   pi.on("agent_before_settle", async (event, ctx) => {
     // Without a UI nobody can answer the offer's question, so only the repository's own requirement runs, and it
@@ -3942,7 +3991,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       }
       return;
     }
-    const brief = childPiBrief(changedPaths, skillFile, since, worktree);
+    const brief = childPiBrief(changedPaths, skillFile, since, worktree, bashTimeoutCeilingFromEnv(env));
     const argv = buildChildPiArgs(brief, skillFile);
     const envForChild = childPiEnv(env, runId);
     // Cancellation is the user's, and agent_settled runs with no turn active, so `ctx.signal` is not the answer

@@ -24,14 +24,23 @@ const notCovered = (file) => JSON.stringify({ state: "not_covered", gate: "ask",
 
 /** Loop continuations other than the per-run summary: what an in-session TSP loop sent to the agent. */
 const continuations = (r) => r.users.filter((u) => TSP_CONTINUATION_PREFIXES.some((p) => u.startsWith(p)) && !u.startsWith("TSP summary")).length;
-/** The status line showed a debt or an open question at some point. */
-const owedVisible = (r) => statuses(r).some((s) => typeof s === "string" && /^tsp: (owed|ask|required)\b/.test(s));
+/**
+ * The status line's LAST value still says TSP is owed, required or an open question. A status shown earlier in the
+ * session (e.g. "tsp: required" before a failed run) and then cleared does not count: what matters is what the user
+ * is left with at the end.
+ */
+const owedVisible = (r) => {
+  const sts = statuses(r).filter((s) => typeof s === "string");
+  const last = sts[sts.length - 1];
+  return typeof last === "string" && /^tsp: (owed|ask|required)\b/.test(last);
+};
 const effects = (r) => ({
   offers: offers(r).length,
   isolated: isolatedRuns(r),
   inSession: tspRuns(r),
   continuations: continuations(r),
   statuses: statuses(r).filter((s) => typeof s === "string"),
+  lastStatus: statuses(r).filter((s) => typeof s === "string").pop(),
   checks: checks(r),
   settled: r.settled,
   users: r.users.map((u) => u.slice(0, 48)),
@@ -111,9 +120,10 @@ const SCENARIOS = [
       prompts: ["change in the other worktree"],
     },
     notSkipped: (r) => offers(r).length > 0 || isolatedRuns(r) > 0 || owedVisible(r) },
-  // g/h/i: #759 — a run that ends without a verdict (timeout, unjudgeable tests) leaves the change owed: visible in
-  // the status line, retried on the next turn, and kept across a resume. The failed run itself does not count; what
-  // counts is a retry, an offer, a verified run, or the debt visible afterwards.
+  // g/h/i: #759 — a run that ends without a verdict (timeout, unjudgeable tests) leaves the change owed. The failed
+  // run itself does not count; what counts is what the user is left with AFTER the failure: a retry, an offer in a
+  // later turn, or a status line whose LAST value still says TSP is owed or required. For i, only effects after the
+  // resume count.
   { name: "g: an automatic run ends by timeout (short TSP_CHILD_TIMEOUT_MS), then another turn (#759)",
     kind: "skip", files: { ".tsp.json": '{"gate":"always"}\n' }, env: { TSP_CHILD_TIMEOUT_MS: "50" },
     script: [edit("src/add.js"), text(), ...fillers], prompts: ["change it", "anything new?"], answer: () => "No",
@@ -128,7 +138,11 @@ const SCENARIOS = [
     tsp: { redcheck: [{ out: "redcheck: cannot run the suite", exit: 1 }] },
     script: [edit("src/add.js"), text(), ...fillers], prompts: ["change it"], answer: () => "No",
     then: { script: [text("resumed")], prompts: ["resumed session?"] },
-    notSkipped: (r) => offers(r).length > 0 || isolatedRuns(r) > 1 || owedVisible(r) },
+    // Only the resume phase (phaseResults[1]) counts: what the user is left with after the resume.
+    notSkipped: (r) => {
+      const after = r.phaseResults?.[1] ?? r;
+      return offers(after).length > 0 || isolatedRuns(after) > 0 || owedVisible(after);
+    } },
 
   // --- NOISE scenarios ------------------------------------------------------
   { name: "j: a turn without any change", kind: "noise", allow: 0,
@@ -186,11 +200,14 @@ for (const c of SCENARIOS.filter((x) => !filter || x.name.includes(filter))) {
   const withAnswer = (x) => ({ ...x, answer: x.answer ?? (() => "No") });
   const phases = [withAnswer(c), ...(c.then ? [withAnswer({ ...c, ...c.then })] : [])];
   let r;
+  const phaseResults = [];
   for (const [i, phase] of phases.entries()) {
     if (i > 0 && c.between) c.between(sb);
     const part = await (phase.mode === "json" ? runJson : runRpc)(phase, sb, { persist: phases.length > 1, cont: i > 0, gentle: c.gentle });
+    phaseResults.push(part);
     r = r ? { ...part, ui: [...r.ui, ...part.ui], users: [...r.users, ...part.users], events: new Set([...r.events, ...part.events]), settled: r.settled + part.settled, aborted: [...r.aborted, ...part.aborted] } : part;
   }
+  r.phaseResults = phaseResults;
   r.seen = readLines(join(sb.dir, "seen.jsonl")).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } });
   const e = effects(r);
   let verdict;
@@ -205,7 +222,7 @@ for (const c of SCENARIOS.filter((x) => !filter || x.name.includes(filter))) {
     falseQuestions += fq;
   }
   console.log(`${verdict.padEnd(20)} ${c.name}`);
-  console.log(`                     offers=${e.offers} isolated-runs=${e.isolated} in-session-runs=${e.inSession} loop-continuations=${e.continuations} statuses=${JSON.stringify(e.statuses)} check-calls=${e.checks} settled=${e.settled}`);
+  console.log(`                     offers=${e.offers} isolated-runs=${e.isolated} in-session-runs=${e.inSession} loop-continuations=${e.continuations} statuses=${JSON.stringify(e.statuses)} last-status=${JSON.stringify(e.lastStatus)} check-calls=${e.checks} settled=${e.settled}`);
   console.log(`                     users=${JSON.stringify(e.users)}`);
   rmSync(sb.dir, { recursive: true, force: true });
 }
