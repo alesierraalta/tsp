@@ -9,8 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/alesierraalta/tsp/internal/surface"
 )
 
 func digest(body string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(body))) }
@@ -392,101 +395,167 @@ func rustBody(source, name string) (string, string) {
 	return "", ""
 }
 
-func nodeBody(source, name string) (string, string) {
-	type ancestor struct {
-		name string
-		end  int
+// nodeAncestor is one describe call whose body still holds the scan position: its name and the
+// position of its closing paren.
+type nodeAncestor struct {
+	name string
+	end  int
+}
+
+// nodeTitles prunes the describe parents whose call ended before pos and returns the surviving
+// stack plus the full title a call carries: the parent names and its own literal.
+func nodeTitles(parents []nodeAncestor, pos int, literal string) ([]nodeAncestor, []string) {
+	for len(parents) > 0 && parents[len(parents)-1].end < pos {
+		parents = parents[:len(parents)-1]
 	}
-	var parents []ancestor
+	var titles []string
+	for _, p := range parents {
+		titles = append(titles, p.name)
+	}
+	return parents, append(titles, literal)
+}
+
+// nodeNameMatches reports whether the full title a call carries is the requested test name, joined
+// by a space or by a slash.
+func nodeNameMatches(titles []string, name string) bool {
+	return strings.Join(titles, " ") == name || strings.Join(titles, "/") == name
+}
+
+func nodeBody(source, name string) (string, string) {
+	var parents []nodeAncestor
+	var titles []string
+	spans := surface.JSSkipSpans(source)
 	for i := 0; i < len(source); {
-		if source[i] == '\'' || source[i] == '"' || source[i] == '`' {
-			i = quotedEnd(source, i)
-			continue
-		}
-		if end := commentEnd(source, i); end != i {
+		if end := skipSpan(spans, i); end != i {
 			i = end
 			continue
 		}
-		start := i
-		if !((source[i] >= 'a' && source[i] <= 'z') || (source[i] >= 'A' && source[i] <= 'Z') || source[i] == '_' || source[i] == '$') {
-			i++
+		word, call, literal, next, ok := nodeCallAt(source, spans, i)
+		if !ok {
+			i = next
 			continue
 		}
+		parents, titles = nodeTitles(parents, i, literal)
+		if word == "describe" {
+			if end, found := nodeCallEnd(source, spans, call); found {
+				parents = append(parents, nodeAncestor{literal, end})
+			}
+			i = next
+			continue
+		}
+		if !nodeNameMatches(titles, name) {
+			i = next
+			continue
+		}
+		if end, found := nodeCallEnd(source, spans, call); found {
+			prefix := strings.TrimRight(source[:i], " \t")
+			lines := strings.Split(prefix, "\n")
+			promise := commentPromise(lines[:len(lines)-1], "//")
+			return source[call : end+1], promise
+		}
+		i = next
+	}
+	return "", ""
+}
+
+// nodeCallAt reads the test, it or describe call opening at pos: the keyword, the position of its
+// open paren, the decoded name literal and the position the outer scan resumes at. ok is false when
+// pos does not open such a call; next is then one char further when pos is not an identifier start
+// and past the word otherwise, which is where the old single-function scan continued from.
+func nodeCallAt(source string, spans []surface.JSSpan, pos int) (word string, call int, literal string, next int, ok bool) {
+	next = pos + 1
+	if !isNodeIdentStart(source[pos]) {
+		return "", 0, "", next, false
+	}
+	start := pos
+	i := pos + 1
+	for i < len(source) && isNodeIdentPart(source[i]) {
 		i++
-		for i < len(source) && ((source[i] >= 'a' && source[i] <= 'z') || (source[i] >= 'A' && source[i] <= 'Z') || (source[i] >= '0' && source[i] <= '9') || source[i] == '_' || source[i] == '$') {
-			i++
-		}
-		word := source[start:i]
-		if word != "test" && word != "it" && word != "describe" {
+	}
+	next = i
+	word = source[start:i]
+	if word != "test" && word != "it" && word != "describe" {
+		return "", 0, "", next, false
+	}
+	j := skipNodeSpace(source, i)
+	if j >= len(source) || source[j] != '(' {
+		return "", 0, "", next, false
+	}
+	call = j
+	j = skipNodeSpace(source, j+1)
+	if j >= len(source) || (source[j] != '\'' && source[j] != '"' && source[j] != '`') {
+		return "", 0, "", next, false
+	}
+	end := skipSpan(spans, j)
+	if end <= j+1 {
+		return "", 0, "", next, false
+	}
+	return word, call, decodeNodeLiteral(source[j+1:end-1], source[j]), next, true
+}
+
+// nodeCallEnd finds the paren closing the call opened at call, skipping the literal and comment
+// spans so parens inside strings, templates, comments and regular expressions never unbalance the
+// count. found is false when the call never closes before the end of the source.
+func nodeCallEnd(source string, spans []surface.JSSpan, call int) (end int, found bool) {
+	depth := 0
+	for k := call; k < len(source); k++ {
+		if e := skipSpan(spans, k); e != k {
+			k = e - 1
 			continue
 		}
-		j := i
-		for j < len(source) && strings.ContainsRune(" \t\r\n", rune(source[j])) {
-			j++
+		if source[k] == '(' {
+			depth++
 		}
-		if j >= len(source) || source[j] != '(' {
-			continue
-		}
-		call := j
-		j++
-		for j < len(source) && strings.ContainsRune(" \t\r\n", rune(source[j])) {
-			j++
-		}
-		if j >= len(source) || (source[j] != '\'' && source[j] != '"' && source[j] != '`') {
-			continue
-		}
-		end := quotedEnd(source, j)
-		literal := source[j+1 : end-1]
-		var decoded strings.Builder
-		for remaining := literal; remaining != ""; {
-			value, _, tail, err := strconv.UnquoteChar(remaining, source[j])
-			if err != nil {
-				break
-			}
-			decoded.WriteRune(value)
-			remaining = tail
-		}
-		if decoded.Len() > 0 {
-			literal = decoded.String()
-		}
-		for len(parents) > 0 && parents[len(parents)-1].end < start {
-			parents = parents[:len(parents)-1]
-		}
-		var titles []string
-		for _, p := range parents {
-			titles = append(titles, p.name)
-		}
-		titles = append(titles, literal)
-		if word != "describe" && strings.Join(titles, " ") != name && strings.Join(titles, "/") != name {
-			continue
-		}
-		depth := 0
-		for k := call; k < len(source); k++ {
-			if source[k] == '\'' || source[k] == '"' || source[k] == '`' {
-				k = quotedEnd(source, k) - 1
-				continue
-			}
-			if e := commentEnd(source, k); e != k {
-				k = e - 1
-				continue
-			}
-			if source[k] == '(' {
-				depth++
-			}
-			if source[k] == ')' {
-				depth--
-				if depth == 0 {
-					if word == "describe" {
-						parents = append(parents, ancestor{literal, k})
-						break
-					}
-					prefix := strings.TrimRight(source[:start], " \t")
-					lines := strings.Split(prefix, "\n")
-					promise := commentPromise(lines[:len(lines)-1], "//")
-					return source[call : k+1], promise
-				}
+		if source[k] == ')' {
+			depth--
+			if depth == 0 {
+				return k, true
 			}
 		}
 	}
-	return "", ""
+	return 0, false
+}
+
+// decodeNodeLiteral unquotes a JavaScript name literal: escapes that do not decode leave the raw
+// text in place.
+func decodeNodeLiteral(literal string, quote byte) string {
+	var decoded strings.Builder
+	for remaining := literal; remaining != ""; {
+		value, _, tail, err := strconv.UnquoteChar(remaining, quote)
+		if err != nil {
+			break
+		}
+		decoded.WriteRune(value)
+		remaining = tail
+	}
+	if decoded.Len() > 0 {
+		return decoded.String()
+	}
+	return literal
+}
+
+func skipNodeSpace(source string, j int) int {
+	for j < len(source) && strings.ContainsRune(" \t\r\n", rune(source[j])) {
+		j++
+	}
+	return j
+}
+
+func isNodeIdentStart(c byte) bool {
+	return c == '_' || c == '$' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isNodeIdentPart(c byte) bool {
+	return isNodeIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+// skipSpan returns the end of the string, template, comment or regular expression span that starts
+// at or contains pos, or pos itself when pos is code. The spans come from the surface lexer, which
+// knows regular expressions and nested template literals; quotedEnd and commentEnd do not.
+func skipSpan(spans []surface.JSSpan, pos int) int {
+	i := sort.Search(len(spans), func(i int) bool { return spans[i].End > pos })
+	if i < len(spans) && spans[i].Start <= pos {
+		return spans[i].End
+	}
+	return pos
 }
