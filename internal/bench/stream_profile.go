@@ -22,9 +22,12 @@ import (
 //     largest prompt of one assistant message, tool calls by tool name, and tool errors from the
 //     isError flag a tool execution end carries. Pi's stream has no first-token timestamp.
 //   - codex: tool calls by item type only; its turn usage sums the turn's model calls, so no
-//     per-call peak, timing, or tool error marker is recorded.
-//   - agy: tool calls by tool name only; it reports no usage, timing, or tool error marker.
-//   - compactions: no inspected stream marks them, so the field stays not recorded.
+//     per-call peak, timing, or tool error marker is recorded, and compactions stay not recorded.
+//   - agy: tool calls by tool name only; it reports no usage, timing, tool error marker, or
+//     compaction marker.
+//   - compactions: claude marks them with a system event of subtype compact_boundary; pi with a
+//     compaction_end event that carries a result (not an aborted or failed one). A parsed stream
+//     of either runner without a marker records zero.
 type StreamProfile struct {
 	TimeToFirstToken *float64       `json:"time_to_first_token_seconds,omitempty"`
 	APITime          *float64       `json:"api_time_seconds,omitempty"`
@@ -74,6 +77,14 @@ func (p *StreamProfile) recordToolCall(name string) {
 
 // recordToolCalls marks tool calls as recorded without counting any.
 func (p *StreamProfile) recordToolCalls() { p.recordToolCall("") }
+
+// recordCompaction counts one compaction the stream marked.
+func (p *StreamProfile) recordCompaction() {
+	if p.Compactions == nil {
+		p.Compactions = new(int)
+	}
+	*p.Compactions++
+}
 
 // toolResult records a tool result's error flag when the stream carries one; a result without the
 // flag says nothing either way.

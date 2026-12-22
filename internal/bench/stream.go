@@ -161,6 +161,9 @@ func parseStream(r io.Reader, scope skillScope) AgentResult {
 		switch ev.Type {
 		case "system":
 			reads.markRecognized()
+			if ev.Subtype == "compact_boundary" {
+				out.Profile.recordCompaction()
+			}
 		case "user":
 			reads.markRecognized()
 			for _, c := range ev.Message.Content {
@@ -217,6 +220,10 @@ func parseStream(r io.Reader, scope skillScope) AgentResult {
 		for _, u := range messageUsage {
 			out.Tokens.Add(u.tokens())
 		}
+	}
+	// A claude stream marks compactions with a system event; a parsed stream without one records zero.
+	if out.Profile.Compactions == nil {
+		out.Profile.Compactions = new(int)
 	}
 	out.SkillReads = reads.result(sc.Err())
 	return out

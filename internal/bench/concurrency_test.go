@@ -15,7 +15,7 @@ func TestScheduleKeepsCaseOrderWhateverTheCompletionOrder(t *testing.T) {
 		var mu sync.Mutex
 		var started int
 		var peak int
-		got := schedule(names, workers, func(i int, name string) Result {
+		got := schedule(names, workers, func(i int, name string, queueWait float64) Result {
 			mu.Lock()
 			started++
 			if started > peak {
@@ -42,7 +42,7 @@ func TestScheduleKeepsCaseOrderWhateverTheCompletionOrder(t *testing.T) {
 // One case blowing up must not take the others down or leave a hole in the aggregate: it is
 // recorded as a failed case, exactly like an agent that never ran.
 func TestScheduleSurvivesACaseThatPanics(t *testing.T) {
-	got := schedule([]string{"a", "b", "c"}, 3, func(i int, name string) Result {
+	got := schedule([]string{"a", "b", "c"}, 3, func(i int, name string, queueWait float64) Result {
 		if name == "b" {
 			panic("boom")
 		}

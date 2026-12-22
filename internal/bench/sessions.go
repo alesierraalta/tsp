@@ -20,7 +20,9 @@ type SessionResult struct {
 	StopReason  string   `json:"stop_reason,omitempty"`
 }
 
-func runSessions(caseDir, ws string, key Key, runOpts, opts Options, res Result) Result {
+func runSessions(caseDir, ws string, key Key, runOpts, opts Options, res Result) (out Result) {
+	// The unit's clock was opened by runOnce and travels in res.Phases; finish closes the total
+	// from it before writing result.json.
 	started := time.Now()
 	caught := map[string]bool{}
 	// observed keeps every defect some session's catch check judged, caught or not, so Diagnose reads the same
@@ -36,7 +38,9 @@ func runSessions(caseDir, ws string, key Key, runOpts, opts Options, res Result)
 		ar, attempts = runAgent(ws, key, runOpts, opts, &res, attempts)
 		r := SessionResult{Session: session, Caught: []string{}, Remaining: []string{}, Turns: res.Turns - beforeTurns, CostUSD: res.CostUSD - beforeCost, Seconds: time.Since(tick).Seconds()}
 		if !res.Failed && !res.Invalid {
+			catchStarted := phaseNow()
 			catch = Discriminate(caseDir, ws, key, opts.SuiteTimeout)
+			res.Phases.addCatchCheck(phaseNow().Sub(catchStarted).Seconds())
 			r.BrokenTests = catch.BrokenTests
 			for _, d := range key.Defects {
 				if _, ok := catch.Caught[d.ID]; ok {
@@ -77,13 +81,17 @@ func runSessions(caseDir, ws string, key Key, runOpts, opts Options, res Result)
 	res.Seconds = time.Since(started).Seconds()
 	if res.Failed {
 		res.Notes = append(res.Notes, res.FailReason)
-		return finish(res, opts, true)
+		out = finish(res, opts, true)
+		return
 	}
 	if res.Invalid {
-		return finish(res, opts, true)
+		out = finish(res, opts, true)
+		return
 	}
 	res.FinalMessage = clipFinalMessage(ar.Result)
+	scoringStarted := phaseNow()
 	res = merge(res, ScoreWorkspace(ws, key))
+	res.Phases.addScoring(phaseNow().Sub(scoringStarted).Seconds())
 	catch.Caught = map[string]bool{}
 	for id := range observed {
 		catch.Caught[id] = caught[id]
@@ -91,7 +99,8 @@ func runSessions(caseDir, ws string, key Key, runOpts, opts Options, res Result)
 	res.Catch = catch
 	res.Caught = len(caught)
 	res.Misses = Diagnose(res, key)
-	return finish(res, opts, res.Recall < 1 || res.Caught < res.Total)
+	out = finish(res, opts, res.Recall < 1 || res.Caught < res.Total)
+	return
 }
 
 // Fixed variants are overlays on the fixture. Restore the agent's tests after copying both.

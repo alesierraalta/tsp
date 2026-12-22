@@ -88,13 +88,11 @@ type piContentPart struct {
 // the session header carrying the session id, the assistant messages carrying content, usage, and
 // the stop reason, and the turn ends that count turns. The field names are Pi's wire names.
 type piEvent struct {
-	Type     string          `json:"type"`
-	ID       string          `json:"id"`
-	ToolName string          `json:"toolName"`
-	Args     json.RawMessage `json:"args"`
-	Result   struct {
-		IsError *bool `json:"isError"`
-	} `json:"result"`
+	Type                  string          `json:"type"`
+	ID                    string          `json:"id"`
+	ToolName              string          `json:"toolName"`
+	Args                  json.RawMessage `json:"args"`
+	Result                json.RawMessage `json:"result"`
 	AssistantMessageEvent struct {
 		Type     string        `json:"type"`
 		ToolCall piContentPart `json:"toolCall"`
@@ -160,7 +158,20 @@ func parsePiStream(r io.Reader, scope skillScope) AgentResult {
 			out.Profile.recordToolCall(ev.ToolName)
 		case "tool_execution_end":
 			reads.markRecognized()
-			out.Profile.toolResult(ev.Result.IsError != nil, ev.Result.IsError != nil && *ev.Result.IsError)
+			var tr struct {
+				IsError *bool `json:"isError"`
+			}
+			if len(ev.Result) > 0 {
+				_ = json.Unmarshal(ev.Result, &tr)
+			}
+			out.Profile.toolResult(tr.IsError != nil, tr.IsError != nil && *tr.IsError)
+		case "compaction_end":
+			reads.markRecognized()
+			// A compaction_end carries a result only when the compaction succeeded; an aborted or
+			// failed one has no result, so only a result counts.
+			if len(ev.Result) > 0 && string(ev.Result) != "null" {
+				out.Profile.recordCompaction()
+			}
 		case "message_update":
 			reads.markRecognized()
 			if ev.AssistantMessageEvent.Type == "toolcall_end" {
@@ -202,6 +213,10 @@ func parsePiStream(r io.Reader, scope skillScope) AgentResult {
 				out.Result = text
 			}
 		}
+	}
+	// A pi stream marks compactions with a compaction_end event; a parsed stream without one records zero.
+	if out.Profile.Compactions == nil {
+		out.Profile.Compactions = new(int)
 	}
 	out.SkillReads = reads.result(sc.Err())
 	return out

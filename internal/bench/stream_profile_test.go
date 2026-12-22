@@ -160,6 +160,47 @@ func TestStreamProfileAgyRun(t *testing.T) {
 	}
 }
 
+// Compactions: claude marks them with a system event of subtype compact_boundary; pi with a
+// compaction_end that carries a result (not an aborted or failed one). A parsed stream of either
+// runner without a marker records zero; codex and agy stay not recorded.
+func TestStreamProfileCompactions(t *testing.T) {
+	// claude: a compact_boundary system event counts; a stream without one records zero.
+	withBoundary := ParseStream(strings.NewReader(strings.Join([]string{
+		`{"type":"system","subtype":"compact_boundary"}`,
+		`{"type":"system","subtype":"init"}`,
+		`{"type":"result","subtype":"success","result":"done"}`,
+	}, "\n"))).Profile
+	if withBoundary.Compactions == nil || *withBoundary.Compactions != 1 {
+		t.Fatalf("claude compactions = %v, want 1", withBoundary.Compactions)
+	}
+	withoutBoundary := ParseStream(strings.NewReader(`{"type":"result","subtype":"success","result":"done"}`)).Profile
+	if withoutBoundary.Compactions == nil || *withoutBoundary.Compactions != 0 {
+		t.Fatalf("claude stream without marker = %v, want recorded zero", withoutBoundary.Compactions)
+	}
+	// pi: a compaction_end with a result counts; one without (aborted or failed) does not.
+	piWithResult := ParsePiStream(strings.NewReader(strings.Join([]string{
+		`{"type":"compaction_end","reason":"threshold","result":{"summary":"s"},"aborted":false}`,
+		`{"type":"compaction_end","reason":"threshold","aborted":true}`,
+		`{"type":"compaction_end","reason":"overflow","errorMessage":"failed"}`,
+	}, "\n"))).Profile
+	if piWithResult.Compactions == nil || *piWithResult.Compactions != 1 {
+		t.Fatalf("pi compactions = %v, want 1 (only the one carrying a result)", piWithResult.Compactions)
+	}
+	piWithout := ParsePiStream(strings.NewReader(`{"type":"session","id":"s"}`)).Profile
+	if piWithout.Compactions == nil || *piWithout.Compactions != 0 {
+		t.Fatalf("pi stream without marker = %v, want recorded zero", piWithout.Compactions)
+	}
+	// codex and agy do not mark compactions: the field stays not recorded.
+	codex := ParseCodexStream(strings.NewReader(`{"type":"thread.started","thread_id":"t"}`)).Profile
+	if codex.Compactions != nil {
+		t.Fatalf("codex compactions = %v, want not recorded", codex.Compactions)
+	}
+	agy := ParseAgyStream(strings.NewReader(`{"event":"init","conversation_id":"c"}`)).Profile
+	if agy.Compactions != nil {
+		t.Fatalf("agy compactions = %v, want not recorded", agy.Compactions)
+	}
+}
+
 // Merge folds retries, sessions and rounds with the run's rules: counts add up, peak context takes
 // the maximum, time to first token keeps the first attempt that has one, and API time adds up.
 func TestStreamProfileMergeRules(t *testing.T) {

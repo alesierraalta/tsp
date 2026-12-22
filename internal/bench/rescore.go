@@ -86,6 +86,7 @@ func Rescore(results string, lookup func(caseName string) (string, error), suite
 		agg.Cases = append(agg.Cases, res)
 	}
 	finalizeAggregate(&agg)
+	agg.Time = tallyTime(agg.Cases, 0, 0)
 	if err := os.MkdirAll(agg.Out, 0o755); err != nil {
 		return agg, err
 	}
