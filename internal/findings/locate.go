@@ -9,8 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/alesierraalta/tsp/internal/surface"
 )
 
 func digest(body string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(body))) }
@@ -398,12 +401,9 @@ func nodeBody(source, name string) (string, string) {
 		end  int
 	}
 	var parents []ancestor
+	spans := surface.JSSkipSpans(source)
 	for i := 0; i < len(source); {
-		if source[i] == '\'' || source[i] == '"' || source[i] == '`' {
-			i = quotedEnd(source, i)
-			continue
-		}
-		if end := commentEnd(source, i); end != i {
+		if end := skipSpan(spans, i); end != i {
 			i = end
 			continue
 		}
@@ -435,7 +435,10 @@ func nodeBody(source, name string) (string, string) {
 		if j >= len(source) || (source[j] != '\'' && source[j] != '"' && source[j] != '`') {
 			continue
 		}
-		end := quotedEnd(source, j)
+		end := skipSpan(spans, j)
+		if end <= j+1 {
+			continue
+		}
 		literal := source[j+1 : end-1]
 		var decoded strings.Builder
 		for remaining := literal; remaining != ""; {
@@ -462,12 +465,8 @@ func nodeBody(source, name string) (string, string) {
 		}
 		depth := 0
 		for k := call; k < len(source); k++ {
-			if source[k] == '\'' || source[k] == '"' || source[k] == '`' {
-				k = quotedEnd(source, k) - 1
-				continue
-			}
-			if e := commentEnd(source, k); e != k {
-				k = e - 1
+			if end := skipSpan(spans, k); end != k {
+				k = end - 1
 				continue
 			}
 			if source[k] == '(' {
@@ -489,4 +488,15 @@ func nodeBody(source, name string) (string, string) {
 		}
 	}
 	return "", ""
+}
+
+// skipSpan returns the end of the string, template, comment or regular expression span that starts
+// at or contains pos, or pos itself when pos is code. The spans come from the surface lexer, which
+// knows regular expressions and nested template literals; quotedEnd and commentEnd do not.
+func skipSpan(spans []surface.JSSpan, pos int) int {
+	i := sort.Search(len(spans), func(i int) bool { return spans[i].End > pos })
+	if i < len(spans) && spans[i].Start <= pos {
+		return spans[i].End
+	}
+	return pos
 }
