@@ -293,6 +293,10 @@ export function childTimeoutFromEnv(env: Readonly<Record<string, string | undefi
 }
 export const MAX_SUMMARY_CHARS = 2000;
 const MAX_SUMMARY_FIELD_CHARS = 400;
+export const MAX_AUTO_ATTEMPTS = 2;
+const MAX_TRACKED_WORKTREES = 32;
+const MAX_TRACKED_BRANCHES = 16;
+const MAX_TRACKED_CONTENT = 16;
 export const SKILL_NAME = "test-strategy";
 /** The plan a TSP run records into: the skill's own output, and what the brief points the child at. */
 export const PLAN_PATH = "docs/testing/test-plan.md";
@@ -882,6 +886,7 @@ export function isSourcePath(path: string): boolean {
  * worked on, not a skill being loaded; and a bash command counts only when it reads the file, not when it names it.
  */
 const SKILL_FILE = /(^|[\/\\])test-strategy[\/\\]SKILL\.md$/;
+const REPO_SKILL_PATH = /(^|\/)assets\/skills\/test-strategy\/SKILL\.md$/;
 const SKILL_BLOCK = /^<skill name="test-strategy" /;
 const FILE_READER = /^(cat|head|tail|less|more|bat|sed)$/;
 const isTspRequest = (prompt: string | undefined): boolean =>
@@ -892,12 +897,21 @@ const loopKind = (message: string): OwnMessage["kind"] => {
   if (message.startsWith(COMMIT_LEAD)) return "commit";
   return message.startsWith(FIX_LEAD) ? "fix" : "round";
 };
-function isLoadedSkill(path: string, cwd: string): boolean {
+function isLoadedSkill(path: string, cwd: string, extraRoots: readonly string[] = []): boolean {
   if (!SKILL_FILE.test(path)) return false;
-  const p = path.replace(/\\/g, "/");
+  const p = slashPath(path);
   if (!(p.startsWith("/") || p.startsWith("~") || /^[A-Za-z]:\//.test(p))) return false;
-  const root = cwd.replace(/\\/g, "/").replace(/\/+$/, "");
-  return !p.startsWith(`${root}/`) || p.startsWith(`${root}/.pi/`);
+  // A repository checkout's source copy (including in a linked worktree) is never an installed skill.
+  if (REPO_SKILL_PATH.test(p) && !p.includes("/.pi/")) return false;
+  const resolved = existsSync(path) ? canonicalRoot(path) : p;
+  for (const rawRoot of [cwd, ...extraRoots]) {
+    const root = canonicalRoot(rawRoot);
+    if (root === "") continue;
+    if ((p.startsWith(`${root}/`) && !p.startsWith(`${root}/.pi/`)) || (resolved.startsWith(`${root}/`) && !resolved.startsWith(`${root}/.pi/`))) {
+      return false;
+    }
+  }
+  return true;
 }
 /**
  * The commands one shell command runs, quoting respected: a segment ends at `;`, `|`, `&` or a newline, a quoted
@@ -991,11 +1005,13 @@ function shellSegments(command: string): string[][] {
  * wherever the read sits — while a segment that only names the file (`ls`, `stat`, `wc -c`, `grep -l`, `echo ...`) reads
  * nothing, whatever another segment does.
  */
-function loadsTspSkill(toolName: string, input: unknown, cwd: string): boolean {
+function loadsTspSkill(toolName: string, input: unknown, cwd: string, extraRoots?: () => readonly string[]): boolean {
   const { path, command } = (input ?? {}) as { path?: unknown; command?: unknown };
-  if (toolName === "read") return typeof path === "string" && isLoadedSkill(path, cwd);
+  if (toolName === "read") return typeof path === "string" && SKILL_FILE.test(path) && isLoadedSkill(path, cwd, extraRoots?.() ?? []);
   if (toolName !== "bash" || typeof command !== "string") return false;
-  return shellSegments(command).some(([verb, ...words]) => FILE_READER.test(verb) && words.some((t) => isLoadedSkill(t, cwd)));
+  if (!command.includes("SKILL.md")) return false;
+  const roots = extraRoots?.() ?? [];
+  return shellSegments(command).some(([verb, ...words]) => FILE_READER.test(verb) && words.some((t) => isLoadedSkill(t, cwd, roots)));
 }
 
 // A shell command that submits a feedback report: `tsp feedback --file <path>`, through any path to the binary.
@@ -2251,8 +2267,8 @@ export interface OfferOptions {
   signal?: AbortSignal; // optional abort signal for testing cancellation
 }
 
-/** One reading of the working tree: the commit at its head and a digest per source file it has changed. */
-export interface RepoSnapshot { head: string; files: ReadonlyMap<string, string> }
+/** One reading of the working tree: the commit at its head, optional branch name, and a digest per file changed. */
+export interface RepoSnapshot { head: string; branch?: string; files: ReadonlyMap<string, string> }
 
 /** One linked worktree of the clone, as `git worktree list --porcelain` reports it. */
 export interface WorktreeInfo { path: string; prunable: boolean }
@@ -2263,7 +2279,7 @@ export interface WorktreeInfo { path: string; prunable: boolean }
  * Undefined means the repository could not be read.
  */
 export interface RepoProbe {
-  state(cwd: string, opts?: { timeoutMs?: number }): RepoSnapshot | undefined;
+  state(cwd: string, opts?: { timeoutMs?: number; isRoot?: boolean }): RepoSnapshot | undefined;
   committed(cwd: string, from: string, to: string): readonly string[];
   /** Puts each path back as HEAD holds it (moving one HEAD lacks to backup); returns restored paths or structured result. */
   restore?(cwd: string, paths: readonly string[]): readonly string[] | RestoreResult;
@@ -2303,6 +2319,155 @@ const slashPath = (p: string): string => {
   const s = p.replace(/\\/g, "/");
   return s.length > 1 ? s.replace(/\/+$/, "") : s;
 };
+
+/** Canonical key for a worktree root: resolves symlinks on disk when present, else slash-normalized. */
+function canonicalRoot(root: string): string {
+  const trimmed = root.trim();
+  if (trimmed === "") return "";
+  try {
+    if (existsSync(trimmed)) return slashPath(realpathSync(trimmed));
+  } catch { /* fall through */ }
+  return slashPath(trimmed);
+}
+
+/** Skip `n` space-separated fields in a porcelain v2 line and return the remainder (the path, preserving spaces). */
+function afterFields(line: string, count: number): string | undefined {
+  let idx = 0;
+  for (let i = 0; i < count; i++) {
+    const next = line.indexOf(" ", idx);
+    if (next === -1) return undefined;
+    idx = next + 1;
+  }
+  return line.slice(idx);
+}
+
+const DEFAULT_BASE_REFS = ["origin/HEAD", "origin/main", "origin/master", "main", "master"] as const;
+
+/** Resolves a merge-base SHA against base refs when `tsp findings coverage` did not supply one. */
+function resolveMergeBase(root: string, explicitBase?: string): string {
+  if (explicitBase !== undefined && explicitBase !== "") {
+    const out = gitOut(root, ["merge-base", "HEAD", explicitBase], WORKTREE_PROBE_TIMEOUT_MS)?.trim() ?? "";
+    if (/^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(out)) return out;
+  }
+  for (const ref of DEFAULT_BASE_REFS) {
+    if (gitOut(root, ["rev-parse", "--verify", "--quiet", ref], WORKTREE_PROBE_TIMEOUT_MS) === undefined) continue;
+    const out = gitOut(root, ["merge-base", "HEAD", ref], WORKTREE_PROBE_TIMEOUT_MS)?.trim() ?? "";
+    if (/^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(out)) return out;
+  }
+  return "";
+}
+
+/**
+ * Deterministic content fingerprint of the committed production diff between `mergeBase` and `HEAD`.
+ * Keyed by sorted `(path, headMode, headOID)` of production source entries so message-only amends and
+ * content-preserving rebases produce the exact same key. Returns `undefined` when git cannot answer.
+ */
+function committedProdKeyFromGit(root: string, mergeBase: string, head: string): string | undefined {
+  if (head === "") return "";
+  const mb = mergeBase !== "" ? mergeBase : resolveMergeBase(root);
+  if (mb === "") return undefined;
+  if (mb === head) return "";
+  const out = gitOut(root, ["diff", "--no-ext-diff", "-z", "--raw", mb, head], WORKTREE_PROBE_TIMEOUT_MS);
+  if (out === undefined) return undefined;
+  const rows: string[] = [];
+  const parts = out.split("\0");
+  for (let i = 0; i < parts.length; i++) {
+    const meta = parts[i];
+    if (!meta || !meta.startsWith(":")) continue;
+    const fields = meta.slice(1).split(" ");
+    if (fields.length < 5) continue;
+    const headMode = fields[1];
+    const headOID = fields[3];
+    const status = fields[4];
+    const first = parts[++i];
+    if (first === undefined) break;
+    if (status.startsWith("R") || status.startsWith("C")) {
+      const dst = parts[++i];
+      if (dst === undefined) break;
+      if (status.startsWith("R") && isSourcePath(first)) rows.push(`${first}\0${"000000"}\0${"0".repeat(headOID.length)}`);
+      if (isSourcePath(dst)) rows.push(`${dst}\0${headMode}\0${headOID}`);
+    } else if (isSourcePath(first)) {
+      rows.push(`${first}\0${headMode}\0${headOID}`);
+    }
+  }
+  if (rows.length === 0) return "";
+  rows.sort();
+  return createHash("sha1").update(rows.join("\n")).digest("hex").slice(0, 16);
+}
+
+/** Deterministic content fingerprint of uncommitted production files from a snapshot. */
+function uncommittedProdKey(files: ReadonlyMap<string, string>): string {
+  const rows: string[] = [];
+  for (const [path, hash] of files) {
+    if (isSourcePath(path)) rows.push(`${path}\0${hash}`);
+  }
+  if (rows.length === 0) return "";
+  rows.sort();
+  return createHash("sha1").update(rows.join("\n")).digest("hex").slice(0, 16);
+}
+
+function makeContentKey(committedKey: string, uncommittedKey: string): string {
+  return `c:${committedKey}|u:${uncommittedKey}`;
+}
+
+interface CoverageFacts {
+  state: "covered" | "not_covered" | "nothing_to_cover" | "unknown";
+  exit: number;
+  gate: string;
+  gateReason: string;
+  base: string;
+  mergeBase: string;
+  branch: string;
+  round: number;
+  uncoveredFiles: string[];
+  uncommittedFiles: string[];
+  waiver: boolean;
+  waiverReason: string;
+  optOut: boolean;
+  reason: string;
+  message: string;
+}
+
+const COVERAGE_STATES = new Set(["covered", "not_covered", "nothing_to_cover", "unknown"]);
+const UNAVAILABLE_COVERAGE = /^usage (of findings|: tsp)|unknown command|flag provided but not defined|unknown flag|invalid option/i;
+
+function parseCoverageJson(stdout: string): CoverageFacts | undefined {
+  let parsed: unknown;
+  try { parsed = JSON.parse(stdout.trim()); } catch { return undefined; }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+  const o = parsed as Record<string, unknown>;
+  if (typeof o.state !== "string" || !COVERAGE_STATES.has(o.state)) return undefined;
+  return {
+    state: o.state as CoverageFacts["state"],
+    exit: typeof o.exit === "number" ? o.exit : 2,
+    gate: typeof o.gate === "string" ? o.gate : "",
+    gateReason: typeof o.gate_reason === "string" ? o.gate_reason : "",
+    base: typeof o.base === "string" ? o.base : "",
+    mergeBase: typeof o.merge_base === "string" ? o.merge_base : "",
+    branch: typeof o.branch === "string" ? o.branch : "",
+    round: typeof o.round === "number" ? o.round : 0,
+    uncoveredFiles: stringList(o.uncovered_files),
+    uncommittedFiles: stringList(o.uncommitted_files),
+    waiver: o.waiver === true,
+    waiverReason: typeof o.waiver_reason === "string" ? o.waiver_reason : "",
+    optOut: o.opt_out === true,
+    reason: typeof o.reason === "string" ? o.reason : "",
+    message: typeof o.message === "string" ? o.message : "",
+  };
+}
+
+async function queryCoverage(cwd: string, env: Readonly<Record<string, string | undefined>>, exec: ExecTpp): Promise<CoverageFacts | "unavailable"> {
+  let result: ExecResult;
+  try {
+    result = await exec(["findings", "coverage", "--cwd", cwd, "--json"], { cwd, env: { ...env } });
+  } catch {
+    return "unavailable";
+  }
+  const parsed = parseCoverageJson(result.stdout);
+  if (parsed !== undefined) return parsed;
+  if (UNAVAILABLE_COVERAGE.test(`${result.stderr}\n${result.stdout}`) || result.stdout.trim() === "") return "unavailable";
+  return "unavailable";
+}
 
 /** `--git-common-dir` may be relative to the worktree root on older git; resolve it the way git meant it. */
 function commonDirOf(dir: string): string | undefined {
@@ -2370,31 +2535,53 @@ export function cwdPath(prefix: string, path: string): string | undefined {
 export const repoProbe: RepoProbe = {
   state(cwd, opts) {
     const timeoutMs = opts?.timeoutMs;
-    // Porcelain status is always root-relative, whatever a user config says: read the turn's own prefix first.
-    const prefix = gitOut(cwd, ["rev-parse", "--show-prefix"], timeoutMs);
+    // When the caller already knows `cwd` is the worktree root, skip the extra rev-parse --show-prefix process.
+    const prefix = opts?.isRoot ? "" : gitOut(cwd, ["rev-parse", "--show-prefix"], timeoutMs);
     if (prefix === undefined) return undefined;
-    const out = gitOut(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], timeoutMs);
+    const trimmedPrefix = prefix.trim();
+    const out = gitOut(cwd, ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"], timeoutMs);
     if (out === undefined) return undefined;
     const files = new Map<string, string>();
+    let head = "";
+    let branch: string | undefined;
     const parts = out.split("\0");
     for (let i = 0; i < parts.length; i++) {
       const entry = parts[i];
-      if (entry.length < 4) continue;
-      const status = entry.slice(0, 2);
-      // A rename or copy carries the source path in the next field; record rename sources too so timeout cleanup
-      // can see and restore the original file (#726 case 5).
-      let sourcePath: string | undefined;
-      if (status[0] === "R" || status[0] === "C") {
-        const src = parts[++i];
-        if (status[0] === "R" && src !== undefined && src !== "") sourcePath = cwdPath(prefix.trim(), src);
+      if (!entry) continue;
+      if (entry.startsWith("# branch.oid ")) {
+        const oid = entry.slice("# branch.oid ".length).trim();
+        head = /^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(oid) ? oid : "";
+        continue;
       }
-      const path = cwdPath(prefix.trim(), entry.slice(3));
-      // Every changed path is kept, tests included: the offer filters source paths itself, and a test the turn wrote
-      // is what a finding has to be recorded for (#398).
-      if (path !== undefined) files.set(path, digest(join(cwd, path)));
+      if (entry.startsWith("# branch.head ")) {
+        const b = entry.slice("# branch.head ".length).trim();
+        branch = b === "(detached)" ? "HEAD" : b;
+        continue;
+      }
+      if (entry.startsWith("# ")) continue;
+      let relPath: string | undefined;
+      let sourcePath: string | undefined;
+      if (entry.startsWith("1 ")) {
+        relPath = afterFields(entry, 8);
+      } else if (entry.startsWith("2 ")) {
+        relPath = afterFields(entry, 9);
+        const src = parts[++i];
+        const statusCode = entry.slice(2, 4);
+        if (src !== undefined && src !== "" && (entry.includes(" R") || statusCode.includes("R"))) {
+          sourcePath = cwdPath(trimmedPrefix, src);
+        }
+      } else if (entry.startsWith("u ")) {
+        relPath = afterFields(entry, 10);
+      } else if (entry.startsWith("? ")) {
+        relPath = entry.slice(2);
+      }
+      if (relPath !== undefined) {
+        const path = cwdPath(trimmedPrefix, relPath);
+        if (path !== undefined) files.set(path, digest(join(cwd, path)));
+      }
       if (sourcePath !== undefined) files.set(sourcePath, digest(join(cwd, sourcePath)));
     }
-    return { head: headAt(cwd), files };
+    return { head, ...(branch === undefined ? {} : { branch }), files };
   },
   committed(cwd, from, to) {
     const out = gitOut(cwd, ["diff", "--name-only", "--relative", `${from}..${to}`]);
@@ -2468,7 +2655,7 @@ export function statusFor(decision: string | undefined, loop: LoopStatus | undef
     const open = loop.open > 0 ? ` · ${loop.open} open` : "";
     return `tsp: ${loop.next}${round}${open}`;
   }
-  if (decision === "ask" || decision === "required") return `tsp: ${decision}`;
+  if (decision === "ask" || decision === "required" || decision === "owed") return `tsp: ${decision}`;
   return undefined;
 }
 
@@ -2577,19 +2764,50 @@ function lastAssistantText(event: unknown, ctx: { sessionManager?: { getBranch?:
 
 interface PendingReturn { question: string; resumed: boolean }
 
+type WorktreeOutcome = "judged" | "declined" | "owed" | "aborted" | "exhausted";
+
+interface ContentEntry {
+  outcome: WorktreeOutcome;
+  attempts: number;
+  cause?: string;
+  unjudgedFiles?: string[];
+  committedKey?: string;
+  files?: string[]; // source paths declined when outcome === "declined"
+}
+
+interface BranchState {
+  baseline?: string;
+  baselineHead?: string;
+  baselineCommitted?: string;
+  baselineFiles?: Record<string, string>;
+  lastJudged?: string;
+  lastJudgedCommitted?: string;
+  hasRun?: boolean;
+  legacyBaseline?: boolean;
+  byContent: Record<string, ContentEntry>;
+}
+
+interface WorktreeRecord {
+  branch?: string;
+  branches: Record<string, BranchState>;
+}
+
 /** What the offer remembers on the session branch: a reload, a resume or a fork rebuilds exactly this. */
 interface OfferState {
-  declined: string[]; lastFix: string; pending: string; ran: boolean; recordNudged: boolean;
+  worktrees: Record<string, WorktreeRecord>;
+  lastFix: string; pending: string; recordNudged: boolean;
   own?: OwnMessage; loop?: LoopStatus;
   continues?: number; cap?: number; commitPending?: boolean; committedTests?: string[]; // the headless loop's own brake, kept with the loop
   continued?: boolean; decision?: string; pendingReturn?: PendingReturn; pendingClosing?: string;
   pendingCommit?: string; // the refusal a verified run's record answered, whose commit request waits for a turn of its own
   delegated?: string[]; // the delegated children whose TSP run this branch already offered feedback for (#681)
+  legacyRan?: boolean; // carried only when migrating an older state that had `ran: true` without `worktrees`
+  legacyDeclined?: string[]; // carried only when migrating an older state that had `declined` without `worktrees`
 }
 const STATE_TYPE = "tsp-state";
 
 /** What the loop sends the agent next ("" for nothing) and, for a fix answer, the tree and message that identify it. */
-export interface LoopStep { message: string; fix: string; loop?: LoopStatus; refused?: string; answer?: LoopAnswer }
+export interface LoopStep { message: string; fix: string; loop?: LoopStatus; refused?: string; answer?: LoopAnswer; recorded?: boolean }
 const NO_STEP: LoopStep = { message: "", fix: "" };
 
 export const LOOP_TYPE = "tsp-loop";
@@ -2656,6 +2874,7 @@ export async function reviewFindings(cwd: string, env: Readonly<Record<string, s
     notify(notice(text), type);
   };
   try {
+    let recordedOk = false;
     if (record) {
       const recorded = await run("record");
       if (recorded.code !== 0 && recorded.code !== 1) {
@@ -2668,6 +2887,7 @@ export async function reviewFindings(cwd: string, env: Readonly<Record<string, s
         log?.(loopFailure("findings record", recorded.code, printed(recorded) || said));
         return NO_STEP;
       }
+      recordedOk = true;
     }
     const result = await run("next", ["--json"]);
     let parsed: unknown;
@@ -2682,14 +2902,14 @@ export async function reviewFindings(cwd: string, env: Readonly<Record<string, s
       const shownReview = shown(review);
       if (/^usage (of findings|: tsp)/i.test(result.stderr.trim())) {
         showOrNotify(shownReview, REVIEW_TYPE[review.code as 0 | 1] ?? "error");
-        return NO_STEP;
+        return { message: "", fix: "", ...(recordedOk ? { recorded: true } : {}) };
       }
       const diagnostic = [result.stderr.trim(), result.stdout.trim()].filter(Boolean).join("\n");
       const why = diagnostic === "" ? `tsp findings next: exited ${result.code} with no answer` : `tsp findings next: ${diagnostic}`;
       // A failed judgment is the one thing a headless session must not lose: it is where the loop died.
       log?.(loopFailure("findings next --json", result.code, diagnostic === "" ? why : diagnostic));
       showOrNotify(`${why}\n${shownReview}`, "error");
-      return NO_STEP;
+      return { message: "", fix: "", ...(recordedOk ? { recorded: true } : {}) };
     }
     const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
     const message = typeof reply.message === "string" ? reply.message : "";
@@ -2699,7 +2919,7 @@ export async function reviewFindings(cwd: string, env: Readonly<Record<string, s
     // The settle handler owns the single notice and continuation for either dirty-tree refusal.
     if (reply.next === "error" && DIRTY_TREE_REFUSAL.test(message)) {
       show?.(undefined);
-      return { message: "", fix: "", refused: message };
+      return { message: "", fix: "", refused: message, ...(recordedOk ? { recorded: true } : {}) };
     }
     const shownLines = [reply.review, ...list(reply.lines), ...(terminal ? [message] : [reply.reason, ...list(reply.notes)])];
     const count = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0);
@@ -2707,11 +2927,11 @@ export async function reviewFindings(cwd: string, env: Readonly<Record<string, s
     showOrNotify(shownLines.filter((s): s is string => typeof s === "string" && s !== "").join("\n"), reply.next === "stop" || reply.next === "error" ? "warning" : "info");
     if (reply.next === "fix") {
       const tree = typeof reply.tree === "string" ? reply.tree : "";
-      return { message: `${FIX_LEAD}\n\n${message}`, fix: tree === "" ? "" : `${tree}\n${message}`, loop, answer: reply.next as LoopAnswer };
+      return { message: `${FIX_LEAD}\n\n${message}`, fix: tree === "" ? "" : `${tree}\n${message}`, loop, answer: reply.next as LoopAnswer, ...(recordedOk ? { recorded: true } : {}) };
     }
     // The loop ended: nothing is running any more, so the panel that held its review is cleared.
     if (terminal) show?.(undefined);
-    return { message: reply.next === "tsp" ? `${ROUND_LEAD}${message}` : "", fix: "", loop: terminal ? undefined : loop, answer: reply.next as LoopAnswer };
+    return { message: reply.next === "tsp" ? `${ROUND_LEAD}${message}` : "", fix: "", loop: terminal ? undefined : loop, answer: reply.next as LoopAnswer, ...(recordedOk ? { recorded: true } : {}) };
   } catch (error) {
     const why = `tsp: ${error instanceof Error ? error.message : String(error)}`;
     notify(notice(why), "error");
@@ -2910,12 +3130,22 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   };
   const edited = new Set<string>(); // source paths changed in the current run through the edit tools
   let turn: Turn | undefined; // the repository tree this run found, read only when the offer can fire
-  const declined = new Set<string>(); // paths the user already said No to
+  const worktrees = new Map<string, WorktreeRecord>(); // per-worktree (canonical path) state, keyed by branch & production content
+  const knownWorktrees = new Set<string>(); // canonical paths already seen since the session initialized
+  const skippedNotified = new Set<string>(); // canonical paths already reported as skipped by the probe time limit/cap
+  const skippedPreexisting = new Set<string>(); // canonical paths that existed at baseline time but could not be read yet
+  const skippedAtLimit = new Set<string>(); // paths skipped specifically by timeout/budget/cap during the current turn
+  const legacyDeclined = new Set<string>(); // paths declined in an older persisted state without `worktrees`
+  let legacyRan = false; // older persisted state had `ran: true` without `worktrees`
+  let sessionBaselined = false; // true once initial baseline was captured for existing roots
+  let coverageUnavailable = false; // true once `tsp findings coverage --json` proved missing/too old
+  let coverageUnavailableSaid = false; // that notice is said once per session
   let turnHead = ""; // the commit this turn started from: what --since reads the work unit against
   let staleNotified = false; // a tsp too old to answer is reported once, not once per turn
   let skillMissingSaid = false; // the missing-skill sentence is said once, while the branch is asked again every turn
   let errorNotified = false; // a policy that could not be read is reported once, without becoming debt
   let tspRun = false;
+  let tspRequested = false; // true only when TSP was explicitly requested (command, prompt, or extension's own round/commit message) — never from reading a skill file
   let feedbackGiven = false; // the agent already submitted this run's feedback itself, so asking again counts it twice
   let feedbackRun = false;
   let fixRun = false;
@@ -2926,13 +3156,10 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   let capped = false; // the bound already ended this loop, so its entry is written once
   let pending = "";
   let lastFix = ""; // the fix answer the agent was last sent: the same one again after its fix run means it changed nothing
-  let ran = false; // a TSP run already happened on this branch: one run per branch, never one per turn
   let piUnavailable = false; // this session already found no `pi` to run: said once, never retried automatically
-  let unverifiedAutoRun = false; // this branch's isolated run already ended not verified: the automatic run does not repeat it
-  let unverifiedSaid = false; // that refusal to repeat the run is said once, not once per turn
   let pendingCommit = ""; // the refusal whose commit request waits for a turn of its own: its paths are read when it is sent
   let continued = false;
-  let recordNudged = false; // the run that pinned a test was already asked to record it: once per branch, kept in the state like ran
+  let recordNudged = false; // the run that pinned a test was already asked to record it: once per branch, kept in the state
   let committedTests: string[] = [];
   let pendingRecord = ""; // the recording notice waiting for a turn of its own (#398)
   let delegated: string[] = []; // the delegated children whose TSP run this branch already answered (#681)
@@ -2943,22 +3170,155 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   let pendingClosing: string | undefined;
   // A user's message that merely starts like one of the extension's own is the user's: it never runs the loop.
   let own: OwnMessage | undefined;
+
+  const pruneRecord = <T>(record: Record<string, T>, cap: number, keep?: string): Record<string, T> => {
+    const keys = Object.keys(record);
+    if (keys.length <= cap) return record;
+    const next: Record<string, T> = {};
+    for (const k of keys.slice(-(cap - (keep && !keys.slice(-cap).includes(keep) ? 1 : 0)))) {
+      next[k] = record[k];
+    }
+    if (keep && keep in record && !(keep in next)) next[keep] = record[keep];
+    return next;
+  };
+  const serializeWorktrees = (): Record<string, WorktreeRecord> => {
+    const out: Record<string, WorktreeRecord> = {};
+    const keys = [...worktrees.keys()].slice(-MAX_TRACKED_WORKTREES);
+    for (const k of keys) {
+      const wt = worktrees.get(k);
+      if (wt === undefined) continue;
+      const branches = pruneRecord(wt.branches, MAX_TRACKED_BRANCHES, wt.branch);
+      const cleanBranches: Record<string, BranchState> = {};
+      for (const [bName, bs] of Object.entries(branches)) {
+        cleanBranches[bName] = { ...bs, byContent: pruneRecord(bs.byContent, MAX_TRACKED_CONTENT, bs.lastJudged) };
+      }
+      out[k] = { ...(wt.branch === undefined ? {} : { branch: wt.branch }), branches: cleanBranches };
+    }
+    return out;
+  };
+  const validOutcome = (v: unknown): v is WorktreeOutcome =>
+    v === "judged" || v === "declined" || v === "owed" || v === "aborted" || v === "exhausted";
+  const getWtRecord = (root: string): WorktreeRecord => {
+    const key = canonicalRoot(root);
+    let wt = worktrees.get(key);
+    if (wt === undefined) {
+      wt = { branches: {} };
+      worktrees.set(key, wt);
+    }
+    return wt;
+  };
+  const getBranchState = (root: string, branch: string): BranchState => {
+    const wt = getWtRecord(root);
+    wt.branch = branch;
+    let bs = wt.branches[branch];
+    if (bs === undefined) {
+      bs = { byContent: {} };
+      wt.branches[branch] = bs;
+    }
+    return bs;
+  };
+  const activeBranchState = (wt: WorktreeRecord): BranchState | undefined =>
+    wt.branch !== undefined ? wt.branches[wt.branch] : undefined;
+  const anyOwedInState = (): boolean => {
+    for (const wt of worktrees.values()) {
+      const bs = activeBranchState(wt);
+      if (bs === undefined) continue;
+      for (const entry of Object.values(bs.byContent)) {
+        if (entry.outcome === "owed" || entry.outcome === "exhausted" || entry.outcome === "aborted") return true;
+      }
+    }
+    return false;
+  };
+  const effectiveDecision = (): string | undefined => {
+    if (decision === "ask" || decision === "required" || decision === "owed") return decision;
+    return anyOwedInState() ? "owed" : undefined;
+  };
+  const hasOwedUncommitted = (bs: BranchState | undefined, uncommittedKey: string): boolean =>
+    bs !== undefined && bs.hasRun === true && uncommittedKey !== "" && makeContentKey(bs.lastJudgedCommitted ?? bs.baselineCommitted ?? "", uncommittedKey) !== bs.lastJudged;
+  const clearStaleOwedEntries = (bs: BranchState, currentKey: string): void => {
+    for (const [k, entry] of Object.entries(bs.byContent)) {
+      if (k !== currentKey && (entry.outcome === "owed" || entry.outcome === "exhausted" || entry.outcome === "aborted")) {
+        delete bs.byContent[k];
+      }
+    }
+  };
   // The decisions live on the session branch, so a reload, a resume and a fork rebuild them instead of forgetting them.
-  const persist = () => pi.appendEntry(STATE_TYPE, { declined: [...declined], lastFix, pending, ran, recordNudged, own, loop, continues, cap: loopCap, commitPending, committedTests, continued, decision, pendingReturn, pendingClosing, pendingCommit, delegated } satisfies OfferState);
+  const persist = () => pi.appendEntry(STATE_TYPE, {
+    worktrees: serializeWorktrees(),
+    lastFix, pending, recordNudged, own, loop, continues, cap: loopCap, commitPending, committedTests,
+    continued, decision, pendingReturn, pendingClosing, pendingCommit, delegated,
+    ...(legacyRan ? { legacyRan: true } : {}),
+    ...(legacyDeclined.size > 0 ? { legacyDeclined: [...legacyDeclined] } : {}),
+  } satisfies OfferState);
   const restore = (ctx: { sessionManager?: { getBranch?: () => readonly unknown[] } }) => {
-    declined.clear(); lastFix = ""; pending = ""; ran = false; recordNudged = false; own = undefined; loop = undefined; decision = undefined;
+    worktrees.clear(); knownWorktrees.clear(); skippedPreexisting.clear(); skippedAtLimit.clear(); legacyDeclined.clear(); legacyRan = false; sessionBaselined = false;
+    lastFix = ""; pending = ""; recordNudged = false; own = undefined; loop = undefined; decision = undefined;
     continues = 0; loopCap = 0; commitPending = false; committedTests = []; pendingOffer = undefined; continued = false; pendingReturn = undefined; pendingClosing = undefined;
-    unverifiedAutoRun = false; unverifiedSaid = false; pendingCommit = ""; delegated = [];
+    pendingCommit = ""; delegated = [];
     try {
       let data: unknown;
       for (const entry of (ctx.sessionManager?.getBranch?.() ?? []) as { type?: unknown; customType?: unknown; data?: unknown }[]) {
         if (entry?.type === "custom" && entry.customType === STATE_TYPE) data = entry.data;
       }
       const s = (data !== null && typeof data === "object" ? data : {}) as Record<string, unknown>;
-      if (Array.isArray(s.declined)) for (const path of s.declined) if (typeof path === "string") declined.add(path);
+      if (s.worktrees !== null && typeof s.worktrees === "object" && !Array.isArray(s.worktrees)) {
+        for (const [rootKey, rawWt] of Object.entries(s.worktrees as Record<string, unknown>)) {
+          if (rawWt === null || typeof rawWt !== "object" || Array.isArray(rawWt)) continue;
+          const wtObj = rawWt as Record<string, unknown>;
+          const branches: Record<string, BranchState> = {};
+          const rawBranches = wtObj.branches;
+          if (rawBranches !== null && typeof rawBranches === "object" && !Array.isArray(rawBranches)) {
+            for (const [bName, rawBs] of Object.entries(rawBranches as Record<string, unknown>)) {
+              if (rawBs === null || typeof rawBs !== "object" || Array.isArray(rawBs)) continue;
+              const bsObj = rawBs as Record<string, unknown>;
+              const byContent: Record<string, ContentEntry> = {};
+              if (bsObj.byContent !== null && typeof bsObj.byContent === "object" && !Array.isArray(bsObj.byContent)) {
+                for (const [ck, rawCe] of Object.entries(bsObj.byContent as Record<string, unknown>)) {
+                  if (rawCe === null || typeof rawCe !== "object" || Array.isArray(rawCe)) continue;
+                  const ceObj = rawCe as Record<string, unknown>;
+                  if (!validOutcome(ceObj.outcome)) continue;
+                  const attempts = typeof ceObj.attempts === "number" && Number.isFinite(ceObj.attempts) && ceObj.attempts >= 0 ? ceObj.attempts : 0;
+                  const ce: ContentEntry = { outcome: ceObj.outcome, attempts };
+                  if (typeof ceObj.cause === "string") ce.cause = ceObj.cause;
+                  if (Array.isArray(ceObj.unjudgedFiles)) ce.unjudgedFiles = ceObj.unjudgedFiles.filter((p): p is string => typeof p === "string");
+                  if (typeof ceObj.committedKey === "string") ce.committedKey = ceObj.committedKey;
+                  if (Array.isArray(ceObj.files)) ce.files = ceObj.files.filter((p): p is string => typeof p === "string");
+                  byContent[ck] = ce;
+                }
+              }
+              const baselineFiles: Record<string, string> = {};
+              if (bsObj.baselineFiles !== null && typeof bsObj.baselineFiles === "object" && !Array.isArray(bsObj.baselineFiles)) {
+                for (const [fp, fh] of Object.entries(bsObj.baselineFiles as Record<string, unknown>)) {
+                  if (typeof fh === "string") baselineFiles[fp] = fh;
+                }
+              }
+              const bs: BranchState = { byContent };
+              if (typeof bsObj.baseline === "string") bs.baseline = bsObj.baseline;
+              if (typeof bsObj.baselineHead === "string") bs.baselineHead = bsObj.baselineHead;
+              if (typeof bsObj.baselineCommitted === "string") bs.baselineCommitted = bsObj.baselineCommitted;
+              if (Object.keys(baselineFiles).length > 0 || bsObj.baselineFiles !== undefined) bs.baselineFiles = baselineFiles;
+              if (typeof bsObj.lastJudged === "string") bs.lastJudged = bsObj.lastJudged;
+              if (typeof bsObj.lastJudgedCommitted === "string") bs.lastJudgedCommitted = bsObj.lastJudgedCommitted;
+              if (bsObj.hasRun === true) bs.hasRun = true;
+              if (bsObj.legacyBaseline === true) bs.legacyBaseline = true;
+              branches[bName] = bs;
+            }
+          }
+          const wtRec: WorktreeRecord = { branches };
+          if (typeof wtObj.branch === "string") wtRec.branch = wtObj.branch;
+          worktrees.set(canonicalRoot(rootKey), wtRec);
+          knownWorktrees.add(canonicalRoot(rootKey));
+        }
+        if (worktrees.size > 0) sessionBaselined = true;
+        if (s.legacyRan === true) legacyRan = true;
+        if (Array.isArray(s.legacyDeclined)) for (const path of s.legacyDeclined) if (typeof path === "string") legacyDeclined.add(path);
+      } else {
+        // Legacy state written before per-worktree state existed: never silence new code globally!
+        if (s.ran === true) legacyRan = true;
+        if (Array.isArray(s.declined)) for (const path of s.declined) if (typeof path === "string") legacyDeclined.add(path);
+      }
       if (typeof s.lastFix === "string") lastFix = s.lastFix;
       if (typeof s.pending === "string") pending = s.pending;
-      if (s.ran === true) ran = true;
       if (s.continued === true) continued = true;
       if (typeof s.decision === "string") decision = s.decision;
       const pr = s.pendingReturn as { question?: unknown; resumed?: unknown } | undefined;
@@ -2979,6 +3339,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       if (sent !== null && typeof sent === "object" && typeof sent.prompt === "string" && (sent.kind === "feedback" || sent.kind === "fix" || sent.kind === "round" || sent.kind === "commit")) {
         own = { prompt: sent.prompt, kind: sent.kind };
       }
+      if (anyOwedInState() && decision === undefined) decision = "owed";
     } catch {
       // State an older version wrote, or that a broken write left behind, is ignored: it never fails a session.
     }
@@ -3002,6 +3363,121 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       ctx.ui.notify(notice(guard.error), "warning");
     }
   };
+  /** Writes the status line; a status write never fails a turn, and a host without one simply has no line. */
+  const paint = (ctx: ExtensionContext) => {
+    try { ctx.ui.setStatus("tsp", statusFor(effectiveDecision(), loop)); } catch { /* a status write never fails a turn */ }
+  };
+  const notifySkipped = (ctx: ExtensionContext, root: string) => {
+    const key = canonicalRoot(root);
+    if (key === "" || skippedNotified.has(key)) return;
+    skippedNotified.add(key);
+    if (ctx.hasUI) ctx.ui.notify(notice(`tsp: skipped worktree ${root} due to probe time limit; will check again on the next turn`), "warning");
+  };
+  const snapshotToObj = (files: ReadonlyMap<string, string>): Record<string, string> => Object.fromEntries(files);
+  const recordBaseline = (root: string, snap: RepoSnapshot) => {
+    const key = canonicalRoot(root);
+    const branch = snap.branch ?? "";
+    const bs = getBranchState(root, branch);
+    if (bs.baselineHead !== undefined && bs.baselineFiles !== undefined) return bs;
+    const uKey = uncommittedProdKey(snap.files);
+    bs.baselineHead = snap.head;
+    bs.baselineFiles = snapshotToObj(snap.files);
+    bs.baseline = makeContentKey(snap.head !== "" ? `head:${snap.head}` : "", uKey);
+    if (legacyRan && bs.hasRun !== true && bs.lastJudged === undefined) bs.legacyBaseline = true;
+    knownWorktrees.add(key);
+    return bs;
+  };
+  const updateBaselineToSnap = (root: string, snap: RepoSnapshot, mergeBase = "") => {
+    const branch = snap.branch ?? "";
+    const bs = getBranchState(root, branch);
+    const cKey = mergeBase !== "" || (bs.baselineHead !== undefined && snap.head !== bs.baselineHead)
+      ? (committedProdKeyFromGit(root, mergeBase, snap.head) ?? (snap.head !== "" ? `head:${snap.head}` : ""))
+      : (bs.baselineCommitted ?? (snap.head !== "" ? `head:${snap.head}` : ""));
+    const uKey = uncommittedProdKey(snap.files);
+    bs.baselineHead = snap.head;
+    bs.baselineCommitted = cKey;
+    bs.baselineFiles = snapshotToObj(snap.files);
+    bs.baseline = makeContentKey(cKey, uKey);
+    bs.legacyBaseline = false;
+    knownWorktrees.add(canonicalRoot(root));
+    return { bs, cKey, uKey, contentKey: makeContentKey(cKey, uKey) };
+  };
+  const snapshotFromBaseline = (bs: BranchState): RepoSnapshot | undefined => {
+    if (bs.baselineHead === undefined && bs.baselineFiles === undefined) return undefined;
+    return { head: bs.baselineHead ?? "", files: new Map(Object.entries(bs.baselineFiles ?? {})) };
+  };
+  const readCommittedKey = (root: string, snapHead: string, mergeBase = ""): string => {
+    if (snapHead === "") return "";
+    return committedProdKeyFromGit(root, mergeBase, snapHead) ?? `head:${snapHead}`;
+  };
+  const isContentDeclined = (bs: BranchState, cKey: string, uKey: string, sourcePaths: readonly string[], isCommittedChange: boolean): boolean => {
+    const ck = makeContentKey(cKey, uKey);
+    const exact = bs.byContent[ck];
+    if (exact?.outcome === "declined") return true;
+    if (!isCommittedChange && sourcePaths.length > 0) {
+      // Uncommitted decline persists for those exact paths on the same committed state (so editing the same
+      // declined file uncommitted stays quiet, while a new file or new commit offers again).
+      for (const entry of Object.values(bs.byContent)) {
+        if (entry.outcome !== "declined" || entry.committedKey !== cKey || entry.files === undefined) continue;
+        const set = new Set(entry.files);
+        if (sourcePaths.every((p) => set.has(p))) return true;
+      }
+      if (legacyDeclined.size > 0 && cKey === (bs.baselineCommitted ?? "") && sourcePaths.every((p) => legacyDeclined.has(p))) return true;
+    } else if (isCommittedChange) {
+      for (const entry of Object.values(bs.byContent)) {
+        if (entry.outcome === "declined" && entry.committedKey === cKey && entry.files === undefined) return true;
+      }
+    }
+    return false;
+  };
+  const ensureCoverage = async (root: string, ctx: ExtensionContext): Promise<CoverageFacts | "unavailable"> => {
+    if (coverageUnavailable) return "unavailable";
+    const cov = await queryCoverage(root, checkEnv(), exec);
+    if (cov === "unavailable") {
+      coverageUnavailable = true;
+      if (!coverageUnavailableSaid && ctx.hasUI) {
+        coverageUnavailableSaid = true;
+        ctx.ui.notify(notice("tsp is older than this extension and cannot report `tsp findings coverage --json`: falling back to turn-based checks (run `tsp update`)"), "warning");
+      }
+    }
+    return cov;
+  };
+  const baselineExistingRoots = (ctx: ExtensionContext) => {
+    if (child || optedOut(ctx.cwd) || sessionBaselined) return;
+    const root = ownRoot(ctx.cwd);
+    let recorded = false;
+    const ownSnap = readState(root, undefined, root === ctx.cwd);
+    if (ownSnap !== undefined) { recordBaseline(root, ownSnap); recorded = true; }
+    sessionBaselined = true;
+    const started = Date.now();
+    const left = (): number => WORKTREE_PROBE_BUDGET_MS - (Date.now() - started);
+    const spent = (): boolean => left() <= 0;
+    let probed = 0;
+    for (const sibling of probe.worktrees?.(ctx.cwd) ?? []) {
+      if (sibling.prunable || sibling.path.trim() === "" || canonicalRoot(sibling.path) === canonicalRoot(root)) continue;
+      const sibKey = canonicalRoot(sibling.path);
+      knownWorktrees.add(sibKey);
+      if (probed >= WORKTREE_PROBE_CAP || spent()) {
+        skippedPreexisting.add(sibKey);
+        notifySkipped(ctx, sibling.path);
+        continue;
+      }
+      probed += 1;
+      const budgetForRead = Math.min(WORKTREE_PROBE_TIMEOUT_MS, left());
+      const readStart = Date.now();
+      const snap = readState(sibling.path, budgetForRead, true);
+      if (snap === undefined) {
+        skippedPreexisting.add(sibKey);
+        if (Date.now() - readStart >= budgetForRead && budgetForRead > 0) notifySkipped(ctx, sibling.path);
+        continue;
+      }
+      skippedPreexisting.delete(sibKey);
+      skippedNotified.delete(sibKey);
+      recordBaseline(sibling.path, snap);
+      recorded = true;
+    }
+    if (recorded) persist();
+  };
   pi.on("session_start", (event, ctx) => {
     restore(ctx);
     ensureGitWrapper(ctx, true);
@@ -3012,21 +3488,28 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       const own = sessionIdOf(ctx);
       if (own !== undefined) { try { process.env[PARENT_SESSION_ENV] = own; } catch { /* an unwritable env never fails a session */ } }
     }
+    // Capture initial baselines at session start so pre-existing changes are not attributed to the session,
+    // while changes made after startup (even before turn 1) are detected.
+    const reason = (event as { reason?: unknown }).reason;
+    if (reason !== "fork" && !sessionBaselined) baselineExistingRoots(ctx);
     // A loop that was waiting on a run when the session was reloaded resumes here, once, instead of stalling.
     // A new session has nothing to resume, and a fork is an alternative history: it keeps the state, not the send.
-    const reason = (event as { reason?: unknown }).reason;
     if (reason !== "new" && reason !== "fork" && pending !== "") { const next = pending; pending = ""; send(next, loopKind(next)); }
     if (ctx.hasUI) paint(ctx);
   });
-  /** Writes the status line; a status write never fails a turn, and a host without one simply has no line. */
-  const paint = (ctx: ExtensionContext) => {
-    try { ctx.ui.setStatus("tsp", statusFor(decision, loop)); } catch { /* a status write never fails a turn */ }
-  };
   // /tree changes the branch under the session: its entries are the state from now on.
   pi.on("session_tree", (_event, ctx) => restore(ctx));
   /** A snapshot read that a short timeout or a broken repository may refuse: the turn goes on without it. */
-  const readState = (root: string, timeoutMs?: number): RepoSnapshot | undefined => {
-    try { return probe.state(root, timeoutMs === undefined ? undefined : { timeoutMs }); } catch { return undefined; }
+  const readState = (root: string, timeoutMs?: number, isRoot?: boolean): RepoSnapshot | undefined => {
+    try {
+      // Only pass `isRoot` to the real `repoProbe` so fake probes in tests receive the exact `{ timeoutMs }` / `undefined` shape.
+      const passIsRoot = isRoot === true && probe === repoProbe;
+      if (timeoutMs === undefined && !passIsRoot) return probe.state(root);
+      const optsObj: { timeoutMs?: number; isRoot?: boolean } = {};
+      if (timeoutMs !== undefined) optsObj.timeoutMs = timeoutMs;
+      if (passIsRoot) optsObj.isRoot = true;
+      return probe.state(root, optsObj);
+    } catch { return undefined; }
   };
   /** The worktree root that holds ctx.cwd; without a git reader this is the session's own directory. */
   const ownRoot = (cwd: string): string => probe.toplevel?.(cwd) ?? cwd;
@@ -3052,10 +3535,24 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     of.roots.set(dir, accepted);
     return accepted ?? undefined;
   };
-  /** Reads the session's own root and the clone's sibling worktrees as the turn finds them. */
+  /** Reads the session's own root and the clone's sibling worktrees that do not yet have a baseline. */
   const openTurn = (cwd: string): Turn => {
-    const of: Turn = { cwd, root: ownRoot(cwd), common: probe.commonDir?.(cwd), head: turnHead, opened: new Map(), failed: new Set(), known: new Set(), roots: new Map(), probed: true };
-    of.opened.set(of.root, readState(of.root));
+    const root = ownRoot(cwd);
+    const of: Turn = { cwd, root, common: probe.commonDir?.(cwd), head: turnHead, opened: new Map(), failed: new Set(), known: new Set(), roots: new Map(), probed: true };
+    const rootKey = canonicalRoot(root);
+    const existingOwn = worktrees.get(rootKey);
+    const ownBs = existingOwn !== undefined ? activeBranchState(existingOwn) : undefined;
+    if (ownBs !== undefined && (ownBs.baselineHead !== undefined || ownBs.baselineFiles !== undefined)) {
+      // Steady-state idle turn optimization: reuse stored baseline instead of re-reading at turn open.
+      of.opened.set(root, snapshotFromBaseline(ownBs));
+      if (turnHead === "" && ownBs.baselineHead !== undefined) turnHead = ownBs.baselineHead;
+    } else {
+      const ownSnap = readState(root, undefined, root === cwd);
+      of.opened.set(root, ownSnap);
+      if (ownSnap !== undefined && !sessionBaselined) {
+        recordBaseline(root, ownSnap);
+      }
+    }
     let probed = 0;
     const started = Date.now();
     /** What the whole sweep has left of its budget: a per-worktree timeout alone lets hung trees add up. */
@@ -3063,57 +3560,193 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     /** True once the whole sweep has spent its budget. */
     const spent = (): boolean => left() <= 0;
     for (const sibling of siblingRoots(of)) {
+      const sibKey = canonicalRoot(sibling);
+      const existingSib = worktrees.get(sibKey);
+      const sibBs = existingSib !== undefined ? activeBranchState(existingSib) : undefined;
+      if (sibBs !== undefined && (sibBs.baselineHead !== undefined || sibBs.baselineFiles !== undefined)) {
+        of.known.add(slashPath(sibling));
+        of.opened.set(sibling, snapshotFromBaseline(sibBs));
+        continue;
+      }
+      // A worktree created after the session already baselined is NOT baselined here: leave it out of `of.known`
+      // so `collectByRoot` sees everything it holds as new work of the session (#757).
+      if (sessionBaselined && !skippedPreexisting.has(sibKey) && !knownWorktrees.has(sibKey)) {
+        continue;
+      }
       of.known.add(slashPath(sibling));
       // Bounded twice: a fixed number of reads, and a whole-sweep budget so hung worktrees cannot add up.
-      if (probed >= WORKTREE_PROBE_CAP || spent()) continue;
+      if (probed >= WORKTREE_PROBE_CAP || spent()) {
+        if (!sessionBaselined) skippedPreexisting.add(sibKey);
+        of.failed.add(slashPath(sibling));
+        skippedAtLimit.add(slashPath(sibling));
+        continue;
+      }
       probed += 1;
       // A read may not outlive the budget either: the last one gets only what the sweep has left of it.
-      const atOpen = readState(sibling, Math.min(WORKTREE_PROBE_TIMEOUT_MS, left()));
+      const budgetForRead = Math.min(WORKTREE_PROBE_TIMEOUT_MS, left());
+      const readStart = Date.now();
+      const atOpen = readState(sibling, budgetForRead, true);
+      const readElapsed = Date.now() - readStart;
       of.opened.set(sibling, atOpen);
-      if (atOpen === undefined) of.failed.add(slashPath(sibling));
+      if (atOpen === undefined) {
+        if (!sessionBaselined) skippedPreexisting.add(sibKey);
+        of.failed.add(slashPath(sibling));
+        if (readElapsed >= budgetForRead && budgetForRead > 0) skippedAtLimit.add(slashPath(sibling));
+      } else {
+        skippedPreexisting.delete(sibKey);
+        skippedNotified.delete(sibKey);
+        if (!sessionBaselined || !worktrees.has(sibKey)) recordBaseline(sibling, atOpen);
+      }
     }
+    sessionBaselined = true;
     return of;
   };
   /** A turn no root was opened for still groups the edit tools, without paying for a snapshot it cannot offer on. */
   const bareTurn = (cwd: string): Turn => ({ cwd, root: ownRoot(cwd), common: probe.commonDir?.(cwd), head: turnHead, opened: new Map(), failed: new Set(), known: new Set(), roots: new Map(), probed: false });
-  /**: every root's own snapshot diff (files left
-   * in the tree and commits made during the turn), a worktree created during the turn, then the edit and write tools.
-   * Only roots of this clone are kept; a path in another repository, or outside any repository, is ignored as before.
+  /**
+   * Collects every root's diff against its baseline (last judged or first-seen state on the current branch),
+   * discovers worktrees created during the session, handles branch switches without attributing old commits,
+   * and tracks skipped worktrees so they are reported once and retried next turn.
    */
-  const collectByRoot = (of: Turn): Map<string, { since: string; files: Set<string> }> => {
-    const groups = new Map<string, { since: string; files: Set<string> }>();
+  interface CollectedTurn {
+    groups: Map<string, { since: string; files: Set<string>; snap?: RepoSnapshot; committedChanged: boolean; uncommittedChanged: boolean; committedKey: string; uncommittedKey: string }>;
+    skipped: string[];
+    branchSwitched: Set<string>;
+    snaps: Map<string, RepoSnapshot>;
+  }
+  const collectByRoot = (of: Turn): CollectedTurn => {
+    const groups = new Map<string, { since: string; files: Set<string>; snap?: RepoSnapshot; committedChanged: boolean; uncommittedChanged: boolean; committedKey: string; uncommittedKey: string }>();
+    const skipped: string[] = [];
+    const branchSwitched = new Set<string>();
+    const snaps = new Map<string, RepoSnapshot>();
     // The settle re-reads get their own total budget: hung worktrees cannot add up to a timeout each (#479).
     const started = Date.now();
     const left = (): number => WORKTREE_PROBE_BUDGET_MS - (Date.now() - started);
     const spent = (): boolean => left() <= 0;
-    /** A sibling read is bounded by both the short timeout and what the settle sweep has left of its budget. */
-    const readSibling = (root: string): RepoSnapshot | undefined =>
-      spent() ? undefined : readState(root, Math.min(WORKTREE_PROBE_TIMEOUT_MS, left()));
-    const add = (root: string, since: string, path: string): void => {
+    const add = (root: string, since: string, path: string, meta?: { snap?: RepoSnapshot; committed?: boolean; uncommitted?: boolean; committedKey?: string; uncommittedKey?: string }): void => {
       const group = groups.get(root);
-      if (group === undefined) groups.set(root, { since, files: new Set([path]) });
-      else group.files.add(path);
+      if (group === undefined) {
+        groups.set(root, {
+          since,
+          files: new Set([path]),
+          snap: meta?.snap,
+          committedChanged: meta?.committed === true,
+          uncommittedChanged: meta?.uncommitted === true,
+          committedKey: meta?.committedKey ?? "",
+          uncommittedKey: meta?.uncommittedKey ?? "",
+        });
+      } else {
+        group.files.add(path);
+        if (meta?.snap !== undefined) group.snap = meta.snap;
+        if (meta?.committed === true) group.committedChanged = true;
+        if (meta?.uncommitted === true) group.uncommittedChanged = true;
+        if (meta?.committedKey !== undefined && meta.committedKey !== "") group.committedKey = meta.committedKey;
+        if (meta?.uncommittedKey !== undefined && meta.uncommittedKey !== "") group.uncommittedKey = meta.uncommittedKey;
+      }
+    };
+    const compareRoot = (root: string, snapshot: RepoSnapshot, now: RepoSnapshot) => {
+      snaps.set(root, now);
+      const rootKey = canonicalRoot(root);
+      const wt = getWtRecord(root);
+      const branch = now.branch ?? snapshot.branch ?? wt.branch ?? "";
+      // Branch switch detection: switching to an existing branch that this session has never seen must NOT
+      // attribute that branch's old commits to this session.
+      if (now.branch !== undefined && wt.branch !== undefined && now.branch !== wt.branch) {
+        const existingTarget = wt.branches[now.branch];
+        wt.branch = now.branch;
+        if (existingTarget === undefined) {
+          recordBaseline(root, now);
+          branchSwitched.add(rootKey);
+          return;
+        }
+        snapshot = snapshotFromBaseline(existingTarget) ?? now;
+      }
+      const bs = getBranchState(root, branch);
+      const uKey = uncommittedProdKey(now.files);
+      const cChanged = snapshot.head !== "" && now.head !== "" && now.head !== snapshot.head;
+      // Fast path: when HEAD did not change and no uncommitted file changed, skip git diff / merge-base completely.
+      let uncommittedChanged = false;
+      for (const [path, hash] of now.files) {
+        if (snapshot.files.get(path) !== hash) { uncommittedChanged = true; break; }
+      }
+      if (!cChanged && !uncommittedChanged) return;
+      const cKey = cChanged ? readCommittedKey(root, now.head) : (bs.baselineCommitted ?? (now.head !== "" ? `head:${now.head}` : ""));
+      // Uncommitted diffs against baseline snapshot.
+      if (uncommittedChanged) {
+        for (const [path, hash] of now.files) {
+          if (snapshot.files.get(path) !== hash) {
+            add(root, snapshot.head, path, { snap: now, uncommitted: true, committedKey: cKey, uncommittedKey: uKey });
+          }
+        }
+      }
+      // Committed diffs against baseline HEAD.
+      if (cChanged) {
+        // Content-identical amend or rebase: do not treat as a new committed change!
+        const sameAsJudged = bs.lastJudgedCommitted !== undefined && cKey !== "" && cKey === bs.lastJudgedCommitted;
+        const sameAsBaseline = bs.baselineCommitted !== undefined && cKey !== "" && cKey === bs.baselineCommitted;
+        if (!sameAsJudged && !sameAsBaseline) {
+          const committedPaths = probe.committed(root, snapshot.head, now.head);
+          for (const path of committedPaths) {
+            add(root, snapshot.head, path, { snap: now, committed: true, committedKey: cKey, uncommittedKey: uKey });
+          }
+          // Even if `probe.committed` returned empty (e.g. root mock), if cKey changed keep baseline aware via update later.
+        } else {
+          bs.baselineHead = now.head;
+          bs.baselineCommitted = cKey;
+        }
+      }
     };
     for (const [root, snapshot] of of.opened) {
-      if (snapshot === undefined || of.failed.has(slashPath(root))) continue;
-      const now = root === of.root ? readState(root) : readSibling(root);
-      if (now === undefined) continue;
-      for (const [path, hash] of now.files) if (snapshot.files.get(path) !== hash) add(root, snapshot.head, path);
-      // A work unit committed in this turn leaves no worktree change: the commits it made are its changes.
-      if (snapshot.head !== "" && now.head !== "" && now.head !== snapshot.head) {
-        for (const path of probe.committed(root, snapshot.head, now.head)) add(root, snapshot.head, path);
+      if (of.failed.has(slashPath(root))) {
+        if (skippedAtLimit.has(slashPath(root))) {
+          skipped.push(root);
+          skippedAtLimit.delete(slashPath(root));
+        }
+        continue;
+      }
+      if (snapshot === undefined) continue;
+      if (root === of.root) {
+        const now = readState(root, undefined, root === of.cwd);
+        if (now === undefined) continue;
+        compareRoot(root, snapshot, now);
+      } else {
+        if (spent()) { skipped.push(root); continue; }
+        const budgetForRead = Math.min(WORKTREE_PROBE_TIMEOUT_MS, left());
+        const readStart = Date.now();
+        const now = readState(root, budgetForRead, true);
+        if (now === undefined) {
+          if (Date.now() - readStart >= budgetForRead && budgetForRead > 0) skipped.push(root);
+          continue;
+        }
+        skippedNotified.delete(canonicalRoot(root));
+        compareRoot(root, snapshot, now);
       }
     }
-    // A worktree created during the turn was not there to open, so everything it still holds is the turn's.
+    // A worktree created during the session/turn was not there to open, so everything it still holds is new.
     let created = 0;
     for (const root of of.probed ? siblingRoots(of) : []) {
       if (of.known.has(slashPath(root))) continue;
       of.known.add(slashPath(root));
-      if (created >= WORKTREE_PROBE_CAP || spent()) continue;
+      if (created >= WORKTREE_PROBE_CAP || spent()) {
+        skipped.push(root);
+        continue;
+      }
       created += 1;
-      const now = readSibling(root);
-      if (now === undefined) continue;
-      for (const path of now.files.keys()) add(root, "", path);
+      const budgetForRead = Math.min(WORKTREE_PROBE_TIMEOUT_MS, left());
+      const readStart = Date.now();
+      const now = readState(root, budgetForRead, true);
+      if (now === undefined) {
+        if (Date.now() - readStart >= budgetForRead && budgetForRead > 0) skipped.push(root);
+        continue;
+      }
+      snaps.set(root, now);
+      skippedNotified.delete(canonicalRoot(root));
+      knownWorktrees.add(canonicalRoot(root));
+      const cKey = now.head !== "" ? `head:${now.head}` : "";
+      const uKey = uncommittedProdKey(now.files);
+      for (const path of now.files.keys()) {
+        add(root, "", path, { snap: now, uncommitted: true, committedKey: cKey, uncommittedKey: uKey });
+      }
     }
     for (const given of edited) {
       const absolute = isAbsolute(given) ? resolve(given) : resolve(of.cwd, given);
@@ -3122,15 +3755,20 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       const root = turnRootOf(of, dirname(absolute)) ?? of.root;
       const path = slashPath(relative(root, absolute));
       if (path === "" || path === ".." || path.startsWith("../") || isAbsolute(path)) continue;
-      add(root, of.opened.get(root)?.head ?? (root === of.root ? of.head : ""), path);
+      const snap = snaps.get(root) ?? of.opened.get(root);
+      const since = of.opened.get(root)?.head ?? (root === of.root ? of.head : "");
+      const cKey = readCommittedKey(root, snap?.head ?? since);
+      const uFiles = new Map(snap?.files ?? []);
+      if (!uFiles.has(path)) uFiles.set(path, "edited");
+      add(root, since, path, { snap, uncommitted: true, committedKey: cKey, uncommittedKey: uncommittedProdKey(uFiles) });
     }
-    return groups;
+    return { groups, skipped, branchSwitched, snaps };
   };
   /** The groups that hold at least one path the filter keeps, ready for one check per root. */
-  const rootChanges = (groups: Map<string, { since: string; files: Set<string> }>, keep: (path: string) => boolean): RootChanges[] =>
+  const rootChanges = (groups: CollectedTurn["groups"], keep: (path: string) => boolean): RootChanges[] =>
     [...groups].map(([root, group]) => ({ root, since: group.since, files: [...group.files].filter(keep) })).filter((group) => group.files.length > 0);
   /** Where the loop judges this turn: the session's own root when it changed, else the root that changed most. */
-  const reviewRoot = (of: Turn | undefined, groups: Map<string, { since: string; files: Set<string> }>, fallback: string): string => {
+  const reviewRoot = (of: Turn | undefined, groups: CollectedTurn["groups"], fallback: string): string => {
     if (of === undefined) return fallback;
     if (groups.has(of.root)) return of.root;
     let best = of.root, size = 0;
@@ -3141,7 +3779,10 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     ensureGitWrapper(ctx);
     edited.clear();
     resetUsage();
-    turnHead = head(ctx.cwd);
+    // Wait for `openTurn` to reuse stored baseline before invoking an extra `rev-parse HEAD` on steady-state turns.
+    const ownExisting = worktrees.get(canonicalRoot(ctx.cwd));
+    const ownBs = ownExisting !== undefined ? activeBranchState(ownExisting) : undefined;
+    turnHead = ownBs?.baselineHead !== undefined && ownBs.baselineHead !== "" ? ownBs.baselineHead : head(ctx.cwd);
     const user = event.messageType === "user";
     const mine = user && own !== undefined && (event.prompt ?? "").trim() === own.prompt.trim() ? own.kind : undefined;
     if (user) { if (own !== undefined) { own = undefined; persist(); } feedbackGiven = false; }
@@ -3149,7 +3790,8 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     commitRun = mine === "commit";
     if (user && !feedbackRun) pending = "";
     fixRun = mine === "fix";
-    tspRun = !feedbackRun && !fixRun && user && (mine === "round" || mine === "commit" || isTspRequest(event.prompt));
+    tspRequested = !feedbackRun && !fixRun && user && (mine === "round" || mine === "commit" || isTspRequest(event.prompt));
+    tspRun = tspRequested;
     // The run id belongs to the TSP run, so it is minted here and reset by the next run; an accepted offer is how
     // this run came to be, and it is consumed now so a later run never inherits it.
     offer = "none";
@@ -3167,9 +3809,15 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         usage.tools.set(event.toolName, (usage.tools.get(event.toolName) ?? 0) + 1);
       }
     }
-    if (!feedbackRun && !fixRun && !event.isError && loadsTspSkill(event.toolName, event.input, ctx.cwd)) {
+    if (!feedbackRun && !fixRun && !event.isError && loadsTspSkill(event.toolName, event.input, ctx.cwd, () => {
+      const roots: string[] = [...knownWorktrees];
+      const own = ownRoot(ctx.cwd);
+      roots.push(own);
+      for (const w of probe.worktrees?.(ctx.cwd) ?? []) if (w.path.trim() !== "") roots.push(w.path);
+      return roots;
+    })) {
       tspRun = true;
-      // A run the skill load identifies starts here too, so the tsp children that follow carry its id.
+      // Note: reading a skill file NEVER sets `tspRequested`, so it never marks a worktree as judged.
       if (runId === undefined) { runId = mintRunId(); offer = pendingOffer ?? "none"; pendingOffer = undefined; }
     }
     if (!event.isError && submitsFeedback(event.toolName, event.input, event.content)) feedbackGiven = true;
@@ -3179,12 +3827,25 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   pi.on("agent_before_settle", async (event, ctx) => {
     // Without a UI nobody can answer the offer's question, so only the repository's own requirement runs, and it
     // reaches the agent as one continuation: an aborted run never fires this boundary, a child has nobody to run
-    // for, and the branch's run or this turn's continuation already answers it.
-    if (ctx.hasUI || child || continued || ran || feedbackRun || fixRun || tspRun || optedOut(ctx.cwd)) return;
+    // for, and this turn's continuation or an already-judged commit answers it.
+    if (ctx.hasUI || child || continued || feedbackRun || fixRun || tspRun || optedOut(ctx.cwd)) return;
     if (turn === undefined) return;
-    const groups = rootChanges(collectByRoot(turn), isSourcePath);
+    const collected = collectByRoot(turn);
+    const groups = rootChanges(collected.groups, isSourcePath);
     if (groups.length === 0) return;
-    const verdict = await verdictForRoots(groups, checkEnv(), exec);
+    // After a run in a worktree, uncommitted-only edits do not re-trigger the headless continuation.
+    const eligible = groups.filter((g) => {
+      const info = collected.groups.get(g.root);
+      const branch = info?.snap?.branch ?? worktrees.get(canonicalRoot(g.root))?.branch ?? "";
+      const bs = worktrees.get(canonicalRoot(g.root))?.branches[branch];
+      if (bs?.hasRun === true && info !== undefined && !info.committedChanged) return false;
+      const ck = makeContentKey(info?.committedKey ?? "", info?.uncommittedKey ?? "");
+      const existing = bs?.byContent[ck];
+      if (existing?.outcome === "judged" || existing?.outcome === "aborted" || existing?.outcome === "exhausted") return false;
+      return true;
+    });
+    if (eligible.length === 0) return;
+    const verdict = await verdictForRoots(eligible, checkEnv(), exec);
     if (verdict === undefined || verdict === "stale" || verdict.decision !== DECISION_REQUIRED) return;
     // The toggle decides who acts on the debt. Off there is nobody to ask in a session without a UI, so the required
     // run is not requested either: the debt stands and the human keeps deciding (#471).
@@ -3208,9 +3869,66 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     }
     pi.sendUserMessage(capChars(summary, MAX_SUMMARY_CHARS));
   };
-  const runIsolatedTsp = async (ctx: ExtensionContext, worktree: string, changedPaths: readonly string[], since: string, q: string | undefined, acceptedOffer: boolean) => {
+  const recordUnjudged = (ctx: ExtensionContext, worktree: string, branch: string, contentKey: string, committedKey: string, cause: string, unjudgedFiles: readonly string[], aborted: boolean, unavailable = false) => {
+    const bs = getBranchState(worktree, branch);
+    const prev = bs.byContent[contentKey];
+    const files = [...new Set(unjudgedFiles)].sort();
+    if (aborted) {
+      bs.byContent[contentKey] = { outcome: "aborted", attempts: prev?.attempts ?? 0, cause, unjudgedFiles: files, committedKey };
+      decision = "owed";
+      persist();
+      return;
+    }
+    if (unavailable) {
+      bs.byContent[contentKey] = { outcome: "owed", attempts: prev?.attempts ?? 0, cause, unjudgedFiles: files, committedKey };
+      decision = "owed";
+      persist();
+      return;
+    }
+    const attempts = (prev?.attempts ?? 0) + 1;
+    const exhausted = attempts >= MAX_AUTO_ATTEMPTS;
+    bs.byContent[contentKey] = {
+      outcome: exhausted ? "exhausted" : "owed",
+      attempts,
+      cause,
+      unjudgedFiles: files,
+      committedKey,
+    };
+    decision = "owed";
+    persist();
+    if (exhausted && ctx.hasUI) {
+      const fileList = files.length > 0 ? files.join(", ") : "none";
+      ctx.ui.notify(notice(`TSP automatic run stopped after ${MAX_AUTO_ATTEMPTS} attempts for this code: ${cause}. Files left unjudged: ${fileList}. Run /tsp run manually.`), "warning");
+    }
+  };
+  const markWorktreeJudged = (worktree: string, branch: string, contentKey: string, committedKey: string, snap?: RepoSnapshot) => {
+    const bs = getBranchState(worktree, branch);
+    bs.hasRun = true;
+    bs.legacyBaseline = false;
+    bs.lastJudged = contentKey;
+    bs.lastJudgedCommitted = committedKey;
+    clearStaleOwedEntries(bs, contentKey);
+    bs.byContent[contentKey] = { outcome: "judged", attempts: 0, committedKey };
+    if (snap !== undefined) {
+      bs.baselineHead = snap.head;
+      bs.baselineCommitted = committedKey;
+      bs.baselineFiles = snapshotToObj(snap.files);
+      bs.baseline = contentKey;
+    } else if (committedKey !== "") {
+      bs.baselineCommitted = committedKey;
+    }
+    decision = anyOwedInState() ? "owed" : undefined;
+    persist();
+  };
+  const runIsolatedTsp = async (ctx: ExtensionContext, worktree: string, changedPaths: readonly string[], since: string, q: string | undefined, acceptedOffer: boolean, keyInfo?: { branch: string; contentKey: string; committedKey: string }) => {
     runId = mintRunId();
     offer = acceptedOffer ? "accepted" : "none";
+    const runSnap = readState(worktree, undefined, true);
+    const branch = keyInfo?.branch ?? runSnap?.branch ?? worktrees.get(canonicalRoot(worktree))?.branch ?? "";
+    const committedKey = keyInfo?.committedKey ?? readCommittedKey(worktree, runSnap?.head ?? since);
+    const uFiles = new Map(runSnap?.files ?? []);
+    for (const p of changedPaths) if (isSourcePath(p) && !uFiles.has(p)) uFiles.set(p, "edited");
+    const contentKey = keyInfo?.contentKey ?? makeContentKey(committedKey, uncommittedProdKey(uFiles));
     // The child loads exactly one skill, so a tree without it has nothing to run: no child is spawned to fail on its
     // own. A skill is one `tsp sync` away, though, so this is not a run that ended not verified — the next turn asks
     // again and runs as soon as the skill is there. Only the sentence is said once, as it is for a missing `pi`.
@@ -3258,6 +3976,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       // the run would only repeat the notice.
       piUnavailable = true;
       const unverified = unverifiedTestFiles(worktree, probe, testsBefore);
+      recordUnjudged(ctx, worktree, branch, contentKey, committedKey, "pi unavailable", [...changedPaths, ...unverified], false, true);
       const summary = formatUnverifiedSummary("pi unavailable", unverified);
       ctx.ui.notify(notice(summary), "warning");
       deliverSummary(ctx, summary, q);
@@ -3266,7 +3985,6 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
 
     if (childResult.aborted || childResult.timedOut || childResult.code !== 0) {
       if (childResult.aborted) offer = "aborted";
-      unverifiedAutoRun = true;
       const unverified = unverifiedTestFiles(worktree, probe, testsBefore);
       // Only a timeout leaves a child's half-finished edits behind for the caller to mistake as its own (#701).
       // Pre-existing dirty files edited by the child are reverted to their child-start content (#726).
@@ -3275,6 +3993,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         : childResult.timedOut
           ? `timeout after ${childTimeoutMs}ms`
           : `child exited ${childResult.code ?? "unknown"}`;
+      recordUnjudged(ctx, worktree, branch, contentKey, committedKey, failReason, [...changedPaths, ...unverified], childResult.aborted);
       const baseHeaderLength = formatUnverifiedSummary(failReason, unverified).length;
       const cleanup = childResult.timedOut && !childResult.aborted
         ? cleanUpChildTests(worktree, probe, testsBefore, unverified, testsBeforeContents, baseHeaderLength)
@@ -3298,8 +4017,8 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
 
     // Redcheck is what says the new tests pin something: a reply that judged nothing is not an empty report.
     if (redcheck === undefined) {
-      unverifiedAutoRun = true;
       const unverified = unverifiedTestFiles(worktree, probe, testsBefore);
+      recordUnjudged(ctx, worktree, branch, contentKey, committedKey, "redcheck could not judge the tests", [...changedPaths, ...unverified], false);
       const summary = formatUnverifiedSummary("redcheck could not judge the tests", unverified);
       ctx.ui.notify(notice(summary), "warning");
       deliverSummary(ctx, summary, q);
@@ -3316,8 +4035,8 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     }
 
     if (checkFacts === undefined) {
-      unverifiedAutoRun = true;
       const unverified = unverifiedTestFiles(worktree, probe, testsBefore);
+      recordUnjudged(ctx, worktree, branch, contentKey, committedKey, "tsp check missing or unreadable", [...changedPaths, ...unverified], false);
       const summary = formatUnverifiedSummary("tsp check missing or unreadable", unverified);
       ctx.ui.notify(notice(summary), "warning");
       deliverSummary(ctx, summary, q);
@@ -3325,28 +4044,28 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     }
 
     const summary = formatVerifiedSummary(redcheck, checkFacts);
-    // The run happened, so the branch is not asked again, and nothing is owed on the status line: the debt the
-    // check still reports for this branch is what `ran` answers, exactly as the in-chat settle path answered it.
-    ran = true;
-    decision = undefined;
-    persist();
     // Booking the round is what `tsp check` reads as "a run is on record" for this branch (#342); without it every
     // later check owes the run again. It is the one thing the in-chat settle path did for a TSP run that the
     // isolated run has to do for itself.
     const unbooked = await recordRound(worktree, checkEnv(), exec);
+    const postSnap = readState(worktree, undefined, true);
     if (unbooked !== "") {
       ctx.ui.notify(notice(unbooked), "warning");
-      // The brief forbids the child to commit, so a dirty tree is the one refusal the loop already has an answer
-      // for (#471, #505): its commit request, never a new flow. The request is the loop's own message, so it waits
-      // for a turn of its own beside the summary, exactly like the recording notice; the commit turn then books
-      // the round and asks next as every commit turn does.
-      // Only the refusal is kept: the request is built on the turn it goes out, because the turn in between can add
-      // files the commit has to include or commit them itself, and a request naming a tree that has moved on would
-      // leave it dirty again after the agent did exactly what it was asked.
       if (DIRTY_TREE_REFUSAL.test(unbooked)) {
+        // The brief forbids the child to commit, so a dirty tree is the one refusal the loop already has an answer
+        // for (#471, #505): its commit request waits for a turn of its own and books the round once committed.
         pendingCommit = unbooked;
+        const bs = getBranchState(worktree, branch);
+        bs.hasRun = true;
+        bs.lastJudgedCommitted = committedKey;
+        decision = "owed";
         persist();
+      } else {
+        // A round that failed to record leaves the change owed instead of pretending it was recorded.
+        recordUnjudged(ctx, worktree, branch, contentKey, committedKey, unbooked, changedPaths, false);
       }
+    } else {
+      markWorktreeJudged(worktree, branch, contentKey, committedKey, postSnap);
     }
     ctx.ui.notify(notice(summary), "info");
     deliverSummary(ctx, summary, q);
@@ -3357,7 +4076,9 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     // is read before a remembered decline is applied, because a decline answers one question and cannot silence a
     // later policy.
     const tree = turn ?? bareTurn(ctx.cwd);
-    const groups = collectByRoot(tree);
+    const collected = collectByRoot(tree);
+    const groups = collected.groups;
+    for (const skippedRoot of collected.skipped) notifySkipped(ctx, skippedRoot);
     const fresh = rootChanges(groups, () => true).flatMap((group) => group.files);
     // A test the turn wrote is what a finding has to be recorded for, and the offer keeps only source paths.
     const freshTests = fresh.filter((path) => TEST_PATH.test(path));
@@ -3379,8 +4100,13 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     // off there is nobody to ask, so nothing is driven. With a UI the same loop runs as it always has (#471).
     const owedWork = pendingRecord !== "" || pendingCommit !== "" || feedbackRun || tspRun || fixRun || pendingClosing !== undefined;
     if (!ctx.hasUI && !(owedWork && (await readFeatures(ctx.cwd, env, exec)).headlessLoop)) {
-      // The boundary requested the run; a TSP run that did happen still marks the branch, so it is not requested twice.
-      if (tspRun) { ran = true; persist(); }
+      // Only a requested run that finished marks the worktree as judged (never merely reading a skill file).
+      if (tspRequested) {
+        const snap = collected.snaps.get(loopCwd) ?? readState(loopCwd, undefined, true);
+        const cKey = readCommittedKey(loopCwd, snap?.head ?? turnHead);
+        const uKey = uncommittedProdKey(snap?.files ?? new Map());
+        markWorktreeJudged(loopCwd, snap?.branch ?? "", makeContentKey(cKey, uKey), cKey, snap);
+      }
       pending = "";
       return;
     }
@@ -3523,7 +4249,33 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       loop = step.loop;
       // The loop's own round bound decides how many continuations this session may send: two per round.
       if (!ctx.hasUI && loopCap === 0 && loop !== undefined && loop.maxRounds > 0) loopCap = loop.maxRounds * HEADLESS_CAP_FACTOR;
-      if (tspRun) { ran = true; decision = undefined; pendingClosing = undefined; persist(); }
+      if (step.refused === undefined) {
+        const postLoopSnap = readState(loopCwd, undefined, true);
+        const postBranch = postLoopSnap?.branch ?? worktrees.get(canonicalRoot(loopCwd))?.branch ?? "";
+        const postCommitted = readCommittedKey(loopCwd, postLoopSnap?.head ?? turnHead);
+        const postContent = makeContentKey(postCommitted, uncommittedProdKey(postLoopSnap?.files ?? new Map()));
+        if (fixRun && postLoopSnap !== undefined) {
+          // Loop's own fix edits/commits never trigger a fresh offer chain.
+          updateBaselineToSnap(loopCwd, postLoopSnap);
+        }
+        if (tspRun) {
+          pendingClosing = undefined;
+          // Requirement 2: only a requested run that left a recorded round or an explicit nothing-to-do answer counts as judged.
+          if (tspRequested && (step.recorded === true || step.answer === "done" || step.answer === "stop")) {
+            markWorktreeJudged(loopCwd, postBranch, postContent, postCommitted, postLoopSnap);
+          } else if (tspRequested) {
+            decision = "owed";
+            persist();
+          } else {
+            persist();
+          }
+        } else if (fixRun && (step.answer === "done" || step.answer === "stop")) {
+          markWorktreeJudged(loopCwd, postBranch, postContent, postCommitted, postLoopSnap);
+        }
+      } else if (tspRun) {
+        pendingClosing = undefined;
+        persist();
+      }
       if (step.answer !== undefined) commitPending = false; // a record that judged the tree means the commit landed
       if (step.refused !== undefined) {
         // The loop judges commits, and whoever moves first unblocks it: the refusal is one warning to the human and
@@ -3541,7 +4293,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         }
         notify(notice(step.refused), "warning");
         // Only the change's tests and its tracked source may be named; an untracked secret beside them is not.
-        const stillChanged = probe.state(loopCwd);
+        const stillChanged = readState(loopCwd);
         const named = commitTargets(stillChanged === undefined ? [] : [...stillChanged.files.keys()]);
         const namedTests = named.filter((p) => TEST_PATH.test(p));
         committedTests = namedTests.length > 0 ? namedTests : [...freshTests];
@@ -3596,70 +4348,187 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     }
     // The offer is a question: only a human can answer it, so a session without a UI stops here.
     if (!ctx.hasUI) { pending = ""; return; }
-    const sourceGroups = rootChanges(groups, isSourcePath);
+    // Check if any worktree that had a previous run now has uncommitted-only production edits -> status line only (Req 4).
+    const sourceGroupsAll = rootChanges(groups, isSourcePath);
+    if (sourceGroupsAll.length === 0) {
+      // Check if an owed state reverted to clean or if any worktree still has uncommitted prod edits after a run.
+      let owedUncommitted = false;
+      for (const [root, snap] of collected.snaps) {
+        const branch = snap.branch ?? worktrees.get(canonicalRoot(root))?.branch ?? "";
+        const bs = worktrees.get(canonicalRoot(root))?.branches[branch];
+        const uKey = uncommittedProdKey(snap.files);
+        if (hasOwedUncommitted(bs, uKey)) { owedUncommitted = true; break; }
+      }
+      decision = (owedUncommitted || anyOwedInState()) ? "owed" : undefined;
+      return;
+    }
+
+    // Filter each root group against per-worktree state and `tsp findings coverage --json`.
+    const sourceGroups: RootChanges[] = [];
+    const groupKeys = new Map<string, { branch: string; contentKey: string; committedKey: string; uncommittedKey: string; committedChanged: boolean; retryOwed: boolean }>();
+    let showOwedOnly = false;
+    for (const g of sourceGroupsAll) {
+      const info = groups.get(g.root);
+      const snap = info?.snap ?? collected.snaps.get(g.root);
+      const rootKey = canonicalRoot(g.root);
+      const wt = getWtRecord(g.root);
+      const branch = snap?.branch ?? wt.branch ?? "";
+      const bs = getBranchState(g.root, branch);
+      const cChanged = info?.committedChanged === true;
+      const uChanged = info?.uncommittedChanged === true;
+      const cKey = info?.committedKey || readCommittedKey(g.root, snap?.head ?? g.since);
+      const uFiles = new Map(snap?.files ?? []);
+      for (const p of g.files) if (isSourcePath(p) && !uFiles.has(p)) uFiles.set(p, "edited");
+      const uKey = uncommittedProdKey(uFiles);
+      const contentKey = makeContentKey(cKey, uKey);
+
+      // Legacy `ran: true` migration: if this is the initial resume baseline and nothing new changed, stay quiet;
+      // new edits or commits clear `legacyBaseline` and proceed normally.
+      if (bs.legacyBaseline && !cChanged && !uChanged) continue;
+      if (bs.legacyBaseline && (cChanged || uChanged)) bs.legacyBaseline = false;
+
+      // Requirement 4: after a run in a worktree, uncommitted-only production edits show `tsp: owed` in the status line only.
+      if (bs.hasRun === true && !cChanged) {
+        if (uKey !== "" && contentKey !== bs.lastJudged) {
+          showOwedOnly = true;
+        }
+        continue;
+      }
+
+      // If committed code changed after a run (or on a legacy baseline), ask `tsp findings coverage --json` before offering or running.
+      let checkFiles = g.files;
+      if (cChanged && (bs.hasRun === true || bs.legacyBaseline === true)) {
+        const cov = await ensureCoverage(g.root, ctx);
+        if (cov !== "unavailable") {
+          if (cov.optOut) continue;
+          const covCKey = cov.mergeBase !== "" && snap?.head ? (committedProdKeyFromGit(g.root, cov.mergeBase, snap.head) ?? cKey) : cKey;
+          if (cov.state === "covered") {
+            markWorktreeJudged(g.root, branch, makeContentKey(covCKey, uKey), covCKey, snap);
+            if (uKey !== "") showOwedOnly = true;
+            continue;
+          }
+          if (cov.state === "nothing_to_cover") {
+            if (bs.hasRun === true && uKey !== "") { showOwedOnly = true; continue; }
+            if (uKey === "") {
+              bs.baselineHead = snap?.head ?? bs.baselineHead;
+              bs.baselineCommitted = covCKey;
+              continue;
+            }
+          }
+          if (cov.state === "not_covered" && cov.uncoveredFiles.length > 0) {
+            const uncoveredSource = cov.uncoveredFiles.filter(isSourcePath);
+            if (uncoveredSource.length > 0) checkFiles = uncoveredSource;
+          }
+        }
+      }
+
+      const existing = bs.byContent[contentKey];
+      if (existing?.outcome === "judged") continue;
+      if (existing?.outcome === "aborted" || existing?.outcome === "exhausted") {
+        showOwedOnly = true;
+        continue;
+      }
+      const isDeclined = isContentDeclined(bs, cKey, uKey, checkFiles, cChanged);
+      // Remembered decline applies to `ask`, never silently to `required` — keep group for `required` check below.
+      groupKeys.set(g.root, { branch, contentKey, committedKey: cKey, uncommittedKey: uKey, committedChanged: cChanged, retryOwed: existing?.outcome === "owed" });
+      if (!isDeclined || cChanged) {
+        sourceGroups.push({ root: g.root, since: g.since, files: checkFiles });
+      } else {
+        // Still keep for `required` policy check only if not declined on exact uncommitted set?
+        // Actually a decline answers one question and cannot silence a later policy (required):
+        // check `required` via checkVerdict below, matching existing promise!
+        sourceGroups.push({ root: g.root, since: g.since, files: checkFiles });
+      }
+      void rootKey;
+    }
+
+    if (sourceGroups.length === 0) {
+      decision = (showOwedOnly || anyOwedInState()) ? "owed" : undefined;
+      return;
+    }
     const paths = sourceGroups.flatMap((group) => group.files);
-    if (paths.length === 0) return;
-    // The branch's run already happened; the check still answers ask (or required) until a round is booked, and
-    // repeating the run every turn is exactly the loop #342 reports. A fresh session offers again.
-    if (ran) return;
-    const verdict = await verdictForRoots(sourceGroups, checkEnv(), exec);
-    if (verdict === "stale") {
-      decision = undefined; // a check that cannot answer names no debt
-      // Once per session: an install that cannot answer is worth one sentence, not one per turn.
-      if (!staleNotified) {
+    // Check every root group individually so a declined `ask` in one worktree never hides an undecided `ask` in another.
+    const answered = await Promise.all(sourceGroups.map(async (group) => ({ group, verdict: await checkVerdict(group.root, checkEnv(), exec, group.files, group.since) })));
+    const errors: string[] = [];
+    let stale = false;
+    let bestRequired: { group: RootChanges; verdict: Verdict } | undefined;
+    let bestAsk: { group: RootChanges; verdict: Verdict } | undefined;
+    let sawNone = false;
+    for (const { group, verdict: v } of answered) {
+      if (v === undefined) continue;
+      if (v === "stale") { stale = true; continue; }
+      if (v.decision === DECISION_ERROR) { errors.push(v.reason); continue; }
+      if (v.decision === DECISION_NONE) { sawNone = true; continue; }
+      if (v.decision === DECISION_REQUIRED) {
+        if (bestRequired === undefined) bestRequired = { group, verdict: v };
+        continue;
+      }
+      // Ask: skip groups already declined for this exact content/file set on the same committed state.
+      const gk = groupKeys.get(group.root);
+      const gBs = gk !== undefined ? getBranchState(group.root, gk.branch) : undefined;
+      if (gBs !== undefined && gk !== undefined && isContentDeclined(gBs, gk.committedKey, gk.uncommittedKey, group.files, gk.committedChanged)) {
+        continue;
+      }
+      if (bestAsk === undefined) bestAsk = { group, verdict: v };
+    }
+    if (errors.length > 0 && !errorNotified) {
+      errorNotified = true;
+      const why = errors.find((line) => line !== "") ?? "the repository could not say whether TSP is required";
+      ctx.ui.notify(notice(`tsp check: ${why}`), "warning");
+    }
+    const chosen = bestRequired ?? bestAsk;
+    if (chosen === undefined) {
+      if (stale && !staleNotified) {
         staleNotified = true;
         ctx.ui.notify(notice("tsp is older than this extension and cannot report a testing verdict: run `tsp update`"), "warning");
       }
+      decision = (showOwedOnly || anyOwedInState()) ? "owed" : (sawNone ? DECISION_NONE : undefined);
       return;
     }
-    if (verdict === undefined) return;
-    // A policy that cannot be read may mean a required run was skipped: silence would hide exactly that. It is said
-    // once, and it never replaces the debt another root declared.
-    if (verdict.errors.length > 0 && !errorNotified) {
-      errorNotified = true;
-      const why = verdict.errors.find((line) => line !== "") ?? "the repository could not say whether TSP is required";
-      ctx.ui.notify(notice(`tsp check: ${why}`), "warning");
-    }
-    if (verdict.decision === DECISION_ERROR) {
-      decision = undefined;
-      return;
-    }
-    if (verdict.decision === DECISION_NONE) { decision = DECISION_NONE; return; }
+    const verdict = { ...chosen.verdict, root: chosen.group.root, errors };
     const question = openQuestion(lastAssistantText(event, ctx));
     const worktree = verdict.root || loopCwd || ctx.cwd;
     const worktreeGroup = sourceGroups.find((g) => g.root === worktree);
     const worktreePaths = worktreeGroup?.files ?? paths;
     const worktreeSince = worktreeGroup?.since ?? "";
+    const wtKey = groupKeys.get(worktree);
+    const wtBranch = wtKey?.branch ?? worktrees.get(canonicalRoot(worktree))?.branch ?? "";
+    const wtBs = getBranchState(worktree, wtBranch);
+    const wtContentKey = wtKey?.contentKey ?? "";
+    const wtCommittedKey = wtKey?.committedKey ?? "";
+    const wtUncommittedKey = wtKey?.uncommittedKey ?? "";
+    const wtCommittedChanged = wtKey?.committedChanged === true;
+    const keyInfo = wtContentKey === "" ? undefined : { branch: wtBranch, contentKey: wtContentKey, committedKey: wtCommittedKey };
+
     if (verdict.decision === DECISION_REQUIRED) {
-      decision = DECISION_REQUIRED;
       const why = verdict.reason === "" ? "the repository requires it" : verdict.reason;
       // The verdict names the debt; the toggle decides who acts on it. Off, the human still answers: the
       // repository is not overruled, only the automatic run is.
       if ((await readFeatures(ctx.cwd, env, exec)).autoRun) {
         // A session without `pi` already said so once: retrying the automatic run would repeat a notice nobody can
         // act on, and the debt still stands on the status line. The human's own answer still tries.
-        if (piUnavailable) return;
-        // A run that already ended not verified — a timeout, a non-zero exit, a check that could not be read —
-        // is not repeated automatically on later turns of the same branch: it would only repeat the failure. The
-        // debt still stands, the refusal is said once, and the explicit answers ("Sí", /tsp run) still run it.
-        if (unverifiedAutoRun) {
-          if (!unverifiedSaid) {
-            unverifiedSaid = true;
-            ctx.ui.notify(notice("this branch's isolated TSP run already ended not verified, so it is not run again automatically: answer Sí or run /tsp run to run it explicitly"), "warning");
-          }
+        if (piUnavailable) {
+          decision = "owed";
           return;
         }
-        // The repository decided this run happens; asking would be a question whose answer is already known.
-        declined.clear();
+        const entry = wtBs.byContent[wtContentKey];
+        if (entry?.outcome === "aborted" || entry?.outcome === "exhausted") {
+          decision = "owed";
+          return;
+        }
+        decision = DECISION_REQUIRED;
         persist();
         ctx.ui.notify(notice(`TSP required: ${why}`), "info");
-        await runIsolatedTsp(ctx, worktree, worktreePaths, worktreeSince, question, false);
+        await runIsolatedTsp(ctx, worktree, worktreePaths, worktreeSince, question, false, keyInfo);
         return;
       }
+      decision = DECISION_REQUIRED;
       ctx.ui.notify(notice(`TSP required: ${why} · automatic run disabled (tsp feature enable auto-run)`), "warning");
     }
-    const undecided = paths.filter((p) => !declined.has(p));
-    if (undecided.length === 0) return;
+    if (isContentDeclined(wtBs, wtCommittedKey, wtUncommittedKey, worktreePaths, wtCommittedChanged)) {
+      decision = (showOwedOnly || anyOwedInState()) ? "owed" : undefined;
+      return;
+    }
     decision = DECISION_ASK;
     if (question !== undefined) { persist(); paint(ctx); return; }
     const owed = verdict.named ? verdict.debt : verdict.reason;
@@ -3672,13 +4541,20 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     const recorded = answer === OFFER_YES ? "yes" : answer === OFFER_NO ? "no" : "dismissed";
     pi.appendEntry(OFFER_TYPE, { debt: owed, answer: recorded });
     if (answer === OFFER_YES) {
-      declined.clear();
+      if (wtContentKey !== "") delete wtBs.byContent[wtContentKey];
       persist();
-      await runIsolatedTsp(ctx, worktree, worktreePaths, worktreeSince, question, true);
+      await runIsolatedTsp(ctx, worktree, worktreePaths, worktreeSince, question, true, keyInfo);
     } else if (answer === OFFER_NO) {
       offer = "declined";
-      paths.forEach((p) => declined.add(p));
-      decision = undefined; // the human answered: nothing is owed until the next change
+      if (wtContentKey !== "") {
+        wtBs.byContent[wtContentKey] = {
+          outcome: "declined",
+          attempts: 0,
+          committedKey: wtCommittedKey,
+          ...(wtCommittedChanged ? {} : { files: [...new Set(worktreePaths)] }),
+        };
+      }
+      decision = (showOwedOnly || anyOwedInState()) ? "owed" : undefined; // the human answered: nothing is owed until the next change
       persist();
     } else {
       offer = "aborted"; // a question nobody answered ends the run without a run to record

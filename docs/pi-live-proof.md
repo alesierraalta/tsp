@@ -26,6 +26,9 @@ Pinned: Pi 1.5.0 (`pi --version`), extension at `assets/hosts/pi/tsp.ts` on `mai
 | A Gentle session without a UI (`--mode json`, no `.tsp.json`) puts "haz el TSP — …" in front of the model exactly once | pass (fails on the extension before #418) |
 | A TSP loop in a session without a UI (`--mode json`) sends the fix continuation as a user message, and Pi runs it as one more request of the same run, with no dialog | pass (closed by #471) |
 | A TSP loop in a session without a UI (`--mode json`) whose tree is uncommitted asks the agent to commit, and records the round after the commit it asked for | pass (closed by #471) |
+| Reading `assets/skills/test-strategy/SKILL.md` in a linked worktree never counts as a run (#756) | pass (Pi 1.11.0, offline scripted model; 0 `findings record` calls, subsequent edit offers) |
+| An edit finished between turns triggers the offer on the next turn (#757) | pass (Pi 1.11.0, offline scripted model with `--continue`; initial baseline persisted at `session_start`) |
+| A second committed change after a recorded TSP run offers again (#756) | pass (Pi 1.11.0, offline scripted model with `--continue` and stubbed `findings coverage`) |
 
 No gap is open. The three rows that were known gaps (#345 twice, #347) carried a `gap` marker in the harness, which fails as `GAP CLOSED` when the wanted behaviour appears; each marker was removed with the change that closed it.
 

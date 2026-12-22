@@ -123,6 +123,32 @@ const CASES = [
     want: (r) => r.commits > 0 &&
       r.users.some((u) => u.startsWith("The TSP loop cannot judge an uncommitted working tree.")) &&
       r.users.some((u) => u.startsWith("The TSP loop found defects to settle.")) },
+  // #756/#757: live cases proving the 2026-12-22 scenario (linked-worktree SKILL.md read, between-turn edit, second change after a run).
+  { name: "reading assets/skills/test-strategy/SKILL.md in a linked worktree never counts as a run (#756)", worktree: true,
+    script: [
+      { tool: "bash", args: { command: "mkdir -p ../wt/assets/skills/test-strategy && echo '# skill' > ../wt/assets/skills/test-strategy/SKILL.md && cat ../wt/assets/skills/test-strategy/SKILL.md" } },
+      edit("src/add.js", 2),
+      text(),
+    ],
+    prompts: ["inspect skill and edit"], answer: () => "No",
+    want: (r) => offers(r).length === 1 && !r.tspCalls.some((c) => c.startsWith("findings record")) },
+  { name: "an edit finished between turns triggers the offer on the next turn (#757)",
+    script: [text("baseline")], prompts: ["hello"], answer: () => "No",
+    between: (sb) => { writeFileSync(join(sb.repo, "src/between.js"), "export const b = 1;\n"); },
+    then: { script: [text("checking")], prompts: ["anything new?"] },
+    want: (r) => offers(r).length === 1 && r.settled === 2 },
+  { name: "a second committed change after a recorded TSP run offers again (#756)",
+    tsp: {
+      "findings record": [{ out: "recorded", exit: 0 }],
+      "findings next": [{ out: JSON.stringify({ next: "done", round: 1, max_rounds: 5, items: [], message: "settled", review: "review" }), exit: 0 }],
+      "findings coverage": [{ out: JSON.stringify({ state: "not_covered", exit: 1, gate: "ask", gate_reason: "default", uncovered_files: ["src/second.js"], uncommitted_files: [], waiver: false, opt_out: false, reason: "uncovered", message: "uncovered" }), exit: 1 }],
+    },
+    script: [text("tsp ran")], prompts: ["haz el TSP"], answer: () => "No",
+    then: {
+      script: [{ tool: "bash", args: { command: "echo 'export const s = 2' > src/second.js && git add src/second.js && git commit -qm second" } }, text("committed second")],
+      prompts: ["commit second"],
+    },
+    want: (r) => offers(r).length === 1 && r.settled >= 2 },
 
 ];
 
@@ -262,6 +288,7 @@ for (const c of CASES.filter((x) => !filter || x.name.includes(filter))) {
   const phases = [c, ...(c.then ? [{ ...c, ...c.then }] : [])];
   let r;
   for (const [i, phase] of phases.entries()) {
+    if (i > 0 && c.between) c.between(sb);
     const part = await (phase.mode === "json" ? runJson : runRpc)(phase, sb, { persist: phases.length > 1, cont: i > 0 });
     r = r ? { ...part, ui: [...r.ui, ...part.ui], users: [...r.users, ...part.users], events: new Set([...r.events, ...part.events]), settled: r.settled + part.settled, aborted: [...r.aborted, ...part.aborted] } : part;
   }
