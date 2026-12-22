@@ -52,9 +52,11 @@ A first attempt with model claude-bridge/claude-haiku-5-5 failed every run befor
 Adding the 4 LLM cases' single runs from the full-corpus phase (base 7/19, candidate 11/19): 44
 case-runs per arm, base 101/209 (48.3%), candidate 123/209 (58.9%), difference +10.5 percentage
 points; bootstrap 95% CI [-3.3, +23.4] (resampling runs within case); stratified permutation test
-over run-level catch counts p = 0.16. A naive two-proportion z-test over defect-runs gives p = 0.064
-but treats defects in the same run as independent, so it overstates certainty; reported only as such.
-Minutes are wall time under shared load (the arms ran concurrently), so treat them as indicative only.
+over run-level catch counts p = 0.16. A naive two-proportion z-test over defect-runs gives p = 0.031
+for the combined figures (101/209 vs 123/209) and p = 0.064 for the 10-run LLM phase alone (94/190 vs
+112/190), but treats defects in the same run as independent, so it overstates certainty; reported
+only as such. Minutes are wall time under shared load (the arms ran concurrently), so treat them as
+indicative only.
 
 ## Results: full corpus regression (1 run per case per arm, 229 case-runs each)
 
