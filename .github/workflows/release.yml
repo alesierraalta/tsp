@@ -47,7 +47,17 @@ jobs:
       - name: vet
         run: go vet ./...
       - name: test
-        run: go test ./... -count=1 -timeout 25m
+        run: go test ./... -count=1 -timeout 25m -skip '^TestCorpusSuitesAreGreenOnEveryVariant$'
+      # Corpus cases carry Python suites (`python3 -m pytest`). Setting up Python after the main suite
+      # keeps `TestInferredPytestUsesVenv` on the same no-pytest path as ci.yml instead of turning
+      # release red on a pre-existing venv-inference failure.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: install pytest
+        run: python3 -m pip install --quiet pytest==9.2.0
+      - name: test corpus
+        run: go test ./internal/bench/ -count=1 -run '^TestCorpusSuitesAreGreenOnEveryVariant$' -v
       - name: test pi extension
         run: node --test assets/hosts/pi/tsp.test.mjs
       - name: Package

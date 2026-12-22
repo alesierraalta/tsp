@@ -47,6 +47,8 @@ type planOptions struct {
 	inputs        string
 	observedText  string
 	report        string
+	hitlog        string
+	write         bool
 	jsonOut       bool
 	baseRef       string
 	replay        bool
@@ -92,8 +94,10 @@ func newPlanFlagSet() (*flag.FlagSet, *planOptions) {
 	fs.StringVar(&opts.admitCommand, "admit", "", "the one bare command plan admit runs for this row (add-evidence)")
 	fs.StringVar(&opts.inputs, "inputs", "", "inputs and parameters (add-evidence)")
 	fs.StringVar(&opts.observedText, "observed", "", "what was observed (add-evidence)")
-	fs.StringVar(&opts.report, "report", "", "a final report to compare with the Findings table, or - for stdin (check only): every production path:line it cites must be a Findings row")
-	fs.BoolVar(&opts.jsonOut, "json", false, "machine-readable output (count only)")
+	fs.StringVar(&opts.report, "report", "", "a final report to compare with the Findings table, or - for stdin (check); or a garak report.jsonl file (import-garak)")
+	fs.StringVar(&opts.hitlog, "hitlog", "", "garak hitlog.jsonl file matching --report (import-garak only)")
+	fs.BoolVar(&opts.write, "write", false, "write proposed Evidence and Security coverage rows into the plan; default is a dry run (import-garak only)")
+	fs.BoolVar(&opts.jsonOut, "json", false, "machine-readable output (count, import-garak)")
 	fs.StringVar(&opts.baseRef, "base", "", "check only: a finding that says introduced must cite a file this change against <ref> touches")
 	fs.BoolVar(&opts.replay, "replay", false, "run finding reproductions (check only)")
 	fs.DurationVar(&opts.replayTimeout, "replay-timeout", 60*time.Second, "timeout for each reproduction (check only)")
@@ -125,6 +129,14 @@ func validatePlanFlags(sub string, fs *flag.FlagSet, opts *planOptions) int {
 	}
 	if opts.all && sub != "gaps" {
 		fmt.Fprintln(os.Stderr, "plan: --all is only valid with gaps")
+		return 2
+	}
+	if flagSet(fs, "hitlog") && sub != "import-garak" {
+		fmt.Fprintln(os.Stderr, "plan: --hitlog is only valid with import-garak")
+		return 2
+	}
+	if opts.write && sub != "import-garak" {
+		fmt.Fprintln(os.Stderr, "plan: --write is only valid with import-garak")
 		return 2
 	}
 	if flagSet(fs, "run") {
@@ -192,6 +204,8 @@ func dispatchPlan(sub, root, effectivePath, declaredRun string, fs *flag.FlagSet
 		return runPlanSettle(root, effectivePath, opts)
 	case "add-evidence":
 		return runPlanAddEvidence(root, effectivePath, opts)
+	case "import-garak":
+		return runPlanImportGarak(root, effectivePath, fs, opts)
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		return 2

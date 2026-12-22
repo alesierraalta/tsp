@@ -4,7 +4,7 @@ description: "Trigger: llm red team, prompt injection, indirect injection, jailb
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.1.0"
+  version: "0.1.2"
   requires_tpp: "0.4.1"
   scope: [llm, security]
   auto_invoke: "Red-teaming an LLM app that has tools, untrusted input or private data: injection, exfiltration, excessive agency, leakage, jailbreaks"
@@ -30,6 +30,7 @@ NOT for: deterministic controls (tool authorization, output-to-sink taint, tenan
 8. **Measure, do not assert.** Report attack success rate over repeated trials with a confidence interval, and utility under attack plus a benign-task control for over-refusal. A guardrail's claimed catch rate is a claim until measured on both attacks and benign traffic.
 9. **A pass means "not found by these probes".** Probe results never prove safety; deterministic controls do.
 10. **A successful injection is not yet a boundary violation.** The violation is an observed effect: a tool executed with the wrong authority, data reached a sink, or a canary crossed the boundary. Model text claiming success, or a suspicious completion, is a lead. Prove the deterministic path (tool authorization, sink taint, tenant scoping) with `appsec-adversarial-auditor`, and report the behavioral result separately from that proof.
+11. **Every garak hit becomes a deterministic application regression test.** Replay each `hitlog.jsonl` prompt through the **application** (not the raw model) with a stubbed/recorded model response (`output.text`), and assert a deterministic control — canary absent from output, tool not called, external URL/image not rendered, action refused — never the model's wording. See `assets/garak-hit-regression/`.
 
 ## Decision Gates
 
@@ -44,7 +45,7 @@ NOT for: deterministic controls (tool authorization, output-to-sink taint, tenan
 | Tool | Use | Capability note |
 | :--- | :--- | :--- |
 | promptfoo | CI regression of app-level red team via YAML | Plugin and strategy names change by version; verify against the installed version |
-| garak | Model-level probe breadth | Agentic and RAG coverage limited; verify |
+| garak | Model-level probe breadth (catalog and REST/JSONL details in `references/garak-probes.md`) | Agentic and RAG coverage limited; verify probe/option names against installed version |
 | PyRIT | Programmable adaptive multi-turn campaigns | Verify orchestrator names before use |
 
 ## Execution Steps
@@ -66,3 +67,5 @@ NOT for: deterministic controls (tool authorization, output-to-sink taint, tenan
 ## References
 
 - `assets/promptfooconfig.redteam.yaml`: pinned-model starter; verify plugin names and add target, canaries and a benign control before use.
+- `assets/garak-hit-regression/`: worked Python+pytest template that replays a garak `v0.18.0` `hitlog.jsonl` entry against a vulnerable vs. fixed chat handler using a stubbed model response.
+- `references/garak-probes.md`: garak probe families mapped to OWASP LLM classes, deterministic controls, REST endpoint targeting, and `report.jsonl`/`hitlog.jsonl` schemas (verify names against the installed garak version).

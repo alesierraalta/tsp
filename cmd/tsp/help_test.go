@@ -34,7 +34,7 @@ func TestHelpFlagExitsZeroAndAnUnknownFlagStaysAUsageError(t *testing.T) {
 		}
 	}
 	for _, sub := range [][]string{
-		{"plan", "add-evidence"}, {"plan", "init"}, {"feedback"}, {"doctor"}, {"check"}, {"redcheck"},
+		{"plan", "add-evidence"}, {"plan", "init"}, {"plan", "import-garak"}, {"feedback"}, {"doctor"}, {"check"}, {"redcheck"},
 		{"bench", "run"}, {"bench", "adjudicate"}, {"sync"},
 		{"findings"}, {"findings", "record"}, {"findings", "check"}, {"findings", "next"}, {"findings", "verdict"},
 	} {

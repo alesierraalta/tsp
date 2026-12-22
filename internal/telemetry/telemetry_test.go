@@ -70,6 +70,7 @@ func TestSubcommandOnlyRecordsDocumentedWords(t *testing.T) {
 		want    string
 	}{
 		{"plan", []string{"check", "--path", "p.md"}, "check"},
+		{"plan", []string{"import-garak", "--report", "garak.report.jsonl"}, "import-garak"},
 		{"telemetry", []string{"record"}, "record"},
 		{"plan", []string{"docs/testing/test-plan.md"}, ""},
 		{"plan", []string{"--json"}, ""},
