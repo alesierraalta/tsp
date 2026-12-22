@@ -7323,3 +7323,181 @@ test("#756: coverage unknown after a run falls back to the turn check for the ne
   }
 });
 
+// --- Bounded corrective slice: a same-turn branch switch must not swallow the edit (S1), a committed
+// non-ASCII source path must not be adopted as docs-only (S2), and bytes declined as uncommitted must not
+// be re-asked once committed (P1). Each turn's git below happens between turns; the extension observes the
+// same pre-turn snapshot vs post-turn state at settle that a mid-turn bash command would produce. ---
+
+test("#756: a production edit in the same turn as `git checkout -b` is offered, not silently adopted", async () => {
+  const g = tempGitRepo("tsp-756-branchcreate-");
+  try {
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+    });
+    await h.start("startup");
+    await h.run("idle", []);
+    assert.equal(h.asked.length, 0);
+
+    g.git(g.repo, "checkout", "-qb", "feat");
+    g.write(g.repo, "src/add.js", "export const add = 1;\n");
+    await h.run("branch and edit in one turn", []);
+    assert.equal(h.asked.length, 1, "an edit made in the same turn as `git checkout -b` must be offered");
+    const check = h.calls.find((c) => c.argv[0] === "check");
+    assert.ok(check !== undefined && check.argv.includes("src/add.js"), "the check names the edited file");
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#756: a production edit in the same turn as a detached checkout of the current commit is offered", async () => {
+  const g = tempGitRepo("tsp-756-detach-");
+  try {
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+    });
+    await h.start("startup");
+    await h.run("idle", []);
+
+    g.git(g.repo, "checkout", "-q", "--detach", "HEAD");
+    g.write(g.repo, "src/add.js", "export const add = 1;\n");
+    await h.run("detach and edit in one turn", []);
+    assert.equal(h.asked.length, 1, "an edit made in the same turn as a detached checkout must be offered");
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#756: creating a branch without touching production stays quiet, and a later edit is still detected", async () => {
+  const g = tempGitRepo("tsp-756-branchonly-");
+  try {
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+    });
+    await h.start("startup");
+    await h.run("idle", []);
+
+    g.git(g.repo, "checkout", "-qb", "feat");
+    await h.run("branch only", []);
+    assert.equal(h.asked.length, 0, "creating a branch alone owes nothing");
+    g.write(g.repo, "src/add.js", "export const add = 1;\n");
+    await h.run("edit after branch creation", []);
+    assert.equal(h.asked.length, 1, "an edit after the branch creation is still detected");
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#756: a committed change to a non-ASCII-named source file is offered, not adopted as docs-only", async () => {
+  const g = tempGitRepo("tsp-756-nonascii-");
+  try {
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+    });
+    await h.start("startup");
+    await h.run("idle", []);
+
+    g.write(g.repo, "src/ñ.js", "export const n = 1;\n");
+    g.commit(g.repo, "non-ascii source");
+    await h.run("committed non-ascii source", []);
+    assert.equal(h.asked.length, 1, "a committed non-ASCII source path must be offered, not silently adopted");
+    const check = h.calls.find((c) => c.argv[0] === "check");
+    assert.ok(check !== undefined && check.argv.includes("src/ñ.js"), "the check names the raw path, not git's quoted form");
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#757: a committed change to a non-ASCII-named docs file stays quiet", async () => {
+  const g = tempGitRepo("tsp-757-nonascii-docs-");
+  try {
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+    });
+    await h.start("startup");
+    await h.run("idle", []);
+
+    g.write(g.repo, "docs/ñ.md", "# docs\n");
+    g.commit(g.repo, "non-ascii docs");
+    await h.run("committed non-ascii docs", []);
+    assert.equal(h.asked.length, 0, "docs are not production source, quoted or not");
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#756: committing the exact bytes declined as uncommitted does not ask again", async () => {
+  const g = tempGitRepo("tsp-756-decline-commit-");
+  const entries = [];
+  try {
+    const first = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      entries,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+    });
+    await first.start("startup");
+
+    g.write(g.repo, "src/add.js", "export const add = 1;\n");
+    await first.run("edit add", []);
+    assert.equal(first.asked.length, 1, "the uncommitted edit offers and is declined");
+
+    // A reload must keep the declined bytes' identity: the resume restores the decline from the session entries.
+    const resumed = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      entries,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+    });
+    await resumed.start("resume");
+
+    g.commit(g.repo, "add");
+    await resumed.run("committed the declined bytes", []);
+    assert.equal(resumed.asked.length, 0, "after a reload, committing the identical bytes must not re-ask");
+    assert.equal(first.asked.length + resumed.asked.length, 1, "the identical bytes are asked exactly once across the reload");
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#756: a declined uncommitted edit stays quiet when a branch is created afterwards without new edits", async () => {
+  const g = tempGitRepo("tsp-756-decline-branch-");
+  try {
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+    });
+    await h.start("startup");
+
+    g.write(g.repo, "src/add.js", "export const add = 1;\n");
+    await h.run("edit add", []);
+    assert.equal(h.asked.length, 1, "the uncommitted edit offers and is declined");
+
+    g.git(g.repo, "checkout", "-qb", "feat");
+    await h.run("branch only", []);
+    assert.equal(h.asked.length, 1, "creating a branch must not re-ask the declined bytes");
+    await h.run("idle again", []);
+    assert.equal(h.asked.length, 1, "and later idle turns stay quiet");
+  } finally {
+    g.cleanup();
+  }
+});
+

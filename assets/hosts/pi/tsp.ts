@@ -2611,9 +2611,11 @@ export const repoProbe: RepoProbe = {
     return { head, ...(branch === undefined ? {} : { branch }), files };
   },
   committed(cwd, from, to) {
-    const out = gitOut(cwd, ["diff", "--name-only", "--relative", `${from}..${to}`]);
+    // -z keeps paths raw: without it git quotes non-ASCII or special names ("src/\303\261.js"), and the trailing
+    // quote defeats the end-anchored source-extension check, silently adopting the commit as docs-only.
+    const out = gitOut(cwd, ["diff", "--name-only", "-z", "--relative", `${from}..${to}`]);
     if (out === undefined) return [];
-    return out.split("\n").map((line) => line.trim()).filter((path) => path !== "");
+    return out.split("\0").filter((path) => path !== "");
   },
   restore(cwd, paths) {
     const done: string[] = [];
@@ -2800,6 +2802,8 @@ interface ContentEntry {
   unjudgedFiles?: string[];
   committedKey?: string;
   files?: string[]; // source paths declined when outcome === "declined"
+  baseHead?: string; // the HEAD an uncommitted decline was recorded on
+  digests?: Record<string, string>; // per-path content digests of the declined uncommitted files
 }
 
 interface BranchState {
@@ -3310,6 +3314,12 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
                   if (Array.isArray(ceObj.unjudgedFiles)) ce.unjudgedFiles = ceObj.unjudgedFiles.filter((p): p is string => typeof p === "string");
                   if (typeof ceObj.committedKey === "string") ce.committedKey = ceObj.committedKey;
                   if (Array.isArray(ceObj.files)) ce.files = ceObj.files.filter((p): p is string => typeof p === "string");
+                  if (typeof ceObj.baseHead === "string") ce.baseHead = ceObj.baseHead;
+                  if (ceObj.digests !== null && typeof ceObj.digests === "object" && !Array.isArray(ceObj.digests)) {
+                    const digests: Record<string, string> = {};
+                    for (const [dp, dh] of Object.entries(ceObj.digests as Record<string, unknown>)) if (typeof dh === "string") digests[dp] = dh;
+                    ce.digests = digests;
+                  }
                   byContent[ck] = ce;
                 }
               }
@@ -3450,6 +3460,24 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       for (const entry of Object.values(bs.byContent)) {
         if (entry.outcome === "declined" && entry.committedKey === cKey && entry.files === undefined) return true;
       }
+    }
+    return false;
+  };
+  /** True when the commit from `baseHead` to the new HEAD carries exactly the source bytes this branch already
+   * declined as uncommitted on that same base: committing identical bytes is the change the human already
+   * answered No to, not a new one. The digests are read from the working tree, which matches the commit for
+   * paths the turn left clean. */
+  const committedIsDeclinedBytes = (bs: BranchState, root: string, baseHead: string, committedPaths: readonly string[]): boolean => {
+    if (baseHead === "") return false;
+    const sourcePaths = committedPaths.filter(isSourcePath);
+    if (sourcePaths.length === 0) return false;
+    for (const entry of Object.values(bs.byContent)) {
+      if (entry.outcome !== "declined" || entry.files === undefined || entry.digests === undefined || entry.baseHead !== baseHead) continue;
+      const declined = new Set(entry.files);
+      if (declined.size !== sourcePaths.length || !sourcePaths.every((p) => declined.has(p))) continue;
+      const digests = entry.digests;
+      if (!sourcePaths.every((p) => digests[p] === digest(join(root, p)))) continue;
+      return true;
     }
     return false;
   };
@@ -3675,10 +3703,21 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         const existingTarget = wt.branches[now.branch];
         wt.branch = now.branch;
         if (existingTarget === undefined) {
-          recordBaseline(root, now);
-          return;
+          if (now.head === snapshot.head) {
+            // Branch creation or a detached checkout of the current commit moves no history: a production edit
+            // made in this same turn is the session's own change and must be offered, not swallowed. Record the
+            // pre-turn state as the new branch's baseline so later turns keep comparing against it, then fall
+            // through to the normal comparison.
+            recordBaseline(root, { ...snapshot, branch: now.branch });
+          } else {
+            // A real switch to commits this session never saw: adopt the post-turn state quietly so the target
+            // branch's old commits are not attributed to this session (#757).
+            recordBaseline(root, now);
+            return;
+          }
+        } else {
+          snapshot = snapshotFromBaseline(existingTarget) ?? now;
         }
-        snapshot = snapshotFromBaseline(existingTarget) ?? now;
       }
       const bs = getBranchState(root, branch);
       const uKey = uncommittedProdKey(now.files);
@@ -3705,14 +3744,21 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         const sameAsBaseline = bs.baselineCommitted !== undefined && cKey !== "" && cKey === bs.baselineCommitted;
         if (!sameAsJudged && !sameAsBaseline) {
           const committedPaths = probe.committed(root, snapshot.head, now.head);
-          for (const path of committedPaths) {
-            add(root, snapshot.head, path, { snap: now, committed: true, committedKey: cKey, uncommittedKey: uKey });
-          }
-          if (!committedPaths.some(isSourcePath)) {
-            // The commit(s) changed no production source (docs, config only): they owe nothing, and adopting
-            // them as the baseline keeps idle turns after them from re-reading the diff on every turn.
+          if (committedIsDeclinedBytes(bs, root, snapshot.head, committedPaths)) {
+            // The commit carries exactly the bytes this branch declined as uncommitted on the same base: the
+            // human already answered No to them, so adopt the commit as the baseline instead of asking again.
             bs.baselineHead = now.head;
             bs.baselineCommitted = cKey;
+          } else {
+            for (const path of committedPaths) {
+              add(root, snapshot.head, path, { snap: now, committed: true, committedKey: cKey, uncommittedKey: uKey });
+            }
+            if (!committedPaths.some(isSourcePath)) {
+              // The commit(s) changed no production source (docs, config only): they owe nothing, and adopting
+              // them as the baseline keeps idle turns after them from re-reading the diff on every turn.
+              bs.baselineHead = now.head;
+              bs.baselineCommitted = cKey;
+            }
           }
         } else {
           bs.baselineHead = now.head;
@@ -4583,22 +4629,31 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       await runIsolatedTsp(ctx, worktree, worktreePaths, worktreeSince, question, true, keyInfo);
     } else if (answer === OFFER_NO) {
       offer = "declined";
+      const postSnap = collected.snaps.get(worktree);
       if (wtContentKey !== "") {
+        const files = wtCommittedChanged ? undefined : [...new Set(worktreePaths)];
         wtBs.byContent[wtContentKey] = {
           outcome: "declined",
           attempts: 0,
           committedKey: wtCommittedKey,
-          ...(wtCommittedChanged ? {} : { files: [...new Set(worktreePaths)] }),
+          ...(files === undefined ? {} : {
+            files,
+            // The exact bytes declined, so a later commit of the identical content is recognised as the same
+            // change instead of being asked again.
+            ...(postSnap === undefined ? {} : {
+              baseHead: postSnap.head,
+              digests: Object.fromEntries(files.map((p) => [p, postSnap.files.get(p) ?? digest(join(worktree, p))])),
+            }),
+          }),
         };
       }
-      if (wtCommittedChanged && wtUncommittedKey === "") {
-        // The committed change is answered: adopting it as the baseline keeps idle turns after the answer
-        // from re-reading the diff on every turn, while a later commit still gets a fresh content key.
-        const postSnap = collected.snaps.get(worktree);
-        if (postSnap !== undefined) {
-          wtBs.baselineHead = postSnap.head;
-          wtBs.baselineCommitted = wtCommittedKey;
-        }
+      if (postSnap !== undefined && (!wtCommittedChanged || wtUncommittedKey === "")) {
+        // The change is answered: adopting the post-turn state as the baseline keeps idle turns after the
+        // answer — including a branch created afterwards — from re-reading and re-asking the declined edit,
+        // while a later commit still gets a fresh content key.
+        wtBs.baselineHead = postSnap.head;
+        if (wtCommittedChanged) wtBs.baselineCommitted = wtCommittedKey;
+        else wtBs.baselineFiles = snapshotToObj(postSnap.files);
       }
       decision = (showOwedOnly || anyOwedInState()) ? "owed" : undefined; // the human answered: nothing is owed until the next change
       persist();
