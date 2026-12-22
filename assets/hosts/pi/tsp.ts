@@ -4039,7 +4039,11 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   });
   pi.on("tool_result", (event, ctx) => {
     // #769: when a bash command this extension clamped to the ceiling did not finish in that time, tell the agent
-    // what happened and what to do first. Other errors (non-zero exit, abort) are not repeated.
+    // what happened and what to do first. Other errors (non-zero exit, abort) are not repeated. Pi 1.11.0's bash
+    // tool ends a timeout with the status "Command timed out after N seconds" and a non-zero exit with the
+    // command's own output plus "Command exited with code N", so the ceiling message keys on that status line:
+    // a command that failed on its own while its output merely mentions a timeout (a test framework's
+    // "test timed out after 5m0s") finished inside the ceiling and gets no ceiling message.
     let patch: { content: unknown[] } | undefined;
     if (boundedBashCalls.has(event.toolCallId)) {
       boundedBashCalls.delete(event.toolCallId);
@@ -4047,7 +4051,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         const ceiling = bashTimeoutCeilingFromEnv(env);
         const blocks = Array.isArray(event.content) ? event.content : [{ type: "text", text: String(event.content ?? "") }];
         const text = blocks.map((b) => (b && typeof b === "object" && typeof (b as { text?: unknown }).text === "string" ? (b as { text: string }).text : "")).join("\n");
-        if (/timed out/i.test(text)) {
+        if (/Command timed out after [\d.]+ seconds?/.test(text)) {
           patch = { content: [...blocks, { type: "text", text: `\n\nThe command did not finish within the ${ceiling}s ceiling applied during the TSP run. A test probably hangs — fix that test first.` }] };
         }
       }

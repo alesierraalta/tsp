@@ -688,6 +688,20 @@ test("bash timeout ceiling: other errors are not repeated", async () => {
   assert.doesNotMatch(text, /test probably hangs/, "no ceiling message for a non-timeout error");
 });
 
+// Pi 1.11.0's bash tool reports a non-zero exit as the command's own output plus "Command exited with code N"
+// (isError), and a timeout as the output plus "Command timed out after N seconds". A command that fails on its
+// own, before the ceiling could have killed it, whose output merely mentions a timeout (a test framework's own
+// "test timed out after 5m0s") must not be told it hit the ceiling: it finished, at 300s, inside the 600s one.
+test("bash timeout ceiling: a command that fails on its own with 'timed out' in its output gets no ceiling message", async () => {
+  const h = offerHarness();
+  await h.run("haz el TSP", [["bash", "go test -timeout 5m ./...", true, "--- FAIL: TestHang\n    panic: test timed out after 5m0s\nCommand exited with code 1"]]);
+  assert.equal(h.boundedTimeouts.length, 1, "the missing timeout was clamped to the 600s ceiling");
+  const result = h.toolResults.find((r) => r.toolCallId === "call-0");
+  const text = result.content.map((c) => c.text ?? "").join("\n");
+  assert.doesNotMatch(text, /ceiling/, "the command finished on its own; no ceiling message");
+  assert.doesNotMatch(text, /test probably hangs/, "no hang advice for a command that finished");
+});
+
 // A repository the offer reads directly, so a change made by a shell command is seen as well as one made through
 // the edit tools. states are answered in order: the turn's opening snapshot first, then its closing one.
 const repoProbe = ({ states, committed = [], calls = [] }) => ({
