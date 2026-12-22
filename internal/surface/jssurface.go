@@ -225,20 +225,8 @@ func (l *jsLexer) lexTemplate() bool {
 			l.push(tokString, "", line)
 			return true
 		case c == '$' && l.at(1) == '{':
-			l.pos += 2
-			l.push(tokPunct, interpOpen, l.line)
-			l.interp++
-			if !l.lex(true) {
-				l.interp--
-				if l.fail == "" {
-					l.fail = "unterminated template interpolation"
-				}
+			if !l.lexInterpolation() {
 				return false
-			}
-			l.interp--
-			if l.pos < len(l.src) && l.src[l.pos] == '}' {
-				l.push(tokPunct, interpClose, l.line)
-				l.pos++
 			}
 		default:
 			l.pos++
@@ -246,6 +234,28 @@ func (l *jsLexer) lexTemplate() bool {
 	}
 	l.fail = "unterminated template literal"
 	return false
+}
+
+// lexInterpolation reads one ${...} hole of a template literal as ordinary tokens bracketed by
+// interpOpen and interpClose, so a comma inside the hole never ends an enclosing expression and the
+// hole's braces never read as a block. It returns false when the hole never closes.
+func (l *jsLexer) lexInterpolation() bool {
+	l.pos += 2
+	l.push(tokPunct, interpOpen, l.line)
+	l.interp++
+	if !l.lex(true) {
+		l.interp--
+		if l.fail == "" {
+			l.fail = "unterminated template interpolation"
+		}
+		return false
+	}
+	l.interp--
+	if l.pos < len(l.src) && l.src[l.pos] == '}' {
+		l.push(tokPunct, interpClose, l.line)
+		l.pos++
+	}
+	return true
 }
 
 func (l *jsLexer) lexRegex() bool {
