@@ -32,7 +32,7 @@ func piAgent(ctx context.Context, ws string, key Key, opts Options) (AgentResult
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	started := time.Now()
 	err := runBounded(cmd)
-	ar := ParsePiStream(bytes.NewReader(out.Bytes()))
+	ar := parsePiStream(bytes.NewReader(out.Bytes()), runnerSkillScope(RunnerPi, ws, opts.ConfigDir))
 	// Pi's stream carries no duration; the run's own clock is the only measure of it.
 	ar.DurationMS = time.Since(started).Milliseconds()
 	ar.Raw = tail(out.String(), 64*1024) + "\n--- stderr ---\n" + tail(errb.String(), 4*1024)
@@ -78,16 +78,24 @@ func piArgs(key Key, opts Options) []string {
 // piContentPart is one part of an assistant message; the text parts are the answer, thinking and
 // tool calls are not.
 type piContentPart struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	Type      string          `json:"type"`
+	Text      string          `json:"text"`
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
 }
 
 // piEvent is the subset of Pi's JSON event union (docs/json.md) that says what a bench run needs:
 // the session header carrying the session id, the assistant messages carrying content, usage, and
 // the stop reason, and the turn ends that count turns. The field names are Pi's wire names.
 type piEvent struct {
-	Type    string `json:"type"`
-	ID      string `json:"id"`
+	Type                  string          `json:"type"`
+	ID                    string          `json:"id"`
+	ToolName              string          `json:"toolName"`
+	Args                  json.RawMessage `json:"args"`
+	AssistantMessageEvent struct {
+		Type     string        `json:"type"`
+		ToolCall piContentPart `json:"toolCall"`
+	} `json:"assistantMessageEvent"`
 	Message struct {
 		Role         string          `json:"role"`
 		Content      []piContentPart `json:"content"`
@@ -117,7 +125,12 @@ type piUsage struct {
 // reason is "error" (its print mode prints that message's reason to stderr), so an errored message
 // is what an error event looks like here; the last assistant message decides the outcome.
 func ParsePiStream(r io.Reader) AgentResult {
+	return parsePiStream(r, skillScope{})
+}
+
+func parsePiStream(r io.Reader, scope skillScope) AgentResult {
 	var out AgentResult
+	reads := newSkillReadTracker(scope)
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 1024*1024), 64*1024*1024)
 	for sc.Scan() {
@@ -131,14 +144,32 @@ func ParsePiStream(r io.Reader) AgentResult {
 		}
 		switch ev.Type {
 		case "session":
+			reads.markRecognized()
 			if out.SessionID == "" {
 				out.SessionID = ev.ID
 			}
+		case "agent_start", "agent_end", "agent_settled", "turn_start", "message_start", "tool_execution_update", "tool_execution_end":
+			reads.markRecognized()
+		case "tool_execution_start":
+			reads.markRecognized()
+			reads.addToolCall(ev.ToolName, ev.Args)
+		case "message_update":
+			reads.markRecognized()
+			if ev.AssistantMessageEvent.Type == "toolcall_end" {
+				reads.addToolCall(ev.AssistantMessageEvent.ToolCall.Name, ev.AssistantMessageEvent.ToolCall.Arguments)
+			}
 		case "turn_end":
+			reads.markRecognized()
 			out.Turns++
 		case "message_end":
+			reads.markRecognized()
 			if ev.Message.Role != "assistant" {
 				continue
+			}
+			for _, part := range ev.Message.Content {
+				if part.Type == "toolCall" {
+					reads.addToolCall(part.Name, part.Arguments)
+				}
 			}
 			u := ev.Message.Usage
 			out.CostUSD += u.Cost.Total
@@ -157,6 +188,7 @@ func ParsePiStream(r io.Reader) AgentResult {
 			}
 		}
 	}
+	out.SkillReads = reads.result(sc.Err())
 	return out
 }
 

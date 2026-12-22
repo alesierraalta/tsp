@@ -28,7 +28,7 @@ func codexAgent(ctx context.Context, ws string, key Key, opts Options) (AgentRes
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	started := time.Now()
 	err := runBounded(cmd)
-	ar := ParseCodexStream(bytes.NewReader(out.Bytes()))
+	ar := parseCodexStream(bytes.NewReader(out.Bytes()), runnerSkillScope(RunnerCodex, ws, opts.ConfigDir))
 	ar.DurationMS = time.Since(started).Milliseconds()
 	ar.Raw = tail(out.String(), 64*1024) + "\n--- stderr ---\n" + tail(errb.String(), 4*1024)
 	ar.Transcript = out.Bytes()
@@ -73,8 +73,9 @@ type codexEvent struct {
 		Message string `json:"message"`
 	} `json:"error"`
 	Item struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
+		Type    string `json:"type"`
+		Text    string `json:"text"`
+		Command string `json:"command"`
 	} `json:"item"`
 }
 
@@ -84,7 +85,12 @@ type codexEvent struct {
 // reasoning, plans, and messages are not actions. The last agent message is the answer, and a completed
 // turn after a reported error means the run recovered.
 func ParseCodexStream(r io.Reader) AgentResult {
+	return parseCodexStream(r, skillScope{})
+}
+
+func parseCodexStream(r io.Reader, scope skillScope) AgentResult {
 	var out AgentResult
+	reads := newSkillReadTracker(scope)
 	// done records that the stream reached a terminal event. Without one a clean process exit and a
 	// truncated stream are the same zero-value result, which would score as a valid run that found
 	// nothing rather than as a run that never finished.
@@ -102,11 +108,18 @@ func ParseCodexStream(r io.Reader) AgentResult {
 		}
 		switch ev.Type {
 		case "thread.started":
+			reads.markRecognized()
 			if out.SessionID == "" {
 				out.SessionID = ev.ThreadID
 			}
+		case "turn.started", "item.started", "item.updated":
+			reads.markRecognized()
 		case "item.completed":
+			reads.markRecognized()
 			switch ev.Item.Type {
+			case "command_execution":
+				out.Turns++
+				reads.addCommand(ev.Item.Command)
 			case "agent_message":
 				if text := strings.TrimSpace(ev.Item.Text); text != "" {
 					out.Result = text
@@ -116,9 +129,11 @@ func ParseCodexStream(r io.Reader) AgentResult {
 				out.Turns++
 			}
 		case "turn.completed":
+			reads.markRecognized()
 			out.IsError, out.ErrorText = false, ""
 			done = true
 		case "turn.failed":
+			reads.markRecognized()
 			out.IsError = true
 			out.ErrorText = strings.TrimSpace(ev.Error.Message)
 			if out.ErrorText == "" {
@@ -137,5 +152,6 @@ func ParseCodexStream(r io.Reader) AgentResult {
 			out.ErrorText = "codex stream ended without a completion event"
 		}
 	}
+	out.SkillReads = reads.result(sc.Err())
 	return out
 }

@@ -72,6 +72,7 @@ type Result struct {
 	Seconds               float64         `json:"seconds"`
 	OutsideWorkspace      bool            `json:"outside_workspace,omitempty"`
 	OutsideWorkspacePaths []string        `json:"outside_workspace_paths,omitempty"`
+	SkillReads            []string        `json:"skill_reads"`
 	Invalid               bool            `json:"invalid"`
 	InvalidReason         string          `json:"invalid_reason,omitempty"`
 	Failed                bool            `json:"failed"`
