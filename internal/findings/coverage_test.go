@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alesierraalta/tsp/internal/check"
 	"github.com/alesierraalta/tsp/internal/findings"
 )
 
@@ -686,5 +687,120 @@ func TestCoverageGateWaiverOptOutAndLinkedWorktree(t *testing.T) {
 	findings.Record(linked, "", "", time.Minute)
 	if ans, code := askCoverage(t, filepath.Join(linked, "pkg"), ""); code != findings.ExitCovered || ans.Branch != "wt-cov" {
 		t.Fatalf("linked worktree subdir: exit=%d ans=%+v", code, ans)
+	}
+}
+
+func TestCoveragePendingRoundDoesNotCoverCommitAfterPending(t *testing.T) {
+	t.Run("normal pending round", func(t *testing.T) {
+		d := covRepo(t, map[string]string{
+			"a.go": "package cov\n\nfunc A() int { return 1 }\n",
+			"b.go": "package cov\n\nfunc B() int { return 1 }\n",
+			"c.go": "package cov\n\nfunc C() int { return 1 }\n",
+		})
+		put(t, d, "a.go", "package cov\n\nfunc A() int { return 2 }\n")
+		put(t, d, "a_test.go", "package cov\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) { if A() != 2 { t.Fatal(\"bad\") } }\n")
+		covCommitAll(t, d, "round 1")
+		if _, rc := findings.Record(d, "", "", time.Minute); rc != 0 {
+			t.Fatalf("round 1 rc=%d", rc)
+		}
+		put(t, d, "b.go", "package cov\n\nfunc B() int { return 2 }\n")
+		covCommitAll(t, d, "fix b")
+		if n, code := findings.Next(d, time.Minute); code != 1 || n.Next != findings.NextTSP {
+			t.Fatalf("expected next=tsp for b.go: code=%d ans=%+v", code, n)
+		}
+		// Commit c.go after next pinned Pending at the b.go commit, before record runs.
+		put(t, d, "c.go", "package cov\n\nfunc C() int { return 2 }\n")
+		covCommitAll(t, d, "unattacked c")
+		if _, rc := findings.Record(d, "", "", time.Minute); rc == 2 {
+			t.Fatal("round 2 record failed")
+		}
+		ans, code := askCoverage(t, d, "")
+		if code != findings.ExitNotCovered || !slices.Equal(ans.UncoveredFiles, []string{"c.go"}) {
+			t.Fatalf("pending round 2 must not cover c.go committed after Pending: exit=%d ans=%+v", code, ans)
+		}
+	})
+
+	t.Run("second pass pending round", func(t *testing.T) {
+		d := covRepo(t, map[string]string{
+			"a.go": "package cov\n\nfunc A() int { return 1 }\n",
+			"b.go": "package cov\n\nfunc B() int { return 1 }\n",
+		})
+		enableSecondPass(t)
+		put(t, d, "a.go", "package cov\n\nfunc A() int { return 2 }\n")
+		put(t, d, "a_test.go", "package cov\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n")
+		covCommitAll(t, d, "round 1")
+		if _, rc := findings.Record(d, "", "", time.Minute); rc != 1 {
+			t.Fatalf("round 1 rc=%d", rc)
+		}
+		if n, code := findings.Next(d, time.Minute); code != 1 || n.Next != findings.NextTSP {
+			t.Fatalf("expected second pass tsp: code=%d ans=%+v", code, n)
+		}
+		// Commit b.go after second pass asked for unchanged round-1 code.
+		put(t, d, "b.go", "package cov\n\nfunc B() int { return 2 }\n")
+		covCommitAll(t, d, "unattacked b")
+		if _, rc := findings.Record(d, "", "", time.Minute); rc == 2 {
+			t.Fatal("round 2 record failed")
+		}
+		ans, code := askCoverage(t, d, "")
+		if code != findings.ExitNotCovered || !slices.Equal(ans.UncoveredFiles, []string{"b.go"}) {
+			t.Fatalf("second-pass round 2 must not cover b.go committed after Pending: exit=%d ans=%+v", code, ans)
+		}
+	})
+
+	t.Run("test-only commit after pending stays covered", func(t *testing.T) {
+		d := covRepo(t, map[string]string{
+			"a.go": "package cov\n\nfunc A() int { return 1 }\n",
+			"b.go": "package cov\n\nfunc B() int { return 1 }\n",
+		})
+		put(t, d, "a.go", "package cov\n\nfunc A() int { return 2 }\n")
+		put(t, d, "a_test.go", "package cov\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) { if A() != 2 { t.Fatal(\"bad\") } }\n")
+		covCommitAll(t, d, "round 1")
+		if _, rc := findings.Record(d, "", "", time.Minute); rc != 0 {
+			t.Fatalf("round 1 rc=%d", rc)
+		}
+		put(t, d, "b.go", "package cov\n\nfunc B() int { return 2 }\n")
+		covCommitAll(t, d, "fix b")
+		if n, code := findings.Next(d, time.Minute); code != 1 || n.Next != findings.NextTSP {
+			t.Fatalf("expected next=tsp for b.go: code=%d ans=%+v", code, n)
+		}
+		put(t, d, "b_test.go", "package cov\n\nimport \"testing\"\n\nfunc TestB(t *testing.T) {}\n")
+		covCommitAll(t, d, "test only")
+		if _, rc := findings.Record(d, "", "", time.Minute); rc == 2 {
+			t.Fatal("round 2 record failed")
+		}
+		if ans, code := askCoverage(t, d, ""); code != findings.ExitCovered || ans.Round != 2 {
+			t.Fatalf("test-only commit after Pending must stay covered: exit=%d ans=%+v", code, ans)
+		}
+	})
+}
+
+func TestCoverageWaiverMatchesCommittedHeadNotWorkingTree(t *testing.T) {
+	d := covRepo(t, map[string]string{
+		"a.go": "package cov\n\nfunc A() int { return 1 }\n",
+	})
+	put(t, d, "a.go", "package cov\n\nfunc A() int { return 2 }\n")
+	covCommitAll(t, d, "feat a")
+
+	res := check.Run(d, check.Deps{Base: "main", Waive: "refactor only"})
+	if res.Exit != 0 {
+		t.Fatalf("check waive failed: %+v", res)
+	}
+	command(t, d, "git", "add", ".tsp-waiver.json")
+	command(t, d, "git", "commit", "-qm", "commit waiver")
+
+	// Uncommitted edit must not hide a valid waiver for committed HEAD.
+	put(t, d, "a.go", "package cov\n\nfunc A() int { return 999 }\n")
+	ans, code := askCoverage(t, d, "")
+	if code != findings.ExitNotCovered || !ans.Waiver || ans.WaiverReason != "refactor only" {
+		t.Fatalf("dirty working tree hid HEAD waiver: exit=%d ans=%+v", code, ans)
+	}
+
+	// Uncommitted revert matching a stale waiver must not report HEAD as waived.
+	put(t, d, "a.go", "package cov\n\nfunc A() int { return 999 }\n")
+	covCommitAll(t, d, "commit unwaived change")
+	put(t, d, "a.go", "package cov\n\nfunc A() int { return 2 }\n")
+	ans, code = askCoverage(t, d, "")
+	if code != findings.ExitNotCovered || ans.Waiver {
+		t.Fatalf("dirty working tree faked waiver for unwaived HEAD: exit=%d ans=%+v", code, ans)
 	}
 }

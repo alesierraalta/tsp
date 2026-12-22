@@ -197,17 +197,6 @@ func lsTree(top, ref, path string) (mode, oid string, err error) {
 	return parts[0], parts[2], nil
 }
 
-func readBlob(top, oid string) ([]byte, error) {
-	cmd := exec.Command("git", "-C", top, "cat-file", "blob", oid)
-	cmd.Env = bench.RepoFreeEnv(os.Environ())
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, err
-	}
-	return stdout.Bytes(), nil
-}
-
 func isRegularMode(mode string) bool { return mode == "100644" || mode == "100755" }
 
 func mergedMode(recBase, recHead, curBase string) (string, bool) {
@@ -235,24 +224,24 @@ func threeWayMatchesHead(top string, rec CoverageEntry, curBaseMode, curBaseOID,
 	if !ok || curHeadMode != wantMode {
 		return false
 	}
-	recBase, err := readBlob(top, rec.BaseOID)
+	recBase, err := gitCov(top, "cat-file", "blob", rec.BaseOID)
 	if err != nil {
 		return false
 	}
-	recHead, err := readBlob(top, rec.HeadOID)
+	recHead, err := gitCov(top, "cat-file", "blob", rec.HeadOID)
 	if err != nil {
 		return false
 	}
-	curBase, err := readBlob(top, curBaseOID)
+	curBase, err := gitCov(top, "cat-file", "blob", curBaseOID)
 	if err != nil {
 		return false
 	}
-	curHead, err := readBlob(top, curHeadOID)
+	curHead, err := gitCov(top, "cat-file", "blob", curHeadOID)
 	if err != nil {
 		return false
 	}
-	for _, b := range [][]byte{recBase, recHead, curBase, curHead} {
-		if bytes.IndexByte(b, 0) >= 0 {
+	for _, b := range []string{recBase, recHead, curBase, curHead} {
+		if strings.IndexByte(b, 0) >= 0 {
 			return false
 		}
 	}
@@ -264,7 +253,7 @@ func threeWayMatchesHead(top string, rec CoverageEntry, curBaseMode, curBaseOID,
 	pHead := filepath.Join(tmp, "head")
 	pBase := filepath.Join(tmp, "base")
 	pOther := filepath.Join(tmp, "other")
-	if os.WriteFile(pHead, recHead, 0o600) != nil || os.WriteFile(pBase, recBase, 0o600) != nil || os.WriteFile(pOther, curBase, 0o600) != nil {
+	if os.WriteFile(pHead, []byte(recHead), 0o600) != nil || os.WriteFile(pBase, []byte(recBase), 0o600) != nil || os.WriteFile(pOther, []byte(curBase), 0o600) != nil {
 		return false
 	}
 	cmd := exec.Command("git", "merge-file", "-p", pHead, pBase, pOther)
@@ -274,7 +263,7 @@ func threeWayMatchesHead(top string, rec CoverageEntry, curBaseMode, curBaseOID,
 	if err := cmd.Run(); err != nil {
 		return false
 	}
-	return bytes.Equal(merged.Bytes(), curHead)
+	return merged.String() == curHead
 }
 
 func uncommittedProdFiles(top string) []string {
@@ -284,7 +273,7 @@ func uncommittedProdFiles(top string) []string {
 	}
 	seen := map[string]bool{}
 	add := func(p string) {
-		if p != "" && gate.IsProductionSource(p) && !seen[p] {
+		if p != "" && gate.IsProductionSource(p) {
 			seen[p] = true
 		}
 	}
@@ -300,8 +289,7 @@ func uncommittedProdFiles(top string) []string {
 			add(fields[i])
 		}
 	}
-	files := sortedEntryKeys(seen)
-	return files
+	return sortedEntryKeys(seen)
 }
 
 func captureBranchCoverage(top, commit, explicitBase string) (*CoverageRecord, error) {
@@ -342,7 +330,10 @@ func recordCoverage(top, start, since string, prevCount int, explicitSince bool,
 			return
 		}
 		if last.Coverage != nil && last.Base != "" && !lapsed(top, last.Base) {
-			extendCoverage(top, last.Base, start, cov, last.Coverage)
+			if !extendCoverage(top, last.Base, start, cov, last.Coverage) {
+				cov.Scoped = true
+				last.Coverage = cov
+			}
 			return
 		}
 		cov.Scoped = true
@@ -356,20 +347,33 @@ func recordCoverage(top, start, since string, prevCount int, explicitSince bool,
 		l.Rounds[idx].Coverage = cov
 		return
 	}
-	// A later round opened by Pending only attacks the production files changed since prev.End.
+	// A later round opened by Pending only attacks the production files changed between prev.End
+	// and the round's own End (the pinned Pending commit), never files committed afterwards.
 	prev := l.Rounds[idx-1]
 	if prev.Coverage == nil || prev.Coverage.Scoped || lapsed(top, prev.End) {
 		cov.Scoped = true
 		l.Rounds[idx].Coverage = cov
 		return
 	}
+	roundEnd := l.Rounds[idx].End
+	if roundEnd == "" {
+		roundEnd = start
+	}
+	roundCov := cov
+	if roundEnd != start {
+		roundCov, err = captureBranchCoverage(top, roundEnd, "")
+		if err != nil {
+			cov.Scoped = true
+			l.Rounds[idx].Coverage = cov
+			return
+		}
+	}
 	merged := cloneCoverage(prev.Coverage)
-	if !extendCoverage(top, prev.End, start, cov, merged) {
+	if !extendCoverage(top, prev.End, roundEnd, roundCov, merged) {
 		cov.Scoped = true
 		l.Rounds[idx].Coverage = cov
 		return
 	}
-	merged.BaseRef, merged.MergeBase = cov.BaseRef, cov.MergeBase
 	l.Rounds[idx].Coverage = merged
 }
 
@@ -449,6 +453,28 @@ func coverageCommand(dir string) string {
 	return "tsp findings coverage --cwd " + dir + " --base <ref>"
 }
 
+// headWaiverReader reads .tsp-waiver.json from the working tree (so an uncommitted waiver just
+// written by `tsp check --no-test-needed` is still reported) while reading production files from
+// HEAD's committed blobs, never from uncommitted working-tree edits.
+func headWaiverReader(top string, curDiff map[string]CoverageEntry) func(string) (string, error) {
+	return func(p string) (string, error) {
+		rel, err := filepath.Rel(top, p)
+		if err != nil {
+			return "", err
+		}
+		rel = filepath.ToSlash(rel)
+		if rel == check.WaiverName {
+			b, err := os.ReadFile(p)
+			return string(b), err
+		}
+		entry, ok := curDiff[rel]
+		if !ok || entry.HeadOID == "" {
+			return "", os.ErrNotExist
+		}
+		return gitCov(top, "cat-file", "blob", entry.HeadOID)
+	}
+}
+
 // Coverage answers whether the last recorded TSP round covers the committed production diff at HEAD
 // against the base branch. It is strictly read-only: it never creates, locks or modifies the registry.
 func Coverage(dir, explicitBase string) (CoverageAnswer, int) {
@@ -509,7 +535,7 @@ func Coverage(dir, explicitBase string) (CoverageAnswer, int) {
 	}
 	curFiles := sortedEntryKeys(curDiff)
 	if len(curFiles) > 0 {
-		if reason, ok := check.Waived(top, curFiles, check.Deps{}); ok {
+		if reason, ok := check.Waived(top, curFiles, check.Deps{ReadFile: headWaiverReader(top, curDiff)}); ok {
 			ans.Waiver, ans.WaiverReason = true, reason
 		}
 	}
