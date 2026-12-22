@@ -10,11 +10,20 @@ const noteJSTokenizer = "javascript/typescript rows come from a tokenizer, not a
 
 // jsLexer reads JavaScript and TypeScript tokens, dropping the text that must never count as code.
 type jsLexer struct {
-	src  string
-	pos  int
-	line int
-	fail string
-	toks []srcTok
+	src    string
+	pos    int
+	line   int
+	fail   string
+	toks   []srcTok
+	record bool
+	spans  []JSSpan
+	interp int
+}
+
+// JSSpan is a half-open byte range [Start, End) of source text that is not code.
+type JSSpan struct {
+	Start int
+	End   int
 }
 
 // lexJS tokenizes a file; a non-empty reason names the string, template or comment that never closes.
@@ -24,6 +33,28 @@ func lexJS(src []byte) ([]srcTok, string) {
 		return nil, l.fail
 	}
 	return l.toks, ""
+}
+
+// JSSkipSpans lexes src like lexJS and returns the byte ranges of the text it drops: quoted
+// strings, template literals, line and block comments and regular expression literals. The ranges
+// are sorted, disjoint and in source order. Unlike lexJS it never fails: an unterminated construct
+// is skipped to the end of the input, so a caller scanning raw offsets always makes progress.
+func JSSkipSpans(src string) []JSSpan {
+	l := &jsLexer{src: src, line: 1, record: true}
+	l.lex(false)
+	return l.spans
+}
+
+// mark records the skipped range [start, end) when recording is on and the lexer is not reading a
+// template interpolation, whose text the enclosing template span already covers.
+func (l *jsLexer) mark(start, end int) {
+	if !l.record || l.interp > 0 {
+		return
+	}
+	if end > len(l.src) {
+		end = len(l.src)
+	}
+	l.spans = append(l.spans, JSSpan{start, end})
 }
 
 func (l *jsLexer) push(kind srcTokKind, text string, line int) {
@@ -51,23 +82,37 @@ func (l *jsLexer) lex(inInterpolation bool) bool {
 		case c == '#' && l.pos == 0 && l.at(1) == '!':
 			l.skipLine()
 		case c == '/' && l.at(1) == '/':
+			start := l.pos
 			l.skipLine()
+			l.mark(start, l.pos)
 		case c == '/' && l.at(1) == '*':
+			start := l.pos
 			if !l.skipBlockComment() {
+				l.mark(start, len(l.src))
 				return false
 			}
+			l.mark(start, l.pos)
 		case c == '\'' || c == '"':
+			start := l.pos
 			if !l.lexQuoted() {
+				l.mark(start, len(l.src))
 				return false
 			}
+			l.mark(start, l.pos)
 		case c == '`':
+			start := l.pos
 			if !l.lexTemplate() {
+				l.mark(start, len(l.src))
 				return false
 			}
+			l.mark(start, l.pos)
 		case c == '/' && l.regexAllowed():
+			start := l.pos
 			if !l.lexRegex() {
+				l.mark(start, len(l.src))
 				return false
 			}
+			l.mark(start, l.pos)
 		case isIdentStart(c):
 			start := l.pos
 			for l.pos < len(l.src) && isIdentPart(l.src[l.pos]) {
@@ -180,17 +225,8 @@ func (l *jsLexer) lexTemplate() bool {
 			l.push(tokString, "", line)
 			return true
 		case c == '$' && l.at(1) == '{':
-			l.pos += 2
-			l.push(tokPunct, interpOpen, l.line)
-			if !l.lex(true) {
-				if l.fail == "" {
-					l.fail = "unterminated template interpolation"
-				}
+			if !l.lexInterpolation() {
 				return false
-			}
-			if l.pos < len(l.src) && l.src[l.pos] == '}' {
-				l.push(tokPunct, interpClose, l.line)
-				l.pos++
 			}
 		default:
 			l.pos++
@@ -198,6 +234,28 @@ func (l *jsLexer) lexTemplate() bool {
 	}
 	l.fail = "unterminated template literal"
 	return false
+}
+
+// lexInterpolation reads one ${...} hole of a template literal as ordinary tokens bracketed by
+// interpOpen and interpClose, so a comma inside the hole never ends an enclosing expression and the
+// hole's braces never read as a block. It returns false when the hole never closes.
+func (l *jsLexer) lexInterpolation() bool {
+	l.pos += 2
+	l.push(tokPunct, interpOpen, l.line)
+	l.interp++
+	if !l.lex(true) {
+		l.interp--
+		if l.fail == "" {
+			l.fail = "unterminated template interpolation"
+		}
+		return false
+	}
+	l.interp--
+	if l.pos < len(l.src) && l.src[l.pos] == '}' {
+		l.push(tokPunct, interpClose, l.line)
+		l.pos++
+	}
+	return true
 }
 
 func (l *jsLexer) lexRegex() bool {
