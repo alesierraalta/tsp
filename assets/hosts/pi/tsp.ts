@@ -2550,6 +2550,24 @@ function digest(path: string): string {
 }
 
 /**
+ * The content digest of a file as committed at `head`, read from git rather than the working tree. Returns
+ * undefined when the path is absent from that commit or git cannot read it, so callers can be conservative
+ * instead of comparing working-tree bytes that may have been restored after the commit (#757).
+ */
+function committedFileDigest(root: string, head: string, path: string): string | undefined {
+  if (head === "") return undefined;
+  try {
+    const out = execFileSync("git", ["-C", root, "show", `${head}:${path}`], {
+      cwd: tmpdir(), env: gitEnvWithoutWrapper(), encoding: "buffer", stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
+      timeout: WORKTREE_PROBE_TIMEOUT_MS,
+    });
+    return createHash("sha1").update(out).digest("hex");
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * A porcelain status path, read from the turn's own directory. Porcelain paths are relative to the repository
  * root, while --paths reads from the directory the turn runs in; a change outside that directory is not the
  * turn's. The empty prefix means the turn runs at the root, where both are the same.
@@ -3463,11 +3481,13 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     }
     return false;
   };
-  /** True when the commit from `baseHead` to the new HEAD carries exactly the source bytes this branch already
+  /** True when the commit from `baseHead` to `nowHead` carries exactly the source bytes this branch already
    * declined as uncommitted on that same base: committing identical bytes is the change the human already
-   * answered No to, not a new one. The digests are read from the working tree, which matches the commit for
-   * paths the turn left clean. */
-  const committedIsDeclinedBytes = (bs: BranchState, root: string, baseHead: string, committedPaths: readonly string[]): boolean => {
+   * answered No to, not a new one. The digests are read from the committed bytes at `nowHead`, never from the
+   * working tree, so a dirty file restored after the commit cannot match the declined digest and suppress a
+   * different commit (#757). When the committed bytes cannot be read, suppression is conservative: do not ask
+   * the branch to be quiet. */
+  const committedIsDeclinedBytes = (bs: BranchState, root: string, baseHead: string, nowHead: string, committedPaths: readonly string[]): boolean => {
     if (baseHead === "") return false;
     const sourcePaths = committedPaths.filter(isSourcePath);
     if (sourcePaths.length === 0) return false;
@@ -3476,7 +3496,10 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       const declined = new Set(entry.files);
       if (declined.size !== sourcePaths.length || !sourcePaths.every((p) => declined.has(p))) continue;
       const digests = entry.digests;
-      if (!sourcePaths.every((p) => digests[p] === digest(join(root, p)))) continue;
+      if (!sourcePaths.every((p) => {
+        const committed = committedFileDigest(root, nowHead, p);
+        return committed !== undefined && digests[p] === committed;
+      })) continue;
       return true;
     }
     return false;
@@ -3710,10 +3733,12 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
             // through to the normal comparison.
             recordBaseline(root, { ...snapshot, branch: now.branch });
           } else {
-            // A real switch to commits this session never saw: adopt the post-turn state quietly so the target
-            // branch's old commits are not attributed to this session (#757).
-            recordBaseline(root, now);
-            return;
+            // A real switch to commits this session never saw: adopt the new HEAD as the branch baseline so the
+            // target branch's old commits are not attributed to this session (#757), but keep the pre-turn dirty
+            // files so a fresh edit made in the same observation window is still detected. Neutralise the HEAD
+            // change for this comparison (only uncommitted changes are compared) and fall through.
+            recordBaseline(root, { ...snapshot, branch: now.branch, head: now.head });
+            snapshot = { ...snapshot, head: now.head, branch: now.branch };
           }
         } else {
           snapshot = snapshotFromBaseline(existingTarget) ?? now;
@@ -3744,7 +3769,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         const sameAsBaseline = bs.baselineCommitted !== undefined && cKey !== "" && cKey === bs.baselineCommitted;
         if (!sameAsJudged && !sameAsBaseline) {
           const committedPaths = probe.committed(root, snapshot.head, now.head);
-          if (committedIsDeclinedBytes(bs, root, snapshot.head, committedPaths)) {
+          if (committedIsDeclinedBytes(bs, root, snapshot.head, now.head, committedPaths)) {
             // The commit carries exactly the bytes this branch declined as uncommitted on the same base: the
             // human already answered No to them, so adopt the commit as the baseline instead of asking again.
             bs.baselineHead = now.head;

@@ -6917,6 +6917,79 @@ test("#757: switching to an existing branch does not attribute its old commits t
   }
 });
 
+// #757: checkout of a different existing commit + a fresh dirty edit in the SAME observation window
+// must offer the edit, while old branch commits and previously-present dirty content stay quiet.
+test("#757: checkout of a different commit plus fresh dirty edit in one turn offers the edit, not old commits", async () => {
+  const g = tempGitRepo("tsp-757-checkout-dirty-");
+  try {
+    // Create an old branch with commits the session has never seen.
+    g.git(g.repo, "checkout", "-qb", "old-branch");
+    g.write(g.repo, "src/ancient.js", "export const ancient = 1;\n");
+    g.commit(g.repo, "ancient commit");
+    g.git(g.repo, "checkout", "-q", "main");
+
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/fresh.js"], merge_base: g.git(g.repo, "merge-base", "main", "old-branch") }),
+      },
+    });
+    await h.start("startup");
+    await h.run("on main", []);
+    assert.equal(h.asked.length, 0);
+
+    // ONE observation window: checkout the old commit (detached) AND make a fresh dirty edit.
+    g.git(g.repo, "checkout", "-q", "--detach", "old-branch");
+    g.write(g.repo, "src/fresh.js", "export const fresh = 1;\n");
+    await h.run("checkout old commit + fresh edit same turn", []);
+    assert.equal(h.asked.length, 1, "a fresh dirty edit in the same turn as a checkout to a different commit must be offered");
+    const check = h.calls.find((c) => c.argv[0] === "check");
+    assert.ok(check !== undefined && check.argv.includes("src/fresh.js"), "the check names the freshly edited file, not the old branch's commits");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// #757: declined A (uncommitted), then commit different B and restore dirty A in the SAME
+// observation window. Checking the worktree instead of committed bytes would suppress B
+// because the restored dirty A matches the declined digest. B must be offered.
+test("#757: declined A, commit different B, restore dirty A in one turn — B must be offered", async () => {
+  const g = tempGitRepo("tsp-757-decline-commit-restore-");
+  try {
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/a.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") }),
+      },
+    });
+    await h.start("startup");
+    await h.run("idle", []);
+    assert.equal(h.asked.length, 0);
+
+    // Dirty edit A -> offer -> decline (answer is "No").
+    g.write(g.repo, "src/a.js", "export const a = 2;\n");
+    await h.run("edit a", []);
+    assert.equal(h.asked.length, 1, "the uncommitted edit A offers and is declined");
+
+    // ONE observation window: commit different content B, then restore dirty A.
+    g.write(g.repo, "src/a.js", "export const a = 999;\n");
+    g.commit(g.repo, "commit B");
+    g.write(g.repo, "src/a.js", "export const a = 2;\n");
+    await h.run("commit B + restore dirty A same turn", []);
+    assert.equal(h.asked.length, 2, "commit B must be offered, not suppressed by the restored dirty A matching the declined digest");
+    const check = h.calls.find((c) => c.argv[0] === "check" && c.argv.includes("src/a.js"));
+    assert.ok(check !== undefined, "the check names src/a.js from the committed change B");
+  } finally {
+    g.cleanup();
+  }
+});
+
 // Amend and rebase without content change must not ask again
 test("#756: amend and rebase without production content change do not ask again", async () => {
   const g = tempGitRepo("tsp-756-amend-rebase-");
