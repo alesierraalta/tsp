@@ -6,7 +6,7 @@ import { mock, test } from "node:test";
 import childProcess from "node:child_process";
 const { execFileSync, spawn, spawnSync } = childProcess;
 import { registerHooks, syncBuiltinESMExports } from "node:module";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -7569,6 +7569,135 @@ test("#756: a declined uncommitted edit stays quiet when a branch is created aft
     assert.equal(h.asked.length, 1, "creating a branch must not re-ask the declined bytes");
     await h.run("idle again", []);
     assert.equal(h.asked.length, 1, "and later idle turns stay quiet");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// Stale persisted state: the session state is keyed by canonical worktree path only, so a moved repository,
+// a foreign or corrupt key, or a replacement repository at the same path must not silence the session.
+
+// A restored state whose worktree keys never baselined the session's own root (moved repo, foreign or corrupt
+// key) must not leave that root baseless: an edit made between turns is still detected and offered.
+test("resume with restored state that never baselined the own root still detects an edit made between turns", async () => {
+  for (const keyShape of ["gone", "foreign"]) {
+    const g = tempGitRepo(`tsp-stale-key-${keyShape}-`);
+    try {
+      g.git(g.repo, "checkout", "-qb", "feat");
+      const head = g.git(g.repo, "rev-parse", "HEAD");
+      const key = keyShape === "gone" ? join(g.base, "gone-repo") : g.base;
+      const entries = [{ type: "custom", customType: "tsp-state", data: {
+        worktrees: { [key]: { branch: "feat", branches: { feat: { byContent: {}, baselineHead: head, baselineFiles: {} } } } },
+        lastFix: "", pending: "", recordNudged: false,
+      } }];
+      const h = offerHarness({
+        cwd: g.repo, env: g.env, entries, answer: "No",
+        head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      });
+      await h.start("resume");
+      await h.run("quiet turn", []);
+      assert.equal(h.asked.length, 0, `a quiet turn offers nothing (${keyShape} key)`);
+      g.write(g.repo, "src/between.js", "export const b = 1;\n");
+      await h.run("next turn", []);
+      const checks = h.calls.filter((c) => c.argv[0] === "check").length;
+      assert.equal(h.asked.length, 1, `an edit made between turns must be offered (${keyShape} key): offers=${h.asked.length} checks=${checks}`);
+      assert.equal(checks, 1, `the between-turn edit is checked exactly once (${keyShape} key)`);
+    } finally {
+      g.cleanup();
+    }
+  }
+});
+
+// A replacement repository at the same path has a different HEAD: the restored baselineHead is not a commit
+// in this repository and must be dropped, never leaked as `tsp check --since <foreign>`.
+test("resume into a different repository at the same path drops the foreign baseline instead of checking --since a commit this repository does not have", async () => {
+  const g = tempGitRepo("tsp-stale-foreign-");
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    const head = g.git(g.repo, "rev-parse", "HEAD");
+    const foreign = "0123456789abcdef0123456789abcdef01234567";
+    const key = realpathSync(g.repo).replace(/\\/g, "/");
+    const entries = [{ type: "custom", customType: "tsp-state", data: {
+      worktrees: { [key]: { branch: "feat", branches: { feat: { byContent: {}, baselineHead: foreign, baselineFiles: {} } } } },
+      lastFix: "", pending: "", recordNudged: false,
+    } }];
+    const h = offerHarness({
+      cwd: g.repo, env: g.env, entries, answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      check: (_n, argv) => {
+        const i = argv.indexOf("--since");
+        const since = i >= 0 ? argv[i + 1] : "";
+        return since === head
+          ? askVerdict("debt src/new.js")
+          : errorVerdict(`--since ${since} is not a commit in this repository: name a ref that resolves`);
+      },
+    });
+    await h.start("resume");
+    g.write(g.repo, "src/new.js", "export const n = 1;\n");
+    await h.run("edit new", [["edit", "src/new.js"]]);
+    const checks = h.calls.filter((c) => c.argv[0] === "check").map((c) => c.argv);
+    assert.equal(h.asked.length, 1, `the turn's edit is offered, not silenced by a foreign --since: offers=${h.asked.length} checks=${checks.length}`);
+    assert.equal(checks.length, 1, "the check ran exactly once");
+    for (const argv of checks) {
+      const i = argv.indexOf("--since");
+      assert.equal(i >= 0 ? argv[i + 1] : "", head, "the check never reads --since from the foreign repository's commit");
+    }
+  } finally {
+    g.cleanup();
+  }
+});
+
+// The same foreign state carries a judged entry and hasRun from the previous repository: a repository whose
+// gate requires TSP must still be evaluated and run, not silenced by the stale record.
+test("a required gate is still evaluated when the restored state belongs to a different commit at the same path", async () => {
+  const g = tempGitRepo("tsp-stale-required-");
+  const entries = [];
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    let cov = covReply("nothing_to_cover");
+    const make = (check) => offerHarness({
+      cwd: g.repo, env: g.env, entries,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: { get coverage() { return cov; }, record: { stdout: "recorded", stderr: "", code: 0 } },
+      redcheck: { stdout: JSON.stringify({ test_files: [], red: [], pins_nothing: [] }), stderr: "", code: 0 },
+      check,
+    });
+    // Phase 1: a real run on this repository leaves a judged entry and hasRun in the persisted state.
+    const first = make(askVerdict("debt src/one.js"));
+    await first.start("startup");
+    g.write(g.repo, "src/one.js", "export const one = 1;\n");
+    g.commit(g.repo, "one");
+    cov = covReply("not_covered", { uncovered_files: ["src/one.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
+    await first.run("commit one", []);
+    assert.equal(first.piSpawns.length, 1, "the first change ran TSP");
+
+    // A different repository now occupies the same path: the restored baselineHead is not a commit here.
+    const state = tspState(entries);
+    const key = Object.keys(state.worktrees)[0];
+    const wt = state.worktrees[key];
+    const branch = wt.branch ?? Object.keys(wt.branches)[0];
+    wt.branches[branch].baselineHead = "0123456789abcdef0123456789abcdef01234567";
+    const head = g.git(g.repo, "rev-parse", "HEAD");
+
+    // Phase 2: resume into that repository; the required gate must still run TSP for the new commit.
+    const second = make((_n, argv) => {
+      const i = argv.indexOf("--since");
+      const since = i >= 0 ? argv[i + 1] : "";
+      return since === head
+        ? requiredVerdict("debt src/two.js")
+        : errorVerdict(`--since ${since} is not a commit in this repository`);
+    });
+    await second.start("resume");
+    g.write(g.repo, "src/two.js", "export const two = 2;\n");
+    g.commit(g.repo, "two");
+    await second.run("commit two", []);
+    const checkArgv = second.calls.filter((c) => c.argv[0] === "check").map((c) => c.argv);
+    assert.equal(second.piSpawns.length, 1, `the required gate runs TSP instead of being silenced by the foreign state: runs=${second.piSpawns.length} checks=${checkArgv.length}`);
+    assert.ok(checkArgv.length >= 1, "the gate was evaluated");
+    for (const argv of checkArgv) {
+      const i = argv.indexOf("--since");
+      assert.notEqual(i >= 0 ? argv[i + 1] : "", "0123456789abcdef0123456789abcdef01234567", "no check reads --since from the foreign repository's commit");
+    }
   } finally {
     g.cleanup();
   }

@@ -3552,8 +3552,28 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     }
     if (recorded) persist();
   };
+  /** A restored baselineHead this repository does not contain belongs to a different repository that once
+   * occupied the same path: drop the root's record so a fresh baseline is captured, instead of leaking a
+   * foreign commit as `tsp check --since` or trusting its judged and declined entries. Outside any repository
+   * the state cannot be disproved and is kept. */
+  const dropForeignRestoredRoot = (ctx: ExtensionContext) => {
+    if (child || worktrees.size === 0) return;
+    const root = probe.toplevel?.(ctx.cwd);
+    if (root === undefined) return;
+    const key = canonicalRoot(root);
+    const wt = worktrees.get(key);
+    if (wt === undefined) return;
+    const bs = activeBranchState(wt) ?? Object.values(wt.branches)[0];
+    const baseHead = bs?.baselineHead;
+    if (baseHead === undefined || baseHead === "") return;
+    if (gitOut(root, ["cat-file", "-e", `${baseHead}^{commit}`], WORKTREE_PROBE_TIMEOUT_MS) !== undefined) return;
+    worktrees.delete(key);
+    knownWorktrees.delete(key);
+    sessionBaselined = false;
+  };
   pi.on("session_start", (event, ctx) => {
     restore(ctx);
+    dropForeignRestoredRoot(ctx);
     ensureGitWrapper(ctx, true);
     // The session that owns a chat tells every process it spawns which session they belong to (#681): a delegated
     // subagent inherits this environment — the guard GENTLE_PI_AGENTS_CHILD arrives the same way — and Pi overwrites
@@ -3623,7 +3643,10 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     } else {
       const ownSnap = readState(root, undefined, root === cwd);
       of.opened.set(root, ownSnap);
-      if (ownSnap !== undefined && !sessionBaselined) {
+      // A root the restored state never baselined — a moved repository, a foreign or corrupt key — would
+      // otherwise compare every turn against a fresh read and never see an edit made between turns:
+      // capture its baseline now, whenever the read succeeds.
+      if (ownSnap !== undefined) {
         recordBaseline(root, ownSnap);
       }
     }
