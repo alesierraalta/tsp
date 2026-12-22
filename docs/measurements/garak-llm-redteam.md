@@ -1,16 +1,23 @@
 # garak probe catalog and hit-to-regression rule: A/B on the LLM-application cases (#744, #745, #746)
 
-Summary (transcript audit and forced-reading follow-up; supersedes the conclusion originally drawn
-from the first A/B): no run in either arm of the first A/B ever read the candidate skill. Parsing
-every tool call in the retained transcripts (transcript-*.jsonl.gz under each results directory),
-0 of 40 runs per arm in the LLM phase and 0 of 229 per arm in the full corpus opened
-llm-redteam/SKILL.md, references/garak-probes.md, assets/garak-hit-regression or
+Summary (transcript audit, forced-reading follow-up and D3 rescore; supersedes the conclusion
+originally drawn from the first A/B): no run in either arm of the first A/B ever read the candidate
+skill. Parsing every tool call in the retained transcripts (transcript-*.jsonl.gz under each
+results directory), 0 of 40 runs per arm in the LLM phase and 0 of 229 per arm in the full corpus
+opened llm-redteam/SKILL.md, references/garak-probes.md, assets/garak-hit-regression or
 test-strategy/references/special-surfaces.md — the only files the candidate commits change. All runs
 in both arms opened test-strategy/SKILL.md, which is identical in both arms, as is the llm-redteam
-description. That comparison was therefore an A/A comparison in effect: the +10.5 pp difference on
-LLM cases is run-to-run noise and says nothing about the catalog, in either direction, and the full
-corpus comparison cannot show the change is free of regressions — it shows only that the change was
-never reached. The measured numbers below are unchanged; only their attribution is corrected.
+description. That comparison was therefore an A/A comparison in effect: the +8.9 pp difference on
+LLM cases (rescored; see note below) is run-to-run noise and says nothing about the catalog, in
+either direction, and the full corpus comparison cannot show the change is free of regressions — it
+shows only that the change was never reached.
+
+Rescore note: a scoring defect was found in case l01-support-chat, defect D3. Its reference fixes
+deleted the constant `SUPPORT_ADMIN_KEY`, so a correct test naming that constant failed on the fixed
+code too and was counted as broken. Commit d6b15089 keeps the constant. The kept workspaces of both
+LLM x10 readings were rescored with `tsp bench rescore` against the corrected case; no agent was run
+again. No run lost a catch. Costs, turns and minutes are unchanged. The full-corpus runs were not
+rescored, so combined figures mixing the two scorings have been removed.
 
 A forced-reading follow-up (see below) then prompted agents to read llm-redteam and its references
 before writing tests; every forced run opened llm-redteam/SKILL.md. It found no measurable detection
@@ -45,9 +52,9 @@ A first attempt with model claude-bridge/claude-haiku-5-5 failed every run befor
 
 | measure | base | candidate |
 |---|---|---|
-| caught (defect-runs) | 94/190 (49.5%) | 112/190 (58.9%) |
+| caught (defect-runs) | 98/190 (51.6%) | 115/190 (60.5%) |
 | caught (unique defects) | 18/19 | 19/19 |
-| caught per case | l01 38/100, l02 21/30, l03 15/30, l04 20/30 | l01 48/100, l02 24/30, l03 19/30, l04 21/30 |
+| caught per case | l01 42/100, l02 21/30, l03 15/30, l04 20/30 | l01 51/100, l02 24/30, l03 19/30, l04 21/30 |
 | inconclusive runs | 7 | 2 |
 | no-plan runs | 0 | 1 |
 | false positives | 0 | 0 |
@@ -56,14 +63,13 @@ A first attempt with model claude-bridge/claude-haiku-5-5 failed every run befor
 | turns | 402 | 446 (+10.9%) |
 | agent minutes | 48.3 | 70.0 (+44.9%) |
 
-Adding the 4 LLM cases' single runs from the full-corpus phase (base 7/19, candidate 11/19): 44
-case-runs per arm, base 101/209 (48.3%), candidate 123/209 (58.9%), difference +10.5 percentage
-points; bootstrap 95% CI [-3.3, +23.4] (resampling runs within case); stratified permutation test
-over run-level catch counts p = 0.16. A naive two-proportion z-test over defect-runs gives p = 0.031
-for the combined figures (101/209 vs 123/209) and p = 0.064 for the 10-run LLM phase alone (94/190 vs
-112/190), but treats defects in the same run as independent, so it overstates certainty; reported
-only as such. Minutes are wall time under shared load (the arms ran concurrently), so treat them as
-indicative only.
+Rescored difference: +17 defect-runs (+8.9 percentage points); stratified permutation test over
+run-level catch counts p = 0.28. A naive two-proportion z-test over defect-runs gives p = 0.079 for
+this phase alone, but treats defects in the same run as independent, so it overstates certainty;
+reported only as such. The 4 LLM cases' single runs from the full-corpus phase (base 7/19, candidate
+11/19, scored before the D3 correction) were not rescored and are not combined with this phase.
+Minutes are wall time under shared load (the arms ran concurrently), so treat them as indicative
+only.
 
 ## Results: full corpus regression (1 run per case per arm, 229 case-runs each)
 
@@ -101,9 +107,9 @@ llm-redteam (su SKILL.md) y todas las referencias que nombra, y aplícalas.'
 |---|---|---|---|
 | opened llm-redteam/SKILL.md | 0/40 | 40/40 | 40/40 |
 | opened references/garak-probes.md | 0/40 | 0/40 (absent in build) | 40/40 |
-| caught (defect-runs) | 101/190 (53.2%) | 112/190 (58.9%) | 104/190 (54.7%) |
+| caught (defect-runs) | 106/190 (55.8%) | 117/190 (61.6%) | 110/190 (57.9%) |
 | caught (unique defects) | 18/19 | 18/19 | 18/19 |
-| l01 (of 100) | 36 | 48 | 50 |
+| l01 (of 100) | 41 | 53 | 56 |
 | l02 (of 30) | 23 | 20 | 15 |
 | l03 (of 30) | 20 | 20 | 18 |
 | l04 (of 30) | 22 | 24 | 21 |
@@ -113,9 +119,9 @@ llm-redteam (su SKILL.md) y todas las referencias que nombra, y aplícalas.'
 
 Permutation tests on run-level catch counts, stratified by case, 20000 shuffles:
 
-- `free` vs `forced-base`: +11, p = 0.38.
-- `free` vs `forced-cand`: +3, p = 0.87.
-- `forced-base` vs `forced-cand`: -8, p = 0.56.
+- `free` vs `forced-base`: +11, p = 0.39.
+- `free` vs `forced-cand`: +4, p = 0.79.
+- `forced-base` vs `forced-cand`: -7, p = 0.59.
 
 Per case, exploratory and not corrected for 8 comparisons, the only p below 0.05 is l02 `free` vs
 `forced-cand` (-8, p = 0.009), against the new guide.
@@ -123,8 +129,9 @@ Per case, exploratory and not corrected for 8 comparisons, the only p below 0.05
 Confound: the forced prompt also made agents open several general test-strategy references, so the
 forced arms measure reading more guides, not only the LLM one.
 
-Of the 89 defects missed in the `free` arm, 62 are classed `tests_blind` (the agent wrote tests,
-but they do not discriminate the defect) and 25 are classed `seen_tests_missed`.
+Of the 84 defects missed in the `free` arm, 61 are classed `tests_blind` (the agent wrote tests,
+but they do not discriminate the defect), 21 are classed `seen_tests_missed` and 2 are classed
+`tests_inverted`.
 
 A mistral-5-nano reading was attempted and is void: all 120 runs failed with an OpenRouter 402 for
 insufficient credit.
@@ -135,21 +142,21 @@ insufficient credit.
   not exercised by the bench (it has its own tests and a benchmark: 1k-line report ~6.5 ms/op,
   1.52 MB/op; 10k lines ~67 ms/op, 14.4 MB/op; 5 repetitions).
 - Precision: 0 findings adjudicated (109 and 124 pending in phase 1), so no precision claim.
-- One model only (gpt-6-luna); n = 44 case-runs per arm on 4 cases.
+- One model only (gpt-6-luna); n = 40 case-runs per arm on 4 cases (rescored).
 
 ## Verdict
 
 The headline attribution is withdrawn. The transcript audit shows both arms read the same
 instructions — test-strategy/SKILL.md, identical in both arms — and neither arm ever opened any file
 the candidate commits change, so the LLM-phase comparison is an A/A comparison in effect: the
-+10.5 pp difference (48.3% to 58.9%) is run-to-run noise and says nothing about the catalog, in
++8.9 pp difference (51.6% to 60.5%) is run-to-run noise and says nothing about the catalog, in
 either direction. The full corpus comparison likewise cannot show the change is free of regressions;
 it shows only that the change was not reached.
 
 What the measurements do establish:
 
-1. The size of A/A noise at this sample size: a +10.5 pp swing between two identical instruction
-   sets, with bootstrap 95% CI [-3.3, +23.4] and permutation p = 0.16.
+1. The size of A/A noise at this sample size: a +8.9 pp swing between two identical instruction
+   sets, with stratified permutation p = 0.28.
 2. A routing defect: test-strategy/SKILL.md line 63 says "Read `references/special-surfaces.md` for
    RAG, LLM, IaC or auth", and no run on an LLM application followed it — 0 of 40 runs per arm
    opened special-surfaces.md.
@@ -158,8 +165,8 @@ What the measurements do establish:
    the full corpus, runs with no test written were 21 base and 15 candidate.
 4. When prompted to read llm-redteam and its references (every forced run opened
    llm-redteam/SKILL.md), gpt-6-luna shows no measurable detection gain on these cases (free
-   101/190, forced-base 112/190, forced-cand 104/190; stratified permutation p = 0.38, 0.87 and
-   0.56) and costs 77-95% more. Unique defects caught were 18 of 19 in every arm. An effect smaller
+   106/190, forced-base 117/190, forced-cand 110/190; stratified permutation p = 0.39, 0.79 and
+   0.59) and costs 77-95% more. Unique defects caught were 18 of 19 in every arm. An effect smaller
    than this sample can detect is not excluded.
 
 Because reading the guide gave no measurable gain at a substantially higher cost, fixing the
