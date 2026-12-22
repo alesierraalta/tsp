@@ -6665,6 +6665,43 @@ test("#756: a run in one worktree never silences a change in a second worktree",
   }
 });
 
+// #756 probe: two worktrees changed in the SAME turn. One select dialog can ask once per settle, so the first
+// group is asked and the second waits for the next turn - but the second must not be LOST: with no new edit in
+// between, the next turn must still offer it.
+test("#756: two worktrees changed in the same turn - the second is offered on the next turn, not lost", async () => {
+  const g = tempGitRepo("tsp-756-same-turn-");
+  const wt = join(g.base, "wt2");
+  try {
+    g.git(g.repo, "worktree", "add", "-q", wt, "-b", "wt2");
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/w1.js", "src/w2.js"] }),
+        record: { stdout: "recorded", stderr: "", code: 0 },
+      },
+      redcheck: { stdout: JSON.stringify({ test_files: [], red: [], pins_nothing: [] }), stderr: "", code: 0 },
+    });
+    await h.start("startup");
+
+    // Both worktrees changed in the same turn, by another process.
+    g.write(g.repo, "src/w1.js", "export const w1 = 1;\n");
+    g.write(wt, "src/w2.js", "export const w2 = 1;\n");
+    await h.run("edit both", []);
+    assert.equal(h.asked.length, 1, "one question per settle: the first worktree is asked");
+    assert.equal(h.piSpawns.length, 1, "the asked worktree runs");
+
+    // No new edit: the second worktree's change must still be detected and offered.
+    await h.run("idle turn", []);
+    assert.equal(h.asked.length, 2, "the second worktree is offered on the next turn, not lost");
+    assert.equal(h.piSpawns.length, 2, "the second worktree runs in its own root");
+    assert.equal(h.piSpawns[1].cwd, wt);
+  } finally {
+    g.cleanup();
+  }
+});
+
 // #756: reading SKILL.md in a linked worktree never counts as a run; reading installed SKILL.md never marks judged
 test("#756: reading assets/skills/test-strategy/SKILL.md in a linked worktree never counts as a run", async () => {
   const g = tempGitRepo("tsp-756-skill-");
