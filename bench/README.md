@@ -406,6 +406,35 @@ Trimming the corpus is the lever that does cost quality. Of the fifteen cases in
 different numbers across the four skill versions measured so far; only `n01` and `n05` were
 identical every time. There is little to remove.
 
+## Resuming a reading and starting long cases first
+
+Every reading writes `manifest.json` in its results directory when it starts, atomically, recording
+the provenance it was measured with (model, runner, skill version and content digest, corpus
+case-selection digest, runs, rounds, sessions, fix loop, agent configuration, prompt options) and
+one entry per session in its session log. `bench run --resume <reading directory>` resumes in that
+directory: a run is kept when its `result.json` exists, parses, is not failed or invalid, belongs to
+the same case and run number, and was scored by the current metrics version; missing, failed,
+invalid, unreadable or half-written results run again. The final aggregate covers kept and new runs
+together, in the units' own order, and says how many were kept (`kept_runs`) and how many ran
+(`new_runs`); the history gets one row for the finished reading, as a normal run does.
+
+The resume is refused before anything is written and before any agent starts, naming the field that
+changed: model, runner, corpus or case selection, skill version or content, agent configuration,
+rounds, sessions, fix loop, prompt options. Raising `--runs` is allowed (the staged comparison adds
+runs after a first look); lowering it is refused. A directory that holds results but no manifest is
+refused with a clear message, because its provenance cannot be verified. A failed run that runs
+again says what happens to its cost: the earlier cost is superseded and logged, not carried into the
+aggregate. The cost ceiling counts the kept runs' cost, so a reading whose kept runs already cross
+`--max-cost-usd` starts no new run. The wall clock of a resumed reading is the sum of its recorded
+sessions; when a session was interrupted before it could be recorded, the wall clock is not recorded
+at all, never the last session's alone.
+
+`--durations <reading directory>` starts the longest cases first, using the per-run totals (else
+seconds) recorded in that earlier reading's results; a resumed reading orders by its own kept runs
+instead. Cases with no known duration start first, because they may be long; ties keep the present
+order, and with no source the order stays as today. Only the start order changes — the aggregate
+keeps the units' own order. Without `--resume`, a non-empty `--out` is still refused, as it is today.
+
 ## Scoring
 
 The runner copies `fixture/` into a fresh workspace, runs the flow under evaluation there, and

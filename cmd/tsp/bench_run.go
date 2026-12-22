@@ -39,6 +39,8 @@ type benchRunOptions struct {
 	retryDelay    time.Duration
 	workers       int
 	agentConfig   string
+	resume        string
+	durations     string
 }
 
 type benchConfigResult struct {
@@ -77,6 +79,8 @@ func newBenchRunFlagSet() (*flag.FlagSet, *benchRunOptions) {
 	fs.DurationVar(&opts.retryDelay, "retry-delay", 60*time.Second, "pause before a retry")
 	fs.IntVar(&opts.workers, "concurrency", 1, "cases to run side by side; the wall clock shortens, the cost does not")
 	fs.StringVar(&opts.agentConfig, "agent-config", "", "agent config directory; \"bench\" builds a throwaway one holding only the skill under test (test-strategy) (the default for --runner pi or agy); \"bench-all\" builds the same with every embedded skill, so the skill under test can load the siblings it routes to (pi only); \"product\" builds the bench config plus the tsp Pi extension installed as tsp sync --hosts pi installs it, so the arm runs the product a user runs (pi only); \"none\" builds one with no skill at all, the bare-agent baseline (pi, agy, claude and codex; the only mode for codex)")
+	fs.StringVar(&opts.resume, "resume", "", "resume the reading stored in this directory: valid finished runs are kept, missing, failed or half-written ones run again, and the aggregate covers every run; a changed model, runner, corpus, skill, agent configuration, rounds, sessions, fix loop, prompt or case selection is refused before anything is written and before any agent starts (raising --runs is allowed, lowering is refused)")
+	fs.StringVar(&opts.durations, "durations", "", "start the longest cases first, using the per-run totals (else seconds) recorded in this earlier reading's results; cases with no known duration start first")
 	return fs, opts
 }
 
@@ -164,6 +168,16 @@ func validateBenchRunFlags(fs *flag.FlagSet, opts *benchRunOptions) int {
 }
 
 func prepareBenchOutDir(opts *benchRunOptions) int {
+	if opts.resume != "" {
+		// A resume runs in the reading's own directory, which already holds its results: the
+		// emptiness check that protects a fresh --out does not apply, and nothing legacy is
+		// cleared inside a reading.
+		if st, err := os.Stat(opts.out); err != nil || !st.IsDir() {
+			fmt.Fprintf(os.Stderr, "bench run: --resume: no reading directory at %q\n", opts.out)
+			return 2
+		}
+		return 0
+	}
 	// A config directory an earlier agy run built under a fixed name holds a copy of the login and nothing removed
 	// it. Clearing it before the emptiness check is what lets a rerun into that directory proceed.
 	if err := removeLegacyBenchConfig(opts.out); err != nil {
@@ -399,6 +413,8 @@ func buildBenchOptions(ctx context.Context, opts *benchRunOptions, cfg benchConf
 		Keep:          opts.keep,
 		Retries:       opts.retries,
 		RetryDelay:    opts.retryDelay,
+		Resume:        opts.resume,
+		Durations:     opts.durations,
 		Log:           os.Stdout,
 	}
 }

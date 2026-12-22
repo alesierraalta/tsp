@@ -18,25 +18,45 @@ func workersFor(requested int) int {
 // the order of the items. Wall time is what concurrency buys; the reported run must not depend on
 // which case happened to finish first. The job receives the queue wait: the time from scheduling
 // to the unit's start, measured on the phase clock.
+//
+// A fixed pool of workers takes the items in list order — the next index is handed out under a
+// mutex — so the order the jobs start in is the order they are listed in, not whichever goroutine
+// the scheduler happens to wake. Results still land at each item's own index, and one item
+// panicking is recorded as a failed case like an agent that never ran.
 func schedule[T any](items []T, workers int, job func(i int, item T, queueWait float64) Result) []Result {
 	out := make([]Result, len(items))
-	sem := make(chan struct{}, workersFor(workers))
+	w := workersFor(workers)
+	if w > len(items) {
+		w = len(items)
+	}
+	scheduledAt := phaseNow()
+	var mu sync.Mutex
+	next := 0
 	var wg sync.WaitGroup
-	for i, item := range items {
+	for range w {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			queuedAt := phaseNow()
-			sem <- struct{}{}
-			queueWait := phaseNow().Sub(queuedAt).Seconds()
-			defer func() { <-sem }()
-			// One case must never take the run down: a crash is recorded like a failed agent.
-			defer func() {
-				if r := recover(); r != nil {
-					out[i] = Result{Case: caseName(item), Failed: true, FailReason: fmt.Sprintf("panic: %v", r)}
+			for {
+				mu.Lock()
+				if next >= len(items) {
+					mu.Unlock()
+					return
 				}
-			}()
-			out[i] = job(i, item, queueWait)
+				i := next
+				next++
+				mu.Unlock()
+				queueWait := phaseNow().Sub(scheduledAt).Seconds()
+				func() {
+					// One case must never take the run down: a crash is recorded like a failed agent.
+					defer func() {
+						if r := recover(); r != nil {
+							out[i] = Result{Case: caseName(items[i]), Failed: true, FailReason: fmt.Sprintf("panic: %v", r)}
+						}
+					}()
+					out[i] = job(i, items[i], queueWait)
+				}()
+			}
 		}()
 	}
 	wg.Wait()

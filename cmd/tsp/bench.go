@@ -86,6 +86,17 @@ func runBenchRun(args []string) (exitCode int) {
 	if code := validateBenchRunFlags(fs, opts); code != 0 {
 		return code
 	}
+	if opts.resume != "" {
+		if opts.out != "" && opts.out != opts.resume {
+			fmt.Fprintln(os.Stderr, "bench run: --resume names the reading directory; --out must be empty or the same directory")
+			return 2
+		}
+		if opts.durations != "" {
+			fmt.Fprintln(os.Stderr, "bench run: --durations cannot be combined with --resume: a resumed reading orders by its own kept runs")
+			return 2
+		}
+		opts.out = opts.resume
+	}
 	explicitOut := opts.out != ""
 	if code := prepareBenchOutDir(opts); code != 0 {
 		return code
