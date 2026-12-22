@@ -366,6 +366,14 @@ A finding row must cite at least one id that exists in the Evidence ledger; a ro
 defect without linked evidence is recorded as `unlinked` and does not count, whatever it says. An
 empty ledger makes every citation dangling.
 
+A row also links when its own text names the defect and its pinning-test cell names a test the
+catch check recorded as catching that defect. The line-or-keyword match is evaluated without the
+pinning-test cell, so a test name cannot both name the defect and prove it; the ledger linkage and
+the `unlinked:<kind>` labels keep matching the whole row. A row linked this way is settled as true
+by the scorer and leaves the adjudication queue, recorded in the run's `settled` list with
+mechanism `pinned` — distinguishable from a person's or model's decision in `adjudication.json`.
+A row is never settled false from the absence of a match: unmatched stays pending.
+
 A plan whose findings are prose scores zero exactly like a plan with no findings, so the run
 records which of the two happened: `plan_format` is `table`, `prose` or `empty`, and a prose plan
 carries a note saying nothing in it can be located or re-scored.
@@ -426,8 +434,15 @@ not there is a refusal, not a silent skip.
 **Precision** is `confirmed / (confirmed + false positives)` over finding rows. It is undefined
 until at least one row has a decision — `null` in the JSON, `none` in the summary — and it is
 printed next to its pending count, so a run with zero recorded false positives is never read as a
-perfect one. `bench compare` refuses to compare two readings recorded under different metrics
-versions: version 1 counted an unmatched finding as a false positive, version 2 does not.
+perfect one. Evidence settles a row as true only, so while evidence-settled and pending rows
+coexist a ratio would always read 1.00: the reading then reports `null` precision with bounds —
+lower = settled-true over all rows but out-of-scope, upper = (settled-true + pending) over the
+same — printed as `none [lower, upper]`. With no settled rows the ratio behaves as before; with
+nothing pending it covers all rows. `bench compare` refuses to compare two readings recorded under
+different metrics versions: version 1 counted an unmatched finding as a false positive, version 2
+does not, and version 3 adds the pinning-test linkage to `found` and the precision bounds, so an
+old `found` is never silently compared with a new one. `caught` is unchanged by version 3 and stays
+comparable.
 
 ### Clean negative controls
 
@@ -443,6 +458,11 @@ finding rows a clean control produced, minus any a decision confirmed as a real 
 control scores zero; a control whose row says `clean, 2 invented` claimed two defects on code the
 corpus calls correct. Recall alone cannot tell those two flows apart, which is why a run is not
 reported without both sides.
+
+Two false-alarm rates are published with their denominators: inventions per clean control run with
+a plan, and unmatched rows per defect run with a plan. A zero denominator renders `unavailable`,
+not zero — a reading with no controls measures no invention rate, and a reading with no planned
+defect run measures no unmatched rate.
 
 A reading measures precision only when it selects the controls. `-cases` takes comma-separated
 patterns, so a reading aimed at `h*` still includes them:
