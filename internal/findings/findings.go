@@ -378,15 +378,19 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 	if open(r.Loop) && roundBase(r.Loop, start) != base {
 		return failure(errors.New("the TSP loop moved while this round was judged: record it again"))
 	}
-	var out, skipped strings.Builder
+	var out, skipped, unjudged strings.Builder
 	created := []string{}
 	witnesses := []classWitness{}
+	unplaceable := []string{}
 	for _, name := range rep.Red {
 		file, fingerprint, promise := locate(top, name, rep.TestFiles)
 		// A witness the tree cannot place is not recorded: a finding with no file reads as debt no review can
-		// settle, and the round would report a defect as pinned that nothing here can judge.
+		// settle. It is named on an unjudged line of the round's output instead of refusing the round, so one
+		// unplaceable name — a suite node reports but no test body holds, a name a helper built at runtime —
+		// never hides the witnesses around it. The round is still refused when no witness can be placed at all.
 		if file == "" {
-			return failure(fmt.Errorf("cannot judge %s: no test of that name is in %s, so the round would pin a witness no review could read", name, top))
+			unplaceable = append(unplaceable, name)
+			continue
 		}
 		if ignored(top, file) {
 			fmt.Fprintf(&skipped, "skipped %s %s: witness under a git-ignored path\n", file, name)
@@ -412,6 +416,14 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 		f.File, f.Fingerprint, f.Promise, f.Commit, f.Time = file, fingerprint, promise, commit, time.Now().UTC()
 		fmt.Fprintf(&out, "%s recorded %s %s\n", f.ID, f.File, f.Test)
 	}
+	for _, name := range unplaceable {
+		fmt.Fprintf(&unjudged, "unjudged %s: no test of that name is in %s\n", name, top)
+	}
+	// No witness could be placed: the round is refused before anything is saved, and the first unplaceable
+	// name says why, as before.
+	if out.Len() == 0 && len(unplaceable) > 0 {
+		return failure(fmt.Errorf("cannot judge %s: no test of that name is in %s, so the round would pin a witness no review could read", unplaceable[0], top))
+	}
 	if endedOn(r.Loop, start) {
 		r.Loop.Closed = false
 	}
@@ -436,7 +448,7 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 	if out.Len() == 0 {
 		return diagnostics.String() + skipped.String() + "nothing recorded: every witness lives under a path git ignores\n", 1
 	}
-	return diagnostics.String() + skipped.String() + out.String(), 0
+	return diagnostics.String() + skipped.String() + unjudged.String() + out.String(), 0
 }
 
 // HasRound reports whether a TSP round is on record for the current branch: a round that pinned nothing counts,
