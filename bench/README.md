@@ -100,7 +100,10 @@ ratios are recomputed as sum over sum inside each resample, never as an average 
 ratios. Non-ratio metrics are the mean per recorded run, so an arm that recorded the metric in
 fewer runs is not penalised by a lower sum. Pairing uses only cases where both arms recorded the
 metric; a metric no run in either arm recorded reads "not recorded" with no number invented;
-fewer than five paired cases reads "too few cases". A metric whose good direction is not obvious
+fewer than five paired cases reads "too few cases". A metric with no paired case at all, or a
+ratio whose arm has a zero denominator (an arm that caught nothing has no cost per caught
+defect), prints no number at all, and float noise around zero never earns a verdict of better,
+worse or changed. A metric whose good direction is not obvious
 (peak context, tool calls, turns, peak memory, CPU seconds) reads "changed" when its interval
 excludes zero, never better or worse. When the two readings' usage metrics versions differ, the
 cache hit rate is not compared and says why.
@@ -118,7 +121,9 @@ The comparison also prints three more sections. **Families** splits caught over 
 declared failure kind, with a paired case-resampled interval per family and the same Bonferroni
 rule (m being the number of families with an interval); families are exploratory, a slice of the
 corpus rather than an independent experiment, and a family with under 5 paired cases reads "too
-few cases" with counts shown and no interval. **Most-moved cases** lists the 10 cases whose caught
+few cases" with counts shown and no interval. Control cases have no keyed defect and stay out of
+the split; when the two readings disagree on a case's family (one arm predates families, or a key
+changed) the page says how many cases the split leaves out. **Most-moved cases** lists the 10 cases whose caught
 rate moved most, up or down, with before and after counts and family; ties break by name, and a
 single case moving is not evidence. **Skill files read** reports, per file, the share of recorded
 runs that opened it in each arm, calls out files opened in one arm only, and says "not recorded"

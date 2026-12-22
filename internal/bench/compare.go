@@ -250,6 +250,14 @@ func readAggregate(dir string) (Aggregate, error) {
 	return agg, json.Unmarshal(data, &agg)
 }
 
+// mdCell escapes a value for a Markdown table cell: a raw pipe would split the cell in two and a
+// raw newline would end the row, so a case, family or file name that carries either would break
+// the printed table.
+func mdCell(s string) string {
+	s = strings.ReplaceAll(s, "|", "\\|")
+	return strings.ReplaceAll(s, "\n", " ")
+}
+
 // Markdown renders the comparison as a table plus the totals line.
 func (c Comparison) Markdown() string {
 	var w strings.Builder
@@ -308,10 +316,10 @@ func (c Comparison) Markdown() string {
 			notes = append(notes, "NO PLAN after")
 		}
 		notes = append(notes, r.After.Catch.Notes...)
-		fmt.Fprintf(&w, "| %s | %s | %s | %s | %s | %s | %s | %s |\n", r.Case,
+		fmt.Fprintf(&w, "| %s | %s | %s | %s | %s | %s | %s | %s |\n", mdCell(r.Case),
 			beforePlanCell(r.Before, r.Before.Found), afterPlanCell(r.After, r.After.Found),
 			beforePlanCell(r.Before, r.Before.ClaimedPinned), afterPlanCell(r.After, r.After.ClaimedPinned),
-			cell(r.Before, r.Before.Caught), cell(r.After, r.After.Caught), strings.Join(notes, "; "))
+			cell(r.Before, r.Before.Caught), cell(r.After, r.After.Caught), mdCell(strings.Join(notes, "; ")))
 	}
 	return w.String()
 }

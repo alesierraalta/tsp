@@ -659,3 +659,67 @@ func TestMetricBonferroniLargeDifferenceStillBetter(t *testing.T) {
 		t.Fatalf("caught rate verdict = %q, want better (large difference crosses both intervals)", m.Verdict)
 	}
 }
+
+// Defect: an arm that caught nothing in every paired case has no cost per caught defect — the
+// ratio is undefined, not zero. The table must print no number for it instead of inventing
+// $0.000 and a diff that reads as an improvement.
+func TestMetricUndefinedRatioPrintsNoNumber(t *testing.T) {
+	beforeCases := make([]Result, 0, 18)
+	afterCases := make([]Result, 0, 18)
+	for _, name := range []string{"a", "b", "c", "d", "e", "f"} {
+		for run := 1; run <= 3; run++ {
+			beforeCases = append(beforeCases, Result{Case: name, Run: run, Total: 2, Caught: 1, Found: 1, PlanFound: true, CostUSD: 5.0})
+			afterCases = append(afterCases, Result{Case: name, Run: run, Total: 2, Caught: 0, Found: 0, PlanFound: true, CostUSD: 5.0})
+		}
+	}
+	cmp := compareDirs(t, metricAggregate(beforeCases...), metricAggregate(afterCases...))
+	md := cmp.Markdown()
+	if !strings.Contains(md, "| cost per caught defect | USD/caught | lower is better | - | - | - |") {
+		t.Fatalf("an arm that caught nothing has no cost per caught defect; the row must print no invented number:\n%s", md)
+	}
+	if strings.Contains(md, "| cost per caught defect | USD/caught | lower is better | $5.000 | $0.000 |") {
+		t.Fatalf("the row invents $0.000 for the arm that caught nothing:\n%s", md)
+	}
+}
+
+// Defect: a metric with zero paired cases (no control case to pair for "inventions per control
+// run") must not print invented 0/0/0 point estimates.
+func TestMetricZeroPairedCasesPrintsNoNumber(t *testing.T) {
+	before := metricAggregate(
+		defectCase("a", 2, 1, 1), defectCase("b", 2, 1, 1), defectCase("c", 2, 1, 1),
+		defectCase("d", 2, 1, 1), defectCase("e", 2, 1, 1), defectCase("f", 2, 1, 1),
+	)
+	after := metricAggregate(
+		defectCase("a", 2, 1, 1), defectCase("b", 2, 1, 1), defectCase("c", 2, 1, 1),
+		defectCase("d", 2, 1, 1), defectCase("e", 2, 1, 1), defectCase("f", 2, 1, 1),
+	)
+	cmp := compareDirs(t, before, after)
+	md := cmp.Markdown()
+	if !strings.Contains(md, "| inventions per control run | rows/run | lower is better | - | - | - |") {
+		t.Fatalf("no control case paired, so there is no point estimate to print:\n%s", md)
+	}
+}
+
+// Defect: float noise around zero must never earn a verdict. A mean of 0.10 and 0.20 against a
+// mean of 0.15 and 0.15 is the same 0.15; the float sums differ by an ulp, and that noise must
+// read "within noise", never better, worse or changed.
+func TestMetricFloatNoiseAroundZeroGivesNoVerdict(t *testing.T) {
+	beforeCases := make([]Result, 0, 10)
+	afterCases := make([]Result, 0, 10)
+	for _, name := range []string{"a", "b", "c", "d", "e"} {
+		beforeCases = append(beforeCases,
+			Result{Case: name, Run: 1, Total: 2, Caught: 1, Found: 1, PlanFound: true, CostUSD: 0.10},
+			Result{Case: name, Run: 2, Total: 2, Caught: 1, Found: 1, PlanFound: true, CostUSD: 0.20})
+		afterCases = append(afterCases,
+			Result{Case: name, Run: 1, Total: 2, Caught: 1, Found: 1, PlanFound: true, CostUSD: 0.15},
+			Result{Case: name, Run: 2, Total: 2, Caught: 1, Found: 1, PlanFound: true, CostUSD: 0.15})
+	}
+	cmp := compareDirs(t, metricAggregate(beforeCases...), metricAggregate(afterCases...))
+	for _, name := range []string{"cost", "cost per caught defect"} {
+		m := findMetric(t, cmp, name)
+		if m.Verdict == "better" || m.Verdict == "worse" || m.Verdict == "changed" {
+			t.Fatalf("%s verdict = %q on a difference of %.3g (float noise around zero must read within noise)",
+				name, m.Verdict, m.Difference)
+		}
+	}
+}

@@ -259,6 +259,10 @@ type MetricComparison struct {
 	Dropped              int
 	Verdict              string
 	NotComparable        string // why a metric is not compared at all (e.g. usage version differs)
+	// PointEstimateDefined is false when the point estimate cannot be computed: no paired case,
+	// or a ratio whose arm has a zero denominator (an arm that caught nothing has no cost per
+	// caught defect). Markdown prints no number for such a metric.
+	PointEstimateDefined bool
 }
 
 // metricComputation is one metric's intermediate state between the two passes of compareMetrics.
@@ -381,10 +385,17 @@ func computeMetric(before, after Aggregate, def metricDef, usageDiffers bool) me
 	comp.mc.PairedCases = len(cases)
 	comp.mc.PairedRuns = pairedRuns
 
-	// Point estimates: sum over sum for ratios, mean per recorded run for other metrics.
-	comp.mc.Before = def.aggregate(cases, true)
-	comp.mc.After = def.aggregate(cases, false)
-	comp.mc.Difference = comp.mc.After - comp.mc.Before
+	// Point estimates: sum over sum for ratios, mean per recorded run for other metrics. An
+	// estimate that cannot be computed (no paired case, or a zero denominator for a ratio) is
+	// undefined, not zero: the table prints no number for it.
+	bEst, bOK := def.aggregate(cases, true)
+	aEst, aOK := def.aggregate(cases, false)
+	comp.mc.Before = bEst
+	comp.mc.After = aEst
+	comp.mc.PointEstimateDefined = bOK && aOK
+	if comp.mc.PointEstimateDefined {
+		comp.mc.Difference = aEst - bEst
+	}
 
 	if len(cases) < metricMinPairedCases {
 		comp.mc.Verdict = "too few cases"
@@ -444,10 +455,13 @@ func runsValid(results []Result) bool {
 	return true
 }
 
-// aggregate computes the point estimate over the paired cases. Ratios use sum over sum; non-ratio
-// metrics use the mean per recorded run (sum of values over number of recorded runs), so an arm
-// that recorded the metric in fewer runs is not penalised by a lower sum.
-func (def metricDef) aggregate(cases []metricCase, before bool) float64 {
+// aggregate computes the point estimate over the paired cases. Ratios use sum over sum;
+// non-ratio metrics use the mean per recorded run (sum of values over number of recorded runs),
+// so an arm that recorded the metric in fewer runs is not penalised by a lower sum. The second
+// return is false when the estimate is undefined and must not be printed as a number: no paired
+// case, a ratio whose arm has a zero denominator (an arm that caught nothing has no cost per
+// caught defect), or no recorded run.
+func (def metricDef) aggregate(cases []metricCase, before bool) (float64, bool) {
 	var num, den float64
 	var runs int
 	for _, c := range cases {
@@ -461,16 +475,19 @@ func (def metricDef) aggregate(cases []metricCase, before bool) float64 {
 			runs += c.afterRuns
 		}
 	}
+	if len(cases) == 0 {
+		return 0, false
+	}
 	if def.ratio {
 		if den <= 0 {
-			return 0
+			return 0, false
 		}
-		return num / den
+		return num / den, true
 	}
 	if runs == 0 {
-		return 0
+		return 0, false
 	}
-	return num / float64(runs)
+	return num / float64(runs), true
 }
 
 // intervalDraws computes the bootstrap draws of the difference over paired resampled cases. Both
@@ -519,11 +536,20 @@ func (def metricDef) intervalDraws(cases []metricCase, resamples int) (draws []f
 	return draws, dropped, true
 }
 
+// excludesZero reports whether the interval [low, high] excludes zero beyond float noise. A
+// difference of mathematically equal quantities computed from different float sums (a mean of
+// 0.10 and 0.20 against a mean of 0.15 and 0.15 is the same 0.15) lands within an ulp or two of
+// zero; that noise must not earn a verdict of better, worse or changed.
+func excludesZero(low, high float64) bool {
+	tol := 1e-9 * math.Max(1, math.Max(math.Abs(low), math.Abs(high)))
+	return low > tol || high < -tol
+}
+
 // verdict maps the adjusted interval and the declared direction to a verdict word. When only the
 // 95% interval excludes zero but the Bonferroni-adjusted one does not, the verdict is "unclear":
 // the difference crosses the line alone, not once all m metrics are counted.
 func (def metricDef) verdictAdjusted(difference, low95, high95, lowAdj, highAdj float64) string {
-	if lowAdj > 0 || highAdj < 0 {
+	if excludesZero(lowAdj, highAdj) {
 		if def.direction == directionNeutral {
 			return "changed"
 		}
@@ -535,7 +561,7 @@ func (def metricDef) verdictAdjusted(difference, low95, high95, lowAdj, highAdj 
 	}
 	// The adjusted interval contains zero. If the 95% one excludes it, the crossing is chance-level
 	// once all metrics are counted: "unclear".
-	if low95 > 0 || high95 < 0 {
+	if excludesZero(low95, high95) {
 		return "unclear"
 	}
 	return "within noise"
@@ -562,7 +588,7 @@ func (c Comparison) metricsMarkdown() string {
 			verdicts++
 		}
 		before, after, diff, interval, adjInterval := "-", "-", "-", "-", "-"
-		if metric.Verdict != "not recorded" && metric.Verdict != "not comparable" {
+		if metric.Verdict != "not recorded" && metric.Verdict != "not comparable" && metric.PointEstimateDefined {
 			before = formatMetricValue(metric.Before, metric.Unit)
 			after = formatMetricValue(metric.After, metric.Unit)
 			diff = formatMetricSigned(metric.Difference, metric.Unit)

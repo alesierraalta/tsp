@@ -155,9 +155,17 @@ type familyPair struct {
 func compareFamily(name string, rb, ra map[string][]Result) FamilyComparison {
 	fc := FamilyComparison{Name: name}
 
-	// Pair cases where both arms have valid runs in this family.
+	// Pair cases where both arms have valid runs in this family. The case names are sorted
+	// before the resampling draws by index: a map's iteration order is randomized, and with a
+	// fixed seed the printed bounds must not depend on it.
 	var cases []familyPair
-	for caseName, runsB := range rb {
+	names := make([]string, 0, len(rb))
+	for caseName := range rb {
+		names = append(names, caseName)
+	}
+	slices.Sort(names)
+	for _, caseName := range names {
+		runsB := rb[caseName]
 		runsA, ok := ra[caseName]
 		if !ok {
 			continue
@@ -245,18 +253,47 @@ func familyVerdict(difference, low95, high95, lowAdj, highAdj float64) string {
 	return "within noise"
 }
 
+// caseFamily is the family a case's runs declare: the first non-empty one, the same rule
+// groupByFamily uses.
+func caseFamily(runs []Result) string {
+	for _, r := range runs {
+		if r.Family != "" {
+			return r.Family
+		}
+	}
+	return ""
+}
+
+// familyMismatches counts the cases present in both readings whose declared family differs
+// between them: one arm may predate families, or a key may have changed. Such a case cannot be
+// paired in either family group, so the split leaves it out; the Families section says how many
+// rather than showing rows of zeros.
+func familyMismatches(before, after Aggregate) int {
+	byBefore, byAfter := runsByCase(before.Cases), runsByCase(after.Cases)
+	n := 0
+	for name, rb := range byBefore {
+		ra, ok := byAfter[name]
+		if !ok {
+			continue
+		}
+		if caseFamily(rb) != caseFamily(ra) {
+			n++
+		}
+	}
+	return n
+}
+
 // groupByFamily groups case runs by their declared family, using the unclassified bucket for
-// cases that predate families.
+// cases that predate families. Controls have no keyed defect and stay out of the split, matching
+// familyTotals in reading.go: grouping them would publish an "unclassified" row that only
+// control runs filled, with zero paired cases.
 func groupByFamily(byCase map[string][]Result) map[string]map[string][]Result {
 	groups := map[string]map[string][]Result{}
 	for name, runs := range byCase {
-		family := ""
-		for _, r := range runs {
-			if r.Family != "" {
-				family = r.Family
-				break
-			}
+		if hasControl(runs) {
+			continue
 		}
+		family := caseFamily(runs)
 		if family == "" {
 			family = unclassifiedFamily
 		}
@@ -445,12 +482,15 @@ func (c Comparison) familiesMarkdown() string {
 			adjInterval = fmt.Sprintf("[%+.3f, %+.3f]", f.AdjLow, f.AdjHigh)
 		}
 		fmt.Fprintf(&w, "| %s | %d | %s | %d/%d | %d/%d | %+.3f | %s | %s | %s |\n",
-			f.Name, f.Cases, defects, f.CaughtBefore, f.DefectsBefore, f.CaughtAfter, f.DefectsAfter,
+			mdCell(f.Name), f.Cases, defects, f.CaughtBefore, f.DefectsBefore, f.CaughtAfter, f.DefectsAfter,
 			f.Difference, interval, adjInterval, f.Verdict)
 	}
 	if fm > 0 {
 		adjLevel := 1 - 0.05/float64(fm)
 		fmt.Fprintf(&w, "\nAdjusted interval level %.4f (Bonferroni over %d families with an interval). ", adjLevel, fm)
+	}
+	if n := familyMismatches(c.Before, c.After); n > 0 {
+		fmt.Fprintf(&w, "\nThe family split leaves out %d case%s whose family differs between the two readings. ", n, plural(n))
 	}
 	w.WriteString("A family with under 5 paired cases reads \"too few cases\" with counts shown and no interval.\n")
 	return w.String()
@@ -472,7 +512,7 @@ func (c Comparison) moversMarkdown() string {
 				family = unclassifiedFamily
 			}
 			fmt.Fprintf(&w, "| %s | %s | %d/%d | %d/%d | %.3f | %.3f | %+.3f |\n",
-				m.Case, family, m.CaughtBefore, m.TotalBefore, m.CaughtAfter, m.TotalAfter,
+				mdCell(m.Case), mdCell(family), m.CaughtBefore, m.TotalBefore, m.CaughtAfter, m.TotalAfter,
 				m.RateBefore, m.RateAfter, m.Change)
 		}
 	}
@@ -499,7 +539,7 @@ func (c Comparison) skillFilesMarkdown() string {
 	w.WriteString("|---|---|---|---|---|\n")
 	for _, f := range sfc.Files {
 		fmt.Fprintf(&w, "| %s | %.3f | %.3f | %d | %d |\n",
-			f.Path, f.BeforeShare, f.AfterShare, f.BeforeCount, f.AfterCount)
+			mdCell(f.Path), f.BeforeShare, f.AfterShare, f.BeforeCount, f.AfterCount)
 	}
 	if len(sfc.OnlyBefore) > 0 {
 		fmt.Fprintf(&w, "\nOpened only in the before arm: %s.\n", strings.Join(sfc.OnlyBefore, ", "))

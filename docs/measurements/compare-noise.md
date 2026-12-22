@@ -13,7 +13,8 @@ Families, Most-moved cases and Skill files read sections.
 | core93 | 2026-12-09T13:17:40Z | 0.8.2-core.9.3 | sha256:14793aa2c7456170 |
 
 - **core91 vs core91b** is an A/A pair: the same skill version and digest, two readings taken
-  about 19 hours apart. It measures pure run-to-run noise.
+  about 19 hours apart. It measures run-to-run noise plus whatever drifted between the two
+  windows.
 - **core92 vs core93** is a skill-version change: different skill versions and digests, two
   readings taken about 3 hours apart.
 
@@ -52,8 +53,9 @@ exclude zero); cost reads "better"; turns read "changed"; reported rate reads "u
 ## Families that moved in the second pair
 
 In core92 vs core93, the `contract` and `security` families read "worse" (both the 95% and the
-adjusted interval exclude zero). The `concurrency` and `performance` families read "unclear".
-Families are exploratory: a family is a slice of the corpus, not an independent experiment.
+adjusted interval exclude zero). The `concurrency`, `performance` and `resilience-io` families
+read "unclear". Families are exploratory: a family is a slice of the corpus, not an independent
+experiment.
 
 ## Why "unclear" exists
 
