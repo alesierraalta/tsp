@@ -13,7 +13,7 @@ import (
 var (
 	readToolNames  = map[string]bool{"read": true, "read_file": true, "view_file": true}
 	shellToolNames = map[string]bool{"bash": true, "sh": true, "shell": true, "run_command": true, "exec": true, "command_execution": true}
-	readArgKeys    = []string{"path", "file_path", "AbsolutePath", "absolute_path", "TargetFile", "target_file", "file"}
+	readArgKeys    = []string{"path", "Path", "file_path", "AbsolutePath", "absolute_path", "TargetFile", "target_file", "file"}
 	shellArgKeys   = []string{"command", "CommandLine", "command_line", "cmd"}
 )
 
@@ -38,7 +38,11 @@ func runnerSkillScope(runner, ws, cfgDir string) skillScope {
 	case RunnerAgy:
 		dirs = []string{filepath.Join(cfgDir, IsolatedHomeDir, ".gemini", "config", "skills")}
 	case RunnerPi, RunnerReview:
-		dirs = piSkillDirs(cfgDir)
+		var ok bool
+		dirs, ok = piSkillDirs(cfgDir)
+		if !ok {
+			return skillScope{}
+		}
 	default: // RunnerClaude, RunnerCodex, ""
 		dirs = []string{filepath.Join(cfgDir, "skills")}
 	}
@@ -48,7 +52,7 @@ func runnerSkillScope(runner, ws, cfgDir string) skillScope {
 // piSkillDirs collects the skill roots configured in a Pi agent directory: the absolute paths
 // written into settings.json (which remain pointing at the original temp config dir after
 // cloneAgentConfig copies the directory for a run) and cfgDir/skills when present.
-func piSkillDirs(cfgDir string) []string {
+func piSkillDirs(cfgDir string) ([]string, bool) {
 	var dirs []string
 	add := func(d string) {
 		if d == "" {
@@ -61,20 +65,26 @@ func piSkillDirs(cfgDir string) []string {
 			dirs = append(dirs, d)
 		}
 	}
+	known := false
 	if data, err := os.ReadFile(filepath.Join(cfgDir, "settings.json")); err == nil {
 		var settings struct {
 			Skills []string `json:"skills"`
 		}
-		if json.Unmarshal(data, &settings) == nil {
-			for _, d := range settings.Skills {
-				add(d)
-			}
+		if json.Unmarshal(data, &settings) != nil {
+			return nil, false
 		}
+		known = true
+		for _, d := range settings.Skills {
+			add(d)
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, false
 	}
 	if st, err := os.Stat(filepath.Join(cfgDir, "skills")); err == nil && st.IsDir() {
 		add(filepath.Join(cfgDir, "skills"))
+		known = true
 	}
-	return dirs
+	return dirs, known
 }
 
 func normalizeScopeDir(d string) string {
@@ -158,7 +168,6 @@ func (t *skillReadTracker) addCommand(cmd string) {
 		if quote != 0 {
 			if c == quote {
 				quote = 0
-				flush()
 				continue
 			}
 			if quote == '"' && c == '\\' && i+1 < len(cmd) {
@@ -250,6 +259,9 @@ func extractSkillPath(raw string, scope skillScope) string {
 		if rel, ok := relWithinDir(resolved, root); ok {
 			rel = filepath.ToSlash(rel)
 			if strings.Contains(rel, "/") && !strings.ContainsAny(rel, "*?[]{}") {
+				if info, err := os.Stat(resolved); err == nil && info.IsDir() {
+					return ""
+				}
 				return rel
 			}
 		}
@@ -267,6 +279,9 @@ func relWithinDir(target, root string) (string, bool) {
 
 func mergeSkillReads(dst, src []string) []string {
 	if src == nil {
+		if len(dst) == 0 {
+			return nil
+		}
 		return dst
 	}
 	out := make([]string, 0, len(dst)+len(src))

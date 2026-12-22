@@ -141,7 +141,6 @@ func parseCodexStream(r io.Reader, scope skillScope) AgentResult {
 			}
 			done = true
 		case "error":
-			reads.markRecognized()
 			out.IsError = true
 			out.ErrorText = strings.TrimSpace(ev.Message)
 			done = true

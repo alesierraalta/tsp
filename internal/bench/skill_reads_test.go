@@ -488,3 +488,120 @@ func quoteJSON(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
+
+func TestSkillReadsUnparseableRetryReportsNotRecorded(t *testing.T) {
+	requireNodeAndGit(t)
+	caseDir := fakeCase(t)
+	attempt := 0
+	agent := func(ctx context.Context, ws string, key Key, opts Options) (AgentResult, error) {
+		attempt++
+		if attempt == 1 {
+			return AgentResult{IsError: true, ErrorText: "flaky", SkillReads: []string{}}, nil
+		}
+		return AgentResult{Result: "done", Turns: 1, SkillReads: nil}, nil
+	}
+	agg, code := Run(Options{
+		CasesGlob: caseDir, Runs: 1, Retries: 1, Timeout: time.Minute, SuiteTimeout: time.Minute,
+		Out: t.TempDir(), BenchDir: t.TempDir(), Agent: agent,
+	})
+	if code != 0 {
+		t.Fatalf("code = %d", code)
+	}
+	if got := agg.Cases[0].SkillReads; got != nil {
+		t.Fatalf("SkillReads = %#v, want nil (attempt 2 transcript could not be parsed; must not claim none opened)", got)
+	}
+	if agg.SkillReadsRecorded != 0 {
+		t.Fatalf("SkillReadsRecorded = %d, want 0", agg.SkillReadsRecorded)
+	}
+	if s := Summary(agg); !strings.Contains(s, "not recorded") {
+		t.Fatalf("summary missing not recorded:\n%s", s)
+	}
+}
+
+func TestSkillReadsPiUnknownConfigReportsNotRecorded(t *testing.T) {
+	ws := t.TempDir()
+	pi := strings.Join([]string{
+		`{"type":"session","id":"s1"}`,
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"read","arguments":{"path":"/tmp/cfg/skills/test-strategy/SKILL.md"}}]}}`,
+	}, "\n")
+
+	t.Run("malformed settings.json", func(t *testing.T) {
+		cfg := t.TempDir()
+		if err := os.WriteFile(filepath.Join(cfg, "settings.json"), []byte(`{not valid json`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := parsePiStream(strings.NewReader(pi), runnerSkillScope(RunnerPi, ws, cfg)).SkillReads; got != nil {
+			t.Fatalf("SkillReads = %#v, want nil (malformed settings.json means skill dirs are unknown)", got)
+		}
+	})
+
+	t.Run("empty config dir with neither settings.json nor skills dir", func(t *testing.T) {
+		cfg := t.TempDir()
+		if got := parsePiStream(strings.NewReader(pi), runnerSkillScope(RunnerPi, ws, cfg)).SkillReads; got != nil {
+			t.Fatalf("SkillReads = %#v, want nil (no settings.json and no skills dir)", got)
+		}
+	})
+}
+
+func TestSkillReadsAgyReadFileCapitalPathArg(t *testing.T) {
+	cfg := t.TempDir()
+	installed := AgySkillFile(cfg)
+	if err := os.MkdirAll(filepath.Dir(installed), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(installed, []byte("skill"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ws := t.TempDir()
+	agy := strings.Join([]string{
+		`{"event":"init","conversation_id":"a1"}`,
+		`{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"read_file","args":{"Path":` + quoteJSON(installed) + `}}}`,
+		`{"event":"result","result":{"status":"SUCCESS","response":"ok"}}`,
+	}, "\n")
+	got := parseAgyStream(strings.NewReader(agy), runnerSkillScope(RunnerAgy, ws, cfg)).SkillReads
+	want := []string{"test-strategy/SKILL.md"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("SkillReads = %#v, want %#v (read_file uses capital Path argument)", got, want)
+	}
+}
+
+func TestSkillReadsShellPartiallyQuotedPath(t *testing.T) {
+	scope := newSkillScope("/tmp/ws", "/tmp/cfg/skills")
+	pi := strings.Join([]string{
+		`{"type":"session","id":"s1"}`,
+		`{"type":"message_end","message":{"role":"assistant","content":[` +
+			`{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"cat \"/tmp/cfg/skills\"/test-strategy/SKILL.md"}},` +
+			`{"type":"toolCall","id":"c2","name":"bash","arguments":{"command":"cat /tmp/cfg/skills/\"llm-redteam\"/references/garak-probes.md"}}` +
+			`]}}`,
+	}, "\n")
+	got := parsePiStream(strings.NewReader(pi), scope).SkillReads
+	want := []string{"llm-redteam/references/garak-probes.md", "test-strategy/SKILL.md"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("SkillReads = %#v, want %#v", got, want)
+	}
+}
+
+func TestSkillReadsIgnoresSubdirectoryPath(t *testing.T) {
+	cfg := t.TempDir()
+	refsDir := filepath.Join(cfg, "skills", "test-strategy", "references")
+	if err := os.MkdirAll(refsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	scope := runnerSkillScope(RunnerPi, t.TempDir(), cfg)
+	pi := strings.Join([]string{
+		`{"type":"session","id":"s1"}`,
+		`{"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":` + quoteJSON("ls "+refsDir) + `}}]}}`,
+	}, "\n")
+	got := parsePiStream(strings.NewReader(pi), scope).SkillReads
+	if got == nil || len(got) != 0 {
+		t.Fatalf("SkillReads = %#v, want non-nil empty slice (subdirectory is not a skill file)", got)
+	}
+}
+
+func TestSkillReadsCodexBareErrorEventIsNotRecorded(t *testing.T) {
+	codexScope := newSkillScope("/tmp/ws", "/tmp/cfg/skills")
+	got := parseCodexStream(strings.NewReader(`{"type":"error","message":"boom"}`), codexScope).SkillReads
+	if got != nil {
+		t.Fatalf("SkillReads = %#v, want nil (bare error event does not identify a recorded codex transcript)", got)
+	}
+}
