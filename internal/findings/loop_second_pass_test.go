@@ -628,3 +628,126 @@ func TestSecondPassRunsOncePerLoopIncludingAfterDone(t *testing.T) {
 		t.Fatalf("loop 2 after round 2 = %+v, want fix round 2 with F2 only", after)
 	}
 }
+
+func TestSecondPassRefreshesPendingBaseAfterRevertedFix(t *testing.T) {
+	d := repo(t)
+	enableSecondPass(t)
+	put(t, d, "value_test.go", redTest)
+	record(t, d)
+
+	// Fix value.go in C2: second-pass is skipped (source changed), focused round 2 sets Pending = C2.
+	put(t, d, "value.go", fixedValue)
+	commitPending(t, d)
+	focused := next(t, d, 1)
+	if focused.Next != findings.NextTSP || focused.Round != 2 || focused.Scope == nil {
+		t.Fatalf("focused round = %+v, want focused tsp round 2", focused)
+	}
+
+	// Revert value.go in C3 back to round 1's source (Value() == 0).
+	put(t, d, "value.go", "package sample\nfunc Value() int { return 0 }\n")
+	commitPending(t, d)
+	reverted := command(t, d, "git", "rev-parse", "HEAD")
+
+	sp := next(t, d, 1)
+	if sp.Next != findings.NextTSP || sp.Round != 2 || sp.Scope != nil || sp.Tree != reverted {
+		t.Fatalf("second pass = %+v, want tsp round 2 with nil scope at %s", sp, reverted)
+	}
+	gotPending := storedLoop(t).Pending
+	put(t, d, "second_test.go", "package sample\nimport \"testing\"\n// Keeps the second promise.\nfunc TestSecond(t *testing.T) { if Value() != 1 { t.Fatal(\"still broken on C3\") } }\n")
+	commitPending(t, d)
+	out, code := recordSuite(t, d, "")
+	if gotPending != reverted || code != 0 || !strings.Contains(out, "F2 recorded") {
+		t.Fatalf("pending = %s (want reverted HEAD %s); record round 2 exit=%d: %q", gotPending, reverted, code, out)
+	}
+}
+
+func TestSecondPassSettlesRejectedRemovalIfRejectedAfterAsked(t *testing.T) {
+	d := repo(t)
+	enableSecondPass(t)
+	put(t, d, "value_test.go", redTest)
+	record(t, d)
+
+	first := next(t, d, 1)
+	if first.Next != findings.NextTSP || first.Round != 2 || !strings.Contains(first.Message, "TestPromise") {
+		t.Fatalf("first = %+v", first)
+	}
+	round1 := first.Tree
+
+	if out, code := findings.SetVerdict(d, "F1", "rejected", "not promised"); code != 0 {
+		t.Fatalf("verdict exit=%d: %q", code, out)
+	}
+	second := next(t, d, 1)
+	if second.Next != findings.NextFix || second.Round != 1 || len(second.Items) != 1 || second.Items[0].Status != "rejected" {
+		t.Fatalf("after F1 rejected (test still on disk), want fix round 1 with rejected item, got %+v", second)
+	}
+	if got := storedLoop(t).Pending; got != round1 {
+		t.Fatalf("pending = %q, want %q kept so second pass runs after rejected test removal", got, round1)
+	}
+
+	command(t, d, "git", "rm", "-q", "value_test.go")
+	third := next(t, d, 1)
+	if third.Next != findings.NextTSP || third.Round != 2 || third.Scope != nil {
+		t.Fatalf("after removal, want tsp round 2, got %+v", third)
+	}
+}
+
+func TestSecondPassSettlesBrokenSuiteBeforeAsking(t *testing.T) {
+	d := repo(t)
+	enableSecondPass(t)
+	put(t, d, "a/a.go", "package a\nfunc A() int { return 0 }\n")
+	put(t, d, "a/a_test.go", "package a\nimport \"testing\"\nfunc TestA(t *testing.T) {}\n")
+	commitPending(t, d)
+	if out, code := recordSuite(t, d, "go test -count=1 ./a"); code != 1 {
+		t.Fatalf("record ./a exit=%d: %q", code, out)
+	}
+	put(t, d, "value_test.go", redTest)
+	commitPending(t, d)
+	if out, code := recordSuite(t, d, "go test -count=1 ."); code != 0 {
+		t.Fatalf("record root exit=%d: %q", code, out)
+	}
+	// Break the second suite in a test-only commit so it fails to build (Status: "suite").
+	put(t, d, "a/a_test.go", "package a\nnot valid go {{{\n")
+	commitPending(t, d)
+
+	a := next(t, d, 1)
+	if a.Next != findings.NextFix {
+		t.Fatalf("with a broken recorded suite alongside F1, got %s instead of fix to settle suite first: %+v", a.Next, a)
+	}
+}
+
+func TestSecondPassDoesNotClaimNoFailingTestWhenWontfixRemainsFailing(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		askFirst bool
+	}{
+		{name: "wontfix before first next", askFirst: false},
+		{name: "wontfix after second pass asked", askFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := repo(t)
+			enableSecondPass(t)
+			put(t, d, "value_test.go", redTest)
+			record(t, d)
+			if tc.askFirst {
+				if a := next(t, d, 1); a.Next != findings.NextTSP || a.Round != 2 {
+					t.Fatalf("first = %+v", a)
+				}
+			}
+			if out, code := findings.SetVerdict(d, "F1", "wontfix", "accepted"); code != 0 {
+				t.Fatalf("verdict exit=%d: %q", code, out)
+			}
+			a := next(t, d, 1)
+			if a.Next != findings.NextTSP || a.Round != 2 {
+				t.Fatalf("answer = %+v, want tsp round 2", a)
+			}
+			if strings.Contains(a.Message, "no test failing on the unmodified code") {
+				t.Fatalf("contradictory message claims no test failing while wontfix note reports it failing:\n%s", a.Message)
+			}
+			for _, want := range []string{"Keep those tests as they are", "Finding no new defect is a valid result.", "kept failing by the user's wontfix:"} {
+				if !strings.Contains(a.Message, want) {
+					t.Fatalf("message missing %q:\n%s", want, a.Message)
+				}
+			}
+		})
+	}
+}

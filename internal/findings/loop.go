@@ -642,12 +642,12 @@ func decide(r *registry, items []Item, notes []string, snap string, changed []st
 		a.Items = []Item{}
 	}
 	witnesses := openWitnesses(r.Findings)
-	if !wantSecondPass(l, items, witnesses, changed, secondPass) && l.SecondPass && len(l.Rounds) == 1 && l.Pending != "" {
+	if l.SecondPass && len(l.Rounds) == 1 && l.Pending != "" && (!secondPass || len(changed) > 0) {
 		l.Pending = ""
 	}
 	switch {
 	case wantSecondPass(l, items, witnesses, changed, secondPass):
-		if l.Pending == "" {
+		if !l.SecondPass || l.Pending == "" {
 			l.Pending = snap
 		}
 		l.SecondPass = true
@@ -655,7 +655,7 @@ func decide(r *registry, items []Item, notes []string, snap string, changed []st
 		a.Next, a.Round = NextTSP, a.Round+1
 		a.Reason = fmt.Sprintf("round %d of %d — second pass over code round 1 did not change", a.Round, MaxRounds)
 		a.Message = fmt.Sprintf("round %d of %d of the TSP loop: %s\nThen run `tsp findings record` and `tsp findings next`.",
-			a.Round, MaxRounds, bench.RoundFollowup(witnesses)) + noteLines(a.Notes)
+			a.Round, MaxRounds, secondPassPrompt(witnesses, a.Notes)) + noteLines(a.Notes)
 	case len(items) > 0:
 		a = settleOrStop(r, a, snap)
 	case len(changed) > 0 && a.Round >= MaxRounds:
@@ -686,16 +686,35 @@ func decide(r *registry, items []Item, notes []string, snap string, changed []st
 }
 
 // wantSecondPass reports whether the loop owes its one-time second pass over unchanged code after round 1.
-// Before it is asked, any owed item with no open finding (such as removing a rejected test) is settled first.
+// Before it is asked (and when no open witness remains), any suite that did not run test by test or owed item with
+// no open finding (such as removing a rejected test) is settled first.
 // Once asked, it stays owed until a round is recorded, production source changes, or the feature is disabled.
 func wantSecondPass(l *Loop, items []Item, witnesses, changed []string, enabled bool) bool {
-	if !enabled || len(l.Rounds) != 1 || len(l.Rounds) >= MaxRounds || len(changed) > 0 {
+	if !enabled || len(l.Rounds) != 1 || len(l.Rounds) >= MaxRounds || len(changed) > 0 || hasItemStatus(items, "suite") {
+		return false
+	}
+	if len(witnesses) == 0 && hasItemStatus(items, "rejected") {
 		return false
 	}
 	if l.SecondPass {
 		return l.Pending != ""
 	}
 	return len(witnesses) > 0 || len(items) == 0
+}
+
+func hasItemStatus(items []Item, status string) bool {
+	return slices.ContainsFunc(items, func(it Item) bool { return it.Status == status })
+}
+
+func secondPassPrompt(witnesses, notes []string) string {
+	if len(witnesses) == 0 && slices.ContainsFunc(notes, func(n string) bool {
+		return strings.HasPrefix(n, "kept failing by the user's wontfix:")
+	}) {
+		return "Earlier rounds of this task left no open defect witness (only wontfix test(s) noted below remain failing). " +
+			"Keep those tests as they are and do not pin the same defects again: look for defects they do not cover. " +
+			"Finding no new defect is a valid result."
+	}
+	return bench.RoundFollowup(witnesses)
 }
 
 // openWitnesses returns the distinct test names of findings failing on the unmodified code, in recorded order.
