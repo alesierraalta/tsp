@@ -28,6 +28,14 @@ const fillers = Array.from({ length: 8 }, () => text());
 const textOf = (m) => (typeof m.content === "string" ? m.content : String(m.content?.[0]?.text ?? ""));
 const offers = (r) => r.ui.filter((u) => u.method === "select" && String(u.title).startsWith(OFFER));
 const tspRuns = (r) => r.users.filter((u) => u === TSP_PROMPT).length;
+// A TSP run started by the offer, /tsp run, a required verdict or a Gentle session runs in an isolated child Pi
+// (commit 01c6015e) and the parent receives continuation messages instead of a "haz el TSP" user message.
+const TSP_CONTINUATION_PREFIXES = ["The TSP run finished", "The TSP run is finished", "The TSP run has ended", "The TSP loop", "TSP summary"];
+const tspRan = (r) => r.users.some((u) => TSP_CONTINUATION_PREFIXES.some((p) => u.startsWith(p)));
+// One isolated child run sends exactly one "TSP summary …" user message to the parent (deliverSummary, on every exit
+// path of the run), so counting those messages counts the isolated child runs actually started — two runs cannot
+// hide behind one boolean the way tspRan can.
+const isolatedRuns = (r) => r.users.filter((u) => u.startsWith("TSP summary")).length;
 const statuses = (r) => r.ui.filter((u) => u.method === "setStatus").map((u) => u.statusText);
 const tspAsked = (r) => r.seen.filter((m) => m.text.startsWith(TSP_PROMPT)).length; // what reached the model: a user message or a continuation
 const checks = (r) => r.tspCalls.filter((c) => c.startsWith("check")).length;
@@ -50,7 +58,7 @@ const CASES = [
   { name: "offer fires for an edit to non-test source", script: [edit("src/add.js"), text()], prompts: ["change it"], answer: () => "No",
     want: (r) => offers(r).length === 1 },
   { name: "answering Sí runs TSP in the same session", script: [edit("src/add.js"), text(), ...fillers], prompts: ["change it"], answer: () => "Sí",
-    want: (r) => tspRuns(r) === 1 },
+    want: (r) => isolatedRuns(r) === 1 },
   { name: "answering No is remembered for those files, not for others", script: [edit("src/add.js", 1), text(), edit("src/add.js", 2), text(), edit("src/other.js"), text()],
     prompts: ["change it", "change it again", "now another file"], answer: () => "No", want: (r) => offers(r).length === 2 },
   { name: "a No survives a resume of the session (--continue)", script: [edit("src/add.js", 1), text()], prompts: ["change it"], answer: () => "No",
@@ -59,9 +67,9 @@ const CASES = [
     // The line must show the debt while the offer is open; answering No clears it, so the check is that it showed.
     want: (r) => statuses(r).includes("tsp: ask") },
   { name: "/tsp run starts a TSP run from the command line of the session", dirty: { "src/add.js": "export const add = (a, b) => a + b // earlier work\n" },
-    script: [text("tsp ran"), ...fillers], prompts: ["/tsp run"], answer: () => "No", want: (r) => tspRuns(r) === 1 && offers(r).length === 0 },
+    script: [text("tsp ran"), ...fillers], prompts: ["/tsp run"], answer: () => "No", want: (r) => isolatedRuns(r) === 1 && offers(r).length === 0 },
   { name: "no second offer for edits made during the TSP run itself", script: [edit("src/add.js"), text(), edit("src/other.js"), text(), ...fillers],
-    prompts: ["change it"], answer: () => "Sí", want: (r) => offers(r).length === 1 && tspRuns(r) === 1 },
+    prompts: ["change it"], answer: () => "Sí", want: (r) => offers(r).length === 1 && isolatedRuns(r) === 1 },
   { name: "no offer after an aborted run", script: [edit("src/add.js"), { hang: true }], prompts: ["change it"], abortAfterTool: true, answer: () => "No",
     want: (r) => offers(r).length === 0 },
   { name: "no offer with .no-testing-gate", files: { ".no-testing-gate": "" }, script: [edit("src/add.js"), text()], prompts: ["change it"], answer: () => "No",
@@ -69,9 +77,9 @@ const CASES = [
   { name: "no offer and no TSP request without a UI when the verdict is ask", mode: "json", script: [edit("src/add.js"), text()], prompts: ["change it"],
     want: (r) => offers(r).length === 0 && tspAsked(r) === 0 },
   { name: "a required verdict runs TSP without asking (UI session)", files: { ".tsp.json": '{"gate":"always"}\n' }, script: [edit("src/add.js"), text(), ...fillers],
-    prompts: ["change it"], answer: () => "No", want: (r) => offers(r).length === 0 && tspRuns(r) === 1 },
+    prompts: ["change it"], answer: () => "No", want: (r) => offers(r).length === 0 && isolatedRuns(r) === 1 },
   { name: "a Gentle session runs TSP without asking and without a declared gate (UI session)", gentle: true, script: [edit("src/add.js"), text(), ...fillers],
-    prompts: ["change it"], answer: () => "No", want: (r) => offers(r).length === 0 && tspRuns(r) === 1 },
+    prompts: ["change it"], answer: () => "No", want: (r) => offers(r).length === 0 && isolatedRuns(r) === 1 },
   { name: "a Gentle session without a UI asks the model to run TSP, once, without a declared gate", gentle: true, mode: "json",
     script: [edit("src/add.js"), text(), ...fillers], prompts: ["change it"], want: (r) => tspAsked(r) === 1 },
   { name: "offer fires for a source change made by sed -i through bash", script: [{ tool: "bash", args: { command: "sed -i 's/a + b/a + b + 0/' src/add.js" } }, text()],
@@ -123,15 +131,20 @@ const CASES = [
     want: (r) => r.commits > 0 &&
       r.users.some((u) => u.startsWith("The TSP loop cannot judge an uncommitted working tree.")) &&
       r.users.some((u) => u.startsWith("The TSP loop found defects to settle.")) },
-  // #756/#757: live cases proving the 2026-12-22 scenario (linked-worktree SKILL.md read, between-turn edit, second change after a run).
-  { name: "reading assets/skills/test-strategy/SKILL.md in a linked worktree never counts as a run (#756)", worktree: true,
+  // #756: a skill file read inside a linked worktree is source being worked on, never a TSP run. Turn 1 reads it
+  // with the read tool through an absolute path (the only shape the old isLoadedSkill counted, because it required
+  // an absolute path outside the session directory); turn 2 edits production code, and the offer must still fire.
+  { name: "a skill file read in a linked worktree does not silence the offer (#756)", worktree: true, wtFiles: { "assets/skills/test-strategy/SKILL.md": "# skill\n" },
     script: [
-      { tool: "bash", args: { command: "mkdir -p ../wt/assets/skills/test-strategy && echo '# skill' > ../wt/assets/skills/test-strategy/SKILL.md && cat ../wt/assets/skills/test-strategy/SKILL.md" } },
+      { tool: "read", args: { path: "{wt}/assets/skills/test-strategy/SKILL.md" } },
+      text(),
       edit("src/add.js", 2),
       text(),
     ],
-    prompts: ["inspect skill and edit"], answer: () => "No",
-    want: (r) => offers(r).length === 1 && !r.tspCalls.some((c) => c.startsWith("findings record")) },
+    prompts: ["inspect the skill", "now edit production code"], answer: () => "No",
+    want: (r) => offers(r).length === 1 },
+  // #757: work a background agent finishes between two turns is part of the next starting state, so the comparison
+  // must start from the last state the extension judged, not from the start of the turn.
   { name: "an edit finished between turns triggers the offer on the next turn (#757)",
     script: [text("baseline")], prompts: ["hello"], answer: () => "No",
     between: (sb) => { writeFileSync(join(sb.repo, "src/between.js"), "export const b = 1;\n"); },
@@ -191,6 +204,9 @@ function sandbox(c) {
   // A linked worktree outside the checkout, the way branch isolation gives a writer its own tree (#472).
   const worktree = join(dir, "wt");
   if (c.worktree) git("worktree", "add", "-q", worktree, "-b", "wt");
+  // Files the case wants already committed inside the linked worktree (a skill file the agent will read there).
+  for (const [name, body] of Object.entries(c.wtFiles ?? {})) { mkdirSync(dirname(join(worktree, name)), { recursive: true }); writeFileSync(join(worktree, name), body); }
+  if (Object.keys(c.wtFiles ?? {}).length > 0) { execFileSync("git", ["-C", worktree, "add", "-A"], { stdio: "ignore" }); execFileSync("git", ["-C", worktree, "commit", "-qm", "wt files"], { stdio: "ignore" }); }
   for (const [name, body] of Object.entries(c.dirty ?? {})) writeFileSync(join(repo, name), body); // left uncommitted: earlier work
   // A logging wrapper: the extension runs `tsp` from PATH, and this is how a silent extension is told from a broken
   // one. A case may script the answers of the subcommands the loop reads (`tsp`), so a loop continuation is observed
@@ -205,8 +221,11 @@ function sandbox(c) {
     writeFileSync(join(root, "state.json"), JSON.stringify({ schemaVersion: 1, features: { "headless-loop": { enabled: true } } }) + "\n");
   }
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, PI_CODING_AGENT_DIR: agent, XDG_CONFIG_HOME: join(dir, "xdg"),
-    PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1", PI_LIVE_SCRIPT: JSON.stringify(c.script) };
+    PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1", PI_LIVE_SCRIPT: JSON.stringify(c.script), ...(c.env ?? {}) };
   delete env.GENTLE_PI_AGENTS_CHILD;
+  // A case may need repository state the sandbox does not create by default (an existing branch with old commits);
+  // it runs here, before Pi starts, against the throwaway repository only.
+  c.setup?.({ repo, worktree, dir });
   return { dir, repo, worktree, log, env };
 }
 
@@ -217,7 +236,12 @@ const BASE_FLAGS = ["--no-extensions", ...(process.env.PI_LIVE_WITHOUT_TSP ? [] 
 const piFlags = (sb, { persist = false, cont = false, gentle = false } = {}) =>
   [...BASE_FLAGS, ...(gentle ? ["--extension", join(HERE, "gentle-stub.ts")] : []),
     ...(persist ? ["--session-dir", join(sb.dir, "sessions"), ...(cont ? ["--continue"] : [])] : ["--no-session"])];
-const scriptEnv = (sb, c) => ({ ...sb.env, PI_LIVE_SCRIPT: JSON.stringify(c.script), PI_LIVE_SEEN: join(sb.dir, "seen.jsonl") });
+/** A case script may name the linked worktree as `{wt}`; it is replaced by its absolute path (a skill read only
+ * counts as a run through an absolute path, and the sandbox directory is random). */
+const resolvePlaceholders = (v, sb) => typeof v === "string" ? v.split("{wt}").join(sb.worktree ?? "")
+  : Array.isArray(v) ? v.map((x) => resolvePlaceholders(x, sb))
+  : v !== null && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, resolvePlaceholders(x, sb)])) : v;
+const scriptEnv = (sb, c) => ({ ...sb.env, PI_LIVE_SCRIPT: JSON.stringify(resolvePlaceholders(c.script, sb)), PI_LIVE_SEEN: join(sb.dir, "seen.jsonl") });
 
 /** One RPC session: send each prompt, answer dialogs, and wait for the extension to go quiet after the run settles. */
 function runRpc(c, sb, session) {
@@ -277,6 +301,10 @@ function readLines(path) {
 }
 const readCalls = readLines;
 
+// The machinery above is exported for skip-cases.mjs; the case run below only happens when this file is executed
+// directly, never when it is imported.
+const isMain = process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
 const filter = process.argv[2];
 const piVersion = execFileSync("pi", ["--version"], { encoding: "utf8" }).trim();
 const commit = execFileSync("git", ["-C", ROOT, "rev-parse", "--short", "HEAD"], { encoding: "utf8" }).trim();
@@ -312,3 +340,10 @@ for (const c of CASES.filter((x) => !filter || x.name.includes(filter))) {
 console.log(`\nevent types seen: ${[...seenEvents].sort().join(", ")}\nextension_ui_request methods: ${[...seenMethods].sort().join(", ")} · fields: ${[...seenUiKeys].sort().join(", ")}`);
 console.log(failed === 0 ? "\nall cases behave as declared" : `\n${failed} case(s) differ from what is declared`);
 process.exit(failed === 0 ? 0 : 1);
+}
+
+export {
+  OFFER, TSP_PROMPT, edit, text, fillers, textOf, offers, tspRuns, TSP_CONTINUATION_PREFIXES, tspRan, isolatedRuns,
+  statuses, tspAsked, checks, PLAN_WITHOUT_FINDINGS, CASES, tspWrapper, sandbox, resolvePlaceholders, scriptEnv,
+  BASE_FLAGS, piFlags, runRpc, runJson, readLines, readCalls,
+};

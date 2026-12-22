@@ -1,16 +1,16 @@
 # Pi TSP extension: live-session proof
 
-Pinned: Pi 1.5.0 (`pi --version`), extension at `assets/hosts/pi/tsp.ts` on `main` at `cd14d69f` (after PR #352, which shipped #345-#348), `tsp` built from the same tree. Harness: [assets/hosts/pi/live/](../assets/hosts/pi/live/README.md). The model is scripted, so every result below comes from Pi's real runtime and the real extension, not from a mock of either. A first proof ran on Pi 1.4.0 against an earlier implementation of the same issues; it is superseded by this one.
+Pinned: Pi 1.11.0 (`pi --version`), extension at `assets/hosts/pi/tsp.ts` on `feat/756-owed-per-code` at `41bdf3a4`, `tsp` built from the same tree. Harness: [assets/hosts/pi/live/](../assets/hosts/pi/live/README.md). The model is scripted, so every result below comes from Pi's real runtime and the real extension, not from a mock of either. Since commit `01c6015e` (#87), an accepted offer, `/tsp run`, a required verdict or a Gentle session runs TSP in an isolated child Pi process; the parent session receives continuation messages ("TSP summary", "The TSP loop …", "The TSP run finished: …") instead of a `haz el TSP` user message. A first proof ran on Pi 1.4.0 against an earlier implementation of the same issues; it is superseded by this one.
 
 ## What was observed
 
 | Case | Result |
 | --- | --- |
 | An `edit`/`write` of non-test source produces the offer | pass |
-| Answering "Sí" sends "haz el TSP" as a user message in the same session | pass |
+| Answering "Sí" runs TSP in an isolated child Pi and the parent receives a verified summary | pass |
 | Answering "No" is remembered for those files; a different file is offered again | pass |
 | The status line shows `tsp: ask` once the offer is raised (`extension_ui_request` `setStatus` with `statusKey`, `statusText`) | pass |
-| `/tsp run` typed in the session sends "haz el TSP" and starts the run, with no offer | pass |
+| `/tsp run` typed in the session starts TSP in an isolated child Pi, with no offer | pass |
 | A "No" survives resuming the stored session with `--continue` (second Pi process) | pass; the same case fails on the extension before #346 (offered twice) |
 | Edits made during the TSP run itself produce no second offer | pass |
 | No offer after an aborted run (`agent_settled.aborted = true`) | pass |
