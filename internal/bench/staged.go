@@ -8,8 +8,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -139,12 +137,24 @@ type stagedPair struct {
 // two arm configurations and the total runs per case.
 type StagedOptions struct {
 	Options
-	// BeforeConfig and AfterConfig are the values --agent-config accepts: bench, none, product or a
-	// directory. Each arm runs with its own configuration; one scorer and one build score both arms.
+	// BeforeConfig and AfterConfig are the normalized agent-config modes the arms run with (the
+	// values configModeFor returns for what --before-config and --after-config accept: bench, none,
+	// product, custom or inherited). Each arm runs with its own configuration; one scorer and one
+	// build score both arms.
 	BeforeConfig string
 	AfterConfig  string
 	// TotalRuns is the number of runs per case in both arms when the first look does not decide.
 	TotalRuns int
+	// BeforeConfigDir and AfterConfigDir are the agent configuration directories the arms run
+	// with, resolved by the caller from BeforeConfig and AfterConfig. Empty inherits the
+	// operator's configuration, and the recorded agent_config mode then does not describe what
+	// ran: a reading whose arms share the operator's config is not the A/B the flags name.
+	BeforeConfigDir string
+	AfterConfigDir  string
+	// BeforeSkillFile and AfterSkillFile name the skill whose version each arm's reading
+	// records; empty records "unknown".
+	BeforeSkillFile string
+	AfterSkillFile  string
 }
 
 // StagedLook is one look at the paired difference: the difference after minus before, its interval,
@@ -240,94 +250,48 @@ func stagedUnits(pairs []stagedPair) []stagedUnit {
 // unit order, plus which units the cost ceiling kept from starting, and whether the shared ceiling
 // was crossed. The ceiling is shared: it is a ceiling for both arms together.
 //
-// A cancelled context does NOT set ceilingHit: only the cost ceiling does. A unit skipped because
+// The arms flatten into the one scheduler Run uses: pair i occupies indices 2*i (before) and 2*i+1
+// (after), each unit carries its arm's own options, and each unit is named by arm in the log. A
+// cancelled context does NOT set ceilingHit: only the cost ceiling does. A unit skipped because
 // the context was cancelled is marked skipped but the comparison reports "not decided: interrupted".
 func runStagedUnits(units []stagedUnit, order []int, opts StagedOptions, keptBefore, keptAfter map[int]Result, supersededBefore, supersededAfter float64) ([]Result, []Result, []bool, []bool, bool) {
-	var spentMu sync.Mutex
-	spent := supersededBefore + supersededAfter
-	for _, res := range keptBefore {
-		spent += res.CostUSD
-	}
-	for _, res := range keptAfter {
-		spent += res.CostUSD
-	}
-	underCeiling := func() bool {
-		if opts.MaxCostUSD <= 0 {
-			return true
-		}
-		spentMu.Lock()
-		defer spentMu.Unlock()
-		return spent < opts.MaxCostUSD
-	}
-	skippedBefore := make([]bool, len(units))
-	skippedAfter := make([]bool, len(units))
-	var logMu sync.Mutex
-	logf := func(format string, args ...any) {
-		logMu.Lock()
-		defer logMu.Unlock()
-		fmt.Fprintf(opts.Log, format, args...)
-	}
-	scheduled := make([]stagedUnit, len(order))
-	for k, i := range order {
-		scheduled[k] = units[i]
-	}
-	var ceilingHit atomic.Bool
-	scheduledResults := schedule(scheduled, opts.Workers, func(k int, u stagedUnit, queueWait float64) Result {
-		i := order[k]
-		name := filepath.Base(u.unit.caseDir)
-		armLabel := u.arm.String()
-		// Kept runs from an earlier session.
+	flat := make([]unit, len(units))
+	flatOpts := make([]Options, len(units))
+	labels := make([]string, len(units))
+	kept := map[int]Result{}
+	for i, u := range units {
+		flat[i] = u.unit
+		flatOpts[i] = u.opts
+		labels[i] = u.arm.String() + "/" + filepath.Base(u.unit.caseDir)
 		if u.arm == armBefore {
 			if res, ok := keptBefore[i]; ok {
-				logf("[%s/%s #%d] kept from an earlier session\n", armLabel, name, u.unit.run)
-				return res
+				kept[i] = res
 			}
 		} else {
 			if res, ok := keptAfter[i]; ok {
-				logf("[%s/%s #%d] kept from an earlier session\n", armLabel, name, u.unit.run)
-				return res
+				kept[i] = res
 			}
-		}
-		if u.unit.invalid {
-			logf("[%s/%s] skipped: %v\n", armLabel, name, u.unit.reason)
-			return Result{Case: name, Invalid: true, InvalidReason: u.unit.reason}
-		}
-		if !underCeiling() {
-			ceilingHit.Store(true)
-			if u.arm == armBefore {
-				skippedBefore[i] = true
-			} else {
-				skippedAfter[i] = true
-			}
-			return Result{}
-		}
-		if opts.Context != nil && opts.Context.Err() != nil {
-			// A cancelled context is not a cost ceiling: the unit is skipped but ceilingHit stays false.
-			if u.arm == armBefore {
-				skippedBefore[i] = true
-			} else {
-				skippedAfter[i] = true
-			}
-			return Result{}
-		}
-		res := runOnce(u.unit.caseDir, u.unit.key, u.unit.run, u.opts, queueWait)
-		logf("[%s/%s #%d] reported %d/%d detected %d pinned %d caught %d/%d fp %d cost $%.3f turns %d%s%s\n",
-			armLabel, name, u.unit.run, res.Found, res.Total, res.Detected, res.ClaimedPinned, res.Caught, res.Total, res.FalsePositives, res.CostUSD, res.Turns, invalidTag(res), noPlanTag(res))
-		spentMu.Lock()
-		spent += res.CostUSD
-		spentMu.Unlock()
-		return res
-	})
-	resultsBefore := make([]Result, len(units))
-	resultsAfter := make([]Result, len(units))
-	for k, i := range order {
-		if units[i].arm == armBefore {
-			resultsBefore[i] = scheduledResults[k]
-		} else {
-			resultsAfter[i] = scheduledResults[k]
 		}
 	}
-	return resultsBefore, resultsAfter, skippedBefore, skippedAfter, ceilingHit.Load()
+	results, skipped, ceilingHit := scheduleUnits(flat, order, opts.Options, kept, supersededBefore+supersededAfter,
+		unitHooks{
+			label: func(i int, u unit) string { return labels[i] },
+			opts:  func(i int, u unit) Options { return flatOpts[i] },
+		})
+	resultsBefore := make([]Result, len(units))
+	resultsAfter := make([]Result, len(units))
+	skippedBefore := make([]bool, len(units))
+	skippedAfter := make([]bool, len(units))
+	for i, u := range units {
+		if u.arm == armBefore {
+			resultsBefore[i] = results[i]
+			skippedBefore[i] = skipped[i]
+		} else {
+			resultsAfter[i] = results[i]
+			skippedAfter[i] = skipped[i]
+		}
+	}
+	return resultsBefore, resultsAfter, skippedBefore, skippedAfter, ceilingHit
 }
 
 // buildStagedPairs expands the cases into pairs: for each case and each run up to the total runs,
@@ -439,6 +403,243 @@ func buildStagedAggregates(
 	return aggBefore, aggAfter, corpusBefore, corpusAfter, codeBefore, codeAfter
 }
 
+// stagedRun threads one staged comparison pass through its steps: prepare, resume, rule, reading,
+// kept scan, stage 1, the first look, stage 2 when the first look is undecided, the final look,
+// and the write.
+type stagedRun struct {
+	opts        StagedOptions
+	result      StagedResult
+	wallStarted time.Time
+
+	caseDirs  []string
+	allPairs  []stagedPair
+	selection []CorpusCase
+
+	beforeDir, afterDir   string
+	beforeOpts, afterOpts Options
+	resuming              bool
+
+	keptBefore, keptAfter             map[int]Result
+	supersededBefore, supersededAfter float64
+	durations                         map[string]float64
+}
+
+// stagedStage is one stage of the comparison: the pairs it ran and the results and skips they
+// produced, in the stage's own flat order (pair i at indices 2*i before, 2*i+1 after).
+type stagedStage struct {
+	pairs                       []stagedPair
+	resultsBefore, resultsAfter []Result
+	skippedBefore, skippedAfter []bool
+	ceilingHit                  bool
+	wallClock                   float64
+}
+
+// foldAll maps a stage's results back onto the all-pairs flat indices, so the final aggregate
+// covers every run of every case in the units' own order.
+func (st stagedStage) foldAll(allPairs []stagedPair, resultsBefore, resultsAfter []Result, skippedBefore, skippedAfter []bool) {
+	for i, p := range st.pairs {
+		for j, ap := range allPairs {
+			if ap.caseName == p.caseName && ap.run == p.run {
+				resultsBefore[2*j] = st.resultsBefore[2*i]
+				resultsAfter[2*j+1] = st.resultsAfter[2*i+1]
+				skippedBefore[2*j] = st.skippedBefore[2*i]
+				skippedAfter[2*j+1] = st.skippedAfter[2*i+1]
+				break
+			}
+		}
+	}
+}
+
+// stagedKeptForPairs builds a stage's kept maps (indices into the stage's own flat list) from the
+// kept maps of all pairs: stage pair i sits at all-pairs index j when the case and run match.
+func stagedKeptForPairs(pairs, allPairs []stagedPair, keptBefore, keptAfter map[int]Result) (map[int]Result, map[int]Result) {
+	stageKeptBefore := map[int]Result{}
+	stageKeptAfter := map[int]Result{}
+	for i, p := range pairs {
+		for j, ap := range allPairs {
+			if ap.caseName == p.caseName && ap.run == p.run {
+				if res, ok := keptBefore[2*j]; ok {
+					stageKeptBefore[2*i] = res
+				}
+				if res, ok := keptAfter[2*j+1]; ok {
+					stageKeptAfter[2*i+1] = res
+				}
+				break
+			}
+		}
+	}
+	return stageKeptBefore, stageKeptAfter
+}
+
+// prepare resolves the cases and builds the pairs, the per-arm options and the selection digest.
+func (s *stagedRun) prepare() bool {
+	caseDirs, found := resolveCaseDirs(s.opts.Options)
+	if !found {
+		return false
+	}
+	var err error
+	if caseDirs, err = selectCases(caseDirs, s.opts.Families); err != nil {
+		fmt.Fprintln(s.opts.Log, "families:", err)
+		return false
+	}
+	s.caseDirs = caseDirs
+
+	// Each arm gets its own output directory and agent configuration.
+	s.beforeDir = filepath.Join(s.opts.Out, "before")
+	s.afterDir = filepath.Join(s.opts.Out, "after")
+	s.beforeOpts = s.opts.Options
+	s.beforeOpts.Out = s.beforeDir
+	s.beforeOpts.ConfigMode = s.opts.BeforeConfig
+	s.beforeOpts.ConfigDir = s.opts.BeforeConfigDir
+	s.beforeOpts.SkillFile = s.opts.BeforeSkillFile
+	s.afterOpts = s.opts.Options
+	s.afterOpts.Out = s.afterDir
+	s.afterOpts.ConfigMode = s.opts.AfterConfig
+	s.afterOpts.ConfigDir = s.opts.AfterConfigDir
+	s.afterOpts.SkillFile = s.opts.AfterSkillFile
+
+	// All pairs for the total runs, for resume scanning and for both stages.
+	s.allPairs, err = buildStagedPairs(caseDirs, s.opts.TotalRuns, s.beforeOpts, s.afterOpts)
+	if err != nil {
+		fmt.Fprintln(s.opts.Log, "staged:", err)
+		return false
+	}
+
+	// Selection digest for the manifest.
+	var units []unit
+	for _, p := range s.allPairs {
+		units = append(units, p.before.unit)
+	}
+	s.selection = corpusOfUnits(units)
+	return true
+}
+
+// resume refuses a resume whose rule or either arm's manifest no longer matches, before anything
+// is written and before any agent starts, and moves the comparison into the resumed directory.
+func (s *stagedRun) resume() bool {
+	if s.opts.Resume == "" {
+		return true
+	}
+	s.resuming = true
+	if err := checkStagedRuleRefuse(s.opts.Resume); err != nil {
+		fmt.Fprintln(s.opts.Log, "staged resume refused:", err)
+		return false
+	}
+	// Each arm is a normal reading: check its manifest with the full checkResume.
+	beforeResumeOpts := s.beforeOpts
+	beforeResumeOpts.Resume = filepath.Join(s.opts.Resume, "before")
+	beforeResumeOpts.Out = filepath.Join(s.opts.Resume, "before")
+	if err := checkResume(beforeResumeOpts, s.selection); err != nil {
+		fmt.Fprintln(s.opts.Log, "staged resume refused (before arm):", err)
+		return false
+	}
+	afterResumeOpts := s.afterOpts
+	afterResumeOpts.Resume = filepath.Join(s.opts.Resume, "after")
+	afterResumeOpts.Out = filepath.Join(s.opts.Resume, "after")
+	if err := checkResume(afterResumeOpts, s.selection); err != nil {
+		fmt.Fprintln(s.opts.Log, "staged resume refused (after arm):", err)
+		return false
+	}
+	// The staged comparison runs in its own directory.
+	s.opts.Out = s.opts.Resume
+	s.beforeDir = filepath.Join(s.opts.Out, "before")
+	s.afterDir = filepath.Join(s.opts.Out, "after")
+	s.beforeOpts.Out = s.beforeDir
+	s.afterOpts.Out = s.afterDir
+	return true
+}
+
+// writeRule writes the stopping rule before the first agent starts, or verifies on a resume that
+// it is the same one.
+func (s *stagedRun) writeRule() bool {
+	if s.opts.DryRun {
+		return true
+	}
+	if s.resuming {
+		if err := checkStagedRuleRefuse(s.opts.Out); err != nil {
+			fmt.Fprintln(s.opts.Log, "staged resume refused:", err)
+			return false
+		}
+		return true
+	}
+	if err := writeStagedRule(s.opts.Out, s.result.Rule); err != nil {
+		fmt.Fprintln(s.opts.Log, "staged rule:", err)
+	}
+	return true
+}
+
+// startReading prepares both arms' output directories and writes their manifests.
+func (s *stagedRun) startReading() bool {
+	if !prepareOutput(s.beforeOpts) || !prepareOutput(s.afterOpts) {
+		return false
+	}
+	if !s.opts.DryRun {
+		if err := startManifest(s.beforeOpts, s.selection, s.resuming); err != nil {
+			fmt.Fprintln(s.opts.Log, "manifest (before):", err)
+		}
+		if err := startManifest(s.afterOpts, s.selection, s.resuming); err != nil {
+			fmt.Fprintln(s.opts.Log, "manifest (after):", err)
+		}
+	}
+	return true
+}
+
+// scanKept scans both arms for the results an earlier session left and builds the start order's
+// durations: a resumed reading orders by its own kept runs, otherwise --durations names an
+// earlier reading.
+func (s *stagedRun) scanKept() {
+	s.keptBefore = map[int]Result{}
+	s.keptAfter = map[int]Result{}
+	if s.resuming {
+		s.keptBefore, s.keptAfter, s.supersededBefore, s.supersededAfter = scanKeptStaged(s.beforeDir, s.afterDir, s.allPairs, s.opts.Log)
+		fmt.Fprintf(s.opts.Log, "staged resume: kept %d before, %d after case-runs\n", len(s.keptBefore), len(s.keptAfter))
+	}
+	s.durations = map[string]float64{}
+	if s.opts.Durations != "" {
+		if d, err := durationsOf(s.opts.Durations); err == nil {
+			s.durations = d
+		} else {
+			fmt.Fprintln(s.opts.Log, "durations:", err)
+		}
+	}
+	if s.resuming {
+		s.durations = map[string]float64{}
+		for i, res := range s.keptBefore {
+			name := filepath.Base(s.allPairs[i/2].before.unit.caseDir)
+			if t := unitDuration(res); t > s.durations[name] {
+				s.durations[name] = t
+			}
+		}
+		for i, res := range s.keptAfter {
+			name := filepath.Base(s.allPairs[i/2].after.unit.caseDir)
+			if t := unitDuration(res); t > s.durations[name] {
+				s.durations[name] = t
+			}
+		}
+	}
+}
+
+// runStage schedules one stage's pairs through the shared worker pool and returns their results.
+// extraSpent counts agent cost already paid in an earlier stage, so the shared ceiling accounts
+// for it from the start.
+func (s *stagedRun) runStage(pairs []stagedPair, extraSpentBefore, extraSpentAfter float64) stagedStage {
+	order := stagedInterleavedOrder(pairs, s.durations)
+	units := stagedUnits(pairs)
+	keptBefore, keptAfter := stagedKeptForPairs(pairs, s.allPairs, s.keptBefore, s.keptAfter)
+	resultsBefore, resultsAfter, skippedBefore, skippedAfter, ceilingHit := runStagedUnits(
+		units, order, s.opts, keptBefore, keptAfter,
+		s.supersededBefore+extraSpentBefore, s.supersededAfter+extraSpentAfter)
+	return stagedStage{
+		pairs:         pairs,
+		resultsBefore: resultsBefore,
+		resultsAfter:  resultsAfter,
+		skippedBefore: skippedBefore,
+		skippedAfter:  skippedAfter,
+		ceilingHit:    ceilingHit,
+		wallClock:     phaseNow().Sub(s.wallStarted).Seconds(),
+	}
+}
+
 // StagedRun runs a staged comparison: both arms interleaved through one worker pool, with the
 // stopping rule fixed in code and written to staged.json before the first agent starts.
 //
@@ -447,204 +648,66 @@ func buildStagedAggregates(
 // results, and the final look decides. A cancelled or ceiling-stopped stage never yields a decision:
 // the result says "not decided: interrupted" or "not decided: cost ceiling".
 func StagedRun(opts StagedOptions) (StagedResult, int) {
-	wallStarted := phaseNow()
-	opts = normalizeStagedOptions(opts)
-	result := StagedResult{Rule: defaultStagedRule()}
-
-	// Resolve cases and build pairs for the total runs.
-	caseDirs, found := resolveCaseDirs(opts.Options)
-	if !found {
-		return result, 1
+	s := &stagedRun{
+		opts:        normalizeStagedOptions(opts),
+		result:      StagedResult{Rule: defaultStagedRule()},
+		wallStarted: phaseNow(),
 	}
-	var err error
-	if caseDirs, err = selectCases(caseDirs, opts.Families); err != nil {
-		fmt.Fprintln(opts.Log, "families:", err)
-		return result, 1
+	if !s.prepare() || !s.resume() || !s.writeRule() || !s.startReading() {
+		return s.result, 1
 	}
-
-	// Build the per-arm options: each arm gets its own output directory and agent configuration.
-	beforeDir := filepath.Join(opts.Out, "before")
-	afterDir := filepath.Join(opts.Out, "after")
-	beforeOpts := opts.Options
-	beforeOpts.Out = beforeDir
-	afterOpts := opts.Options
-	afterOpts.Out = afterDir
-	beforeOpts.ConfigMode = opts.BeforeConfig
-	afterOpts.ConfigMode = opts.AfterConfig
-
-	// Build all pairs for the total runs (for resume scanning and potential stage 2).
-	allPairs, err := buildStagedPairs(caseDirs, opts.TotalRuns, beforeOpts, afterOpts)
-	if err != nil {
-		fmt.Fprintln(opts.Log, "staged:", err)
-		return result, 1
-	}
-
-	// Selection digest for the manifest.
-	selection := corpusOfUnits(func() []unit {
-		var units []unit
-		for _, p := range allPairs {
-			units = append(units, p.before.unit)
-		}
-		return units
-	}())
-
-	// If resuming, check the rule and both manifests before anything is written.
-	resuming := false
-	if opts.Resume != "" {
-		resuming = true
-		if err := checkStagedRuleRefuse(opts.Resume); err != nil {
-			fmt.Fprintln(opts.Log, "staged resume refused:", err)
-			return result, 1
-		}
-		// Each arm is a normal reading: check its manifest with the full checkResume.
-		beforeResumeOpts := beforeOpts
-		beforeResumeOpts.Resume = filepath.Join(opts.Resume, "before")
-		beforeResumeOpts.Out = filepath.Join(opts.Resume, "before")
-		if err := checkResume(beforeResumeOpts, selection); err != nil {
-			fmt.Fprintln(opts.Log, "staged resume refused (before arm):", err)
-			return result, 1
-		}
-		afterResumeOpts := afterOpts
-		afterResumeOpts.Resume = filepath.Join(opts.Resume, "after")
-		afterResumeOpts.Out = filepath.Join(opts.Resume, "after")
-		if err := checkResume(afterResumeOpts, selection); err != nil {
-			fmt.Fprintln(opts.Log, "staged resume refused (after arm):", err)
-			return result, 1
-		}
-		// The staged comparison runs in its own directory.
-		opts.Out = opts.Resume
-		beforeDir = filepath.Join(opts.Out, "before")
-		afterDir = filepath.Join(opts.Out, "after")
-		beforeOpts.Out = beforeDir
-		afterOpts.Out = afterDir
-	}
-
-	// Write the rule before the first agent starts (or verify it on resume).
-	if !opts.DryRun {
-		if resuming {
-			if err := checkStagedRuleRefuse(opts.Out); err != nil {
-				fmt.Fprintln(opts.Log, "staged resume refused:", err)
-				return result, 1
-			}
-		} else {
-			if err := writeStagedRule(opts.Out, result.Rule); err != nil {
-				fmt.Fprintln(opts.Log, "staged rule:", err)
-			}
-		}
-	}
-
-	// Prepare output directories for both arms.
-	if !prepareOutput(beforeOpts) || !prepareOutput(afterOpts) {
-		return result, 1
-	}
-
-	// Write manifests for both arms.
-	if !opts.DryRun {
-		if err := startManifest(beforeOpts, selection, resuming); err != nil {
-			fmt.Fprintln(opts.Log, "manifest (before):", err)
-		}
-		if err := startManifest(afterOpts, selection, resuming); err != nil {
-			fmt.Fprintln(opts.Log, "manifest (after):", err)
-		}
-	}
-
-	// Scan for kept results in both arms across all runs.
-	var keptBefore, keptAfter map[int]Result
-	var supersededBefore, supersededAfter float64
-	if resuming {
-		keptBefore, keptAfter, supersededBefore, supersededAfter = scanKeptStaged(beforeDir, afterDir, allPairs, opts.Log)
-		fmt.Fprintf(opts.Log, "staged resume: kept %d before, %d after case-runs\n", len(keptBefore), len(keptAfter))
-	} else {
-		keptBefore = map[int]Result{}
-		keptAfter = map[int]Result{}
-	}
-
-	// Build durations for ordering.
-	durations := map[string]float64{}
-	if opts.Durations != "" {
-		if d, err := durationsOf(opts.Durations); err == nil {
-			durations = d
-		} else {
-			fmt.Fprintln(opts.Log, "durations:", err)
-		}
-	}
-	if resuming {
-		durations = map[string]float64{}
-		for i, res := range keptBefore {
-			name := filepath.Base(allPairs[i/2].before.unit.caseDir)
-			if t := unitDuration(res); t > durations[name] {
-				durations[name] = t
-			}
-		}
-		for i, res := range keptAfter {
-			name := filepath.Base(allPairs[i/2].after.unit.caseDir)
-			if t := unitDuration(res); t > durations[name] {
-				durations[name] = t
-			}
-		}
-	}
+	s.scanKept()
 
 	// --- Stage 1: run 1 of every case in both arms ---
-	stage1Pairs := filterStagedPairsByRun(allPairs, stagedFirstLookRuns)
-	stage1Order := stagedInterleavedOrder(stage1Pairs, durations)
-	stage1Units := stagedUnits(stage1Pairs)
-
-	// Build the kept maps for stage 1 (indices into the stage-1 flat list).
-	stage1KeptBefore := map[int]Result{}
-	stage1KeptAfter := map[int]Result{}
-	for i, p := range stage1Pairs {
-		// Find the corresponding index in allPairs
-		for j, ap := range allPairs {
-			if ap.caseName == p.caseName && ap.run == p.run {
-				if res, ok := keptBefore[2*j]; ok {
-					stage1KeptBefore[2*i] = res
-				}
-				if res, ok := keptAfter[2*j+1]; ok {
-					stage1KeptAfter[2*i+1] = res
-				}
-				break
-			}
-		}
-	}
-
-	resultsBefore1, resultsAfter1, skippedBefore1, skippedAfter1, ceilingHit1 := runStagedUnits(
-		stage1Units, stage1Order, opts, stage1KeptBefore, stage1KeptAfter, supersededBefore, supersededAfter)
-	wallClock1 := phaseNow().Sub(wallStarted).Seconds()
-
-	// Build stage-1 aggregates.
+	stage1 := s.runStage(filterStagedPairsByRun(s.allPairs, stagedFirstLookRuns), 0, 0)
 	aggBefore1, aggAfter1, corpusBefore1, corpusAfter1, codeBefore1, codeAfter1 := buildStagedAggregates(
-		stage1Pairs, resultsBefore1, resultsAfter1, skippedBefore1, skippedAfter1,
-		beforeOpts, afterOpts, supersededBefore, supersededAfter, opts.TotalRuns)
+		stage1.pairs, stage1.resultsBefore, stage1.resultsAfter, stage1.skippedBefore, stage1.skippedAfter,
+		s.beforeOpts, s.afterOpts, s.supersededBefore, s.supersededAfter, s.opts.TotalRuns)
 
 	// Check if the stage was interrupted or hit the ceiling.
-	interrupted := opts.Context != nil && opts.Context.Err() != nil
-	ceilingStopped := ceilingHit1
+	interrupted := s.opts.Context != nil && s.opts.Context.Err() != nil
+	ceilingStopped := stage1.ceilingHit
 
 	// Apply the first look.
 	totalCases := countDistinctCases(aggBefore1.Cases)
 	if totalCases == 0 {
 		totalCases = countDistinctCases(aggAfter1.Cases)
 	}
-	firstLook := stagedLookAt(result.Rule, aggBefore1, aggAfter1, result.Rule.FirstLookRuns, result.Rule.FirstLookLevel, "first look", totalCases, wallClock1)
+	firstLook := stagedLookAt(s.result.Rule, aggBefore1, aggAfter1, s.result.Rule.FirstLookRuns, s.result.Rule.FirstLookLevel, "first look", totalCases, stage1.wallClock)
+
+	// Runs avoided are the planned stage-2 agent runs that never started: both arms of every
+	// remaining repetition (controls included), minus the runs an earlier session already paid
+	// for and kept. Stage 2 runs only when the first look is undecided, so whenever it does not
+	// run, every planned stage-2 run that was not kept is one not started.
+	stage2Pairs := filterStagedPairsByRunRange(s.allPairs, stagedFirstLookRuns+1, s.opts.TotalRuns)
+	plannedStage2 := 2 * len(stage2Pairs)
+	keptStage2 := 0
+	for j, ap := range s.allPairs {
+		if ap.run <= stagedFirstLookRuns {
+			continue
+		}
+		if _, ok := s.keptBefore[2*j]; ok {
+			keptStage2++
+		}
+		if _, ok := s.keptAfter[2*j+1]; ok {
+			keptStage2++
+		}
+	}
 
 	// Check the paired share: under the minimum, the look does not decide.
 	var decision string
 	var looks []StagedLook
-	var runsAvoided int
-	if firstLook.Paired < int(float64(totalCases)*result.Rule.MinPairedShare) {
-		msg := fmt.Sprintf("staged: only %d of %d cases can be paired at the first look (minimum %.0f%%); the look does not decide and the comparison stops", firstLook.Paired, totalCases, result.Rule.MinPairedShare*100)
-		fmt.Fprintln(opts.Log, msg)
+	runsAvoided := plannedStage2 - keptStage2
+	if firstLook.Paired < int(float64(totalCases)*s.result.Rule.MinPairedShare) {
+		msg := fmt.Sprintf("staged: only %d of %d cases can be paired at the first look (minimum %.0f%%); the look does not decide and the comparison stops", firstLook.Paired, totalCases, s.result.Rule.MinPairedShare*100)
+		fmt.Fprintln(s.opts.Log, msg)
 		firstLook.Decision = "too few paired cases"
 		decision = "too few paired cases"
 		looks = []StagedLook{firstLook}
-		runsAvoided = opts.TotalRuns - result.Rule.FirstLookRuns
 	} else {
-		firstLook.Decision = stagedDecision(firstLook, result.Rule)
+		firstLook.Decision = stagedDecision(firstLook, s.result.Rule)
 		looks = []StagedLook{firstLook}
 		decision = firstLook.Decision
-		if decision != "undecided" {
-			runsAvoided = opts.TotalRuns - result.Rule.FirstLookRuns
-		}
 	}
 
 	// If the stage was interrupted or hit the ceiling, no decision is yielded.
@@ -656,100 +719,50 @@ func StagedRun(opts StagedOptions) (StagedResult, int) {
 
 	// If the first look decided (or the stage was stopped), write results and return.
 	if decision != "undecided" {
-		return finishStagedRun(result, aggBefore1, aggAfter1, corpusBefore1, corpusAfter1,
-			codeBefore1, codeAfter1, beforeOpts, afterOpts, caseDirs, opts, decision, looks, runsAvoided,
-			interrupted, ceilingStopped, wallClock1)
+		return finishStagedRun(s.result, aggBefore1, aggAfter1, corpusBefore1, corpusAfter1,
+			codeBefore1, codeAfter1, s.beforeOpts, s.afterOpts, s.caseDirs, s.opts, decision, looks, runsAvoided,
+			interrupted, ceilingStopped, stage1.wallClock)
 	}
 
 	// --- Stage 2: runs 2..N ---
-	stage2Pairs := filterStagedPairsByRunRange(allPairs, stagedFirstLookRuns+1, opts.TotalRuns)
 	if len(stage2Pairs) == 0 {
 		// TotalRuns is 1: the first look was undecided and there are no more runs.
-		return finishStagedRun(result, aggBefore1, aggAfter1, corpusBefore1, corpusAfter1,
-			codeBefore1, codeAfter1, beforeOpts, afterOpts, caseDirs, opts, "undecided", looks, 0,
-			interrupted, ceilingStopped, wallClock1)
+		return finishStagedRun(s.result, aggBefore1, aggAfter1, corpusBefore1, corpusAfter1,
+			codeBefore1, codeAfter1, s.beforeOpts, s.afterOpts, s.caseDirs, s.opts, "undecided", looks, runsAvoided,
+			interrupted, ceilingStopped, stage1.wallClock)
 	}
 
-	stage2Order := stagedInterleavedOrder(stage2Pairs, durations)
-	stage2Units := stagedUnits(stage2Pairs)
-
-	// Build the kept maps for stage 2.
-	stage2KeptBefore := map[int]Result{}
-	stage2KeptAfter := map[int]Result{}
-	for i, p := range stage2Pairs {
-		for j, ap := range allPairs {
-			if ap.caseName == p.caseName && ap.run == p.run {
-				if res, ok := keptBefore[2*j]; ok {
-					stage2KeptBefore[2*i] = res
-				}
-				if res, ok := keptAfter[2*j+1]; ok {
-					stage2KeptAfter[2*i+1] = res
-				}
-				break
-			}
-		}
-	}
-
-	// The shared cost ceiling must account for stage 1's spending. We pass the stage-1 results'
-	// cost by adjusting the superseded cost: the stage-2 runner starts with the stage-1 cost
-	// already spent.
-	stage1SpentBefore := 0.0
-	stage1SpentAfter := 0.0
-	for _, r := range resultsBefore1 {
+	// The shared cost ceiling must account for stage 1's spending: the stage-2 runner starts with
+	// the stage-1 cost already spent, passed through the superseded cost.
+	stage1SpentBefore, stage1SpentAfter := 0.0, 0.0
+	for _, r := range stage1.resultsBefore {
 		stage1SpentBefore += r.CostUSD
 	}
-	for _, r := range resultsAfter1 {
+	for _, r := range stage1.resultsAfter {
 		stage1SpentAfter += r.CostUSD
 	}
+	stage2 := s.runStage(stage2Pairs, stage1SpentBefore, stage1SpentAfter)
+	wallClock2 := stage2.wallClock
 
-	resultsBefore2, resultsAfter2, skippedBefore2, skippedAfter2, ceilingHit2 := runStagedUnits(
-		stage2Units, stage2Order, opts, stage2KeptBefore, stage2KeptAfter,
-		supersededBefore+stage1SpentBefore, supersededAfter+stage1SpentAfter)
-	wallClock2 := phaseNow().Sub(wallStarted).Seconds()
+	interrupted = s.opts.Context != nil && s.opts.Context.Err() != nil
+	ceilingStopped = stage2.ceilingHit
 
-	interrupted = opts.Context != nil && opts.Context.Err() != nil
-	ceilingStopped = ceilingHit2
+	// Build the full aggregates from all results (stage 1 + stage 2), mapped back onto the
+	// all-pairs indices so every run of every case is covered in the units' own order.
+	allResultsBefore := make([]Result, len(s.allPairs)*2)
+	allResultsAfter := make([]Result, len(s.allPairs)*2)
+	allSkippedBefore := make([]bool, len(s.allPairs)*2)
+	allSkippedAfter := make([]bool, len(s.allPairs)*2)
+	stage1.foldAll(s.allPairs, allResultsBefore, allResultsAfter, allSkippedBefore, allSkippedAfter)
+	stage2.foldAll(s.allPairs, allResultsBefore, allResultsAfter, allSkippedBefore, allSkippedAfter)
 
-	// Build full aggregates from all results (stage 1 + stage 2).
-	// We need to combine the results. The simplest way: build pairs for all runs and use all results.
-	allResultsBefore := make([]Result, len(allPairs)*2)
-	allResultsAfter := make([]Result, len(allPairs)*2)
-	allSkippedBefore := make([]bool, len(allPairs)*2)
-	allSkippedAfter := make([]bool, len(allPairs)*2)
-
-	// Map stage-1 results back to allPairs indices.
-	for i, p := range stage1Pairs {
-		for j, ap := range allPairs {
-			if ap.caseName == p.caseName && ap.run == p.run {
-				allResultsBefore[2*j] = resultsBefore1[2*i]
-				allResultsAfter[2*j+1] = resultsAfter1[2*i+1]
-				allSkippedBefore[2*j] = skippedBefore1[2*i]
-				allSkippedAfter[2*j+1] = skippedAfter1[2*i+1]
-				break
-			}
-		}
-	}
-	// Map stage-2 results back to allPairs indices.
-	for i, p := range stage2Pairs {
-		for j, ap := range allPairs {
-			if ap.caseName == p.caseName && ap.run == p.run {
-				allResultsBefore[2*j] = resultsBefore2[2*i]
-				allResultsAfter[2*j+1] = resultsAfter2[2*i+1]
-				allSkippedBefore[2*j] = skippedBefore2[2*i]
-				allSkippedAfter[2*j+1] = skippedAfter2[2*i+1]
-				break
-			}
-		}
-	}
-
-	// Build full aggregates from all results.
 	aggBefore, aggAfter, corpusBefore, corpusAfter, codeBefore, codeAfter := buildStagedAggregates(
-		allPairs, allResultsBefore, allResultsAfter, allSkippedBefore, allSkippedAfter,
-		beforeOpts, afterOpts, supersededBefore, supersededAfter, opts.TotalRuns)
+		s.allPairs, allResultsBefore, allResultsAfter, allSkippedBefore, allSkippedAfter,
+		s.beforeOpts, s.afterOpts, s.supersededBefore, s.supersededAfter, s.opts.TotalRuns)
 
 	// Apply the final look.
-	finalLook := stagedLookAt(result.Rule, aggBefore, aggAfter, opts.TotalRuns, result.Rule.FinalLookLevel, "final look", totalCases, wallClock2)
-	finalLook.Decision = stagedDecision(finalLook, result.Rule)
+	finalLook := stagedLookAt(s.result.Rule, aggBefore, aggAfter, s.opts.TotalRuns, s.result.Rule.FinalLookLevel, "final look", totalCases, wallClock2)
+	finalLook.Decision = stagedDecision(finalLook, s.result.Rule)
 	looks = append(looks, finalLook)
 	decision = finalLook.Decision
 
@@ -759,8 +772,20 @@ func StagedRun(opts StagedOptions) (StagedResult, int) {
 		decision = "not decided: cost ceiling"
 	}
 
-	return finishStagedRun(result, aggBefore, aggAfter, corpusBefore, corpusAfter,
-		codeBefore, codeAfter, beforeOpts, afterOpts, caseDirs, opts, decision, looks, 0,
+	// Stage 2 ran: the runs not started are the stage-2 units the ceiling or a cancellation kept
+	// from starting. Kept and finished runs were started and paid for, so they are not avoided.
+	runsAvoided = 0
+	for i := range stage2Pairs {
+		if stage2.skippedBefore[2*i] {
+			runsAvoided++
+		}
+		if stage2.skippedAfter[2*i+1] {
+			runsAvoided++
+		}
+	}
+
+	return finishStagedRun(s.result, aggBefore, aggAfter, corpusBefore, corpusAfter,
+		codeBefore, codeAfter, s.beforeOpts, s.afterOpts, s.caseDirs, s.opts, decision, looks, runsAvoided,
 		interrupted, ceilingStopped, wallClock2)
 }
 
@@ -779,14 +804,13 @@ func finishStagedRun(
 	interrupted, ceilingStopped bool,
 	wallClock float64,
 ) (StagedResult, int) {
-	// Record sessions for both arms. Each arm gets this session's own wall clock share:
-	// both arms run in one window, so we record the whole reading's wall clock on the
-	// staged result, not per arm. Each arm's session gets a proportional share.
+	// Record sessions for both arms. Both arms share one window, so each arm's session records
+	// this session's real wall clock: the whole staged reading. An arm's aggregate leaves wall
+	// clock and effective parallelism unrecorded, because an arm's own parallelism is not
+	// measured in a shared window; the staged page holds the reading's own.
 	if !opts.DryRun {
-		// Split the wall clock evenly between the two arms' sessions.
-		perArm := wallClock / 2
-		recordSession(beforeOpts.Out, perArm)
-		recordSession(afterOpts.Out, perArm)
+		recordSession(beforeOpts.Out, wallClock)
+		recordSession(afterOpts.Out, wallClock)
 	}
 
 	result.Before = aggBefore
@@ -824,43 +848,6 @@ func finishStagedRun(
 		code = 1
 	}
 	return result, code
-}
-
-// applyStagedRule applies the stopping rule to two finished (or partially finished) aggregates.
-// It returns the decision, the looks taken, and how many runs were avoided.
-func applyStagedRule(rule StagedRule, before, after Aggregate, totalRuns int, wallClock float64, log io.Writer) (string, []StagedLook, int) {
-	var looks []StagedLook
-	totalCases := countDistinctCases(before.Cases)
-	if totalCases == 0 {
-		totalCases = countDistinctCases(after.Cases)
-	}
-
-	firstLook := stagedLookAt(rule, before, after, rule.FirstLookRuns, rule.FirstLookLevel, "first look", totalCases, wallClock)
-	looks = append(looks, firstLook)
-
-	if firstLook.Paired < int(float64(totalCases)*rule.MinPairedShare) {
-		msg := fmt.Sprintf("staged: only %d of %d cases can be paired at the first look (minimum %.0f%%); the look does not decide and the comparison stops", firstLook.Paired, totalCases, rule.MinPairedShare*100)
-		fmt.Fprintln(log, msg)
-		firstLook.Decision = "too few paired cases"
-		return "too few paired cases", looks, totalRuns - rule.FirstLookRuns
-	}
-
-	decision := stagedDecision(firstLook, rule)
-	firstLook.Decision = decision
-	if decision != "undecided" {
-		return decision, looks, totalRuns - rule.FirstLookRuns
-	}
-
-	if totalRuns <= rule.FirstLookRuns {
-		firstLook.Decision = "undecided"
-		return "undecided", looks, 0
-	}
-
-	finalLook := stagedLookAt(rule, before, after, totalRuns, rule.FinalLookLevel, "final look", totalCases, wallClock)
-	looks = append(looks, finalLook)
-	finalDecision := stagedDecision(finalLook, rule)
-	finalLook.Decision = finalDecision
-	return finalDecision, looks, 0
 }
 
 // stagedLookAt computes one look at the paired difference using only the first `runs` runs per case.
@@ -1000,22 +987,25 @@ func stagedMarkdown(result StagedResult) string {
 	return w.String()
 }
 
-// refuseStagedComparison applies every CompareWith refusal except the agent-config one, which is
-// deliberately different between the two arms of a staged comparison.
+// refuseStagedComparison applies every CompareWith refusal except the ones the two arms
+// deliberately differ on: the agent configuration (the A/B the flags named) and the skill version
+// (the bare arm runs no skill, so it records "unknown" beside the bench arm's own version). Each
+// arm's manifest records its own skill digest, so the difference is on the record rather than
+// silently widening the comparison.
 func refuseStagedComparison(before, after Aggregate) error {
 	bp, ap := aggregateProvenance(before), aggregateProvenance(after)
 	checks := []func(Provenance, Provenance) error{
 		refuseMetricsVersion,
 		refuseModel,
 		refuseRunner,
-		refuseSkillVersion,
 		refuseRuns,
 		refuseRounds,
 		refuseSessions,
 		refuseFixLoop,
 		refuseHeadlessLoop,
 		refuseEnvironment,
-		// refuseAgentConfig is deliberately skipped: the two arms have different configs by design.
+		// refuseAgentConfig and refuseSkillVersion are deliberately skipped: the two arms have
+		// different configurations by design, and the bare arm runs no skill at all.
 	}
 	for _, check := range checks {
 		if err := check(bp, ap); err != nil {

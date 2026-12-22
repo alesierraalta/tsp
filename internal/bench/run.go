@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alesierraalta/tsp/internal/buildinfo"
@@ -582,46 +583,75 @@ func buildUnits(caseDirs []string, runs int) []unit {
 	return units
 }
 
+// unitHooks customizes how the shared scheduler names and options one unit. A plain run passes nil
+// hooks; a staged comparison names each unit by arm and gives it its own options, because each arm
+// writes to its own directory with its own agent configuration.
+type unitHooks struct {
+	// label names the unit in the log; nil uses the case name.
+	label func(i int, u unit) string
+	// opts gives the unit's own options; nil uses base.
+	opts func(i int, u unit) Options
+}
+
 // runUnits schedules every unit and returns the results in unit order, plus which units the cost
 // ceiling kept from starting.
+func runUnits(units []unit, opts Options, kept map[int]Result, order []int, supersededCost float64) ([]Result, []bool) {
+	results, skipped, _ := scheduleUnits(units, order, opts, kept, supersededCost, unitHooks{})
+	return results, skipped
+}
+
+// scheduleUnits is the one scheduler Run and StagedRun both use: it schedules every unit through
+// ONE worker pool in the given order and returns the results and skips in unit order, plus whether
+// the shared cost ceiling kept a unit from starting.
 //
 // The ceiling is checked before a unit starts, so it stops launching work once it has been crossed while the units
 // already in flight finish: a run can land just past it. A unit that never started leaves no hole, it is simply not
-// part of the run. The kept runs' cost counts against the ceiling from the start.
+// part of the run. The kept runs' cost counts against the ceiling from the start. A cancelled context skips units
+// without touching the ceiling flag: only the cost ceiling sets it.
 //
 // The units start in the order the schedule gives — longest first when a duration source exists — and their
 // results land back at their own index, so the aggregate keeps the units' own order. The log is progress: a unit
 // says what it found the moment it finishes, in completion order. The pass after this one is the opposite and stays
 // in unit order, so the report cannot depend on who was first. The mutex keeps two workers from interleaving halves
 // of a line.
-func runUnits(units []unit, opts Options, kept map[int]Result, order []int, supersededCost float64) ([]Result, []bool) {
+func scheduleUnits(units []unit, order []int, base Options, kept map[int]Result, supersededCost float64, hooks unitHooks) (results []Result, skipped []bool, ceilingHit bool) {
+	label := func(i int, u unit) string { return filepath.Base(u.caseDir) }
+	if hooks.label != nil {
+		label = hooks.label
+	}
+	optsOf := func(i int, u unit) Options { return base }
+	if hooks.opts != nil {
+		optsOf = hooks.opts
+	}
 	var spentMu sync.Mutex
 	spent := supersededCost
 	for _, res := range kept {
 		spent += res.CostUSD
 	}
 	underCeiling := func() bool {
-		if opts.MaxCostUSD <= 0 {
+		if base.MaxCostUSD <= 0 {
 			return true
 		}
 		spentMu.Lock()
 		defer spentMu.Unlock()
-		return spent < opts.MaxCostUSD
+		return spent < base.MaxCostUSD
 	}
-	scheduledSkipped := make([]bool, len(units))
+	skipped = make([]bool, len(units))
+	var ceiling atomic.Bool
 	var logMu sync.Mutex
 	logf := func(format string, args ...any) {
 		logMu.Lock()
 		defer logMu.Unlock()
-		fmt.Fprintf(opts.Log, format, args...)
+		fmt.Fprintf(base.Log, format, args...)
 	}
 	scheduled := make([]unit, len(order))
 	for k, i := range order {
 		scheduled[k] = units[i]
 	}
-	scheduledResults := schedule(scheduled, opts.Workers, func(k int, u unit, queueWait float64) Result {
+	scheduledResults := schedule(scheduled, base.Workers, func(k int, u unit, queueWait float64) Result {
 		i := order[k]
-		name := filepath.Base(u.caseDir)
+		name := label(i, u)
+		uOpts := optsOf(i, u)
 		if res, ok := kept[i]; ok {
 			logf("[%s #%d] kept from an earlier session\n", name, u.run)
 			return res
@@ -630,15 +660,21 @@ func runUnits(units []unit, opts Options, kept map[int]Result, order []int, supe
 			logf("[%s] skipped: %v\n", name, u.reason)
 			return Result{Case: name, Invalid: true, InvalidReason: u.reason}
 		}
-		if !underCeiling() || (opts.Context != nil && opts.Context.Err() != nil) {
-			scheduledSkipped[k] = true
+		if !underCeiling() {
+			ceiling.Store(true)
+			skipped[i] = true
 			return Result{}
 		}
-		res := runOnce(u.caseDir, u.key, u.run, opts, queueWait)
-		if opts.Runner == RunnerReview {
+		if base.Context != nil && base.Context.Err() != nil {
+			// A cancelled context is not a cost ceiling: the unit is skipped but the ceiling flag stays false.
+			skipped[i] = true
+			return Result{}
+		}
+		res := runOnce(u.caseDir, u.key, u.run, uOpts, queueWait)
+		if base.Runner == RunnerReview {
 			logf("[%s #%d] reviewer detected %d/%d unmatched %d cost $%.3f turns %d%s\n",
 				name, u.run, res.Detected, res.Total, res.UnmatchedFindings, res.CostUSD, res.Turns, invalidTag(res))
-		} else if opts.Runner == RunnerGentleReview {
+		} else if base.Runner == RunnerGentleReview {
 			logf("[%s #%d] review detected %d/%d unmatched %d cost $%.3f reviewers %d%s\n",
 				name, u.run, res.Detected, res.Total, res.UnmatchedFindings, res.CostUSD, res.Turns, invalidTag(res))
 		} else {
@@ -650,13 +686,11 @@ func runUnits(units []unit, opts Options, kept map[int]Result, order []int, supe
 		spentMu.Unlock()
 		return res
 	})
-	results := make([]Result, len(units))
-	skipped := make([]bool, len(units))
+	results = make([]Result, len(units))
 	for k, i := range order {
 		results[i] = scheduledResults[k]
-		skipped[i] = scheduledSkipped[k]
 	}
-	return results, skipped
+	return results, skipped, ceiling.Load()
 }
 
 // tallyUnits folds the results into the aggregate and returns the corpus the run covered and the exit code the

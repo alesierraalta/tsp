@@ -124,6 +124,7 @@ type stagedCatchingAgent struct {
 	cost       float64
 	catchPlan  map[string]int
 	numDefects int
+	delay      time.Duration
 }
 
 func (a *stagedCatchingAgent) Agent(t *testing.T) Agent {
@@ -145,6 +146,9 @@ func (a *stagedCatchingAgent) Agent(t *testing.T) Agent {
 		a.mu.Lock()
 		a.calls = append(a.calls, fmt.Sprintf("%s/%s/%s", arm, name, run))
 		a.mu.Unlock()
+		if a.delay > 0 {
+			time.Sleep(a.delay)
+		}
 
 		planKey := fmt.Sprintf("%s/%s/%s", arm, name, run)
 		catchCount := a.catchPlan[planKey]
@@ -250,8 +254,9 @@ func TestStagedFirstLookDecidesWorse(t *testing.T) {
 	if result.Decision != "worse" {
 		t.Fatalf("decision = %s, want \"worse\"", result.Decision)
 	}
-	if result.RunsAvoided != 2 {
-		t.Fatalf("runs avoided = %d, want 2 (runs 2 and 3 per case)", result.RunsAvoided)
+	// Runs avoided are the agent runs never started: 8 cases x 2 arms x the 2 remaining repetitions.
+	if result.RunsAvoided != 32 {
+		t.Fatalf("runs avoided = %d, want 32 (8 cases x 2 arms x runs 2 and 3)", result.RunsAvoided)
 	}
 }
 
@@ -672,6 +677,87 @@ func TestStagedWritesRuleBeforeFirstAgent(t *testing.T) {
 	}
 }
 
+// TestStagedRecordsFullWallClockInEachArmSession verifies that both arms share one window: each
+// arm's session records this session's real wall clock (the whole staged reading), not a share of
+// it, and the staged page holds the reading's own wall clock.
+func TestStagedRecordsFullWallClockInEachArmSession(t *testing.T) {
+	requireNodeAndGit(t)
+	root := t.TempDir()
+	glob := stagedCaseGlob(t, root, []string{"case-a", "case-b"})
+	out, benchDir := t.TempDir(), t.TempDir()
+
+	// Both arms catch the same, so the first look decides "no important change" and no stage 2 runs.
+	agent := &stagedCatchingAgent{cost: 0.1, catchPlan: map[string]int{}, numDefects: 2, delay: 25 * time.Millisecond}
+	opts := stagedTestOpts(glob, out, benchDir, agent.Agent(t))
+	opts.TotalRuns = 3
+
+	result, code := StagedRun(opts)
+	if code != 0 && code != ExitPartial {
+		t.Fatalf("staged run exit %d", code)
+	}
+	if result.Decision != "no important change" {
+		t.Fatalf("decision = %s, want \"no important change\"", result.Decision)
+	}
+	if result.WallClock <= 0 {
+		t.Fatalf("wall clock = %v, want the reading's own positive wall clock", result.WallClock)
+	}
+	for _, arm := range []string{"before", "after"} {
+		m, err := readManifest(filepath.Join(out, arm))
+		if err != nil {
+			t.Fatalf("read %s manifest: %v", arm, err)
+		}
+		if len(m.SessionLog) != 1 {
+			t.Fatalf("arm %s sessions = %d, want 1", arm, len(m.SessionLog))
+		}
+		wc := m.SessionLog[0].WallClock
+		if wc == nil {
+			t.Fatalf("arm %s session wall clock not recorded", arm)
+		}
+		if *wc != result.WallClock {
+			t.Fatalf("arm %s session wall clock = %v, want the reading's own %v: both arms share one window, so each arm's session records this session's real wall clock", arm, *wc, result.WallClock)
+		}
+	}
+}
+
+// TestStagedPageComparesArmsWithDifferentSkillVersions verifies that the staged page's Comparison
+// section is not refused when the arms deliberately run different configurations: the bare arm
+// records skill version "unknown" and the bench arm its own, and that difference is the A/B the
+// flags named, not a reason to refuse the comparison.
+func TestStagedPageComparesArmsWithDifferentSkillVersions(t *testing.T) {
+	requireNodeAndGit(t)
+	root := t.TempDir()
+	glob := stagedCaseGlob(t, root, []string{"case-a", "case-b"})
+	out, benchDir := t.TempDir(), t.TempDir()
+	skillFile := filepath.Join(t.TempDir(), "SKILL.md")
+	if err := os.WriteFile(skillFile, []byte("---\nname: fake\nversion: \"9.9.9\"\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	agent := &stagedCatchingAgent{cost: 0.1, catchPlan: map[string]int{}, numDefects: 2}
+	opts := stagedTestOpts(glob, out, benchDir, agent.Agent(t))
+	opts.BeforeConfig = ConfigNone
+	opts.AfterConfig = ConfigBench
+	opts.AfterSkillFile = skillFile
+	opts.TotalRuns = 1
+
+	result, code := StagedRun(opts)
+	if code != 0 && code != ExitPartial {
+		t.Fatalf("staged run exit %d", code)
+	}
+	if result.Decision != "no important change" {
+		t.Fatalf("decision = %s, want \"no important change\"", result.Decision)
+	}
+	md, err := os.ReadFile(filepath.Join(out, "staged.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(md), "Comparison refused") {
+		t.Fatalf("the staged page refused its own comparison: %s", string(md))
+	}
+	if !strings.Contains(string(md), "## Comparison") {
+		t.Fatalf("the staged page has no Comparison section: %s", string(md))
+	}
+}
+
 // TestStagedRefusesChangedRule refuses a resume that finds a different stopping rule.
 func TestStagedRefusesChangedRule(t *testing.T) {
 	requireNodeAndGit(t)
@@ -710,27 +796,67 @@ func TestStagedRefusesChangedRule(t *testing.T) {
 	}
 }
 
-// TestStagedTooFewPairedCases stops when under 90% of cases can be paired.
+// TestStagedTooFewPairedCases stops when under 90% of the cases can be paired: the after arm fails
+// 9 of 10 cases, so only 1 pairs, the look does not decide, no stage-2 agent starts, and the runs
+// avoided are the agent runs never started.
 func TestStagedTooFewPairedCases(t *testing.T) {
-	rule := defaultStagedRule()
-	before := Aggregate{}
-	after := Aggregate{}
-	for i := 0; i < 10; i++ {
-		name := fmt.Sprintf("case-%d", i)
-		before.Cases = append(before.Cases, Result{Case: name, Run: 1, Total: 1, Caught: 1})
-		if i == 0 {
-			after.Cases = append(after.Cases, Result{Case: name, Run: 1, Total: 1, Caught: 1})
-		} else {
-			after.Cases = append(after.Cases, Result{Case: name, Run: 1, Total: 1, Failed: true})
+	requireNodeAndGit(t)
+	root := t.TempDir()
+	caseNames := make([]string, 10)
+	for i := range caseNames {
+		caseNames[i] = fmt.Sprintf("case-%d", i)
+	}
+	glob := stagedCaseGlob(t, root, caseNames)
+	out, benchDir := t.TempDir(), t.TempDir()
+
+	// The after arm fails every case but case-0: only 1 of 10 cases can pair, under the 90% minimum.
+	var mu sync.Mutex
+	var calls []string
+	failingAfter := func(ctx context.Context, ws string, key Key, opts Options) (AgentResult, error) {
+		parts := strings.Split(ws, string(filepath.Separator))
+		arm, name := "?", "?"
+		for i, p := range parts {
+			if p == "before" || p == "after" {
+				arm = p
+				if i+1 < len(parts) {
+					name = parts[i+1]
+				}
+			}
+		}
+		mu.Lock()
+		calls = append(calls, ws)
+		mu.Unlock()
+		if arm == "after" && name != "case-0" {
+			return AgentResult{}, fmt.Errorf("after arm failed on %s", name)
+		}
+		writePlan(t, ws, plan("", ""))
+		return AgentResult{Result: "done", CostUSD: 0.1, Turns: 1}, nil
+	}
+	opts := stagedTestOpts(glob, out, benchDir, failingAfter)
+	opts.TotalRuns = 3
+
+	result, code := StagedRun(opts)
+	if code != 0 && code != ExitPartial {
+		t.Fatalf("staged run exit %d", code)
+	}
+	if result.Decision != "too few paired cases" {
+		t.Fatalf("decision = %s, want \"too few paired cases\"", result.Decision)
+	}
+	if len(result.Looks) != 1 {
+		t.Fatalf("looks = %d, want 1 (the first look that failed the paired-share check)", len(result.Looks))
+	}
+	// No stage-2 agent starts: every call is a run-1 call of one arm (10 cases x 2 arms).
+	if len(calls) != 20 {
+		t.Fatalf("agent calls = %d, want 20 (run 1 of both arms only): %v", len(calls), calls)
+	}
+	for _, c := range calls {
+		if !strings.HasSuffix(c, string(filepath.Separator)+"1"+string(filepath.Separator)+"ws") {
+			t.Fatalf("unexpected run 2 or 3 call: %s", c)
 		}
 	}
-	var logBuf strings.Builder
-	decision, looks, _ := applyStagedRule(rule, before, after, 3, 0, &logBuf)
-	if decision != "too few paired cases" {
-		t.Fatalf("decision = %s, want \"too few paired cases\" (log: %s)", decision, logBuf.String())
-	}
-	if len(looks) != 1 {
-		t.Fatalf("looks = %d, want 1 (the first look that failed the paired-share check)", len(looks))
+	// Runs avoided: 10 cases x 2 arms x the 2 remaining repetitions.
+	if result.RunsAvoided != 40 {
+		t.Fatalf("runs avoided = %d, want 40 (10 cases x 2 arms x runs 2 and 3)", result.RunsAvoided)
 	}
 }
 

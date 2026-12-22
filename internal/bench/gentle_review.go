@@ -57,6 +57,12 @@ func ScaffoldAsChangeFrom(caseDir, ws string, key Key, suiteTimeout time.Duratio
 			return SuiteResult{}, fmt.Errorf("case %s has no %s directory, so it cannot be presented as a change", caseDir, dir)
 		}
 	}
+	// A previous attempt of this unit may have left its workspace behind (a failed run keeps it);
+	// the scaffold always starts from an empty workspace, or the leftover's git state corrupts the
+	// base and candidate commits.
+	if err := removeTree(ws); err != nil {
+		return SuiteResult{}, err
+	}
 	if err := os.MkdirAll(ws, 0o755); err != nil {
 		return SuiteResult{}, err
 	}

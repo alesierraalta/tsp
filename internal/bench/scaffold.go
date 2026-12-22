@@ -39,6 +39,12 @@ func Scaffold(caseDir, ws string, key Key, suiteTimeout time.Duration) (SuiteRes
 	if st, err := os.Stat(src); err != nil || !st.IsDir() {
 		return SuiteResult{}, fmt.Errorf("case %s has no %s directory", caseDir, FixtureDir)
 	}
+	// A previous attempt of this unit may have left its workspace behind (a failed run keeps it).
+	// The scaffold always starts from an empty workspace: a leftover's git state makes the fixture
+	// commit fail with "nothing to commit", and `git add -A` would sweep the agent's files into it.
+	if err := removeTree(ws); err != nil {
+		return SuiteResult{}, err
+	}
 	if err := os.MkdirAll(ws, 0o755); err != nil {
 		return SuiteResult{}, err
 	}

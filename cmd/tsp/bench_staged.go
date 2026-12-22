@@ -68,7 +68,31 @@ func newBenchStagedFlagSet() (*flag.FlagSet, *benchStagedOptions) {
 	return fs, opts
 }
 
-func runBenchStaged(args []string) int {
+// validateBenchStagedRunner refuses a runner or an arm configuration the runner cannot run,
+// before anything is written and before any agent starts: the same restrictions bench run applies
+// to --agent-config.
+func validateBenchStagedRunner(runner, beforeConfig, afterConfig string) int {
+	if !bench.KnownRunner(runner) {
+		fmt.Fprintf(os.Stderr, "bench staged: unknown runner %q: use %s, %s, %s or %s\n", runner, bench.RunnerPi, bench.RunnerCodex, bench.RunnerAgy, bench.RunnerClaude)
+		return 2
+	}
+	for _, arm := range []struct{ flag, value string }{{"--before-config", beforeConfig}, {"--after-config", afterConfig}} {
+		switch {
+		case arm.value == bench.ConfigProduct && runner != bench.RunnerPi:
+			fmt.Fprintf(os.Stderr, "bench staged: %s product needs --runner pi: the tsp extension is the Pi host adapter\n", arm.flag)
+			return 2
+		case runner == bench.RunnerCodex && arm.value != "" && arm.value != "none":
+			fmt.Fprintf(os.Stderr, "bench staged: --runner codex runs only bare; use %s none or omit it\n", arm.flag)
+			return 2
+		case runner == bench.RunnerAgy && arm.value != "" && arm.value != "bench" && arm.value != "none":
+			fmt.Fprintf(os.Stderr, "bench staged: --runner agy takes %s bench or none\n", arm.flag)
+			return 2
+		}
+	}
+	return 0
+}
+
+func runBenchStaged(args []string) (exitCode int) {
 	fs, opts := newBenchStagedFlagSet()
 	if code, ok := parseFlags(fs, args); !ok {
 		return code
@@ -91,6 +115,10 @@ func runBenchStaged(args []string) int {
 	if fs.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, "bench staged: unexpected arguments")
 		return 2
+	}
+
+	if code := validateBenchStagedRunner(opts.runner, opts.beforeConfig, opts.afterConfig); code != 0 {
+		return code
 	}
 
 	if opts.resume != "" {
@@ -128,8 +156,38 @@ func runBenchStaged(args []string) int {
 		}
 	}
 
+	// Each arm runs with its own configuration, built the way bench run builds it: a throwaway
+	// config the run owns under the results directory, or the directory the operator named. Without
+	// them both arms would inherit the operator's configuration while the manifest records the two
+	// modes the flags named.
+	beforeCfg, code := setupBenchConfig(&benchRunOptions{runner: opts.runner, agentConfig: opts.beforeConfig, out: opts.out, benchDir: opts.benchDir})
+	if code != 0 {
+		return code
+	}
+	afterCfg, code := setupBenchConfig(&benchRunOptions{runner: opts.runner, agentConfig: opts.afterConfig, out: opts.out, benchDir: opts.benchDir})
+	if code != 0 {
+		_ = cleanupOwnedBenchConfig(beforeCfg.ownedCfgDir, os.Stderr)
+		return code
+	}
+	var ownedCfgDirs []string
+	for _, dir := range []string{beforeCfg.ownedCfgDir, afterCfg.ownedCfgDir} {
+		if dir != "" {
+			ownedCfgDirs = append(ownedCfgDirs, dir)
+		}
+	}
+	defer func() {
+		for _, dir := range ownedCfgDirs {
+			if err := cleanupOwnedBenchConfig(dir, os.Stderr); err != nil && exitCode == 0 {
+				exitCode = 1
+			}
+		}
+	}()
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	binDir, unstage := selfDir()
+	defer unstage()
 
 	// Build the shared options.
 	shared := bench.Options{
@@ -153,16 +211,22 @@ func runBenchStaged(args []string) int {
 		RetryDelay:   opts.retryDelay,
 		Resume:       opts.resume,
 		Durations:    opts.durations,
+		BinDir:       binDir,
+		Prior:        loadBenchPrior(),
 		Log:          os.Stdout,
 	}
 
 	stagedOpts := bench.StagedOptions{
-		Options:      shared,
-		BeforeConfig: opts.beforeConfig,
-		AfterConfig:  opts.afterConfig,
-		TotalRuns:    opts.runs,
+		Options:         shared,
+		BeforeConfig:    configModeFor(opts.runner, opts.beforeConfig),
+		AfterConfig:     configModeFor(opts.runner, opts.afterConfig),
+		TotalRuns:       opts.runs,
+		BeforeConfigDir: beforeCfg.cfgDir,
+		AfterConfigDir:  afterCfg.cfgDir,
+		BeforeSkillFile: beforeCfg.skillFile,
+		AfterSkillFile:  afterCfg.skillFile,
 	}
 
-	_, code := bench.StagedRun(stagedOpts)
-	return code
+	_, exitCode = bench.StagedRun(stagedOpts)
+	return exitCode
 }

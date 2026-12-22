@@ -59,6 +59,55 @@ func readRunResult(t *testing.T, out, caseName string, run int) Result {
 	return res
 }
 
+// TestResumeRerunsIntoCleanLeftoverWorkspace verifies that a unit whose earlier attempt was
+// interrupted before the agent wrote anything leaves a clean workspace behind (a failed run keeps
+// its workspace), and that the re-run scaffolds from an empty workspace instead of tripping over
+// the leftover's "git commit: nothing to commit" and marking the case invalid.
+func TestResumeRerunsIntoCleanLeftoverWorkspace(t *testing.T) {
+	requireNodeAndGit(t)
+	caseDir := fakeCaseNamed(t, t.TempDir(), "case-a")
+	out, benchDir := t.TempDir(), t.TempDir()
+
+	// The first session is interrupted inside the only agent call, before it writes anything: the
+	// run fails, keeps its clean workspace, and never scores.
+	ctx, cancel := context.WithCancel(context.Background())
+	interruptAgent := func(ctx context.Context, ws string, key Key, opts Options) (AgentResult, error) {
+		cancel()
+		return AgentResult{}, fmt.Errorf("interrupted before writing anything")
+	}
+	opts := benchRunOpts(caseDir, out, benchDir, 1, interruptAgent)
+	opts.Context = ctx
+	_, code := Run(opts)
+	if code != ExitPartial {
+		t.Fatalf("interrupted run exit %d, want %d", code, ExitPartial)
+	}
+	first := readRunResult(t, out, "case-a", 1)
+	if !first.Failed {
+		t.Fatalf("first run failed = false, want the interrupted run recorded as failed")
+	}
+
+	// The resume re-runs the failed unit. The leftover workspace is clean (the fixture commit is
+	// the only commit and nothing is uncommitted), so a scaffold that reuses it fails at
+	// "git commit: nothing to commit" and marks the case invalid instead of re-running it.
+	resumed := &countingAgent{cost: 0.1}
+	opts2 := benchRunOpts(caseDir, out, benchDir, 1, resumed.Agent(t))
+	opts2.Resume = out
+	agg, code2 := Run(opts2)
+	if code2 != 0 {
+		t.Fatalf("resume exit %d, want 0", code2)
+	}
+	if agg.Invalid != 0 || agg.Failed != 0 {
+		t.Fatalf("resume left %d failed and %d invalid cases, want a clean re-run: the leftover workspace must not break the scaffold", agg.Failed, agg.Invalid)
+	}
+	if resumed.Calls() != 1 {
+		t.Fatalf("resume agent calls = %d, want 1 (the failed unit runs again)", resumed.Calls())
+	}
+	second := readRunResult(t, out, "case-a", 1)
+	if second.Invalid || second.Failed {
+		t.Fatalf("re-run result invalid=%v failed=%v (%s), want a valid re-run", second.Invalid, second.Failed, second.InvalidReason)
+	}
+}
+
 // An interrupted reading resumes in its own directory: the run that finished valid is kept, the
 // failed and the missing one run again, and the aggregate covers every run exactly like an
 // uninterrupted reading of the same corpus.
