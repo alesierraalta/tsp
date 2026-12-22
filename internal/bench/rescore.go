@@ -1,6 +1,7 @@
 package bench
 
 import (
+	"bytes"
 	"compress/gzip"
 	"encoding/json"
 	"errors"
@@ -141,8 +142,10 @@ var transcriptAttempt = regexp.MustCompile(`^transcript-(\d+)\.jsonl\.gz$`)
 
 // recoverRunStream sums the usage and the stream profile a run's kept transcripts report, one
 // attempt at a time with the parser of the runner that produced them, the way the run summed its
-// attempts. A run whose transcripts are missing or unreadable keeps both not recorded: recovery
-// never invents a number.
+// attempts. A transcript the run never wrote (an attempt with an empty stream) contributes
+// nothing, as it did at run time; a transcript that is present but cannot be read to the end — a
+// bad gzip header, a stream cut mid-block — leaves the whole run not recorded: recovery never
+// invents a partial number or profile.
 func recoverRunStream(dir, runner string) (Tokens, StreamProfile) {
 	var total Tokens
 	var profile StreamProfile
@@ -162,18 +165,22 @@ func recoverRunStream(dir, runner string) (Tokens, StreamProfile) {
 	for _, n := range attempts {
 		f, err := os.Open(filepath.Join(dir, fmt.Sprintf("transcript-%d.jsonl.gz", n)))
 		if err != nil {
-			continue
+			return Tokens{}, StreamProfile{}
 		}
 		zr, err := gzip.NewReader(f)
 		if err != nil {
 			_ = f.Close()
-			continue
+			return Tokens{}, StreamProfile{}
 		}
-		ar := parseRunnerStream(runner, zr)
-		total.Add(ar.Tokens)
-		profile.Merge(ar.Profile)
+		data, err := io.ReadAll(zr)
 		_ = zr.Close()
 		_ = f.Close()
+		if err != nil {
+			return Tokens{}, StreamProfile{}
+		}
+		ar := parseRunnerStream(runner, bytes.NewReader(data))
+		total.Add(ar.Tokens)
+		profile.Merge(ar.Profile)
 	}
 	return total, profile
 }

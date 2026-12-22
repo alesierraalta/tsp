@@ -147,6 +147,35 @@ func TestCompareNotesTheUsageMetricsVersionDifference(t *testing.T) {
 	}
 }
 
+// Existing results written before the usage fields exist still load (#764 acceptance). An
+// aggregate.json in the old shape — tokens without the recorded marker, cache_hit_rate as a plain
+// number, no tokens_recorded, a provenance without the usage metrics version — unmarshals into the
+// current Aggregate: the plain number reads into the pointer, the counters read as recorded, and the
+// provenance reads as usage metrics version 1.
+func TestCompareLoadsAnAggregateWrittenBeforeTheUsageFields(t *testing.T) {
+	oldDir := filepath.Join(t.TempDir(), "before")
+	if err := os.MkdirAll(oldDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldJSON := `{"ts":"t0","model":"model","provenance":{"metrics_version":2,"scorer":"scorer","model":"model","runner":"pi","skill_version":"skill","corpus":"sha256:corpus","cases":1,"runs":1,"agent_config":"bench","environment":"linux/amd64"},"cases":[{"case":"a","total":1,"plan_found":true,"tokens":{"input":40,"output":5,"cache_read":10,"cache_write":2,"reasoning":1}}],"tokens":{"input":40,"output":5,"cache_read":10,"cache_write":2,"reasoning":1},"cache_hit_rate":0.16,"defects":1,"found":1}`
+	if err := os.WriteFile(filepath.Join(oldDir, "aggregate.json"), []byte(oldJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	agg, err := readAggregate(oldDir)
+	if err != nil {
+		t.Fatalf("an older result must still load: %v", err)
+	}
+	if agg.CacheHitRate == nil || *agg.CacheHitRate != 0.16 {
+		t.Fatalf("cache_hit_rate = %v, want the plain number 0.16 read into the pointer", agg.CacheHitRate)
+	}
+	if !agg.Cases[0].Tokens.HasUsage() || agg.Cases[0].Tokens.Input != 40 {
+		t.Fatalf("older tokens must read as recorded: %+v", agg.Cases[0].Tokens)
+	}
+	if p := aggregateProvenance(agg); p.UsageMetricsVersion != 1 {
+		t.Fatalf("a reading written before the field exists reads as version 1, got %d", p.UsageMetricsVersion)
+	}
+}
+
 func TestCompareAllowsSuiteToolDifferencesAndReportsThem(t *testing.T) {
 	before := comparisonProvenance()
 	after := comparisonProvenance()
