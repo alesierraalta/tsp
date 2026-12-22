@@ -59,7 +59,7 @@ func newBenchStagedFlagSet() (*flag.FlagSet, *benchStagedOptions) {
 	fs.IntVar(&opts.retries, "retries", 1, "retries per case on infrastructure failures")
 	fs.DurationVar(&opts.retryDelay, "retry-delay", 60*time.Second, "pause before a retry")
 	fs.IntVar(&opts.workers, "concurrency", 1, "units to run side by side across both arms")
-	fs.StringVar(&opts.durations, "durations", "", "start the longest cases first, using an earlier reading's results")
+	fs.StringVar(&opts.durations, "durations", "", "start the longest cases first, using an earlier reading's result files or aggregate; a case rebuilt under a new cache digest still matches its earlier duration")
 	fs.StringVar(&opts.resume, "resume", "", "resume a staged comparison stored in this directory")
 	fs.StringVar(&opts.beforeConfig, "before-config", "bench", "agent config for the before arm: bench, none, product or a directory")
 	fs.StringVar(&opts.afterConfig, "after-config", "none", "agent config for the after arm: bench, none, product or a directory")

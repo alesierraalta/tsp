@@ -519,10 +519,14 @@ sessions; when a session was interrupted before it could be recorded, the wall c
 at all, never the last session's alone.
 
 `--durations <reading directory>` starts the longest cases first, using the per-run totals (else
-seconds) recorded in that earlier reading's results; a resumed reading orders by its own kept runs
-instead. Cases with no known duration start first, because they may be long; ties keep the present
-order, and with no source the order stays as today. Only the start order changes — the aggregate
-keeps the units' own order. Without `--resume`, a non-empty `--out` is still refused, as it is today.
+seconds) recorded in that earlier reading's result files or, when there are none, its aggregate.json;
+a case rebuilt under a new cache digest still matches its earlier duration by its name without the
+digest suffix, an exact name always winning. When `--durations` is given, the run logs how many of
+the selected cases have a duration, and says so when none does. A resumed reading orders by its own
+kept runs instead. Cases with no known duration start first, because they may be long; ties keep the
+present order, and with no source the order stays as today. Only the start order changes — the
+aggregate keeps the units' own order. Without `--resume`, a non-empty `--out` is still refused, as it
+is today.
 
 ## Scoring
 

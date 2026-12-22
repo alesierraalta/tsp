@@ -1,6 +1,7 @@
 package bench
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -161,4 +162,168 @@ func TestRunStartsLongestFirst(t *testing.T) {
 			}
 		})
 	}
+}
+
+// durationResult is one run's result as a stored reading records it: a per-run total when one was
+// recorded, else its seconds.
+func durationResult(caseName string, run int, total, seconds float64) Result {
+	res := Result{Case: caseName, Run: run, Seconds: seconds}
+	if total > 0 {
+		res.Phases.Total = &total
+	}
+	return res
+}
+
+// writeDurationsAggregate writes an aggregate.json holding only the given case results, the way a
+// stored reading that keeps no per-run result files (a baseline, for example) leaves it.
+func writeDurationsAggregate(t *testing.T, dir string, cases ...Result) {
+	t.Helper()
+	data, err := json.Marshal(Aggregate{Cases: cases})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "aggregate.json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// unitNames renders a unit order as case/run names for comparison.
+func unitNames(units []unit, order []int) []string {
+	got := make([]string, len(order))
+	for k, i := range order {
+		got[k] = fmt.Sprintf("%s/%d", filepath.Base(units[i].caseDir), units[i].run)
+	}
+	return got
+}
+
+// A stored reading that keeps only its aggregate.json still yields durations: the aggregate's own
+// cases carry the same per-run totals (else seconds), highest per case. Through unitOrder the
+// selected cases then start longest first.
+func TestDurationsOfReadsAggregateWhenNoResultFiles(t *testing.T) {
+	t.Run("aggregate only", func(t *testing.T) {
+		dir := t.TempDir()
+		writeDurationsAggregate(t, dir,
+			durationResult("slow", 1, 30, 5),
+			durationResult("slow", 2, 20, 5),
+			durationResult("fast", 1, 0, 5),
+		)
+		durations, err := durationsOf(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]float64{"slow": 30, "fast": 5}
+		if !reflect.DeepEqual(durations, want) {
+			t.Fatalf("durations = %v, want %v", durations, want)
+		}
+		units := []unit{
+			{caseDir: "/cases/slow", run: 1},
+			{caseDir: "/cases/fast", run: 1},
+			{caseDir: "/cases/unknown", run: 1},
+		}
+		got := unitNames(units, unitOrder(units, durations))
+		wantOrder := []string{"unknown/1", "slow/1", "fast/1"}
+		if !reflect.DeepEqual(got, wantOrder) {
+			t.Fatalf("order = %v, want %v", got, wantOrder)
+		}
+	})
+	t.Run("result files win when both exist", func(t *testing.T) {
+		dir := t.TempDir()
+		writeDurationsResult(t, dir, "slow", 30)
+		writeDurationsAggregate(t, dir, durationResult("slow", 1, 5, 5))
+		durations, err := durationsOf(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]float64{"slow": 30}
+		if !reflect.DeepEqual(durations, want) {
+			t.Fatalf("durations = %v, want %v (the per-run result files win over the aggregate)", durations, want)
+		}
+	})
+}
+
+// A case shipped by reference is rebuilt under a new content digest when its source or patch
+// changes; the earlier reading recorded the old one. The duration must still order the case.
+func TestUnitOrderMatchesACaseUnderAnOlderDigest(t *testing.T) {
+	units := []unit{
+		{caseDir: "/cases/h12-gomicro-plan-delegate-notify-recovery-ba0a6b8f862e", run: 1},
+		{caseDir: "/cases/case-b", run: 1},
+	}
+	durations := map[string]float64{
+		"h12-gomicro-plan-delegate-notify-recovery-16db4c762979": 5, // the earlier reading's digest
+		"case-b": 30,
+	}
+	got := unitNames(units, unitOrder(units, durations))
+	want := []string{"case-b/1", "h12-gomicro-plan-delegate-notify-recovery-ba0a6b8f862e/1"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("order = %v, want %v (the case matches its earlier reading under the older digest)", got, want)
+	}
+}
+
+// An exact recorded name wins over the older digest's duration for the same case.
+func TestUnitOrderExactNameWinsOverAnOlderDigest(t *testing.T) {
+	units := []unit{
+		{caseDir: "/cases/h12-plan-ba0a6b8f862e", run: 1},
+		{caseDir: "/cases/case-b", run: 1},
+	}
+	durations := map[string]float64{
+		"h12-plan-16db4c762979": 30, // the older digest's duration
+		"h12-plan-ba0a6b8f862e": 10, // the exact, current name
+		"case-b":                20,
+	}
+	got := unitNames(units, unitOrder(units, durations))
+	want := []string{"case-b/1", "h12-plan-ba0a6b8f862e/1"} // 20 > 10; the older digest's 30 must not win
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("order = %v, want %v", got, want)
+	}
+}
+
+// An ordinary case name ending in hex-like text that is not the 12-char cache digest is not cut:
+// it matches only its exact name.
+func TestUnitOrderDoesNotCutAnOrdinaryName(t *testing.T) {
+	if got := CaseID("case-abc123"); got != "case-abc123" {
+		t.Fatalf("CaseID cut an ordinary name: %q", got)
+	}
+	units := []unit{
+		{caseDir: "/cases/case-abc123", run: 1},
+		{caseDir: "/cases/case-b", run: 1},
+	}
+	durations := map[string]float64{"case": 5, "case-b": 30}
+	got := unitNames(units, unitOrder(units, durations))
+	want := []string{"case-abc123/1", "case-b/1"} // case-abc123 has no duration of its own and starts first as unknown
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("order = %v, want %v (a loose suffix pattern would borrow case's duration and reorder)", got, want)
+	}
+}
+
+// When --durations is given, the run says how many of the selected cases have a duration, and says
+// so when none does: the order hint is never silent.
+func TestDurationsForLogsCoverage(t *testing.T) {
+	units := []unit{
+		{caseDir: "/cases/case-a", run: 1},
+		{caseDir: "/cases/case-b", run: 1},
+		{caseDir: "/cases/case-c", run: 1},
+	}
+	t.Run("some", func(t *testing.T) {
+		dir := t.TempDir()
+		writeDurationsAggregate(t, dir, durationResult("case-a", 1, 30, 5), durationResult("case-b", 1, 0, 5))
+		var buf bytes.Buffer
+		durations := durationsFor(Options{Durations: dir, Log: &buf}, nil, units)
+		if len(durations) != 2 {
+			t.Fatalf("durations = %v, want 2 entries", durations)
+		}
+		want := "durations: 2 of 3 selected cases have a duration\n"
+		if buf.String() != want {
+			t.Fatalf("log = %q, want %q", buf.String(), want)
+		}
+	})
+	t.Run("none", func(t *testing.T) {
+		dir := t.TempDir()
+		writeDurationsAggregate(t, dir, durationResult("other", 1, 30, 5))
+		var buf bytes.Buffer
+		durationsFor(Options{Durations: dir, Log: &buf}, nil, units)
+		want := "durations: none of the 3 selected cases has a duration; the order stays as listed\n"
+		if buf.String() != want {
+			t.Fatalf("log = %q, want %q", buf.String(), want)
+		}
+	})
 }

@@ -1,11 +1,13 @@
 package bench
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -1103,4 +1105,64 @@ func TestStagedFirstLookDecidesAggregateRecordsCompletedRuns(t *testing.T) {
 			t.Fatalf("%s arm manifest runs = %d, want 3 (planned total for resume)", arm, m.Runs)
 		}
 	}
+}
+
+// A staged comparison orders its pairs by the durations of an earlier reading even when the case
+// was rebuilt under a new content digest since that reading.
+func TestStagedInterleavedOrderMatchesAnOlderDigest(t *testing.T) {
+	pairs := []stagedPair{
+		{caseName: "h12-gomicro-plan-delegate-notify-recovery-ba0a6b8f862e", run: 1},
+		{caseName: "case-b", run: 1},
+	}
+	durations := map[string]float64{
+		"h12-gomicro-plan-delegate-notify-recovery-16db4c762979": 5, // the earlier reading's digest
+		"case-b": 30,
+	}
+	order := stagedInterleavedOrder(pairs, durations)
+	got := make([]string, 0, len(pairs))
+	for k := 0; k < len(order); k += 2 {
+		got = append(got, pairs[order[k]/2].caseName)
+	}
+	want := []string{"case-b", "h12-gomicro-plan-delegate-notify-recovery-ba0a6b8f862e"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("pair order = %v, want %v (the case matches its earlier reading under the older digest)", got, want)
+	}
+}
+
+// A staged comparison with --durations logs how many of the selected cases have a duration, and
+// says so when none does: the order hint is never silent.
+func TestStagedDurationsLogsCoverage(t *testing.T) {
+	pairs := []stagedPair{
+		{caseName: "case-a", run: 1, before: stagedUnit{unit: unit{caseDir: "/cases/case-a"}}},
+		{caseName: "case-b", run: 1, before: stagedUnit{unit: unit{caseDir: "/cases/case-b"}}},
+		{caseName: "case-c", run: 1, before: stagedUnit{unit: unit{caseDir: "/cases/case-c"}}},
+	}
+	t.Run("some", func(t *testing.T) {
+		dir := t.TempDir()
+		writeDurationsAggregate(t, dir, durationResult("case-a", 1, 30, 5), durationResult("case-b", 1, 0, 5))
+		var buf bytes.Buffer
+		s := &stagedRun{
+			opts:     StagedOptions{Options: Options{Durations: dir, Log: &buf}},
+			allPairs: pairs,
+		}
+		s.scanKept()
+		want := "durations: 2 of 3 selected cases have a duration\n"
+		if buf.String() != want {
+			t.Fatalf("log = %q, want %q", buf.String(), want)
+		}
+	})
+	t.Run("none", func(t *testing.T) {
+		dir := t.TempDir()
+		writeDurationsAggregate(t, dir, durationResult("other", 1, 30, 5))
+		var buf bytes.Buffer
+		s := &stagedRun{
+			opts:     StagedOptions{Options: Options{Durations: dir, Log: &buf}},
+			allPairs: pairs,
+		}
+		s.scanKept()
+		want := "durations: none of the 3 selected cases has a duration; the order stays as listed\n"
+		if buf.String() != want {
+			t.Fatalf("log = %q, want %q", buf.String(), want)
+		}
+	})
 }

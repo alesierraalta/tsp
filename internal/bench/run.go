@@ -178,8 +178,10 @@ type Options struct {
 	// written and before any agent starts. Empty runs a fresh reading.
 	Resume string
 	// Durations names an earlier reading whose per-run totals (else seconds) order the units
-	// longest-first when they start; cases with no known duration start first. Empty keeps the
-	// present order. A resumed reading orders by its own kept runs instead.
+	// longest-first when they start: the reading's result files or, when there are none, its
+	// aggregate.json provide them, and a case rebuilt under a new cache digest still matches its
+	// earlier duration by name. Cases with no known duration start first. Empty keeps the present
+	// order. A resumed reading orders by its own kept runs instead.
 	Durations string
 }
 
@@ -766,6 +768,7 @@ func durationsFor(opts Options, kept map[int]Result, units []unit) map[string]fl
 		fmt.Fprintln(opts.Log, "durations:", err)
 		return nil
 	}
+	reportDurationCoverage(opts.Log, durations, units)
 	return durations
 }
 

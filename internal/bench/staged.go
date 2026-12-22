@@ -209,8 +209,8 @@ func stagedInterleavedOrder(pairs []stagedPair, durations map[string]float64) []
 	}
 	if len(durations) > 0 {
 		sort.SliceStable(pairOrder, func(i, j int) bool {
-			di, okI := durations[pairs[pairOrder[i]].caseName]
-			dj, okJ := durations[pairs[pairOrder[j]].caseName]
+			di, okI := durationFor(durations, pairs[pairOrder[i]].caseName)
+			dj, okJ := durationFor(durations, pairs[pairOrder[j]].caseName)
 			switch {
 			case !okI && !okJ:
 				return false
@@ -598,6 +598,15 @@ func (s *stagedRun) scanKept() {
 	if s.opts.Durations != "" {
 		if d, err := durationsOf(s.opts.Durations); err == nil {
 			s.durations = d
+			if !s.resuming {
+				// A resumed reading orders by its own kept runs instead, so the earlier reading's
+				// source is not used and gets no coverage line.
+				var units []unit
+				for _, p := range s.allPairs {
+					units = append(units, p.before.unit)
+				}
+				reportDurationCoverage(s.opts.Log, d, units)
+			}
 		} else {
 			fmt.Fprintln(s.opts.Log, "durations:", err)
 		}
