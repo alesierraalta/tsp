@@ -1044,8 +1044,12 @@ one) for a host; the Pi extension
 drives the loop from it, and `lines` carries the review's line for every finding. The loop's state
 lives in the branch's registry. The loop judges commits, never a working tree: `tsp findings record`
 refuses a dirty tree with exit `3` (`commit required`, no round recorded), distinct from exit `2`
-(error). In Pi, that refusal produces one warning in the UI and one commit request to the agent;
-an unanswered request stops the loop. `next` refuses to judge a tree that changed or a commit that
+(error), ignoring only TSP's own resolved plan path (`docs/testing/test-plan.md` or the declared
+`planPath`) when it is a regular `.md` or `.markdown` file, neither production source nor a test
+file, and untracked or modified (a gitignored local `.tpp.json` declaring such a Markdown plan is
+accepted). In Pi,
+that refusal produces one warning in the UI and one commit request to the agent;
+a second dirty refusal stops the loop and names the paths that are still uncommitted. `next` refuses to judge a tree that changed or a commit that
 moved while it ran. Round one records `HEAD` against its parent;
 `tsp findings record --since <rev>` names another base when a round starts elsewhere: that commit
 itself, stored as its id, recording `<rev>..HEAD` as one round. Every later round is judged against the commit it was asked to attack, so a

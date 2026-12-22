@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -18,6 +20,7 @@ import (
 	"github.com/alesierraalta/tsp/internal/check"
 	"github.com/alesierraalta/tsp/internal/feature"
 	"github.com/alesierraalta/tsp/internal/gate"
+	"github.com/alesierraalta/tsp/internal/plan"
 	"github.com/alesierraalta/tsp/internal/quality"
 )
 
@@ -224,14 +227,71 @@ func gitIn(dir string, env []string, args ...string) (string, error) {
 // head is the commit the loop judges: a round is the change a commit made, never a working tree behind it.
 func head(top string) (string, error) { return gitIn(top, nil, "rev-parse", "HEAD") }
 
-// dirtyTree reports whether the working tree holds anything a commit would not show: a change the loop cannot name
-// is a change no round can judge.
+// ignoredPlanPath returns TSP's resolved repository-relative plan path when it is safe to ignore in
+// dirtyTree: a regular Markdown file (.md or .markdown, case-insensitive) that is neither production
+// source nor a test file. A gitignored, uncommitted .tpp.json declaring a Markdown plan is accepted
+// on purpose: a local declaration is legitimate and a Markdown document is not code.
+func ignoredPlanPath(top string) (string, error) {
+	p, err := plan.ResolvePath(top, nil)
+	if err != nil {
+		return "", err
+	}
+	p = path.Clean(filepath.ToSlash(p))
+	ext := strings.ToLower(path.Ext(p))
+	if ext != ".md" && ext != ".markdown" {
+		return "", nil
+	}
+	if gate.IsProductionSource(p) || bench.IsTestFile(p) {
+		return "", nil
+	}
+	info, err := os.Lstat(filepath.Join(top, filepath.FromSlash(p)))
+	if err != nil || !info.Mode().IsRegular() {
+		return "", nil
+	}
+	return p, nil
+}
+
+// isPlanIgnoredStatus allows only an untracked or modified (including staged add/modify) plan file.
+func isPlanIgnoredStatus(status string) bool {
+	switch status {
+	case "??", " M", "M ", "MM", "A ", "AM":
+		return true
+	default:
+		return false
+	}
+}
+
+// dirtyTree reports whether the working tree holds anything a commit would not show, ignoring only
+// TSP's own resolved plan path when it is untracked or modified.
 func dirtyTree(top string) (bool, error) {
-	out, e := gitIn(top, nil, "status", "--porcelain", "-z")
+	out, e := gitIn(top, nil, "status", "--porcelain", "-z", "-uall")
 	if e != nil {
 		return false, e
 	}
-	return out != "", nil
+	if out == "" {
+		return false, nil
+	}
+	ignore, e := ignoredPlanPath(top)
+	if e != nil {
+		return false, e
+	}
+	for _, entry := range strings.Split(out, "\x00") {
+		if entry == "" {
+			continue
+		}
+		if len(entry) < 4 {
+			return true, nil
+		}
+		status, p := entry[:2], entry[3:]
+		if status[0] == 'R' || status[0] == 'C' {
+			return true, nil
+		}
+		if ignore != "" && p == ignore && isPlanIgnoredStatus(status) {
+			continue
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 // errDirtyNext refuses to judge a working tree the loop cannot name.
