@@ -91,6 +91,43 @@ comparison with no shared case, or with no defect-run denominator, answers unava
 a number; so does a comparison over fewer than two cases, because one cluster cannot separate an arm
 difference from that case's own noise. For example, 16/18 versus 15/18 over 18 cases is within noise.
 
+`bench compare` also prints a **Metrics** section before the totals: every recorded metric —
+caught and reported rates, inventions per control run, unmatched rows per defect run, cost, cost
+per caught defect, turns, input and output tokens, cache hit rate, agent and unit-total seconds,
+peak context, peak memory, CPU seconds, tool calls and tool errors — with before, after,
+difference, and a 95% interval of the difference by the same paired case resampling. Rates and
+ratios are recomputed as sum over sum inside each resample, never as an average of per-case
+ratios. Non-ratio metrics are the mean per recorded run, so an arm that recorded the metric in
+fewer runs is not penalised by a lower sum. Pairing uses only cases where both arms recorded the
+metric; a metric no run in either arm recorded reads "not recorded" with no number invented;
+fewer than five paired cases reads "too few cases". A metric whose good direction is not obvious
+(peak context, tool calls, turns, peak memory, CPU seconds) reads "changed" when its interval
+excludes zero, never better or worse. When the two readings' usage metrics versions differ, the
+cache hit rate is not compared and says why.
+
+Because many metrics are compared at once, the table also prints a **Bonferroni-adjusted interval**
+at level 1 - 0.05/m, where m is the number of metrics with an interval in the table, computed from
+the same bootstrap draws as the 95% one. A verdict of better, worse or changed requires the
+adjusted interval to exclude zero. When only the 95% interval excludes zero, the verdict is
+"unclear": the difference crosses the line alone, not once all m metrics are counted. The page
+states how many metrics received a verdict and that at 95% about 1 in 20 comparisons crosses the
+line by chance, with the expected count; seconds are only comparable on a machine under similar
+load, and both machines' CPU count and load average are printed when recorded.
+
+The comparison also prints three more sections. **Families** splits caught over defects by the
+declared failure kind, with a paired case-resampled interval per family and the same Bonferroni
+rule (m being the number of families with an interval); families are exploratory, a slice of the
+corpus rather than an independent experiment, and a family with under 5 paired cases reads "too
+few cases" with counts shown and no interval. **Most-moved cases** lists the 10 cases whose caught
+rate moved most, up or down, with before and after counts and family; ties break by name, and a
+single case moving is not evidence. **Skill files read** reports, per file, the share of recorded
+runs that opened it in each arm, calls out files opened in one arm only, and says "not recorded"
+when an arm has none; when the skill content differs between arms but the aggregates do not say
+which files changed, it states that instead of guessing.
+
+A worked example of what an A/A pair and a skill-version pair show, with both Metrics tables as
+printed, is [`docs/measurements/compare-noise.md`](../docs/measurements/compare-noise.md).
+
 The size a reading needs before its number may drive a decision — full corpus, three runs per case,
 same window and pinned commit — is [`docs/measurements/reading-protocol.md`](../docs/measurements/reading-protocol.md).
 A smaller reading describes; it does not decide.

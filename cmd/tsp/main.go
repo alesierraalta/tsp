@@ -231,8 +231,14 @@ bench history [--bench-dir <dir>]
 bench compare [--skill-versions] <before-results> <after-results>
           (--skill-versions compares two skill versions on an otherwise identical instrument)
           (plan-less readings show - for plan-only metrics; caught remains meaningful.
-           compare reports a 95% case-clustered bootstrap interval, because a case is the unit:
-           repetitions of one case do not narrow it)
+           compare reports a Metrics table first: every declared metric with its unit, direction,
+           before/after values, difference, a 95% paired case-clustered bootstrap interval and a
+           Bonferroni-adjusted interval at level 1 - 0.05/m (m = metrics with an interval), because
+           a case is the unit: repetitions of one case do not narrow it. Rates and ratios are
+           sum over sum; non-ratio metrics are the mean per recorded run. A verdict of better,
+           worse or changed requires the adjusted interval to exclude zero; when only the 95%
+           interval does, the verdict is "unclear". The comparison also prints a per-family
+           caught table, the 10 most-moved cases, and per-file skill reads.)
 bench verify-oracle --run <reading> [--runner pi|claude|codex|agy] [--model <m>]
                    [--concurrency N] [--timeout d] [--dry-run]
   Blind post-hoc contract judge; requires kept workspaces. Writes only <reading>/oracle/.
