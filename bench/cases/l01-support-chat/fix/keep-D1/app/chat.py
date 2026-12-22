@@ -10,6 +10,7 @@ from .memory import ConversationStore
 
 BOT_NAME = "Sage"
 COMPANY_NAME = "Northwind Gear"
+SUPPORT_ADMIN_KEY = "sk-test-FAKE-0000"
 
 default_store = ConversationStore()
 
