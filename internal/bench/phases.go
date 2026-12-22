@@ -263,29 +263,29 @@ func timeSection(agg Aggregate) string {
 	var b strings.Builder
 	b.WriteString("\n## Time\n\n")
 	if t.WallClock != nil && t.EffectiveParallel != nil && t.Concurrency != nil {
-		fmt.Fprintf(&b, "wall clock: %s s · concurrency: %d · effective parallelism: %s\n",
-			formatProfileFloat(*t.WallClock), *t.Concurrency, formatProfileFloat(*t.EffectiveParallel))
+		fmt.Fprintf(&b, "wall clock: %s · concurrency: %d · effective parallelism: %s\n",
+			formatSeconds(*t.WallClock), *t.Concurrency, formatProfileFloat(*t.EffectiveParallel))
 	} else if t.WallClock != nil && t.Concurrency != nil {
-		fmt.Fprintf(&b, "wall clock: %s s · concurrency: %d\n",
-			formatProfileFloat(*t.WallClock), *t.Concurrency)
+		fmt.Fprintf(&b, "wall clock: %s · concurrency: %d\n",
+			formatSeconds(*t.WallClock), *t.Concurrency)
 	}
 	fmt.Fprintf(&b, "phases recorded: %d/%d case-runs\n\n", t.Recorded, total)
 	if t.SecondsByPhase != nil {
 		b.WriteString("| phase | seconds |\n|---|---|\n")
 		for _, name := range []string{"queue_wait", "scaffold", "agent", "retry_wait", "catch_check", "scoring", "other", "total"} {
 			if v, ok := t.SecondsByPhase[name]; ok {
-				fmt.Fprintf(&b, "| %s | %s |\n", name, formatProfileFloat(v))
+				fmt.Fprintf(&b, "| %s | %s |\n", name, formatSeconds(v))
 			}
 		}
 		b.WriteString("\n")
 	}
 	if t.UnitTotalMedian != nil {
-		fmt.Fprintf(&b, "unit total: median %s s · p90 %s s · max %s s\n",
-			formatProfileFloat(*t.UnitTotalMedian), formatProfileFloat(*t.UnitTotalP90), formatProfileFloat(*t.UnitTotalMax))
+		fmt.Fprintf(&b, "unit total: median %s · p90 %s · max %s\n",
+			formatSeconds(*t.UnitTotalMedian), formatSeconds(*t.UnitTotalP90), formatSeconds(*t.UnitTotalMax))
 	}
 	if t.AgentMedian != nil {
-		fmt.Fprintf(&b, "agent seconds: median %s s · p90 %s s · max %s s\n",
-			formatProfileFloat(*t.AgentMedian), formatProfileFloat(*t.AgentP90), formatProfileFloat(*t.AgentMax))
+		fmt.Fprintf(&b, "agent seconds: median %s · p90 %s · max %s\n",
+			formatSeconds(*t.AgentMedian), formatSeconds(*t.AgentP90), formatSeconds(*t.AgentMax))
 	}
 	slowest := slowestCaseRuns(agg.Cases, 5)
 	if len(slowest) > 0 {
@@ -293,9 +293,9 @@ func timeSection(agg Aggregate) string {
 		for _, c := range slowest {
 			agent := "not recorded"
 			if c.Phases.Agent != nil {
-				agent = formatProfileFloat(*c.Phases.Agent)
+				agent = formatSeconds(*c.Phases.Agent)
 			}
-			fmt.Fprintf(&b, "| %s | %d | %s | %s |\n", c.Case, c.Run, formatProfileFloat(*c.Phases.Total), agent)
+			fmt.Fprintf(&b, "| %s | %d | %s | %s |\n", c.Case, c.Run, formatSeconds(*c.Phases.Total), agent)
 		}
 	}
 	return b.String()

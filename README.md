@@ -1544,6 +1544,11 @@ case re-measure the same ground, so the interval does not narrow when `--runs` r
 metrics (reported, recall, no plan, light, micro, false positives, precision) as `-`, and caught is the
 measure to read; the stored history rows keep their numbers.
 
+`bench compare` also prints every recorded metric (quality, cost, tokens, cache, time, memory) with its
+interval and verdict, and caught by family. `bench staged` compares two agent configurations and stops
+after one run per case when the difference is already clear. `bench run --resume <dir>` continues an
+interrupted reading. See bench/README.md and docs/measurements/reading-protocol.md for details.
+
 Every summary also publishes `caught by family:`: each case declares the failure kind its defects
 belong to (`time`, `concurrency`, `contract`, `security`, …), and the line splits caught over defects
 per family so a run says which kinds it missed. Cases written before the field are counted as
