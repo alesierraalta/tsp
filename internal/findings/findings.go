@@ -79,13 +79,20 @@ func load(dir string) (*registry, string, string, error) {
 }
 
 func loadWithGit(dir string, gitFn func(dir string, args ...string) (string, error)) (*registry, string, string, error) {
+	return loadForBranchWithGit(dir, "", gitFn)
+}
+
+func loadForBranchWithGit(dir, explicitBranch string, gitFn func(dir string, args ...string) (string, error)) (*registry, string, string, error) {
 	top, e := gitFn(dir, "rev-parse", "--show-toplevel")
 	if e != nil {
 		return nil, "", "", e
 	}
-	branch, e := gitFn(top, "symbolic-ref", "--short", "HEAD")
-	if e != nil {
-		return nil, "", "", &NoRecordError{"detached HEAD: findings require a branch"}
+	branch := explicitBranch
+	if branch == "" {
+		branch, e = gitFn(top, "symbolic-ref", "--short", "HEAD")
+		if e != nil {
+			return nil, "", "", &NoRecordError{"detached HEAD: findings require a branch"}
+		}
 	}
 	common, e := gitFn(top, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if e != nil {

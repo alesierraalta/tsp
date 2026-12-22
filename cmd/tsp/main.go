@@ -122,6 +122,8 @@ commands:
             the committed production diff at HEAD against its base — covered, not_covered, unknown or
             nothing_to_cover; exit 0, 1, 2, 3; 4 when the --json document could not be written;
             uncommitted production changes are reported separately in uncommitted_files)
+           (push-guard -- <git-args...>: decide whether a git invocation may proceed based on
+            coverage and the repository gate; exit 0 allow, 1 block, 2 internal error)
            (verdict F<n> rejected|wontfix --reason <why> | verdict F<n> clear)
   probe    env [dir] [--json]: report undelivered environment settings (read-only)
            arch [--base <ref>] [--json]: refuse an import edge this repository does not allow,

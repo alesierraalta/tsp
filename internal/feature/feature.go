@@ -24,6 +24,7 @@ const (
 	HeadlessLoopID = "headless-loop"
 	SecondPassID   = "second-pass"
 	TelemetryID    = "telemetry"
+	PublishGuardID = "publish-guard"
 )
 
 var declarations = []Feature{
@@ -72,6 +73,15 @@ var declarations = []Feature{
 		Help:    "After round 1, runs one more pass over unchanged code (listing round 1's witnesses) before asking for any fix; costs an extra round.",
 		Preview: "On, tsp findings next answers tsp once after round 1 — before any fix and also when round 1 found nothing — listing the recorded witnesses and asking for defects they do not cover. It happens at most once per loop, counts as a round, respects MaxRounds, and is skipped if production source already changed. Off, the loop keeps today's behaviour.",
 		Default: false,
+	},
+	{
+		// On by default on Unix so agent sessions cannot silently push uncovered code in repositories requiring TSP.
+		ID:      PublishGuardID,
+		Title:   "Publish guard",
+		Prompt:  "¿Quieres bloquear git push cuando el cambio no esté cubierto por TSP?",
+		Help:    "Places a session-local git wrapper first on PATH in Pi that checks tsp findings push-guard before push; non-push calls exec real git unchanged. No-op on Windows.",
+		Preview: "On (Unix only), the Pi extension writes a small POSIX sh git wrapper under <state root>/git-wrapper and puts it first on the session PATH. Every git push asks tsp findings push-guard and blocks uncovered or unknown commits when TSP is required (or warns once otherwise); every other git call execs the real git unchanged. Off, no wrapper is written and PATH is left untouched. Windows does nothing.",
+		Default: true,
 	},
 }
 

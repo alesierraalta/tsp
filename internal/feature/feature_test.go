@@ -11,8 +11,8 @@ import (
 
 func TestAllDeclaresEveryFeatureWithItsDefault(t *testing.T) {
 	features := All()
-	if len(features) != 5 {
-		t.Fatalf("All returned %d features, want 5", len(features))
+	if len(features) != 6 {
+		t.Fatalf("All returned %d features, want 6", len(features))
 	}
 	feedback := features[0]
 	if feedback.ID != "feedback" || feedback.Title != "Feedback" || feedback.Default {
@@ -68,6 +68,43 @@ func TestAllDeclaresEveryFeatureWithItsDefault(t *testing.T) {
 	}
 	if secondPass.Prompt == "" || secondPass.Help == "" || secondPass.Preview == "" {
 		t.Fatalf("second-pass is missing its prompt, help or preview: %+v", secondPass)
+	}
+	publishGuard := features[5]
+	if publishGuard.ID != PublishGuardID || publishGuard.Title != "Publish guard" || !publishGuard.Default {
+		t.Fatalf("feature = %+v, want publish-guard on by default", publishGuard)
+	}
+	if publishGuard.Prompt == "" || publishGuard.Help == "" || publishGuard.Preview == "" {
+		t.Fatalf("publish-guard is missing its prompt, help or preview: %+v", publishGuard)
+	}
+	for _, want := range []string{"wrapper", "PATH", "Windows"} {
+		if !strings.Contains(publishGuard.Help+publishGuard.Preview, want) {
+			t.Fatalf("publish-guard help/preview must mention %q: %+v", want, publishGuard)
+		}
+	}
+}
+
+func TestPublishGuardIsOnWithoutAnEntryAndRoundTrips(t *testing.T) {
+	t.Setenv("TSP_HOME", t.TempDir())
+
+	enabled, err := Enabled(PublishGuardID)
+	if err != nil {
+		t.Fatalf("Enabled: %v", err)
+	}
+	if !enabled {
+		t.Fatal("publish-guard is off without a persisted entry, want on by default")
+	}
+
+	if _, err := Set(PublishGuardID, false); err != nil {
+		t.Fatalf("Set false: %v", err)
+	}
+	if enabled, err = Enabled(PublishGuardID); err != nil || enabled {
+		t.Fatalf("Enabled after false = %v, %v; want disabled", enabled, err)
+	}
+	if _, err := Set(PublishGuardID, true); err != nil {
+		t.Fatalf("Set true: %v", err)
+	}
+	if enabled, err = Enabled(PublishGuardID); err != nil || !enabled {
+		t.Fatalf("Enabled after true = %v, %v; want enabled", enabled, err)
 	}
 }
 

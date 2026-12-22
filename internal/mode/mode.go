@@ -15,12 +15,14 @@ const (
 )
 
 // GentleObservationEnv and GentleObservationValue are the protocol with the Pi extension
-// (assets/hosts/pi/tpp.ts): the extension passes this observation to the single child tpp process
-// it spawns through child_process.execFile's env — no process.env mutation, no file — so it is
-// process-scoped. The observation is session UX evidence for mode selection and reporting, not
-// authentication or security authority: any process that can set an environment variable can set
-// it, nothing here verifies identity or trust, and it may steer only which mode this process
-// selects and reports — never anything else.
+// (assets/hosts/pi/tsp.ts): the extension passes this observation through child_process.execFile's
+// env to its spawned `doctor` and `check` children, and the session's per-config git wrapper sets
+// the canonical variable ONLY for its `tsp findings push-guard` child (and unsets any inherited
+// observation there when Gentle is not observed) — never for `git`, never on process.env. The
+// observation is session UX evidence for mode selection and reporting, not authentication or
+// security authority: any process that can set an environment variable can set it, nothing here
+// verifies identity or trust, and it may steer only which mode this process selects and reports —
+// never anything else.
 // GentleObservationEnv is the canonical name; legacyGentleObservationEnv is the pre-rename name,
 // honoured only while the canonical variable is empty or absent.
 const (

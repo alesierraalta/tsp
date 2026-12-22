@@ -4,11 +4,11 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import childProcess from "node:child_process";
-const { execFileSync } = childProcess;
+const { execFileSync, spawn, spawnSync } = childProcess;
 import { registerHooks, syncBuiltinESMExports } from "node:module";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 // The extension imports pi-tui's column helpers the way its docs prescribe (docs/extensions.md, Available
 // Imports: pi maps the import to its own bundled copy). A plain `node --test` run of this file has no package
@@ -103,6 +103,14 @@ const { default: tppExtension,
   childPiBrief,
   spawnPiChild,
   testStrategySkillPath,
+  PUBLISH_GUARD_FEATURE,
+  GIT_WRAPPER_MARKER,
+  tspStateRoot,
+  gitWrapperDir,
+  posixQuote,
+  buildGitWrapper,
+  installGitWrapper,
+  readPublishGuardEnabled,
 } = await import("./tsp.ts");
 
 // The literals internal/mode pins on the Go side: the shared protocol, spelled out on both shores.
@@ -285,8 +293,13 @@ const autoRunOff = { stdout: JSON.stringify({ features: [{ id: "feedback", enabl
 // The TSP offer: after a run that changed source code, Pi runs TSP in an isolated child when the repository
 // requires it and asks in the chat when the repository left that to the human; "Sí" spawns the isolated child
 // and delivers the verified summary. Every collaborator is faked by default: no Pi, no files, no git.
+// Throwaway state root for offerHarness calls that do not supply TSP_HOME, so tests never touch ~/.config/tsp.
+const defaultHarnessTspHome = mkdtempSync(join(tmpdir(), "tsp-harness-home-"));
+process.once("exit", () => { try { rmSync(defaultHarnessTspHome, { recursive: true, force: true }); } catch {} });
+
 function offerHarness(opts = {}) {
-  const { hasUI = true, optedOut = false, env = {}, tools = [], findings = {}, head = () => "abc123", check = askVerdict("run m1: layers swept: 1 of 3"), redcheck, status, probe, entries = [], feedback, cwd = "/repo", sessionId, spawnPi, signal, childTimeoutMs, skillPath, child: delegatedChild = false, customUI = true, sgrTheme = false } = opts;
+  const { hasUI = true, optedOut = false, env: rawEnv = {}, tools = [], findings = {}, head = () => "abc123", check = askVerdict("run m1: layers swept: 1 of 3"), redcheck, status, probe, entries = [], feedback, cwd = "/repo", sessionId, spawnPi, signal, childTimeoutMs, skillPath, child: delegatedChild = false, customUI = true, sgrTheme = false } = opts;
+  const env = (rawEnv.TSP_HOME || rawEnv.TPP_HOME || rawEnv.RDD_PLUS_HOME) ? rawEnv : { ...rawEnv, TSP_HOME: defaultHarnessTspHome };
   const answer = "answer" in opts ? opts.answer : "Sí"; // undefined means the user dismissed the question
   // shown is what the status line read at the moment each dialog opened: the line exists to show the debt while
   // the question is open, and every later paint happens after the answer has already settled it.
@@ -5952,6 +5965,460 @@ test("issue 742 (4): timeout summary enforces MAX_SUMMARY_CHARS without cutting 
     rmSync(base, { recursive: true, force: true });
     rmSync(fakeHome, { recursive: true, force: true });
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+// ---- Publish guard (#758): extension installation and real POSIX sh wrapper tests ----
+
+const REAL_GIT = execFileSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+
+function makeTempDir(prefix) {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function writeExec(file, content) {
+  writeFileSync(file, content, { mode: 0o755 });
+  chmodSync(file, 0o755);
+}
+
+test("publish-guard: state root respects TSP_HOME, TPP_HOME, RDD_PLUS_HOME, XDG_CONFIG_HOME and macOS", () => {
+  assert.equal(tspStateRoot({ TSP_HOME: "/a", TPP_HOME: "/b", RDD_PLUS_HOME: "/c" }, "/home/u", "linux"), "/a");
+  assert.equal(tspStateRoot({ TPP_HOME: "/b", RDD_PLUS_HOME: "/c" }, "/home/u", "linux"), "/b");
+  assert.equal(tspStateRoot({ RDD_PLUS_HOME: "/c" }, "/home/u", "linux"), "/c");
+  assert.equal(tspStateRoot({ XDG_CONFIG_HOME: "/xdg" }, "/home/u", "linux"), "/xdg/tsp");
+  assert.equal(tspStateRoot({}, "/home/u", "linux"), "/home/u/.config/tsp");
+  assert.equal(tspStateRoot({}, "/Users/u", "darwin"), "/Users/u/Library/Application Support/tsp");
+});
+
+test("publish-guard: wrapper content, mode 0755, atomic write, idempotence, and quoted tsp path", () => {
+  const base = makeTempDir("tsp-pg-ext-");
+  try {
+    const tspHome = join(base, "state with 'quote' dir");
+    const fakeTspDir = join(base, "bin with 'quotes' & \"dbl\"");
+    mkdirSync(fakeTspDir, { recursive: true });
+    const fakeTsp = join(fakeTspDir, "tsp");
+    writeExec(fakeTsp, "#!/bin/sh\nexit 0\n");
+
+    const env = { TSP_HOME: tspHome, PATH: `${fakeTspDir}:/usr/bin:/bin` };
+    const first = installGitWrapper({ env, platform: "linux" });
+    assert.equal(first.installed, true);
+    assert.equal(first.wrote, true);
+    assert.equal(dirname(first.dir), join(tspHome, "git-wrapper"));
+    assert.match(first.dir, /\/git-wrapper\/[0-9a-f]{12}$/);
+    assert.equal(statSync(first.path).mode & 0o777, 0o755);
+    assert.deepEqual(readdirSync(first.dir), ["git"], "no leftover temp files");
+    const body = readFileSync(first.path, "utf8");
+    assert.ok(body.startsWith(`#!/bin/sh\n${GIT_WRAPPER_MARKER}\n`));
+    assert.ok(body.includes(`tsp_bin=${posixQuote(fakeTsp)}`), `expected quoted tsp path in wrapper:\n${body}`);
+    assert.equal(env.PATH.split(":")[0], first.dir, "wrapper dir is first on PATH");
+
+    // Syntax check with real POSIX sh.
+    const syntax = spawnSync("/bin/sh", ["-n", first.path], { encoding: "utf8" });
+    assert.equal(syntax.status, 0, syntax.stderr);
+
+    // Idempotent: second call does not rewrite or duplicate PATH.
+    const oldTime = new Date(Date.now() - 60_000);
+    utimesSync(first.path, oldTime, oldTime);
+    const beforeMtime = statSync(first.path).mtimeMs;
+    const second = installGitWrapper({ env, platform: "linux" });
+    assert.equal(second.installed, true);
+    assert.equal(second.wrote, false);
+    assert.equal(statSync(first.path).mtimeMs, beforeMtime, "unchanged wrapper must not be rewritten");
+    assert.equal(env.PATH.split(":").filter((p) => p === first.dir).length, 1, "PATH has wrapper dir once");
+
+    // Reload when wrapper dir sits later in PATH moves it back to index 0 without duplicates.
+    env.PATH = `${fakeTspDir}:/usr/bin:${first.dir}:/bin:${first.dir}`;
+    installGitWrapper({ env, platform: "linux" });
+    assert.equal(env.PATH.split(":")[0], first.dir);
+    assert.equal(env.PATH.split(":").filter((p) => p === first.dir).length, 1);
+
+    // Modified wrapper file is replaced atomically.
+    writeFileSync(first.path, "#!/bin/sh\necho stale\n", { mode: 0o755 });
+    const third = installGitWrapper({ env, platform: "linux" });
+    assert.equal(third.wrote, true);
+    assert.equal(readFileSync(first.path, "utf8"), body);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("publish-guard: session_start installs on reload/resume, respects feature off, warns once on errors, and skips Windows", async () => {
+  const base = makeTempDir("tsp-pg-sess-");
+  try {
+    // 1. Feature on by default; installed on startup, reload and resume without duplicating PATH.
+    const homeOn = join(base, "home-on");
+    const envOn = { TSP_HOME: homeOn, PATH: "/usr/bin:/bin" };
+    const hOn = offerHarness({ env: envOn });
+    await hOn.start("startup");
+    const wrapRoot = gitWrapperDir(envOn);
+    const wrapDir = envOn.PATH.split(":")[0];
+    assert.equal(dirname(wrapDir), wrapRoot);
+    assert.equal(existsSync(join(wrapDir, "git")), true);
+    await hOn.start("reload");
+    await hOn.start("resume");
+    assert.equal(envOn.PATH.split(":").filter((p) => p === wrapDir).length, 1);
+    assert.equal(hOn.notes.length, 0);
+
+    // 2. Feature off in state.json: writes nothing and removes wrapper dir from PATH on reload.
+    const homeOff = join(base, "home-off");
+    mkdirSync(homeOff, { recursive: true });
+    writeFileSync(join(homeOff, "state.json"), JSON.stringify({
+      schemaVersion: 1,
+      features: { [PUBLISH_GUARD_FEATURE]: { enabled: false } },
+    }) + "\n");
+    const offDir = gitWrapperDir({ TSP_HOME: homeOff });
+    const envOff = { TSP_HOME: homeOff, PATH: `${offDir}:/usr/bin:/bin` };
+    assert.equal(readPublishGuardEnabled(envOff), false);
+    const hOff = offerHarness({ env: envOff });
+    await hOff.start("reload");
+    assert.equal(existsSync(join(offDir, "git")), false, "feature off must not write wrapper");
+    assert.equal(envOff.PATH, "/usr/bin:/bin", "feature off strips wrapper dir from PATH");
+
+    // 3. Unwritable directory: session continues and emits exactly one warning notice.
+    const badHome = join(base, "not-a-dir");
+    writeFileSync(badHome, "file blocking mkdir");
+    const envBad = { TSP_HOME: badHome, PATH: "/usr/bin:/bin" };
+    const hBad = offerHarness({ env: envBad });
+    await hBad.start("startup");
+    await hBad.start("reload");
+    assert.equal(hBad.notes.length, 1, "unwritable dir should warn once per session");
+    assert.equal(hBad.notes[0].type, "warning");
+    assert.match(hBad.notes[0].message, /git wrapper/);
+
+    // 4. Unmodifiable PATH: session continues and emits exactly one warning notice.
+    const roHome = join(base, "home-ro-path");
+    const envRO = { TSP_HOME: roHome };
+    Object.defineProperty(envRO, "PATH", {
+      enumerable: true,
+      get() { return "/usr/bin:/bin"; },
+      set() { throw new Error("read-only PATH"); },
+    });
+    const hRO = offerHarness({ env: envRO });
+    await hRO.start("startup");
+    await hRO.start("reload");
+    assert.equal(hRO.notes.length, 1, "unwritable PATH should warn once per session");
+    assert.equal(hRO.notes[0].type, "warning");
+    assert.match(hRO.notes[0].message, /PATH/);
+
+    // 5. Windows: no-op.
+    const winHome = join(base, "home-win");
+    const envWin = { TSP_HOME: winHome, PATH: "C:\\Windows\\System32" };
+    const winRes = installGitWrapper({ env: envWin, platform: "win32" });
+    assert.equal(winRes.skipped, true);
+    assert.equal(winRes.installed, false);
+    assert.equal(existsSync(winHome), false);
+    assert.equal(envWin.PATH, "C:\\Windows\\System32");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("publish-guard wrapper: real POSIX sh execution with fake and real git", async () => {
+  const base = makeTempDir("tsp-pg-sh-");
+  try {
+    const tspHome = join(base, "tsp home");
+    const fakeBin = join(base, "fake-bin");
+    const tspDir = join(base, "tsp's \"bin\"");
+    const logDir = join(base, "logs");
+    mkdirSync(fakeBin, { recursive: true });
+    mkdirSync(tspDir, { recursive: true });
+    mkdirSync(logDir, { recursive: true });
+
+    const gitLog = join(logDir, "git.log");
+    const tspLog = join(logDir, "tsp.log");
+    const fakeGit = join(fakeBin, "git");
+    writeExec(fakeGit, `#!/bin/sh
+printf 'CALL\\n' >> ${posixQuote(gitLog)}
+for a in "$@"; do
+  printf 'ARG:[%s]\\n' "$a" >> ${posixQuote(gitLog)}
+done
+if [ -n "\${FAKE_GIT_READ_STDIN:-}" ]; then
+  cat >> ${posixQuote(gitLog)}
+fi
+if [ -n "\${FAKE_GIT_SLEEP:-}" ]; then
+  sleep "$FAKE_GIT_SLEEP"
+fi
+exit "\${FAKE_GIT_EXIT:-0}"
+`);
+
+    const fakeTsp = join(tspDir, "tsp");
+    writeExec(fakeTsp, `#!/bin/sh
+printf 'TSP_PATH=%s\\n' "$PATH" >> ${posixQuote(tspLog)}
+for a in "$@"; do
+  printf 'TAR:[%s]\\n' "$a" >> ${posixQuote(tspLog)}
+done
+if [ -n "\${FAKE_TSP_STDERR:-}" ]; then
+  printf '%s\\n' "$FAKE_TSP_STDERR" >&2
+fi
+exit "\${FAKE_TSP_EXIT:-0}"
+`);
+
+    const env = { TSP_HOME: tspHome, PATH: `${fakeBin}:/usr/bin:/bin` };
+    const inst = installGitWrapper({ env, tspBin: fakeTsp, platform: "linux" });
+    assert.equal(inst.installed, true);
+    const wrapEnv = { ...env };
+    const resetLogs = () => {
+      rmSync(gitLog, { force: true });
+      rmSync(tspLog, { force: true });
+    };
+    const runWrap = (args, extra = {}) =>
+      spawnSync(inst.path, args, { env: { ...wrapEnv, ...extra.env }, input: extra.input, encoding: "utf8" });
+
+    // 1. Plain git status never calls tsp and preserves exit code.
+    resetLogs();
+    const statusRes = runWrap(["status"], { env: { FAKE_GIT_EXIT: "42" } });
+    assert.equal(statusRes.status, 42);
+    assert.equal(existsSync(tspLog), false, "plain git status must not invoke tsp");
+    assert.match(readFileSync(gitLog, "utf8"), /ARG:\[status\]/);
+
+    // 2. Arguments with spaces and newlines, plus stdin passed through unchanged.
+    resetLogs();
+    const weirdArg = "hello world\nline two";
+    const stdinRes = runWrap(["hash-object", "-w", "--stdin", weirdArg], {
+      env: { FAKE_GIT_READ_STDIN: "1" },
+      input: "stdin-line-1\nstdin-line-2\n",
+    });
+    assert.equal(stdinRes.status, 0);
+    const gitOut = readFileSync(gitLog, "utf8");
+    assert.ok(gitOut.includes(`ARG:[${weirdArg}]`), `arg with newline lost:\n${gitOut}`);
+    assert.ok(gitOut.includes("stdin-line-1\nstdin-line-2\n"), `stdin lost:\n${gitOut}`);
+
+    // 3. Push from a script file, `git -C dir push`, background push, gh-like child process.
+    resetLogs();
+    const script = join(base, "run-push.sh");
+    writeExec(script, "#!/bin/sh\ngit -C some-dir push origin feat\n(git push origin bg) &\nwait\nsh -c 'git push origin gh'\n");
+    const scriptRes = spawnSync("/bin/sh", [script], { env: { ...wrapEnv, FAKE_TSP_EXIT: "0" }, encoding: "utf8" });
+    assert.equal(scriptRes.status, 0, scriptRes.stderr);
+    const tspOut = readFileSync(tspLog, "utf8");
+    assert.equal((tspOut.match(/TAR:\[push-guard\]/g) ?? []).length, 3, `expected 3 guarded pushes:\n${tspOut}`);
+    assert.ok(!tspOut.includes(`TSP_PATH=${inst.dir}`), `wrapper dir must be stripped from tsp PATH:\n${tspOut}`);
+    assert.ok(!tspOut.includes(`:${inst.dir}`), `wrapper dir must not appear anywhere in tsp PATH:\n${tspOut}`);
+
+    // 4. Block (exit 1): does not invoke git and prints block stderr.
+    resetLogs();
+    const blk = runWrap(["push", "origin", "feat"], { env: { FAKE_TSP_EXIT: "1", FAKE_TSP_STDERR: "tsp: push blocked" } });
+    assert.equal(blk.status, 1);
+    assert.match(blk.stderr, /tsp: push blocked/);
+    assert.equal(existsSync(gitLog), false, "blocked push must not invoke real git");
+
+    // 5. Internal error (exit 2 without old-tsp usage): fails closed without running git.
+    resetLogs();
+    const errRes = runWrap(["push", "origin", "feat"], { env: { FAKE_TSP_EXIT: "2", FAKE_TSP_STDERR: "tsp: publish-guard internal error: boom" } });
+    assert.equal(errRes.status, 2);
+    assert.match(errRes.stderr, /internal error: boom/);
+    assert.equal(existsSync(gitLog), false, "internal error must not invoke real git");
+
+    // 6. Warning (exit 0 with stderr): prints warning and runs real git.
+    resetLogs();
+    const warnRes = runWrap(["push", "origin", "feat"], { env: { FAKE_TSP_EXIT: "0", FAKE_TSP_STDERR: "tsp: warning — uncovered" } });
+    assert.equal(warnRes.status, 0);
+    assert.match(warnRes.stderr, /tsp: warning — uncovered/);
+    assert.equal(existsSync(gitLog), true);
+
+    // 7. Old tsp (exit 2 with Usage of findings:): warns once and execs real git.
+    resetLogs();
+    const old1 = runWrap(["push", "origin", "feat"], { env: { FAKE_TSP_EXIT: "2", FAKE_TSP_STDERR: "Usage of findings:\n  tsp findings record" } });
+    const old2 = runWrap(["push", "origin", "feat"], { env: { FAKE_TSP_EXIT: "2", FAKE_TSP_STDERR: "Usage of findings:\n  tsp findings record" } });
+    assert.equal(old1.status, 0);
+    assert.equal(old2.status, 0);
+    assert.match(old1.stderr, /does not support findings push-guard/);
+    assert.equal(old2.stderr, "", "old tsp warning must be emitted only once");
+    assert.equal((readFileSync(gitLog, "utf8").match(/CALL/g) ?? []).length, 2);
+
+    // 8. Missing tsp: warns once and execs real git.
+    const missHome = join(base, "miss-home");
+    const missEnv = { TSP_HOME: missHome, PATH: `${fakeBin}:/usr/bin:/bin` };
+    const missInst = installGitWrapper({ env: missEnv, tspBin: join(base, "no-such-tsp"), platform: "linux" });
+    resetLogs();
+    const m1 = spawnSync(missInst.path, ["push", "origin", "feat"], { env: missEnv, encoding: "utf8" });
+    const m2 = spawnSync(missInst.path, ["push", "origin", "feat"], { env: missEnv, encoding: "utf8" });
+    assert.equal(m1.status, 0);
+    assert.equal(m2.status, 0);
+    assert.match(m1.stderr, /tsp binary not found/);
+    assert.equal(m2.stderr, "", "missing tsp warning must be emitted only once");
+    assert.equal((readFileSync(gitLog, "utf8").match(/CALL/g) ?? []).length, 2);
+
+    // 9. Nested wrappers (another copy + symlink before real git) cannot loop.
+    const nestA = join(base, "nest-a");
+    const nestB = join(base, "nest-b");
+    mkdirSync(nestA, { recursive: true });
+    mkdirSync(nestB, { recursive: true });
+    writeExec(join(nestA, "git"), buildGitWrapper({ wrapperDir: nestA, tspPath: fakeTsp }));
+    symlinkSync(inst.path, join(nestB, "git"));
+    resetLogs();
+    const nestRes = spawnSync(join(nestA, "git"), ["status"], {
+      env: { PATH: `${nestB}:${nestA}:${inst.dir}:${fakeBin}:/usr/bin:/bin` },
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.equal(nestRes.status, 0, nestRes.stderr);
+    assert.equal((readFileSync(gitLog, "utf8").match(/CALL/g) ?? []).length, 1);
+
+    // 10. Signals preserved (SIGTERM terminates exec'd fake git).
+    const sigChild = spawn(inst.path, ["status"], { env: { ...wrapEnv, FAKE_GIT_SLEEP: "30" } });
+    await new Promise((r) => setTimeout(r, 100));
+    sigChild.kill("SIGTERM");
+    const sigExit = await new Promise((resolve) => sigChild.once("exit", (code, signal) => resolve({ code, signal })));
+    assert.equal(sigExit.signal, "SIGTERM", `expected SIGTERM, got ${JSON.stringify(sigExit)}`);
+
+    // 11. Real git: branch named push, commit -m push, stash push, log --grep push.
+    const realRepo = join(base, "real-repo");
+    mkdirSync(realRepo, { recursive: true });
+    const realEnv = { PATH: `${inst.dir}:${join(REAL_GIT, "..")}:/usr/bin:/bin`, GIT_AUTHOR_NAME: "T", GIT_AUTHOR_EMAIL: "t@e", GIT_COMMITTER_NAME: "T", GIT_COMMITTER_EMAIL: "t@e" };
+    const rgit = (args) => spawnSync(inst.path, args, { cwd: realRepo, env: realEnv, encoding: "utf8" });
+    assert.equal(rgit(["init", "-q", "-b", "main"]).status, 0);
+    writeFileSync(join(realRepo, "f.txt"), "one\n");
+    assert.equal(rgit(["add", "f.txt"]).status, 0);
+    assert.equal(rgit(["commit", "-qm", "push"]).status, 0);
+    assert.equal(rgit(["log", "--grep", "push", "--oneline"]).status, 0);
+    writeFileSync(join(realRepo, "f.txt"), "two\n");
+    assert.equal(rgit(["stash", "push", "-m", "wip"]).status, 0);
+    assert.equal(rgit(["stash", "pop", "-q"]).status, 0);
+    assert.equal(rgit(["checkout", "-q", "-b", "push"]).status, 0);
+    assert.equal(rgit(["rev-parse", "--abbrev-ref", "HEAD"]).stdout.trim(), "push");
+
+    // 12. Real git + real push-guard check: commit -m push, stash push, log --grep push stay non-push.
+    const realTspBin = join(base, "tsp");
+    const buildRes = spawnSync("go", ["build", "-o", realTspBin, "./cmd/tsp"], { encoding: "utf8" });
+    assert.equal(buildRes.status, 0, buildRes.stderr);
+    const rgHome = join(base, "rg-home");
+    const rgEnv = { ...realEnv, TSP_HOME: rgHome, TSP_GENTLE_OBSERVATION: "" };
+    const rgInst = installGitWrapper({ env: rgEnv, tspBin: realTspBin, platform: "linux" });
+    assert.equal(rgInst.installed, true);
+    writeFileSync(join(realRepo, ".tsp.json"), '{"gate":"always"}\n');
+    const rg = (args) => spawnSync(rgInst.path, args, { cwd: realRepo, env: rgEnv, encoding: "utf8" });
+    assert.equal(rg(["add", ".tsp.json", "f.txt"]).status, 0);
+    assert.equal(rg(["commit", "-qm", "push"]).status, 0);
+    assert.equal(rg(["log", "--grep", "push", "--oneline"]).status, 0);
+    writeFileSync(join(realRepo, "f.txt"), "three\n");
+    assert.equal(rg(["stash", "push", "-m", "wip"]).status, 0);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("publish-guard: relative PATH entry or relative tspBin embeds an absolute path so push from another cwd still checks coverage", () => {
+  const base = makeTempDir("tsp-pg-rel-");
+  const prevCwd = process.cwd();
+  try {
+    const relDir = join(base, "relbin");
+    const otherDir = join(base, "other-cwd");
+    const fakeBin = join(base, "fake-bin");
+    mkdirSync(relDir, { recursive: true });
+    mkdirSync(otherDir, { recursive: true });
+    mkdirSync(fakeBin, { recursive: true });
+    writeExec(join(fakeBin, "git"), "#!/bin/sh\nexit 0\n");
+    const fakeTsp = join(relDir, "tsp");
+    writeExec(fakeTsp, "#!/bin/sh\nprintf 'tsp: blocked\\n' >&2\nexit 1\n");
+
+    process.chdir(base);
+    const envPath = { TSP_HOME: join(base, "home1"), PATH: `relbin:${fakeBin}:/usr/bin:/bin` };
+    const instPath = installGitWrapper({ env: envPath, platform: "linux" });
+    assert.equal(instPath.installed, true);
+    assert.ok(readFileSync(instPath.path, "utf8").includes(`tsp_bin=${posixQuote(fakeTsp)}`), "wrapper should embed absolute path for relative PATH entry");
+    const res1 = spawnSync(instPath.path, ["push", "origin", "feat"], { cwd: otherDir, env: envPath, encoding: "utf8" });
+    assert.equal(res1.status, 1, `expected block from other cwd, got ${res1.status} stderr=${res1.stderr}`);
+
+    const envRelBin = { TSP_HOME: join(base, "home2"), PATH: `${fakeBin}:/usr/bin:/bin` };
+    const instRelBin = installGitWrapper({ env: envRelBin, tspBin: "./relbin/tsp", platform: "linux" });
+    assert.equal(instRelBin.installed, true);
+    assert.ok(readFileSync(instRelBin.path, "utf8").includes(`tsp_bin=${posixQuote(fakeTsp)}`), "wrapper should embed absolute path for relative tspBin");
+    const res2 = spawnSync(instRelBin.path, ["push", "origin", "feat"], { cwd: otherDir, env: envRelBin, encoding: "utf8" });
+    assert.equal(res2.status, 1, `expected block from other cwd, got ${res2.status} stderr=${res2.stderr}`);
+  } finally {
+    process.chdir(prevCwd);
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("publish-guard F37: per-config wrapper dirs isolate sessions, scope Gentle observation to push-guard only, and refresh PATH on late detection", async () => {
+  const base = makeTempDir("tsp-pg-f37-");
+  try {
+    const tspHome = join(base, "state");
+    const fakeBin = join(base, "fake-bin");
+    const tspDirA = join(base, "tsp-a");
+    const tspDirB = join(base, "tsp-b");
+    mkdirSync(fakeBin, { recursive: true });
+    mkdirSync(tspDirA, { recursive: true });
+    mkdirSync(tspDirB, { recursive: true });
+
+    const gitEnvLog = join(base, "git-env.log");
+    const tspEnvLog = join(base, "tsp-env.log");
+    writeExec(join(fakeBin, "git"), `#!/bin/sh
+printf 'GIT_OBS=%s LEGACY=%s\\n' "\${TSP_GENTLE_OBSERVATION-<unset>}" "\${TPP_GENTLE_OBSERVATION-<unset>}" >> ${posixQuote(gitEnvLog)}
+exit 0
+`);
+    writeExec(join(tspDirA, "tsp"), `#!/bin/sh
+printf 'TSP_A_OBS=%s LEGACY=%s ARGS=%s\\n' "\${TSP_GENTLE_OBSERVATION-<unset>}" "\${TPP_GENTLE_OBSERVATION-<unset>}" "$*" >> ${posixQuote(tspEnvLog)}
+exit 0
+`);
+    writeExec(join(tspDirB, "tsp"), `#!/bin/sh
+printf 'TSP_B_OBS=%s LEGACY=%s ARGS=%s\\n' "\${TSP_GENTLE_OBSERVATION-<unset>}" "\${TPP_GENTLE_OBSERVATION-<unset>}" "$*" >> ${posixQuote(tspEnvLog)}
+exit 0
+`);
+
+    const wrapperRoot = gitWrapperDir({ TSP_HOME: tspHome });
+    // Session A: Gentle observed, tspA.
+    const envA = { TSP_HOME: tspHome, PATH: `${tspDirA}:${fakeBin}:/usr/bin:/bin` };
+    const instA = installGitWrapper({ env: envA, gentleObserved: true, platform: "linux" });
+    // Session B: Gentle NOT observed, tspB.
+    const envB = { TSP_HOME: tspHome, PATH: `${tspDirB}:${fakeBin}:/usr/bin:/bin` };
+    const instB = installGitWrapper({ env: envB, gentleObserved: false, platform: "linux" });
+
+    assert.equal(dirname(instA.dir), wrapperRoot, "session A wrapper lives in hashed subdir");
+    assert.equal(dirname(instB.dir), wrapperRoot, "session B wrapper lives in hashed subdir");
+    assert.notEqual(instA.dir, instB.dir, "distinct configs must not overwrite each other");
+    assert.equal(existsSync(instA.path), true);
+    assert.equal(existsSync(instB.path), true);
+    assert.equal(envA.TSP_GENTLE_OBSERVATION, undefined, "session env must not gain observation var");
+    assert.equal(envB.TSP_GENTLE_OBSERVATION, undefined, "session env must not gain observation var");
+
+    // Wrapper A sets canonical observation ONLY for push-guard, never for git.
+    rmSync(gitEnvLog, { force: true });
+    rmSync(tspEnvLog, { force: true });
+    spawnSync(instA.path, ["push", "origin", "feat"], { env: { ...envA }, encoding: "utf8" });
+    assert.match(readFileSync(tspEnvLog, "utf8"), /TSP_A_OBS=pi-session-gentle-active/);
+    assert.match(readFileSync(gitEnvLog, "utf8"), /GIT_OBS=<unset> LEGACY=<unset>/);
+
+    // Wrapper B removes inherited observation ONLY for push-guard, never mutating git's env.
+    rmSync(gitEnvLog, { force: true });
+    rmSync(tspEnvLog, { force: true });
+    spawnSync(instB.path, ["push", "origin", "feat"], {
+      env: { ...envB, TSP_GENTLE_OBSERVATION: "pi-session-gentle-active", TPP_GENTLE_OBSERVATION: "pi-session-gentle-active" },
+      encoding: "utf8",
+    });
+    assert.match(readFileSync(tspEnvLog, "utf8"), /TSP_B_OBS=<unset> LEGACY=<unset>/);
+    assert.match(readFileSync(gitEnvLog, "utf8"), /GIT_OBS=pi-session-gentle-active LEGACY=pi-session-gentle-active/);
+
+    // Plain built-in commands never spawn tsp, while unknown subcommands (possible aliases) do.
+    rmSync(tspEnvLog, { force: true });
+    spawnSync(instA.path, ["status"], { env: { ...envA }, encoding: "utf8" });
+    spawnSync(instA.path, ["commit", "-m", "push"], { env: { ...envA }, encoding: "utf8" });
+    assert.equal(existsSync(tspEnvLog), false, "plain built-ins must not spawn tsp");
+    spawnSync(instA.path, ["p", "origin", "feat"], { env: { ...envA }, encoding: "utf8" });
+    assert.match(readFileSync(tspEnvLog, "utf8"), /ARGS=findings push-guard -- p origin feat/);
+
+    // Stripping old flat wrapper dir and hashed wrapper dirs keeps PATH from growing on refresh.
+    const lateHome = join(base, "late");
+    const lateRoot = gitWrapperDir({ TSP_HOME: lateHome });
+    const tools = [];
+    const lateEnv = { TSP_HOME: lateHome, PATH: `${lateRoot}:${tspDirA}:${fakeBin}:/usr/bin:/bin` };
+    const h = offerHarness({ env: lateEnv, tools });
+    await h.start("startup");
+    const firstDir = lateEnv.PATH.split(":")[0];
+    assert.equal(dirname(firstDir), lateRoot);
+    assert.ok(!lateEnv.PATH.split(":").includes(lateRoot), "old flat wrapper dir must be stripped");
+
+    // Gentle becomes observable after session_start; next turn refreshes wrapper without growing PATH.
+    tools.push({ name: "gentle_odd_phase" });
+    await h.run("hi", []);
+    const secondDir = lateEnv.PATH.split(":")[0];
+    assert.equal(dirname(secondDir), lateRoot);
+    assert.notEqual(secondDir, firstDir, "wrapper dir must change when Gentle becomes observable");
+    assert.equal(lateEnv.PATH.split(":").filter((p) => p === lateRoot || dirname(p) === lateRoot).length, 1, "PATH must hold exactly one wrapper dir");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
   }
 });
 
