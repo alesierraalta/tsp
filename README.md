@@ -655,7 +655,9 @@ with `tsp feedback --mark-reviewed <token>`. Reports appended after that snapsho
 `tsp feedback --summary` is all-history and cursor-neutral. Opt into the headless loop with
 `tsp feature enable headless-loop`: without a UI, a TSP run then keeps going (fix, round, record, and the commit
 request) up to twice the loop's round limit. It is off by default because the hard23 A/B read flat recall at +91%
-cost. Opt into usage telemetry with `tsp feature enable telemetry`: tsp then appends one local JSON line per
+cost. Opt into the one-time second pass with `tsp feature enable second-pass`: after round 1 of a loop,
+`tsp findings next` answers `tsp` once over the unchanged code (listing the open recorded witnesses) before asking for
+any fix and also when round 1 found nothing; it is off by default until a product-arm reading decides. Opt into usage telemetry with `tsp feature enable telemetry`: tsp then appends one local JSON line per
 run and per host report to `<state root>/telemetry/events.jsonl` — counts, durations, versions, flag names and
 salted pseudonyms, never code, prompts, finding text, flag values, positional arguments or paths. It is off by
 default, and while it is off nothing is written and no telemetry directory is created. The envelope, every
@@ -1013,7 +1015,10 @@ on the model's judgement. Run it after `tsp findings record`:
   next round attacks only that change and what it affects (the answer supplies a
   `git --literal-pathspecs diff <since> <base> -- <paths>` command with every argument quoted, so a
   filename is neither a shell program nor Git pathspec magic); every
-  earlier finding is reviewed again anyway, so a regression anywhere still shows.
+  earlier finding is reviewed again anyway, so a regression anywhere still shows. With the opt-in
+  `second-pass` feature enabled, `tsp findings next` also answers `tsp` once right after round 1
+  (`scope: null`, before any fix and also when round 1 found nothing), listing the open recorded witnesses
+  so the agent looks for defects they do not cover and treats finding none as a valid result.
 - `done` (exit 0): the last round ran on exactly the current code, everything it and earlier rounds
   found is settled, every test in the suites the loop ran passes (a witness the user kept as
   `wontfix` is named in the notes instead, and so is a recorded suite that now runs no test), and the
@@ -1065,7 +1070,10 @@ in either order.
 What is measured and what is not: on hard23, a second TSP pass after the agent's own fix found
 real defects in 7 of 56 runs, including regressions the fix introduced, while repeating passes over
 unchanged code found nothing new and multiplied the tests that fail on correct code — which is why
-later rounds attack only the last fix. Rounds 3 and later and the stop rule itself have not been
+later rounds attack only the last fix. A later 2026-12-22 bench reading (`tsp bench run --rounds 2`)
+on 214 non-LLM cases caught more defects (229 to 263 of 321 inside the two-round runs) while also
+raising agent time, cost and red-on-fixed tests (51 to 71), which is why `second-pass` is opt-in and
+off by default until the product path is measured. Rounds 3 and later and the stop rule itself have not been
 measured. The loop re-runs only the suites its rounds wrote tests in; the rest of the project's
 tests are not re-run by it.
 

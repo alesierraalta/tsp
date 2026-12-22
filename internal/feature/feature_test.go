@@ -11,8 +11,8 @@ import (
 
 func TestAllDeclaresEveryFeatureWithItsDefault(t *testing.T) {
 	features := All()
-	if len(features) != 4 {
-		t.Fatalf("All returned %d features, want 4", len(features))
+	if len(features) != 5 {
+		t.Fatalf("All returned %d features, want 5", len(features))
 	}
 	feedback := features[0]
 	if feedback.ID != "feedback" || feedback.Title != "Feedback" || feedback.Default {
@@ -24,7 +24,7 @@ func TestAllDeclaresEveryFeatureWithItsDefault(t *testing.T) {
 	if !strings.Contains(feedback.Help, "anonymized") || !strings.Contains(feedback.Help, "two local files") {
 		t.Fatalf("help = %q, want anonymization and local-file safety", feedback.Help)
 	}
-	// All's declared order: feedback, telemetry, auto-run, headless-loop.
+	// All's declared order: feedback, telemetry, auto-run, headless-loop, second-pass.
 	autoRun := features[2]
 	if autoRun.ID != "auto-run" || autoRun.Title != "Automatic TSP run" || !autoRun.Default {
 		t.Fatalf("feature = %+v, want auto-run on by default so an existing session keeps behaving as before", autoRun)
@@ -61,6 +61,38 @@ func TestAllDeclaresEveryFeatureWithItsDefault(t *testing.T) {
 	}
 	if !strings.Contains(headless.Preview, "twice") {
 		t.Fatalf("preview = %q, want the bound stated", headless.Preview)
+	}
+	secondPass := features[4]
+	if secondPass.ID != "second-pass" || secondPass.Title != "Second pass" || secondPass.Default {
+		t.Fatalf("feature = %+v, want second-pass off by default", secondPass)
+	}
+	if secondPass.Prompt == "" || secondPass.Help == "" || secondPass.Preview == "" {
+		t.Fatalf("second-pass is missing its prompt, help or preview: %+v", secondPass)
+	}
+}
+
+func TestSecondPassIsOffWithoutAnEntryAndRoundTrips(t *testing.T) {
+	t.Setenv("TSP_HOME", t.TempDir())
+
+	enabled, err := Enabled("second-pass")
+	if err != nil {
+		t.Fatalf("Enabled: %v", err)
+	}
+	if enabled {
+		t.Fatal("second-pass is on without a persisted entry, which would spend a second round on every loop by default")
+	}
+
+	if _, err := Set("second-pass", true); err != nil {
+		t.Fatalf("Set true: %v", err)
+	}
+	if enabled, err = Enabled("second-pass"); err != nil || !enabled {
+		t.Fatalf("Enabled after true = %v, %v; want enabled", enabled, err)
+	}
+	if _, err := Set("second-pass", false); err != nil {
+		t.Fatalf("Set false: %v", err)
+	}
+	if enabled, err = Enabled("second-pass"); err != nil || enabled {
+		t.Fatalf("Enabled after false = %v, %v; want disabled", enabled, err)
 	}
 }
 

@@ -112,6 +112,9 @@ answers `done` or `stop`:
   (use the exact `git --literal-pathspecs diff <since> <base> -- <paths>` command in the answer) and everything that
   change affects. Do not re-attack code
   it did not touch: a pass over unchanged code makes tests that fail on correct code, not defects.
+  The one exception is the opt-in `second-pass` round after round 1 (`scope` is `null`), where the
+  answer lists the open recorded witnesses: keep those tests, look for defects they do not cover, and treat
+  finding none as a valid result.
   `tsp findings record` refuses a dirty tree: commit the round's tests before recording, then run
   `tsp findings next`.
 - **`done`** (exit 0) — the loop converged. Report the rounds it took and every rejected finding with
