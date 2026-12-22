@@ -35,7 +35,7 @@ func agyAgent(ctx context.Context, ws string, key Key, opts Options) (AgentResul
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	started := time.Now()
 	err := runBounded(cmd)
-	ar := ParseAgyStream(bytes.NewReader(out.Bytes()))
+	ar := parseAgyStream(bytes.NewReader(out.Bytes()), runnerSkillScope(RunnerAgy, ws, opts.ConfigDir))
 	ar.OutsideWorkspacePaths = outsideWorkspacePaths(ws, ar.OutsideWorkspacePaths, agyOwnedRoots(opts, tmp)...)
 	if ar.DurationMS == 0 {
 		ar.DurationMS = time.Since(started).Milliseconds()
@@ -68,7 +68,12 @@ func agyArgs(key Key, opts Options) []string {
 // ParseAgyStream counts completed tool actions, not num_turns (which counts user turns).
 // The result status is authoritative: Antigravity can exit zero on authentication failure.
 func ParseAgyStream(r io.Reader) AgentResult {
+	return parseAgyStream(r, skillScope{})
+}
+
+func parseAgyStream(r io.Reader, scope skillScope) AgentResult {
 	var out AgentResult
+	reads := newSkillReadTracker(scope)
 	done := false
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 1024*1024), 64*1024*1024)
@@ -77,9 +82,10 @@ func ParseAgyStream(r io.Reader) AgentResult {
 			Event          string `json:"event"`
 			ConversationID string `json:"conversation_id"`
 			Step           struct {
-				State string          `json:"state"`
-				Type  string          `json:"step_type"`
-				Args  json.RawMessage `json:"args"`
+				State    string          `json:"state"`
+				Type     string          `json:"step_type"`
+				ToolName string          `json:"tool_name"`
+				Args     json.RawMessage `json:"args"`
 			} `json:"step_update"`
 			Result struct {
 				ConversationID string  `json:"conversation_id"`
@@ -96,9 +102,13 @@ func ParseAgyStream(r io.Reader) AgentResult {
 			out.SessionID = ev.ConversationID
 		}
 		switch ev.Event {
+		case "init":
+			reads.markRecognized()
 		case "step_update":
+			reads.markRecognized()
 			if ev.Step.Type == "tool" && ev.Step.State == "DONE" {
 				out.Turns++
+				reads.addToolCall(ev.Step.ToolName, ev.Step.Args)
 				for _, p := range extractPathCandidates(ev.Step.Args) {
 					if !slices.Contains(out.OutsideWorkspacePaths, p) {
 						out.OutsideWorkspacePaths = append(out.OutsideWorkspacePaths, p)
@@ -106,6 +116,7 @@ func ParseAgyStream(r io.Reader) AgentResult {
 				}
 			}
 		case "result":
+			reads.markRecognized()
 			done = true
 			if out.SessionID == "" {
 				out.SessionID = ev.Result.ConversationID
@@ -130,6 +141,7 @@ func ParseAgyStream(r io.Reader) AgentResult {
 		out.IsError = true
 		out.ErrorText = "agy stream: " + err.Error()
 	}
+	out.SkillReads = reads.result(sc.Err())
 	return out
 }
 

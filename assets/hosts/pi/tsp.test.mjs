@@ -1165,6 +1165,23 @@ test("the loop's notes reach the user with a round, so what the loop did not hol
   assert.deepEqual(h.sent, ["haz el TSP — round 2 of 5 of the TSP loop"]);
 });
 
+test("a second-pass tsp answer with no scope relays the witness list as a round continuation", async () => {
+  const message = "round 2 of 5 of the TSP loop: Earlier rounds of this task left these tests failing on the unmodified code; each pins a defect:\n- example.invalid/sample.TestPromise\nKeep those tests as they are and do not pin the same defects again: look for defects they do not cover. Finding no new defect is a valid result.\nThen run `tsp findings record` and `tsp findings next`.";
+  const secondPass = { stdout: JSON.stringify({ next: "tsp", round: 2, max_rounds: 5, scope: null, items: [{ id: "F1", status: "open" }], review: "review 1", reason: "round 2 of 5 — second pass over code round 1 did not change", message, notes: [] }), stderr: "", code: 1 };
+  const fix = { stdout: JSON.stringify({ next: "fix", round: 2, max_rounds: 5, scope: null, items: [{ id: "F1" }, { id: "F2" }], review: "review 2", reason: "round 2 of 5 left 2 items unsettled", message: "F1 open\nF2 open", notes: [] }), stderr: "", code: 1 };
+  const replies = [secondPass, fix];
+  const h = offerHarness({ findings: { get next() { return replies.shift(); } } });
+  await h.run("haz el TSP", []);
+  assert.deepEqual(h.sent, [`haz el TSP — ${message}`]);
+  assert.match(h.sent[0], /example\.invalid\/sample\.TestPromise/);
+  assert.match(h.sent[0], /Finding no new defect is a valid result\./);
+  assert.deepEqual(h.notes, [{ message: "review 1\nround 2 of 5 — second pass over code round 1 did not change", type: "info" }]);
+  const before = h.calls.length;
+  await h.run(h.sent[0], [["edit", "other_test.go"]]);
+  assert.deepEqual(h.calls.slice(before).map((c) => c.argv.slice(0, 2)), [["findings", "record"], ["findings", "next"], ["plan", "count"], ["feedback", "--template"]]);
+  assert.equal(h.sent[1], "The TSP loop found defects to settle.\n\nF1 open\nF2 open");
+});
+
 test("the notice shows every finding's review line, and for an end the whole message the agent is no longer sent", async () => {
   const done = { stdout: JSON.stringify({ next: "done", review: "review 5 on feat/x: 0 fixed, 0 open, 0 new, 0 regressed", lines: ["F1 fixed a_test.go TestA — A holds", "F2 rejected b_test.go TestB — not promised"], reason: "converged after 2 rounds: 1 fixed, 1 rejected, 0 wontfix", message: "converged after 2 rounds: 1 fixed, 1 rejected, 0 wontfix\nF2 rejected b_test.go TestB — not promised\nnot measured: probe arch: no rules", notes: ["not measured: probe arch: no rules"] }), stderr: "", code: 0 };
   const h = offerHarness({ findings: { next: done } });

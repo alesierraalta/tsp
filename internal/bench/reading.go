@@ -472,6 +472,7 @@ func planlessSummary(a Aggregate) string {
 	b.WriteString(indexSection(a))
 	b.WriteString(missSection(a))
 	b.WriteString(routerSection(a))
+	b.WriteString(skillReadsSection(a))
 	return b.String()
 }
 

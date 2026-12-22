@@ -20,6 +20,7 @@ type AgentResult struct {
 	ErrorText             string   `json:"error_text,omitempty"`
 	Tokens                Tokens   `json:"tokens,omitzero"`
 	OutsideWorkspacePaths []string `json:"outside_workspace_paths,omitempty"`
+	SkillReads            []string `json:"skill_reads"`
 	Raw                   string   `json:"-"` // tail of the raw stream, written to agent.log for diagnosis
 	// Transcript is the whole stream, kept compressed beside the result: the tail in agent.log loses the
 	// run's exploration, which is where a reading has to look to say what its turns were spent on.
@@ -57,7 +58,12 @@ func (t Tokens) CacheHitRate() float64 {
 // ParseStream keeps the last "result" event of a stream-json transcript; every other line is
 // ignored, including lines that are not JSON, so a partial stream still yields what it has.
 func ParseStream(r io.Reader) AgentResult {
+	return parseStream(r, skillScope{})
+}
+
+func parseStream(r io.Reader, scope skillScope) AgentResult {
 	var out AgentResult
+	reads := newSkillReadTracker(scope)
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 1024*1024), 64*1024*1024)
 	for sc.Scan() {
@@ -74,6 +80,13 @@ func ParseStream(r io.Reader) AgentResult {
 			SessionID  string  `json:"session_id"`
 			IsError    bool    `json:"is_error"`
 			Subtype    string  `json:"subtype"`
+			Message    struct {
+				Content []struct {
+					Type  string          `json:"type"`
+					Name  string          `json:"name"`
+					Input json.RawMessage `json:"input"`
+				} `json:"content"`
+			} `json:"message"`
 		}
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
 			continue
@@ -81,7 +94,18 @@ func ParseStream(r io.Reader) AgentResult {
 		if ev.SessionID != "" && out.SessionID == "" {
 			out.SessionID = ev.SessionID
 		}
-		if ev.Type == "result" {
+		switch ev.Type {
+		case "system", "user":
+			reads.markRecognized()
+		case "assistant":
+			reads.markRecognized()
+			for _, c := range ev.Message.Content {
+				if c.Type == "tool_use" {
+					reads.addToolCall(c.Name, c.Input)
+				}
+			}
+		case "result":
+			reads.markRecognized()
 			out.Result, out.CostUSD, out.Turns, out.DurationMS = ev.Result, ev.CostUSD, ev.Turns, ev.DurationMS
 			// A result event can carry an error instead of an answer; the exit code alone does not say so.
 			if ev.IsError || strings.HasPrefix(ev.Subtype, "error") {
@@ -93,5 +117,6 @@ func ParseStream(r io.Reader) AgentResult {
 			}
 		}
 	}
+	out.SkillReads = reads.result(sc.Err())
 	return out
 }

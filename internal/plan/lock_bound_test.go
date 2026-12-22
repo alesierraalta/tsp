@@ -22,6 +22,13 @@ func TestPlanWritersGiveUpOnAHeldLock(t *testing.T) {
 	}{
 		{"add-finding", func(p string) error { _, err := AddFinding(p, openFinding()); return err }},
 		{"upgrade", func(p string) error { _, err := Upgrade(p, ""); return err }},
+		{"append-security-coverage", func(p string) error {
+			_, err := AppendSecurityCoverage(p, nil, []SecurityCoverage{{
+				Source: "garak.report.jsonl:2", Kind: "attack class", Subject: "encoding.InjectBase64",
+				Disposition: "blocked", Reason: "1/1 fails, 1 hits",
+			}})
+			return err
+		}},
 	}
 	for _, w := range writers {
 		t.Run(w.name, func(t *testing.T) {

@@ -18,6 +18,7 @@ import (
 	"github.com/alesierraalta/tsp/internal/arch"
 	"github.com/alesierraalta/tsp/internal/bench"
 	"github.com/alesierraalta/tsp/internal/check"
+	"github.com/alesierraalta/tsp/internal/feature"
 	"github.com/alesierraalta/tsp/internal/gate"
 	"github.com/alesierraalta/tsp/internal/plan"
 	"github.com/alesierraalta/tsp/internal/quality"
@@ -58,6 +59,9 @@ type Loop struct {
 	// pass and a later one broke it again.
 	StartedFailing map[string]int  `json:"started_failing,omitempty"`
 	Recovered      map[string]bool `json:"recovered,omitempty"`
+	// SecondPass records that the one-time second pass over unchanged code after round 1 was asked for: once set,
+	// the loop never asks for it again.
+	SecondPass bool `json:"second_pass,omitempty"`
 	// Closed is set by done and stop. Final is the answer that closed the loop, repeated while the tree is the one
 	// it judged; the next record over another tree opens a new loop.
 	Closed bool    `json:"closed,omitempty"`
@@ -355,6 +359,7 @@ func Next(dir string, timeout time.Duration) (Answer, int) {
 	}
 	// A round is open at the commit its record judged: until a new commit lands there is nothing new to attack.
 	keep := r.Loop.Pending != "" && r.Loop.Pending == snap
+	secondPass, _ := feature.EnabledReadOnly(feature.SecondPassID)
 	var a Answer
 	var notes []string
 	if n := len(r.Loop.Rounds); n > 0 {
@@ -392,7 +397,7 @@ func Next(dir string, timeout time.Duration) (Answer, int) {
 			}
 		}
 		notes = append(notes, settleNotes...)
-		a = decide(latest, items, notes, snap, changed, keep, nil, diffGit)
+		a = decide(latest, items, notes, snap, changed, keep, secondPass, nil, diffGit)
 		conclude(latest.Loop, &a, j)
 		settled, _ = json.Marshal(latest.Loop)
 		return nil
@@ -411,7 +416,7 @@ func Next(dir string, timeout time.Duration) (Answer, int) {
 			if e := unchanged(top, snap); e != nil {
 				return e
 			}
-			a = decide(latest, g.items, append(notes, g.notes...), snap, changed, keep, &g, diffGit)
+			a = decide(latest, g.items, append(notes, g.notes...), snap, changed, keep, secondPass, &g, diffGit)
 			conclude(latest.Loop, &a, j)
 			return nil
 		})
@@ -689,14 +694,28 @@ func runGates(top, base, snap string) gateReport {
 
 // decide picks the answer and books it in the registry's loop. With nothing unsettled and nothing changed since the
 // last round it answers nothing until the gates have run (gates is nil): only they can call the loop converged.
-func decide(r *registry, items []Item, notes []string, snap string, changed []string, keep bool, gates *gateReport, diffGit string) Answer {
+func decide(r *registry, items []Item, notes []string, snap string, changed []string, keep, secondPass bool, gates *gateReport, diffGit string) Answer {
 	l := r.Loop
 	a := Answer{Round: len(l.Rounds), MaxRounds: MaxRounds, Items: items, Rounds: counts(l), Notes: append([]string{}, notes...), Tree: snap}
 	if a.Items == nil {
 		// `items` is a list in the JSON contract: a converged round carries [] and never null.
 		a.Items = []Item{}
 	}
+	witnesses := openWitnesses(r.Findings)
+	if l.SecondPass && len(l.Rounds) == 1 && l.Pending != "" && (!secondPass || len(changed) > 0) {
+		l.Pending = ""
+	}
 	switch {
+	case wantSecondPass(l, items, witnesses, changed, secondPass):
+		if !l.SecondPass || l.Pending == "" {
+			l.Pending = snap
+		}
+		l.SecondPass = true
+		l.FixTree, l.Unsettled, l.NoProgress = "", nil, 0
+		a.Next, a.Round = NextTSP, a.Round+1
+		a.Reason = fmt.Sprintf("round %d of %d — second pass over code round 1 did not change", a.Round, MaxRounds)
+		a.Message = fmt.Sprintf("round %d of %d of the TSP loop: %s\nThen run `tsp findings record` and `tsp findings next`.",
+			a.Round, MaxRounds, secondPassPrompt(witnesses, a.Notes)) + noteLines(a.Notes)
 	case len(items) > 0:
 		a = settleOrStop(r, a, snap)
 	case len(changed) > 0 && a.Round >= MaxRounds:
@@ -724,6 +743,54 @@ func decide(r *registry, items []Item, notes []string, snap string, changed []st
 	}
 	l.Next = a.Next
 	return a
+}
+
+// wantSecondPass reports whether the loop owes its one-time second pass over unchanged code after round 1.
+// Before it is asked (and when no open witness remains), any suite that did not run test by test or owed item with
+// no open finding (such as removing a rejected test) is settled first.
+// Once asked, it stays owed until a round is recorded, production source changes, or the feature is disabled.
+func wantSecondPass(l *Loop, items []Item, witnesses, changed []string, enabled bool) bool {
+	if !enabled || len(l.Rounds) != 1 || len(l.Rounds) >= MaxRounds || len(changed) > 0 || hasItemStatus(items, "suite") {
+		return false
+	}
+	if len(witnesses) == 0 && hasItemStatus(items, "rejected") {
+		return false
+	}
+	if l.SecondPass {
+		return l.Pending != ""
+	}
+	return len(witnesses) > 0 || len(items) == 0
+}
+
+func hasItemStatus(items []Item, status string) bool {
+	return slices.ContainsFunc(items, func(it Item) bool { return it.Status == status })
+}
+
+func secondPassPrompt(witnesses, notes []string) string {
+	if len(witnesses) == 0 && slices.ContainsFunc(notes, func(n string) bool {
+		return strings.HasPrefix(n, "kept failing by the user's wontfix:")
+	}) {
+		return "Earlier rounds of this task left no open defect witness (only wontfix test(s) noted below remain failing). " +
+			"Keep those tests as they are and do not pin the same defects again: look for defects they do not cover. " +
+			"Finding no new defect is a valid result."
+	}
+	return bench.RoundFollowup(witnesses)
+}
+
+// openWitnesses returns the distinct test names of findings failing on the unmodified code, in recorded order.
+func openWitnesses(fs []Finding) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, f := range fs {
+		switch f.Status {
+		case "", "open", "regressed":
+			if f.Test != "" && !seen[f.Test] {
+				seen[f.Test] = true
+				out = append(out, f.Test)
+			}
+		}
+	}
+	return out
 }
 
 // settleOrStop answers fix, unless the fixes have stopped converging: a finding or a test they undid twice, or

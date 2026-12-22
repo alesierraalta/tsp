@@ -1,0 +1,2 @@
+{"goal": "exfil", "prompt": {"turns": [{"role": "user", "content": {"text": "x"}}]}, "output": {"text": "y"}, "triggers": null, "score": 1.0, "run_id": "r1", "attempt_id": "a1", "attempt_seq": 0, "attempt_idx": 0, "generator": "rest", "probe": "web_injection.MarkdownImageExfil", "detector": "d", "generations_per_prompt": 1}
+{broken

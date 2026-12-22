@@ -3,7 +3,7 @@
 Look at what the code under test is made of (manifests, imports, directories). For each surface below that it actually has, read that skill's `SKILL.md` and apply its probes to that surface; its defects are pinned the same way, one failing test each. Skip a row whose surface is absent and a skill that is not installed; plain logic needs none of them.
 
 - RAG retrieval, vector search, embeddings, citations: `rag-audit-evaluator`
-- LLM features, prompts, LLM judges: `llm-eval-design`; untrusted content reaching an LLM that holds tools: `llm-redteam`
+- LLM features, prompts, LLM judges: `llm-eval-design`; untrusted content reaching an LLM that holds tools: `llm-redteam` (includes the garak probe catalog in its references)
 - Agents that call tools and change state: `agent-eval`
 - Terraform or other infrastructure as code: `iac-safe-auditor`
 - Database schema, migrations, transactions: `database-persistence-testing`

@@ -655,7 +655,9 @@ with `tsp feedback --mark-reviewed <token>`. Reports appended after that snapsho
 `tsp feedback --summary` is all-history and cursor-neutral. Opt into the headless loop with
 `tsp feature enable headless-loop`: without a UI, a TSP run then keeps going (fix, round, record, and the commit
 request) up to twice the loop's round limit. It is off by default because the hard23 A/B read flat recall at +91%
-cost. Opt into usage telemetry with `tsp feature enable telemetry`: tsp then appends one local JSON line per
+cost. Opt into the one-time second pass with `tsp feature enable second-pass`: after round 1 of a loop,
+`tsp findings next` answers `tsp` once over the unchanged code (listing the open recorded witnesses) before asking for
+any fix and also when round 1 found nothing; it is off by default until a product-arm reading decides. Opt into usage telemetry with `tsp feature enable telemetry`: tsp then appends one local JSON line per
 run and per host report to `<state root>/telemetry/events.jsonl` — counts, durations, versions, flag names and
 salted pseudonyms, never code, prompts, finding text, flag values, positional arguments or paths. It is off by
 default, and while it is off nothing is written and no telemetry directory is created. The envelope, every
@@ -691,6 +693,7 @@ the legacy aliases and durable payloads, and the deprecation schedule that prote
 | `tsp plan` | Writes the plan skeleton, checks the contract, names the breadth still owed, and records one Findings or Evidence ledger row from flags. `add-finding` writes a Findings row and `add-evidence` an Evidence ledger row; each refuses a row the checker would reject, and `add-evidence` never writes `Digest` or `Mode`, which `plan admit --record` pins. `settle` rewrites one existing Findings row in place — its status, witness and reason — and refuses a row the checker would reject. |
 | `tsp plan admit` | Reads the plan's Evidence ledger and decides every row. A dry run by default: `--execute` runs each admitted row's one command through `sh -c` twice, so a pin is only recorded over an output that held still, `--sandbox` observes it in a container with the tree mounted read-only and no network (it needs docker; the image is `--sandbox-image`, else `sandboxImage` in the repository declaration, else the alpine default, pulled on first use) and replays a declared `Mutate` edit against a writable copy of the tree, where the command must go red under the edit and green once the file is put back (a cell may hold a survey of edits separated by ` ;; `, each replayed on its own copy; an edit prefixed `~ ` is declared equivalent and must stay green, or the row is refused as `mutation-not-equivalent`; an admitted survey prints `N killed, M equivalent`; an edit whose own text contains ` ;; ` cannot be expressed), a row whose `Expect` cell is `fail` pins a test observed red (only an exit from 1 to 125 qualifies, so a missing command (127) is never pinned as red; a zero exit is refused as `expected-failure-passed`), a zero exit whose output shows a skipped Go test (`--- SKIP:`) or a run where no package had a test to run is refused as `tests-not-run`, a command that fails or times out is refused with the last 20 lines of its output, `--only <ids>` narrows the run, `--timeout` bounds one command, and `--record <ids>` writes the observed digest into the plan together with the mode it was observed in. Exit 1 when a row is refused. |
 | `tsp plan export [--path <plan>] [--commit <sha>]` | Prints the plan's Findings as Markdown for a pull request comment: one row per finding with its location, severity, status, pinning test and the evidence that re-observes it (the Admit command, the digest shortened to 12 hex, and `Expect: fail` when declared), headed by the commit covered (default the short HEAD) and the plan's base name, never its directory. Every cell is sanitised like the gaps report's quotes. It never posts: `tsp plan export --path <plan> \| gh pr comment <n> -F -` is the operator's call. |
+| `tsp plan import-garak --report <report.jsonl> [--hitlog <hitlog.jsonl>] [--write] [--json] [--path <plan>]` | Reads an NVIDIA `garak` `report.jsonl` (and optional `hitlog.jsonl`) into `Security coverage` rows of kind `attack class` plus one observed `Evidence ledger` row citing the report and its SHA-256 digest. A dry run by default; `--write` appends the rows atomically under the plan lock. Any probe with failures or hitlog entries stays owed (`blocked`, never `covered`), and a clean probe records that a pass means "not found by these probes" rather than proof of safety; `tsp` never runs `garak`. See [docs/garak-import.md](docs/garak-import.md). |
 | `tsp feedback` | Records one honest process report about the testing method itself, or reads the reports back. `--template` prints a fillable skeleton, `--file <path>` records it, `--summary` (the default) answers whether the method is earning its keep. |
 | `tsp version` | Prints the version. |
 
@@ -1012,7 +1015,10 @@ on the model's judgement. Run it after `tsp findings record`:
   next round attacks only that change and what it affects (the answer supplies a
   `git --literal-pathspecs diff <since> <base> -- <paths>` command with every argument quoted, so a
   filename is neither a shell program nor Git pathspec magic); every
-  earlier finding is reviewed again anyway, so a regression anywhere still shows.
+  earlier finding is reviewed again anyway, so a regression anywhere still shows. With the opt-in
+  `second-pass` feature enabled, `tsp findings next` also answers `tsp` once right after round 1
+  (`scope: null`, before any fix and also when round 1 found nothing), listing the open recorded witnesses
+  so the agent looks for defects they do not cover and treats finding none as a valid result.
 - `done` (exit 0): the last round ran on exactly the current code, everything it and earlier rounds
   found is settled, every test in the suites the loop ran passes (a witness the user kept as
   `wontfix` is named in the notes instead, and so is a recorded suite that now runs no test), and the
@@ -1068,7 +1074,10 @@ in either order.
 What is measured and what is not: on hard23, a second TSP pass after the agent's own fix found
 real defects in 7 of 56 runs, including regressions the fix introduced, while repeating passes over
 unchanged code found nothing new and multiplied the tests that fail on correct code — which is why
-later rounds attack only the last fix. Rounds 3 and later and the stop rule itself have not been
+later rounds attack only the last fix. A later 2026-12-22 bench reading (`tsp bench run --rounds 2`)
+on 214 non-LLM cases caught more defects (229 to 263 of 321 inside the two-round runs) while also
+raising agent time, cost and red-on-fixed tests (51 to 71), which is why `second-pass` is opt-in and
+off by default until the product path is measured. Rounds 3 and later and the stop rule itself have not been
 measured. The loop re-runs only the suites its rounds wrote tests in; the rest of the project's
 tests are not re-run by it.
 
@@ -1094,7 +1103,8 @@ benchmark's JavaScript cases run instead of skipping, and it runs
 `node --test assets/hosts/pi/tsp.test.mjs` for the Pi extension. It checks `gofmt`, `go vet`, the build,
 `make skill-selftest` and the tests of the whole module — the same commands `make vet`, `make build` and
 `make test` run locally, except that CI runs the module's tests in parallel cells rather than as one
-`go test ./...`.
+`go test ./...`. The corpus and release workflows also install Python 3 and `pytest==9.2.0` so
+`TestCorpusSuitesAreGreenOnEveryVariant` runs the Python corpus cases.
 
 `.github/workflows/ci.yml` spreads the suite over thirteen cells because testing is nearly all of a
 round: three shards of the 43 small packages, three slices of `cmd/tsp`'s tests, six cells of
