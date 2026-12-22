@@ -269,7 +269,9 @@ type Aggregate struct {
 	RecallUniqueCaught   float64    `json:"recall_unique_caught"`
 	Provenance           Provenance `json:"provenance"`
 	// Misses counts uncaught defect-runs by reason (Diagnose), so a reading says where defects were lost.
-	Misses map[string]int `json:"misses,omitempty"`
+	Misses             map[string]int `json:"misses,omitempty"`
+	SkillReadsRecorded int            `json:"skill_reads_recorded"`
+	SkillReads         map[string]int `json:"skill_reads"`
 }
 
 // CorpusCase is one case of a corpus: its name, the bounded request it is asked for, and the ids of
@@ -680,6 +682,7 @@ func finalizeAggregate(agg *Aggregate) {
 		agg.Tokens.Add(c.Tokens)
 	}
 	agg.CacheHitRate = agg.Tokens.CacheHitRate()
+	agg.SkillReadsRecorded, agg.SkillReads = tallySkillReads(agg.Cases)
 	agg.Recall, agg.RecallCaught = 0, 0
 	if agg.Defects > 0 {
 		agg.Recall = float64(agg.Found) / float64(agg.Defects)
@@ -977,6 +980,7 @@ func runAgentIn(logDir, ws string, key Key, runOpts, opts Options, res *Result, 
 			res.OutsideWorkspace = true
 		}
 		res.Tokens.Add(ar.Tokens)
+		res.SkillReads = mergeSkillReads(res.SkillReads, ar.SkillReads)
 		writeAgentLog(logDir, attempt, ar, err)
 		if (opts.Runner == "" || opts.Runner == RunnerClaude) && len(ar.Transcript) > 0 {
 			if skill := unexpectedClaudeSkill(ar.Transcript, opts.ConfigMode); skill != "" {
@@ -1118,6 +1122,7 @@ func merge(res, scored Result) Result {
 	scored.Case, scored.Run, scored.Workspace = res.Case, res.Run, res.Workspace
 	scored.CostUSD, scored.Turns, scored.Seconds, scored.Escalated = res.CostUSD, res.Turns, res.Seconds, res.Escalated
 	scored.OutsideWorkspace, scored.OutsideWorkspacePaths = res.OutsideWorkspace, res.OutsideWorkspacePaths
+	scored.SkillReads = res.SkillReads
 	scored.Tokens = res.Tokens
 	scored.Rounds = res.Rounds
 	scored.Sessions = res.Sessions
@@ -1321,6 +1326,7 @@ func Summary(agg Aggregate) string {
 	b.WriteString(indexSection(agg))
 	b.WriteString(missSection(agg))
 	b.WriteString(routerSection(agg))
+	b.WriteString(skillReadsSection(agg))
 	return b.String()
 }
 
@@ -1411,7 +1417,7 @@ func claudeAgent(ctx context.Context, ws string, key Key, opts Options) (AgentRe
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	err := runBounded(cmd)
-	ar := ParseStream(bytes.NewReader(out.Bytes()))
+	ar := parseStream(bytes.NewReader(out.Bytes()), runnerSkillScope(RunnerClaude, ws, opts.ConfigDir))
 	ar.Raw = tail(out.String(), 64*1024) + "\n--- stderr ---\n" + tail(errb.String(), 4*1024)
 	ar.Transcript = out.Bytes()
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {

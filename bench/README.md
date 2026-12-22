@@ -290,6 +290,19 @@ message and every retry), and the aggregate adds `cache_hit_rate`, the share of 
 cache: `cache_read / (input + cache_read)`. A runner whose stream reports no usage writes neither
 field, so a missing `tokens` means not recorded, never zero.
 
+Each `result.json` also records `skill_reads`, the sorted unique paths (relative to the runner's
+installed skills directory, e.g. `test-strategy/SKILL.md`) opened by read tool calls or shell commands
+during the run. Paths are matched against the runner's configured skills directory (for Pi, including
+the absolute entries in `settings.json`), never files inside the workspace under test (such as
+`assets/skills/...` in own-history cases). Relative paths resolve against the workspace and are not
+counted, so a shell command like `cd <skills dir> && cat test-strategy/SKILL.md` is not detected. The
+aggregate records `skill_reads_recorded` (runs whose transcript was parsed with a known config
+directory) and `skill_reads` (per-file run counts), and `summary.md` reports them. When a transcript
+cannot be parsed, no runner config directory is available, or the config directory has been deleted on
+re-parse, `skill_reads` is `null` and the summary prints `not recorded`, never zero; `[]` means the
+run was recorded and opened no installed skill file. Rescoring preserves the recorded `skill_reads`
+value from the original result.
+
 `--agent-config bench` builds a throwaway Claude configuration holding only the skill under test
 (the embedded `test-strategy`; the other embedded skills would ride every turn as catalog entries),
 with the operator's credentials copied in. A case then measures the skills rather than whatever
