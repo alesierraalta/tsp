@@ -173,3 +173,117 @@ func TestSkillFilesNotRecorded(t *testing.T) {
 		t.Fatalf("markdown must say 'not recorded' when one arm has no skill reads:\n%s", md)
 	}
 }
+
+// Defect: a raw pipe in a family, case or file name splits a Markdown table cell in two. Cell
+// values must be escaped so the printed tables keep their shape.
+func TestMarkdownEscapesPipeInFamilyMoverAndSkillFileNames(t *testing.T) {
+	before := metricAggregate(
+		Result{Case: "m|v", Total: 2, Caught: 0, Found: 0, PlanFound: true, Family: "sec|urity", SkillReads: []string{"x|y/SKILL.md"}},
+		familyCase("b", "sec|urity", 2, 1), familyCase("c", "sec|urity", 2, 1),
+		familyCase("d", "sec|urity", 2, 1), familyCase("e", "sec|urity", 2, 1),
+		familyCase("f", "sec|urity", 2, 1),
+	)
+	after := metricAggregate(
+		Result{Case: "m|v", Total: 2, Caught: 2, Found: 2, PlanFound: true, Family: "sec|urity", SkillReads: []string{"x|y/SKILL.md"}},
+		familyCase("b", "sec|urity", 2, 1), familyCase("c", "sec|urity", 2, 1),
+		familyCase("d", "sec|urity", 2, 1), familyCase("e", "sec|urity", 2, 1),
+		familyCase("f", "sec|urity", 2, 1),
+	)
+	cmp := compareDirs(t, before, after)
+	md := cmp.Markdown()
+	for _, want := range []string{"| sec\\|urity |", "| m\\|v |", "| x\\|y/SKILL.md |"} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("markdown must escape the pipe in %q so the table keeps its shape:\n%s", want, md)
+		}
+	}
+}
+
+// Defect: control cases have no keyed defect and no declared family, so grouping them publishes
+// a phantom "unclassified" family row of zeros in every comparison. familyTotals in reading.go
+// keeps controls out of the family split; the comparison must too.
+func TestFamiliesExcludesControlCasesFromSplit(t *testing.T) {
+	before := metricAggregate(
+		familyCase("a", "time", 2, 1), familyCase("b", "time", 2, 1), familyCase("c", "time", 2, 1),
+		familyCase("d", "time", 2, 1), familyCase("e", "time", 2, 1),
+		controlCase("ctrl1", 0), controlCase("ctrl2", 1),
+	)
+	after := metricAggregate(
+		familyCase("a", "time", 2, 1), familyCase("b", "time", 2, 1), familyCase("c", "time", 2, 1),
+		familyCase("d", "time", 2, 1), familyCase("e", "time", 2, 1),
+		controlCase("ctrl1", 0), controlCase("ctrl2", 1),
+	)
+	cmp := compareDirs(t, before, after)
+	md := cmp.Markdown()
+	if strings.Contains(md, "| unclassified |") {
+		t.Fatalf("a family made only of control cases must not publish an unclassified row:\n%s", md)
+	}
+}
+
+// Guard: a defect case that predates families still belongs in the unclassified bucket, with its
+// own counts — only control-only groups disappear.
+func TestFamiliesKeepsUnclassifiedDefectCases(t *testing.T) {
+	before := metricAggregate(
+		familyCase("a", "time", 2, 1), familyCase("b", "time", 2, 1), familyCase("c", "time", 2, 1),
+		familyCase("d", "time", 2, 1), familyCase("e", "time", 2, 1),
+		defectCase("old", 2, 1, 1),
+	)
+	after := metricAggregate(
+		familyCase("a", "time", 2, 1), familyCase("b", "time", 2, 1), familyCase("c", "time", 2, 1),
+		familyCase("d", "time", 2, 1), familyCase("e", "time", 2, 1),
+		defectCase("old", 2, 2, 2),
+	)
+	cmp := compareDirs(t, before, after)
+	md := cmp.Markdown()
+	if !strings.Contains(md, "| unclassified | 1 | 2 | 1/2 | 2/2 |") {
+		t.Fatalf("the defect case without a family must appear in unclassified with its counts:\n%s", md)
+	}
+}
+
+// Defect: when the two readings disagree on a case's family (one arm predates families, or a key
+// changed), the case silently leaves the family split and the table shows rows of zeros with no
+// explanation. The page must say how many cases the split leaves out.
+func TestFamiliesDisclosesCasesWithDifferentFamilyBetweenArms(t *testing.T) {
+	before := metricAggregate(
+		familyCase("a", "time", 2, 1), familyCase("b", "security", 2, 1), familyCase("c", "security", 2, 1),
+		familyCase("d", "security", 2, 1), familyCase("e", "security", 2, 1), familyCase("f", "security", 2, 1),
+	)
+	after := metricAggregate(
+		familyCase("a", "security", 2, 1), familyCase("b", "security", 2, 1), familyCase("c", "security", 2, 1),
+		familyCase("d", "security", 2, 1), familyCase("e", "security", 2, 1), familyCase("f", "security", 2, 1),
+	)
+	cmp := compareDirs(t, before, after)
+	md := cmp.Markdown()
+	if !strings.Contains(md, "whose family differs between the two readings") {
+		t.Fatalf("the families section must disclose the cases whose family differs between the arms:\n%s", md)
+	}
+}
+
+// Defect: the family bootstrap must print the same bounds every time a pair of readings is
+// compared — the seed is fixed for exactly that. compareFamily ranged the case map directly, so
+// Go's randomized map order fed a different case order into the resampling and the printed
+// intervals moved between runs of the same comparison.
+func TestFamilyIntervalIsDeterministicAcrossRuns(t *testing.T) {
+	beforeCases := make([]Result, 0, 12)
+	afterCases := make([]Result, 0, 12)
+	for i := 0; i < 12; i++ {
+		name := string(rune('a' + i))
+		// Varied totals keep the resampled differences fine-grained: with equal denominators
+		// the draws take so few distinct values that the printed bounds cannot move.
+		beforeCases = append(beforeCases, familyCase(name, "time", 10+i, i%3))
+		afterCases = append(afterCases, familyCase(name, "time", 10+i, (i+1)%3))
+	}
+	before := metricAggregate(beforeCases...)
+	after := metricAggregate(afterCases...)
+	first := compareDirs(t, before, after)
+	second := compareDirs(t, before, after)
+	if len(first.Families) != len(second.Families) {
+		t.Fatalf("family count differs between runs: %d vs %d", len(first.Families), len(second.Families))
+	}
+	for i := range first.Families {
+		f1, f2 := first.Families[i], second.Families[i]
+		if f1.Low != f2.Low || f1.High != f2.High || f1.AdjLow != f2.AdjLow || f1.AdjHigh != f2.AdjHigh {
+			t.Fatalf("family %q interval not deterministic: run 1 [%+.4f, %+.4f] adj [%+.4f, %+.4f], run 2 [%+.4f, %+.4f] adj [%+.4f, %+.4f]",
+				f1.Name, f1.Low, f1.High, f1.AdjLow, f1.AdjHigh, f2.Low, f2.High, f2.AdjLow, f2.AdjHigh)
+		}
+	}
+}
