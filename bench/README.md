@@ -284,11 +284,22 @@ another matter: cases are independent, so `--concurrency N` runs N of them side 
 run takes about as long as its slowest case instead of the sum of all of them. In the four runs
 measured so far the sum was 26 to 39 minutes and the slowest single case was 5.4 minutes.
 
-The `pi` runner also records the tokens behind that cost. Each `result.json` and the aggregate carry
-`tokens` (`input`, `output`, `cache_read`, `cache_write`, `reasoning`, summed over every assistant
-message and every retry), and the aggregate adds `cache_hit_rate`, the share of the prompt served from
-cache: `cache_read / (input + cache_read)`. A runner whose stream reports no usage writes neither
-field, so a missing `tokens` means not recorded, never zero.
+The `claude`, `codex` and `pi` runners record the tokens behind that cost; `agy` reports none. Each
+`result.json` and the aggregate carry `tokens` (`input`, `output`, `cache_read`, `cache_write`,
+`reasoning`, summed over every assistant message and every retry; `claude` also splits `cache_write`
+into `cache_write_5m` and `cache_write_1h` by lifetime), and the aggregate adds `cache_hit_rate`, the
+share of the whole prompt served from cache: `cache_read / (input + cache_read + cache_write)`, with
+`input` the prompt tokens neither read from nor written to cache, one definition across runners. A
+runner whose stream reports no usage writes no `tokens` or `cache_hit_rate` field, so a missing field
+means not recorded, never zero; a recorded zero is written with explicit zeros, and the aggregate's
+`tokens_recorded` says how many runs recorded usage, so a partial sum is never read as a total.
+`summary.md` prints the same in a Tokens section. The formula changed with usage metrics version 2,
+recorded in the provenance and the history row: a reading written before the field exists reads as
+version 1, and `bench compare` says the rates are not comparable instead of comparing an old rate
+with a new one. Usage can also be recovered from kept transcripts without calling a model: `bench
+rescore` re-reads each run's `transcript-<n>.jsonl.gz` files and fills in the usage its result never
+recorded, writing only under `<results>/rescored/`; a run whose transcript is missing or unreadable
+stays not recorded.
 
 Each `result.json` also records `skill_reads`, the sorted unique paths (relative to the runner's
 installed skills directory, e.g. `test-strategy/SKILL.md`) opened by read tool calls or shell commands

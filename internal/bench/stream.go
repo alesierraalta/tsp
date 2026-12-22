@@ -27,32 +27,86 @@ type AgentResult struct {
 	Transcript []byte `json:"-"`
 }
 
-// Tokens counts what the model read and wrote over a run. Input is the prompt the provider charged in full and
-// CacheRead the prompt it served from cache; a runner whose stream reports no usage leaves every counter zero, and
-// the json tags omit it, so a reading cannot mistake "not recorded" for "nothing spent".
+// UsageMetricsVersion identifies the meaning of the token counters and the cache hit rate. Version 1
+// computed the hit rate as cache_read / (input + cache_read) and left input undefined across runners;
+// version 2 computes cache_read / (input + cache_read + cache_write), with input the prompt tokens
+// neither read from nor written to cache, one definition across runners.
+const UsageMetricsVersion = 2
+
+// Tokens counts what the model read and wrote over a run. Input is the prompt tokens neither read from
+// nor written to cache, CacheRead the prompt served from cache and CacheWrite the prompt written to it
+// (CacheWrite5m/CacheWrite1h split that by lifetime when the runner reports one). A runner whose stream
+// reports no usage leaves every counter zero, and the json tag omits it, so a reading cannot mistake
+// "not recorded" for "nothing spent": a recorded zero still writes the field, with explicit zeros.
+// Recorded is the in-memory marker for that; HasUsage also reads older results, which carry counters
+// but no marker.
 type Tokens struct {
-	Input      int64 `json:"input"`
-	Output     int64 `json:"output"`
-	CacheRead  int64 `json:"cache_read"`
-	CacheWrite int64 `json:"cache_write"`
-	Reasoning  int64 `json:"reasoning"`
+	Recorded     bool  `json:"-"`
+	Input        int64 `json:"input"`
+	Output       int64 `json:"output"`
+	CacheRead    int64 `json:"cache_read"`
+	CacheWrite   int64 `json:"cache_write"`
+	CacheWrite5m int64 `json:"cache_write_5m,omitempty"`
+	CacheWrite1h int64 `json:"cache_write_1h,omitempty"`
+	Reasoning    int64 `json:"reasoning"`
 }
 
 // Add folds o into t.
 func (t *Tokens) Add(o Tokens) {
+	t.Recorded = t.Recorded || o.Recorded
 	t.Input += o.Input
 	t.Output += o.Output
 	t.CacheRead += o.CacheRead
 	t.CacheWrite += o.CacheWrite
+	t.CacheWrite5m += o.CacheWrite5m
+	t.CacheWrite1h += o.CacheWrite1h
 	t.Reasoning += o.Reasoning
 }
 
-// CacheHitRate is the share of the prompt served from cache, 0 when no prompt was counted.
+// HasUsage reports whether the run's stream reported usage at all: Recorded marks a stream that
+// reported it even with every counter zero, and any counter marks a Tokens read from an older
+// result.json, which predates the marker.
+func (t Tokens) HasUsage() bool {
+	return t.Recorded || t.Input != 0 || t.Output != 0 || t.CacheRead != 0 || t.CacheWrite != 0 || t.CacheWrite5m != 0 || t.CacheWrite1h != 0 || t.Reasoning != 0
+}
+
+// CacheHitRate is the share of the whole prompt served from cache: cache_read over input plus
+// cache_read plus cache_write, 0 when no prompt was counted.
 func (t Tokens) CacheHitRate() float64 {
-	if prompt := t.Input + t.CacheRead; prompt > 0 {
+	if prompt := t.Input + t.CacheRead + t.CacheWrite; prompt > 0 {
 		return float64(t.CacheRead) / float64(prompt)
 	}
 	return 0
+}
+
+// claudeUsage is the usage a Claude stream event reports. input_tokens already excludes the tokens the
+// cache read and wrote, so it is the input of the single definition; the cache writes split by
+// lifetime in cache_creation, and the thinking tokens in output_tokens_details are the reasoning.
+type claudeUsage struct {
+	InputTokens              int64 `json:"input_tokens"`
+	CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+	OutputTokens             int64 `json:"output_tokens"`
+	OutputTokensDetails      struct {
+		ThinkingTokens int64 `json:"thinking_tokens"`
+	} `json:"output_tokens_details"`
+	CacheCreation struct {
+		Ephemeral5mInputTokens int64 `json:"ephemeral_5m_input_tokens"`
+		Ephemeral1hInputTokens int64 `json:"ephemeral_1h_input_tokens"`
+	} `json:"cache_creation"`
+}
+
+func (u claudeUsage) tokens() Tokens {
+	return Tokens{
+		Recorded:     true,
+		Input:        u.InputTokens,
+		CacheRead:    u.CacheReadInputTokens,
+		CacheWrite:   u.CacheCreationInputTokens,
+		CacheWrite5m: u.CacheCreation.Ephemeral5mInputTokens,
+		CacheWrite1h: u.CacheCreation.Ephemeral1hInputTokens,
+		Output:       u.OutputTokens,
+		Reasoning:    u.OutputTokensDetails.ThinkingTokens,
+	}
 }
 
 // ParseStream keeps the last "result" event of a stream-json transcript; every other line is
@@ -64,6 +118,9 @@ func ParseStream(r io.Reader) AgentResult {
 func parseStream(r io.Reader, scope skillScope) AgentResult {
 	var out AgentResult
 	reads := newSkillReadTracker(scope)
+	var resultUsage *claudeUsage
+	var messageUsage []claudeUsage
+	seenMessage := map[string]bool{}
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 1024*1024), 64*1024*1024)
 	for sc.Scan() {
@@ -72,15 +129,18 @@ func parseStream(r io.Reader, scope skillScope) AgentResult {
 			continue
 		}
 		var ev struct {
-			Type       string  `json:"type"`
-			Result     string  `json:"result"`
-			CostUSD    float64 `json:"total_cost_usd"`
-			Turns      int     `json:"num_turns"`
-			DurationMS int64   `json:"duration_ms"`
-			SessionID  string  `json:"session_id"`
-			IsError    bool    `json:"is_error"`
-			Subtype    string  `json:"subtype"`
+			Type       string       `json:"type"`
+			Result     string       `json:"result"`
+			CostUSD    float64      `json:"total_cost_usd"`
+			Turns      int          `json:"num_turns"`
+			DurationMS int64        `json:"duration_ms"`
+			SessionID  string       `json:"session_id"`
+			IsError    bool         `json:"is_error"`
+			Subtype    string       `json:"subtype"`
+			Usage      *claudeUsage `json:"usage"`
 			Message    struct {
+				ID      string       `json:"id"`
+				Usage   *claudeUsage `json:"usage"`
 				Content []struct {
 					Type  string          `json:"type"`
 					Name  string          `json:"name"`
@@ -104,9 +164,17 @@ func parseStream(r io.Reader, scope skillScope) AgentResult {
 					reads.addToolCall(c.Name, c.Input)
 				}
 			}
+			// The stream repeats one message id with the same usage; each distinct id counts once.
+			if ev.Message.Usage != nil && (ev.Message.ID == "" || !seenMessage[ev.Message.ID]) {
+				seenMessage[ev.Message.ID] = true
+				messageUsage = append(messageUsage, *ev.Message.Usage)
+			}
 		case "result":
 			reads.markRecognized()
 			out.Result, out.CostUSD, out.Turns, out.DurationMS = ev.Result, ev.CostUSD, ev.Turns, ev.DurationMS
+			if ev.Usage != nil {
+				resultUsage = ev.Usage
+			}
 			// A result event can carry an error instead of an answer; the exit code alone does not say so.
 			if ev.IsError || strings.HasPrefix(ev.Subtype, "error") {
 				out.IsError = true
@@ -115,6 +183,16 @@ func parseStream(r io.Reader, scope skillScope) AgentResult {
 			if ev.SessionID != "" {
 				out.SessionID = ev.SessionID
 			}
+		}
+	}
+	// The result event carries the run's usage. A run that timed out before it has none, so the
+	// fallback sums the assistant messages, each distinct message id once.
+	switch {
+	case resultUsage != nil:
+		out.Tokens = resultUsage.tokens()
+	case len(messageUsage) > 0:
+		for _, u := range messageUsage {
+			out.Tokens.Add(u.tokens())
 		}
 	}
 	out.SkillReads = reads.result(sc.Err())

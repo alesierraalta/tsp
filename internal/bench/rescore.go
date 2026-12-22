@@ -1,11 +1,16 @@
 package bench
 
 import (
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -28,6 +33,12 @@ func Rescore(results string, lookup func(caseName string) (string, error), suite
 	for _, old := range orig.Cases {
 		res := old
 		agg.CostUSD += old.CostUSD
+		dir := filepath.Join(results, old.Case, fmt.Sprint(max(old.Run, 1)))
+		if !res.Tokens.HasUsage() {
+			// The result predates token recording: recover the usage the run's stream reported from
+			// its kept transcripts. A missing or unreadable transcript leaves it not recorded.
+			res.Tokens = recoverRunTokens(dir, effectiveRunner(orig.Provenance.Runner))
+		}
 		if old.Invalid || old.Failed {
 			agg.Cases = append(agg.Cases, res)
 			continue
@@ -40,7 +51,6 @@ func Rescore(results string, lookup func(caseName string) (string, error), suite
 		if err != nil {
 			return agg, fmt.Errorf("%s: %w", old.Case, err)
 		}
-		dir := filepath.Join(results, old.Case, fmt.Sprint(max(old.Run, 1)))
 		adj, err := runAdjudication(dir, old)
 		if err != nil {
 			return agg, fmt.Errorf("%s: %w", old.Case, err)
@@ -51,14 +61,14 @@ func Rescore(results string, lookup func(caseName string) (string, error), suite
 			if err != nil {
 				return agg, fmt.Errorf("%s: %w", old.Case, err)
 			}
-			res = merge(old, scored)
+			res = merge(res, scored)
 			res.Catch = Discriminate(caseDir, ws, key, suiteTimeout)
 		} else {
 			scored, err := ScorePlanFileWithAdjudication(filepath.Join(dir, "test-plan.md"), key, adj)
 			if err != nil {
 				return agg, fmt.Errorf("%s: %w", old.Case, err)
 			}
-			res = merge(old, scored)
+			res = merge(res, scored)
 			res.Catch = old.Catch // no workspace to re-check: the run's own verdict stands
 		}
 		res.Caught = res.Catch.Count()
@@ -116,4 +126,57 @@ func skillVersionOf(results string) string {
 		}
 	}
 	return ""
+}
+
+// transcriptAttempt names the attempt of a kept transcript file, transcript-<n>.jsonl.gz.
+var transcriptAttempt = regexp.MustCompile(`^transcript-(\d+)\.jsonl\.gz$`)
+
+// recoverRunTokens sums the usage a run's kept transcripts report, one attempt at a time with the
+// parser of the runner that produced them, the way the run summed its attempts. A run whose
+// transcripts are missing or unreadable keeps its usage not recorded: recovery never invents a number.
+func recoverRunTokens(dir, runner string) Tokens {
+	var total Tokens
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return total
+	}
+	var attempts []int
+	for _, e := range entries {
+		if m := transcriptAttempt.FindStringSubmatch(e.Name()); m != nil {
+			if n, err := strconv.Atoi(m[1]); err == nil {
+				attempts = append(attempts, n)
+			}
+		}
+	}
+	sort.Ints(attempts)
+	for _, n := range attempts {
+		f, err := os.Open(filepath.Join(dir, fmt.Sprintf("transcript-%d.jsonl.gz", n)))
+		if err != nil {
+			continue
+		}
+		zr, err := gzip.NewReader(f)
+		if err != nil {
+			_ = f.Close()
+			continue
+		}
+		total.Add(parseRunnerStream(runner, zr).Tokens)
+		_ = zr.Close()
+		_ = f.Close()
+	}
+	return total
+}
+
+// parseRunnerStream reads a kept transcript with the parser of the runner that produced it. agy's
+// stream reports no usage, so its parser leaves the tokens not recorded.
+func parseRunnerStream(runner string, r io.Reader) AgentResult {
+	switch runner {
+	case RunnerPi:
+		return parsePiStream(r, skillScope{})
+	case RunnerCodex:
+		return parseCodexStream(r, skillScope{})
+	case RunnerAgy:
+		return parseAgyStream(r, skillScope{})
+	default: // RunnerClaude, and an unknown runner reads as the bench's original runner
+		return parseStream(r, skillScope{})
+	}
 }

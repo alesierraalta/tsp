@@ -126,7 +126,7 @@ func TestRunRecordsProvenance(t *testing.T) {
 		t.Fatalf("exit code = %d", code)
 	}
 	p := agg.Provenance
-	if p.MetricsVersion != MetricsVersion || p.Model != "model-under-test" || p.Runner != RunnerPi || p.Runs != 2 || p.AgentConfig != ConfigBench {
+	if p.MetricsVersion != MetricsVersion || p.UsageMetricsVersion != UsageMetricsVersion || p.Model != "model-under-test" || p.Runner != RunnerPi || p.Runs != 2 || p.AgentConfig != ConfigBench {
 		t.Fatalf("provenance options = %+v", p)
 	}
 	if p.Cases != 2 {

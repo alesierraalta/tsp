@@ -73,6 +73,7 @@ func comparisonProvenance() Provenance {
 		MetricsVersion: MetricsVersion, Scorer: "scorer", Model: "model", Runner: RunnerPi,
 		SkillVersion: "skill", Corpus: "sha256:corpus", Cases: 1, Runs: 1,
 		AgentConfig: ConfigBench, Environment: "linux/amd64", SuiteTools: "node v1; go v1",
+		UsageMetricsVersion: UsageMetricsVersion,
 	}
 }
 
@@ -120,6 +121,29 @@ func TestCompareMetricsVersionRequiresRescore(t *testing.T) {
 		if !strings.Contains(strings.ToLower(err.Error()), want) {
 			t.Fatalf("error %q missing %q", err, want)
 		}
+	}
+}
+
+// The cache hit rate changed formula with usage metrics version 2. A comparison across the two
+// versions still shows every metric that did not change, and says the rate is not comparable
+// instead of comparing an old rate with a new one silently. A reading written before the column
+// exists reads as version 1, so it is disclosed the same way.
+func TestCompareNotesTheUsageMetricsVersionDifference(t *testing.T) {
+	before := comparisonProvenance()
+	before.UsageMetricsVersion = 0 // written before the column existed: reads as version 1
+	after := comparisonProvenance()
+	b := writeAggregate(t, filepath.Join(t.TempDir(), "before"), comparisonAggregate(before))
+	a := writeAggregate(t, filepath.Join(t.TempDir(), "after"), comparisonAggregate(after))
+	cmp, err := Compare(b, a)
+	if err != nil {
+		t.Fatalf("metrics that did not change must still compare: %v", err)
+	}
+	if len(cmp.Rows) != 1 {
+		t.Fatalf("rows = %d, want the case compared", len(cmp.Rows))
+	}
+	md := cmp.Markdown()
+	if !strings.Contains(md, "usage metrics version") || !strings.Contains(md, "not comparable") {
+		t.Fatalf("markdown must disclose the formula change:\n%s", md)
 	}
 }
 
