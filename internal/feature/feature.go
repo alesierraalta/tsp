@@ -22,6 +22,7 @@ type Feature struct {
 // The ids a caller may name without duplicating a declaration's string.
 const (
 	HeadlessLoopID = "headless-loop"
+	SecondPassID   = "second-pass"
 	TelemetryID    = "telemetry"
 )
 
@@ -60,6 +61,16 @@ var declarations = []Feature{
 		Prompt:  "¿Quieres que una sesión sin interfaz arregle y vuelva a verificar sola lo que TSP encuentre?",
 		Help:    "Driving fix, round and record with no UI costs more model turns: the loop is bounded at twice its round limit.",
 		Preview: "On, a session without a UI keeps driving the TSP loop itself: it sends the fix, round and record continuations (and asks the agent to commit), at most twice the loop's round limit per session, so it costs more model turns. Off, a session without a UI stops after the TSP run.",
+		Default: false,
+	},
+	{
+		// Opt-in: a second pass over unchanged code caught more defects in the bench reading (229 -> 263 of 321),
+		// but also increased agent time, cost and red-on-fixed tests, so it stays off until a product-arm reading decides.
+		ID:      SecondPassID,
+		Title:   "Second pass",
+		Prompt:  "¿Quieres que el bucle haga una segunda pasada sobre el código sin cambiar antes de pedir arreglos?",
+		Help:    "After round 1, runs one more pass over unchanged code (listing round 1's witnesses) before asking for any fix; costs an extra round.",
+		Preview: "On, tsp findings next answers tsp once after round 1 — before any fix and also when round 1 found nothing — listing the recorded witnesses and asking for defects they do not cover. It happens at most once per loop, counts as a round, respects MaxRounds, and is skipped if production source already changed. Off, the loop keeps today's behaviour.",
 		Default: false,
 	},
 }

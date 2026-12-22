@@ -21,10 +21,10 @@ type RoundResult struct {
 	Seconds      float64  `json:"seconds"`
 }
 
-// roundFollowup is what a later round is told: the tests earlier rounds left failing on the unmodified code, each
-// pinning a defect, so it looks for defects those tests do not cover. Finding nothing new is said to be a valid
-// answer, so asking for another round does not push the agent to invent a defect.
-func roundFollowup(witnesses []string) string {
+// RoundFollowup is what a second pass over unchanged code is told: the tests earlier rounds left failing on the
+// unmodified code, each pinning a defect, so it looks for defects those tests do not cover. Finding nothing new is
+// said to be a valid answer, so asking for another round does not push the agent to invent a defect.
+func RoundFollowup(witnesses []string) string {
 	if len(witnesses) == 0 {
 		return "An earlier round of this task left no test failing on the unmodified code, so no defect is pinned yet. " +
 			"Look again for defects the suite misses; finding none is a valid result."
@@ -38,6 +38,8 @@ func roundFollowup(witnesses []string) string {
 		"Finding no new defect is a valid result.")
 	return b.String()
 }
+
+func roundFollowup(witnesses []string) string { return RoundFollowup(witnesses) }
 
 // recordRound appends the round that just ended to res and returns its witnesses: the tests the workspace leaves
 // failing on the unmodified code, how many of them no earlier round left, what its tests catch, and the turns and
