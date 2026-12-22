@@ -1039,7 +1039,9 @@ drives the loop from it, and `lines` carries the review's line for every finding
 lives in the branch's registry. The loop judges commits, never a working tree: `tsp findings record`
 refuses a dirty tree with exit `3` (`commit required`, no round recorded), distinct from exit `2`
 (error), ignoring only TSP's own resolved plan path (`docs/testing/test-plan.md` or the declared
-`planPath`, never a declaration file, source file, or test file) when untracked or modified. In Pi,
+`planPath`) when it is a regular `.md` or `.markdown` file, neither production source nor a test
+file, and untracked or modified (a gitignored local `.tpp.json` declaring such a Markdown plan is
+accepted). In Pi,
 that refusal produces one warning in the UI and one commit request to the agent;
 a second dirty refusal stops the loop and names the paths that are still uncommitted. `next` refuses to judge a tree that changed or a commit that
 moved while it ran. Round one records `HEAD` against its parent;

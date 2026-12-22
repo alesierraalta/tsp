@@ -2390,7 +2390,7 @@ test("headless: a pending commit request survives a resume, so a reload does not
   const resumed = offerHarness({ hasUI: false, entries, findings: { record: { stdout: UNCOMMITTED_RECORD + "\n", stderr: "", code: 2 } } });
   await resumed.start("resume");
   await resumed.run(first.sent[0], []);
-  assert.deepEqual(resumed.sent, ["The TSP run finished: uncommitted changes remain after the commit request, so the loop stopped: tsp findings: the working tree has uncommitted changes: commit them, then record, so the loop judges a commit. Tell the user what this TSP run found, what it changed, and what remains."], "after a resume the unanswered request still ends the loop");
+  assert.deepEqual(resumed.sent, ["The TSP run finished: the dirty-tree refusal persisted after the commit request, so the loop stopped: tsp findings: the working tree has uncommitted changes: commit them, then record, so the loop judges a commit. Tell the user what this TSP run found, what it changed, and what remains."], "after a resume the unanswered request still ends the loop");
   assert.ok(loopErrors(resumed).some((e) => e.data.command === "commit-request-unanswered"));
 });
 

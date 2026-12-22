@@ -3132,7 +3132,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
           const remaining = stillChanged === undefined ? [] : [...stillChanged.files.keys()].sort();
           const why = remaining.length > 0
             ? `uncommitted paths remain after the commit request (${remaining.join(", ")}), so the loop stopped: ${step.refused}`
-            : `uncommitted changes remain after the commit request, so the loop stopped: ${step.refused}`;
+            : `the dirty-tree refusal persisted after the commit request, so the loop stopped: ${step.refused}`;
           endLoop("commit-request-unanswered", why);
           return;
         }

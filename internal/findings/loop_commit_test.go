@@ -194,26 +194,36 @@ func TestPlanFileDoesNotBlockRecordOrNext(t *testing.T) {
 	cases := []struct {
 		name      string
 		config    string
+		gitignore string
 		planPath  string
 		trackPlan bool
+		stageCfg  bool
 	}{
 		{name: "untracked default plan", planPath: "docs/testing/test-plan.md"},
 		{name: "modified tracked default plan", planPath: "docs/testing/test-plan.md", trackPlan: true},
-		{name: "untracked plan declared in .tpp.json", config: `{"planPath":"notes/my plan — año.md"}` + "\n", planPath: "notes/my plan — año.md"},
-		{name: "modified tracked plan declared in .tpp.json", config: `{"planPath":"notes/my plan — año.md"}` + "\n", planPath: "notes/my plan — año.md", trackPlan: true},
-		{name: "untracked non-ASCII default-like plan in .tpp.json", config: `{"planPath":"docs/testing/テスト計画.md"}` + "\n", planPath: "docs/testing/テスト計画.md"},
+		{name: "untracked plan declared in .tpp.json", config: `{"planPath":"notes/my plan — año.md"}` + "\n", planPath: "notes/my plan — año.md", stageCfg: true},
+		{name: "modified tracked plan declared in .tpp.json", config: `{"planPath":"notes/my plan — año.md"}` + "\n", planPath: "notes/my plan — año.md", trackPlan: true, stageCfg: true},
+		{name: "untracked non-ASCII default-like plan in .tpp.json", config: `{"planPath":"docs/testing/テスト計画.md"}` + "\n", planPath: "docs/testing/テスト計画.md", stageCfg: true},
+		{name: "uppercase .MARKDOWN extension", config: `{"planPath":"docs/testing/PLAN.MARKDOWN"}` + "\n", planPath: "docs/testing/PLAN.MARKDOWN", stageCfg: true},
+		{name: "gitignored uncommitted .tpp.json declaring a Markdown plan (r14)", config: `{"planPath":"docs/notes.md"}` + "\n", gitignore: ".tpp.json\n", planPath: "docs/notes.md"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			d := repo(t)
 			put(t, d, "value_test.go", redTest)
-			if tc.config != "" {
+			if tc.gitignore != "" {
+				put(t, d, ".gitignore", tc.gitignore)
+			}
+			if tc.config != "" && tc.stageCfg {
 				put(t, d, ".tpp.json", tc.config)
 			}
 			if tc.trackPlan {
 				put(t, d, tc.planPath, "# initial plan\n")
 			}
 			commitAll(t, d, "round one")
+			if tc.config != "" && !tc.stageCfg {
+				put(t, d, ".tpp.json", tc.config)
+			}
 			put(t, d, tc.planPath, "# updated plan\n")
 
 			out, code := findings.Record(d, "", "", wait)
@@ -224,6 +234,176 @@ func TestPlanFileDoesNotBlockRecordOrNext(t *testing.T) {
 			if code != 1 || a.Next != "fix" {
 				t.Fatalf("next exit=%d answer=%+v", code, a)
 			}
+		})
+	}
+}
+
+func TestPlanGuardRefusesNonMarkdownAndSpecialFiles(t *testing.T) {
+	wantRecord := "tsp findings: the working tree has uncommitted changes: commit them, then record, so the loop judges a commit\n"
+	wantNext := "the working tree has uncommitted changes: commit the fix, then run `tsp findings next`"
+	addSubmodule := func(subPath string) func(t *testing.T, d string) {
+		return func(t *testing.T, d string) {
+			t.Helper()
+			lib := t.TempDir()
+			command(t, lib, "git", "init", "-b", "main")
+			command(t, lib, "git", "config", "user.email", "test@example.invalid")
+			command(t, lib, "git", "config", "user.name", "Test")
+			put(t, lib, "fixture.txt", "one\n")
+			command(t, lib, "git", "add", ".")
+			command(t, lib, "git", "commit", "-qm", "library")
+			command(t, d, "git", "-c", "protocol.file.allow=always", "submodule", "add", lib, subPath)
+		}
+	}
+	cases := []struct {
+		name     string
+		planPath string
+		before   func(t *testing.T, d string)
+		dirty    func(t *testing.T, d string)
+	}{
+		{
+			name:     "package.json",
+			planPath: "package.json",
+			before:   func(t *testing.T, d string) { put(t, d, "package.json", "{}\n") },
+			dirty:    func(t *testing.T, d string) { put(t, d, "package.json", `{"scripts":{"test":"echo hi"}}`+"\n") },
+		},
+		{
+			name:     "go.mod",
+			planPath: "go.mod",
+			dirty: func(t *testing.T, d string) {
+				put(t, d, "go.mod", "module example.invalid/sample\n\ngo 1.22\n\n// dirty\n")
+			},
+		},
+		{
+			name:     "Makefile",
+			planPath: "Makefile",
+			before:   func(t *testing.T, d string) { put(t, d, "Makefile", "all:\n\t@true\n") },
+			dirty:    func(t *testing.T, d string) { put(t, d, "Makefile", "all:\n\t@false\n") },
+		},
+		{
+			name:     ".github/workflows/x.yml",
+			planPath: ".github/workflows/x.yml",
+			before:   func(t *testing.T, d string) { put(t, d, ".github/workflows/x.yml", "name: ci\n") },
+			dirty:    func(t *testing.T, d string) { put(t, d, ".github/workflows/x.yml", "name: ci-changed\n") },
+		},
+		{
+			name:     "docs/testing/value.test.js",
+			planPath: "docs/testing/value.test.js",
+			before:   func(t *testing.T, d string) { put(t, d, "docs/testing/value.test.js", "// test\n") },
+			dirty:    func(t *testing.T, d string) { put(t, d, "docs/testing/value.test.js", "// modified test\n") },
+		},
+		{
+			name:     "docs/testing/value.spec.ts",
+			planPath: "docs/testing/value.spec.ts",
+			before:   func(t *testing.T, d string) { put(t, d, "docs/testing/value.spec.ts", "// spec\n") },
+			dirty:    func(t *testing.T, d string) { put(t, d, "docs/testing/value.spec.ts", "// modified spec\n") },
+		},
+		{
+			name:     "testdata/value.test.js",
+			planPath: "testdata/value.test.js",
+			before:   func(t *testing.T, d string) { put(t, d, "testdata/value.test.js", "// test\n") },
+			dirty:    func(t *testing.T, d string) { put(t, d, "testdata/value.test.js", "// modified\n") },
+		},
+		{
+			name:     "vendor/value.spec.ts",
+			planPath: "vendor/value.spec.ts",
+			before:   func(t *testing.T, d string) { put(t, d, "vendor/value.spec.ts", "// spec\n") },
+			dirty:    func(t *testing.T, d string) { put(t, d, "vendor/value.spec.ts", "// modified\n") },
+		},
+		{
+			name:     "node_modules/value.test.js",
+			planPath: "node_modules/value.test.js",
+			before:   func(t *testing.T, d string) { put(t, d, "node_modules/value.test.js", "// test\n") },
+			dirty:    func(t *testing.T, d string) { put(t, d, "node_modules/value.test.js", "// modified\n") },
+		},
+		{
+			name:     "extensionless executable bin/run",
+			planPath: "bin/run",
+			before: func(t *testing.T, d string) {
+				put(t, d, "bin/run", "#!/bin/sh\nexit 0\n")
+				if err := os.Chmod(filepath.Join(d, "bin/run"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+			dirty: func(t *testing.T, d string) { put(t, d, "bin/run", "#!/bin/sh\nexit 1\n") },
+		},
+		{
+			name:     "untracked symlink plan-link.md",
+			planPath: "plan-link.md",
+			dirty: func(t *testing.T, d string) {
+				if err := os.Symlink("value.go", filepath.Join(d, "plan-link.md")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:     "staged symlink plan-link.md",
+			planPath: "plan-link.md",
+			dirty: func(t *testing.T, d string) {
+				if err := os.Symlink("value.go", filepath.Join(d, "plan-link.md")); err != nil {
+					t.Fatal(err)
+				}
+				command(t, d, "git", "add", "plan-link.md")
+			},
+		},
+		{
+			name:     "submodule vendor/library",
+			planPath: "vendor/library",
+			before:   addSubmodule("vendor/library"),
+			dirty:    func(t *testing.T, d string) { put(t, d, "vendor/library/extra.txt", "dirty\n") },
+		},
+		{
+			name:     "submodule vendor/sub.md",
+			planPath: "vendor/sub.md",
+			before:   addSubmodule("vendor/sub.md"),
+			dirty:    func(t *testing.T, d string) { put(t, d, "vendor/sub.md/extra.txt", "dirty\n") },
+		},
+		{
+			name:     "plan.txt non-Markdown extension",
+			planPath: "docs/testing/plan.txt",
+			dirty:    func(t *testing.T, d string) { put(t, d, "docs/testing/plan.txt", "notes\n") },
+		},
+		{
+			name:     "Markdown plan inside tests/ directory",
+			planPath: "tests/plan.md",
+			dirty:    func(t *testing.T, d string) { put(t, d, "tests/plan.md", "# plan\n") },
+		},
+	}
+	for _, tc := range cases {
+		cfg := `{"planPath":"` + tc.planPath + `"}` + "\n"
+		t.Run("record/"+tc.name, func(t *testing.T) {
+			d := repo(t)
+			put(t, d, "value_test.go", redTest)
+			put(t, d, ".tpp.json", cfg)
+			if tc.before != nil {
+				tc.before(t, d)
+			}
+			commitAll(t, d, "round one")
+			tc.dirty(t, d)
+			out, code := findings.Record(d, "", "", wait)
+			if code != 3 || out != wantRecord {
+				t.Fatalf("record exit=%d want 3: %q want %q", code, out, wantRecord)
+			}
+			assertNoRegistry(t)
+		})
+		t.Run("next/"+tc.name, func(t *testing.T) {
+			d := repo(t)
+			put(t, d, "value_test.go", redTest)
+			put(t, d, ".tpp.json", cfg)
+			if tc.before != nil {
+				tc.before(t, d)
+			}
+			commitAll(t, d, "round one")
+			record(t, d)
+			before, err := os.ReadFile(registryFile(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.dirty(t, d)
+			a, code := findings.Next(d, wait)
+			if code != 2 || a.Next != "error" || a.Reason != wantNext || a.Message != wantNext {
+				t.Fatalf("next exit=%d answer=%+v", code, a)
+			}
+			assertRegistryUnchanged(t, before)
 		})
 	}
 }

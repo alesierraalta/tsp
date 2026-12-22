@@ -224,23 +224,24 @@ func gitIn(dir string, env []string, args ...string) (string, error) {
 func head(top string) (string, error) { return gitIn(top, nil, "rev-parse", "HEAD") }
 
 // ignoredPlanPath returns TSP's resolved repository-relative plan path when it is safe to ignore in
-// dirtyTree. It reuses plan.ResolvePath (including its refusal of invalid or escaping declarations)
-// and never ignores a declaration file, production source, or test file.
+// dirtyTree: a regular Markdown file (.md or .markdown, case-insensitive) that is neither production
+// source nor a test file. A gitignored, uncommitted .tpp.json declaring a Markdown plan is accepted
+// on purpose: a local declaration is legitimate and a Markdown document is not code.
 func ignoredPlanPath(top string) (string, error) {
 	p, err := plan.ResolvePath(top, nil)
 	if err != nil {
 		return "", err
 	}
 	p = path.Clean(filepath.ToSlash(p))
-	if p == plan.ConfigName || p == ".tpp.json" || p == plan.LegacyConfigName {
+	ext := strings.ToLower(path.Ext(p))
+	if ext != ".md" && ext != ".markdown" {
 		return "", nil
 	}
-	base := path.Base(strings.ToLower(p))
-	isTest := bench.IsTestFile(p) ||
-		strings.HasSuffix(base, "_test.go") ||
-		strings.HasSuffix(base, "_test.py") ||
-		(strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py"))
-	if gate.IsProductionSource(p) || isTest {
+	if gate.IsProductionSource(p) || bench.IsTestFile(p) {
+		return "", nil
+	}
+	info, err := os.Lstat(filepath.Join(top, filepath.FromSlash(p)))
+	if err != nil || !info.Mode().IsRegular() {
 		return "", nil
 	}
 	return p, nil
