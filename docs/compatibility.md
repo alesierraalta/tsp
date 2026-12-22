@@ -82,7 +82,7 @@ are stable for that command:
 | Code | Meaning | Named by |
 | --- | --- | --- |
 | 0 | clean, or done | every command |
-| 1 | something was found and is owed: debt, findings, survivors, a broken combination, unchecked dependants, an unrequested difference, a failed environment, a refused row | `check`, `redcheck`, `probe`, `verify`, `rehearse`, `mutate`, `replay`, `matrix`, `impact`, `scan`, `killmatrix`, `findings record`, `plan add-finding`, `plan add-evidence`, `plan admit`, `doctor` |
+| 1 | something was found and is owed: debt, findings, survivors, a broken combination, unchecked dependants, an unrequested difference, a failed environment, a refused row | `check`, `redcheck`, `probe`, `verify`, `rehearse`, `mutate`, `replay`, `matrix`, `impact`, `scan`, `killmatrix`, `findings record`, `plan add-finding`, `plan add-evidence`, `plan admit`, `plan import-garak`, `doctor` |
 | 2 | usage error, or nothing could be judged or measured | dispatch, and the commands above for their unjudgeable arm |
 | 3 | the human decides: `stop`, or a commit is required first | `findings next` (stop), `findings record` (commit required), `killmatrix` (the matrix did not finish) |
 | 4 | the machine-readable document could not be written | every `--json` command, `bench score`, `bench adjudicate` and `bench run`'s record; see below |
@@ -112,6 +112,7 @@ on the codes the table names and treat any other non-zero as failure.
 | `redcheck --json` | one object | `test_files`, `red`, `pins_nothing`, `new_code`, `uncollected`, `exit`; `error` and `exit` on failure |
 | `findings next --json` | one object | `next`, `round`, `max_rounds`, `reason`, `review`, `items`, `scope`, `rounds`, `message`, `notes`, `tree`, `lines`, `classes` |
 | `plan count --json` | one object | `findings`, `evidence` |
+| `plan import-garak --json` | one object | `written`, `plan_path`, `report_path`, `report_sha256`, `hitlog_path`, `hitlog_sha256`, `garak_version`, `run_id`, `summary`, `evidence`, `coverage` |
 | `status --json` | one object | `stateRoot`, `stateExists`, `installedVersion`, `availableVersion`, `features` |
 | `doctor --json` | one object | `config_dir`, `mode`, `skills`, `hook_wired`, `hook_kind`, `hook_probed`, `capabilities`, `problems`, `healthy`, plus `hook_command`, `wired_binary`, `path_binary`, `binaries_differ`, `hosts`, `languages` when reported |
 | `telemetry stats --json` | one object | `path`, `valid_lines`, `malformed_lines`, `groups` |

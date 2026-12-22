@@ -67,8 +67,8 @@ commands:
   bench    run the testing skill against sealed-key fixtures and score it (run | score | history |
            compare | rescore | adjudicate | gate)
   plan     write the skeleton, check the contract, name what breadth is still owed, record a
-           Findings or Evidence ledger row from flags, and admit every Evidence row
-           (init | check | gaps | upgrade | add-finding | add-evidence | admit)
+           Findings or Evidence ledger row from flags, import garak reports, and admit every Evidence row
+           (init | check | gaps | upgrade | add-finding | add-evidence | admit | import-garak)
   check    say what this repository still owes, from git, the tests and a plan if one exists: no
            hook payload, no transcript, no host. Without a plan, changed source needs a new test that
            fails on HEAD's code (see redcheck; --suite names how to run it), a waiver
@@ -298,6 +298,14 @@ plan admit [--path <path>] [--execute] [--sandbox] [--sandbox-image <image>] [--
             --record writes the freshly observed digest back into the named rows and requires
             --execute, because a dry run makes no observation to pin; exit 1 when any row is
             refused or a digest cannot be written)
+plan import-garak --report <report.jsonl> [--hitlog <hitlog.jsonl>] [--write] [--json] [--path <path>]
+           (reads garak 0.18.x report.jsonl and optional hitlog.jsonl without executing garak;
+            produces one observed Evidence row citing the report digest and one Security coverage row
+            of kind "attack class" per probe. Probes with fails > 0, any hitlog line, or 0 evaluated
+            stay blocked (owed in plan gaps); clean probes are covered with "not found by these probes".
+            Dry run by default; --write updates the plan atomically under the plan lock after plan check.
+            Exit 0 on success, 1 on malformed/unsupported input or plan refusal, 2 on usage error,
+            4 when --json output could not be written)
 check [--cwd .] [--path <path>] [--since <commit>] [--paths <path>] [--json]
 status [--json]
 update [--check]  --check only checks and refreshes the cache; it never installs
