@@ -143,6 +143,18 @@ func gitPushExecCtx(ctx context.Context, parsed ParsedGitPush, args ...string) (
 	return string(out), nil
 }
 
+func mergeAliasContext(cur, next ParsedGitPush) ParsedGitPush {
+	next.Dir = joinGitDir(cur.Dir, next.Dir)
+	if next.GitDir == "" {
+		next.GitDir = cur.GitDir
+	}
+	if next.WorkTree == "" {
+		next.WorkTree = cur.WorkTree
+	}
+	next.ConfigArgs = append(append([]string(nil), cur.ConfigArgs...), next.ConfigArgs...)
+	return next
+}
+
 // resolveAlias follows git alias.<subcmd> chains (including inline -c overrides and shell aliases)
 // until it resolves to a push command, a non-push built-in, or an undefined alias.
 func resolveAlias(ctx context.Context, parsed ParsedGitPush) (ParsedGitPush, error) {
@@ -182,16 +194,7 @@ func resolveAlias(ctx context.Context, parsed ParsedGitPush) (ParsedGitPush, err
 					ConfigArgs: cur.ConfigArgs,
 				}, nil
 			case shellAliasGit:
-				next := ParseGitPushArgs(expanded)
-				next.Dir = joinGitDir(cur.Dir, next.Dir)
-				if next.GitDir == "" {
-					next.GitDir = cur.GitDir
-				}
-				if next.WorkTree == "" {
-					next.WorkTree = cur.WorkTree
-				}
-				next.ConfigArgs = append(append([]string(nil), cur.ConfigArgs...), next.ConfigArgs...)
-				cur = next
+				cur = mergeAliasContext(cur, ParseGitPushArgs(expanded))
 				continue
 			default:
 				return ParsedGitPush{}, nil
@@ -205,16 +208,7 @@ func resolveAlias(ctx context.Context, parsed ParsedGitPush) (ParsedGitPush, err
 		combined := make([]string, 0, len(tokens)+len(cur.SubcmdArgs))
 		combined = append(combined, tokens...)
 		combined = append(combined, cur.SubcmdArgs...)
-		next := ParseGitPushArgs(combined)
-		next.Dir = joinGitDir(cur.Dir, next.Dir)
-		if next.GitDir == "" {
-			next.GitDir = cur.GitDir
-		}
-		if next.WorkTree == "" {
-			next.WorkTree = cur.WorkTree
-		}
-		next.ConfigArgs = append(append([]string(nil), cur.ConfigArgs...), next.ConfigArgs...)
-		cur = next
+		cur = mergeAliasContext(cur, ParseGitPushArgs(combined))
 	}
 	return ParsedGitPush{}, nil
 }
@@ -227,15 +221,27 @@ func readWorktreeBranchesCtx(ctx context.Context, parsed ParsedGitPush) (worktre
 		return nil, err
 	}
 	m := worktreeBranchMap{}
-	var wtPath string
+	var wtPath, wtBranch string
+	prunable := false
+	flush := func() {
+		if wtPath != "" && wtBranch != "" && !prunable {
+			m[wtBranch] = wtPath
+		}
+		wtPath, wtBranch, prunable = "", "", false
+	}
 	for _, line := range strings.Split(out, "\n") {
-		if strings.HasPrefix(line, "worktree ") {
+		switch {
+		case strings.TrimSpace(line) == "":
+			flush()
+		case strings.HasPrefix(line, "worktree "):
 			wtPath = strings.TrimSpace(strings.TrimPrefix(line, "worktree "))
-		} else if strings.HasPrefix(line, "branch refs/heads/") && wtPath != "" {
-			branch := strings.TrimSpace(strings.TrimPrefix(line, "branch refs/heads/"))
-			m[branch] = wtPath
+		case strings.HasPrefix(line, "branch refs/heads/"):
+			wtBranch = strings.TrimSpace(strings.TrimPrefix(line, "branch refs/heads/"))
+		case strings.HasPrefix(line, "prunable"):
+			prunable = true
 		}
 	}
+	flush()
 	return m, nil
 }
 
@@ -247,6 +253,14 @@ type pushTarget struct {
 	localSHA    string // resolved local commit SHA for staleness note comparison
 	trackingRef string // refs/remotes/<remote>/<branch> when known
 	unknownWhy  string // non-empty when target cannot be judged against any worktree or round
+}
+
+func configBool(ctx context.Context, parsed ParsedGitPush, key string) bool {
+	out, err := gitPushExecCtx(ctx, parsed, "config", "--bool", "--get", key)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(out) == "true"
 }
 
 func configGet(ctx context.Context, parsed ParsedGitPush, key string) string {
@@ -450,7 +464,7 @@ func resolvePushTargetsCtx(ctx context.Context, parsed ParsedGitPush, top string
 
 	if len(parsed.Refspecs) == 0 {
 		// Mirror remote pushes all refs.
-		if strings.EqualFold(configGet(ctx, parsed, "remote."+remote+".mirror"), "true") {
+		if configBool(ctx, parsed, "remote."+remote+".mirror") {
 			return allBranches()
 		}
 		if ctx.Err() != nil {
@@ -735,8 +749,6 @@ func formatBlockUnknown(ans CoverageAnswer, dir string) string {
 		next = fmt.Sprintf("switch to a branch (if detached), run TSP, commit the changes, then run `%s`", recordCommand(dir))
 	case strings.Contains(lower, "no base branch") || strings.Contains(lower, "no common ancestor"):
 		next = fmt.Sprintf("pass the base branch with `%s`", coverageCommand(dir))
-	case strings.Contains(lower, "not checked out in any worktree"):
-		next = "check out the branch in a worktree, run TSP, commit the changes, then run `tsp findings record --cwd <worktree>`"
 	}
 	return strings.Join([]string{
 		"tsp: push blocked — TSP coverage could not be verified.",

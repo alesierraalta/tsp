@@ -103,8 +103,8 @@ func TestParseGitPushArgs(t *testing.T) {
 		{name: "push -h", args: []string{"push", "-h"}, wantPush: true, wantDir: ".", wantSkip: true},
 		{name: "push --help", args: []string{"push", "--help"}, wantPush: true, wantDir: ".", wantSkip: true},
 		{name: "push -fh", args: []string{"push", "-fh"}, wantPush: true, wantDir: ".", wantSkip: true},
-		{name: "push --repo value", args: []string{"push", "--repo", "origin", "feat"}, wantPush: true, wantDir: ".", wantRefs: []string{"feat"}},
-		{name: "push --repo=value", args: []string{"push", "--repo=origin", "feat"}, wantPush: true, wantDir: ".", wantRefs: []string{"feat"}},
+		{name: "push --repo value with positional remote", args: []string{"push", "--repo", "origin", "feat"}, wantPush: true, wantDir: "."},
+		{name: "push --repo=value with positional remote", args: []string{"push", "--repo=origin", "feat"}, wantPush: true, wantDir: "."},
 		{name: "push -o option", args: []string{"push", "-o", "ci.skip", "origin", "feat"}, wantPush: true, wantDir: ".", wantRefs: []string{"feat"}},
 		{name: "push --push-option", args: []string{"push", "--push-option=ci.skip", "origin", "feat"}, wantPush: true, wantDir: ".", wantRefs: []string{"feat"}},
 		{name: "push -o attached", args: []string{"push", "-oci.skip", "origin", "feat"}, wantPush: true, wantDir: ".", wantRefs: []string{"feat"}},
@@ -688,7 +688,7 @@ func TestParseGitPushArgsAbbreviatedLongOptions(t *testing.T) {
 		{name: "--mi sets all", args: []string{"push", "--mi", "origin"}, wantPush: true, wantAll: true},
 		{name: "--ta tags-only skips", args: []string{"push", "--ta", "origin"}, wantPush: true, wantSkip: true},
 		{name: "--ta with ref does not skip", args: []string{"push", "--ta", "origin", "feat"}, wantPush: true, wantSkip: false, wantRefs: []string{"feat"}},
-		{name: "--rep takes value", args: []string{"push", "--rep", "origin", "feat"}, wantPush: true, wantRefs: []string{"feat"}},
+		{name: "--rep takes value", args: []string{"push", "--rep", "origin", "other", "feat"}, wantPush: true, wantRefs: []string{"feat"}},
 		{name: "--pu takes value", args: []string{"push", "--pu", "ci.skip", "origin", "feat"}, wantPush: true, wantRefs: []string{"feat"}},
 		{name: "ambiguous --a left to git", args: []string{"push", "--a", "origin", "feat"}, wantPush: true, wantSkip: true},
 		{name: "ambiguous --no-d left to git", args: []string{"push", "--no-d", "origin", "feat"}, wantPush: true, wantSkip: true},
@@ -1021,5 +1021,201 @@ func TestPushGuardPrintedCommandsRunWithSpacesQuotesAndWaiverBase(t *testing.T) 
 	command(t, dir, "git", "commit", "-qm", "waive")
 	if out2, code2 := findings.PushGuard([]string{"-C", dir, "push", "origin", "feat"}); code2 != findings.ExitPushAllow || out2 != "" {
 		t.Fatalf("push after running printed waiver = (%q, %d), want allow", out2, code2)
+	}
+}
+
+func TestPushGuardMirrorBoolTruthValues(t *testing.T) {
+	newWithSecret := func(t *testing.T) string {
+		t.Helper()
+		dir := covRepo(t, map[string]string{
+			".tsp.json": `{"gate":"always"}`,
+			"a.go":      "package cov\n\nfunc A() int { return 1 }\n",
+		})
+		command(t, dir, "git", "checkout", "-q", "-b", "secret")
+		put(t, dir, "secret.go", "package cov\n\nfunc Secret() int { return 9 }\n")
+		covCommitAll(t, dir, "secret change")
+		command(t, dir, "git", "checkout", "-q", "main")
+		return dir
+	}
+
+	for _, truthy := range []string{"yes", "on", "1"} {
+		t.Run("mirror="+truthy, func(t *testing.T) {
+			dir := newWithSecret(t)
+			command(t, dir, "git", "config", "remote.origin.mirror", truthy)
+			out, code := findings.PushGuard([]string{"-C", dir, "push", "origin"})
+			if code != findings.ExitPushBlock || !strings.Contains(out, "secret") {
+				t.Fatalf("remote.origin.mirror=%s = (%q, %d), want block naming secret", truthy, out, code)
+			}
+		})
+	}
+
+	t.Run("valueless mirror key", func(t *testing.T) {
+		dir := newWithSecret(t)
+		cfgPath := filepath.Join(dir, ".git", "config")
+		data, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfgPath, append(data, []byte("[remote \"origin\"]\n\tmirror\n")...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, code := findings.PushGuard([]string{"-C", dir, "push", "origin"})
+		if code != findings.ExitPushBlock || !strings.Contains(out, "secret") {
+			t.Fatalf("valueless remote.origin.mirror = (%q, %d), want block naming secret", out, code)
+		}
+	})
+
+	t.Run("inline -c remote.origin.mirror=yes", func(t *testing.T) {
+		dir := newWithSecret(t)
+		out, code := findings.PushGuard([]string{"-C", dir, "-c", "remote.origin.mirror=yes", "push", "origin"})
+		if code != findings.ExitPushBlock || !strings.Contains(out, "secret") {
+			t.Fatalf("-c remote.origin.mirror=yes = (%q, %d), want block naming secret", out, code)
+		}
+	})
+
+	for _, falsy := range []string{"false", "no", "off", "0"} {
+		t.Run("mirror="+falsy, func(t *testing.T) {
+			dir := newWithSecret(t)
+			command(t, dir, "git", "config", "remote.origin.mirror", falsy)
+			out, code := findings.PushGuard([]string{"-C", dir, "push", "origin"})
+			if code != findings.ExitPushAllow || out != "" {
+				t.Fatalf("remote.origin.mirror=%s = (%q, %d), want allow", falsy, out, code)
+			}
+		})
+	}
+}
+
+func TestPushGuardShellAliasWrappers(t *testing.T) {
+	dir := covRepo(t, map[string]string{
+		".tsp.json": `{"gate":"always"}`,
+		"a.go":      "package cov\n\nfunc A() int { return 1 }\n",
+	})
+	command(t, dir, "git", "checkout", "-q", "-b", "secret")
+	put(t, dir, "secret.go", "package cov\n\nfunc Secret() int { return 9 }\n")
+	covCommitAll(t, dir, "secret change")
+	// Keep HEAD on clean main so opaque HEAD-only checking would still miss secret.
+	command(t, dir, "git", "checkout", "-q", "main")
+
+	blockCases := []struct {
+		name  string
+		alias string
+		args  []string
+	}{
+		{name: "sh -c", alias: `!sh -c "git push origin secret"`, args: []string{"origin"}},
+		{name: "sh -c ignores trailing dry-run", alias: `!sh -c "git push origin secret"`, args: []string{"--dry-run"}},
+		{name: "bash -c", alias: `!bash -c "git push origin secret"`, args: nil},
+		{name: "env VAR=val", alias: `!env FOO=1 git push origin secret`, args: nil},
+		{name: "env -u VAR", alias: `!env -u FOO git push origin secret`, args: nil},
+		{name: "leading VAR=val", alias: `!GIT_TRACE=0 git push origin secret`, args: nil},
+		{name: "command prefix", alias: `!command git push origin secret`, args: nil},
+		{name: "exec prefix", alias: `!exec git push origin secret`, args: nil},
+	}
+	for i, tc := range blockCases {
+		t.Run("block/"+tc.name, func(t *testing.T) {
+			name := "bw" + string(rune('a'+i))
+			command(t, dir, "git", "config", "alias."+name, tc.alias)
+			argv := append([]string{"-C", dir, name}, tc.args...)
+			out, code := findings.PushGuard(argv)
+			if code != findings.ExitPushBlock || !strings.Contains(out, "secret") {
+				t.Fatalf("alias %q %v = (%q, %d), want block naming secret", tc.alias, tc.args, out, code)
+			}
+		})
+	}
+
+	allowCases := []struct {
+		name  string
+		alias string
+	}{
+		{name: "echo push", alias: `!echo push`},
+		{name: "sh -c echo push", alias: `!sh -c "echo push"`},
+		{name: "env git commit -m push", alias: `!env FOO=1 git commit -m push`},
+		{name: "sh -c git push --dry-run", alias: `!sh -c "git push --dry-run origin secret"`},
+	}
+	for i, tc := range allowCases {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			name := "aw" + string(rune('a'+i))
+			command(t, dir, "git", "config", "alias."+name, tc.alias)
+			out, code := findings.PushGuard([]string{"-C", dir, name})
+			if code != findings.ExitPushAllow || out != "" {
+				t.Fatalf("alias %q = (%q, %d), want allow", tc.alias, out, code)
+			}
+		})
+	}
+}
+
+func TestPushGuardRepoFlagPrecedence(t *testing.T) {
+	t.Run("positional remote overrides --repo even when name matches uncovered branch", func(t *testing.T) {
+		dir := covRepo(t, map[string]string{
+			".tsp.json": `{"gate":"always"}`,
+			"a.go":      "package cov\n\nfunc A() int { return 1 }\n",
+		})
+		originBare := filepath.Join(t.TempDir(), "origin.git")
+		altBare := filepath.Join(t.TempDir(), "alt.git")
+		command(t, dir, "git", "init", "-q", "--bare", originBare)
+		command(t, dir, "git", "init", "-q", "--bare", altBare)
+		command(t, dir, "git", "remote", "add", "origin", originBare)
+		command(t, dir, "git", "remote", "add", "alt", altBare)
+		command(t, dir, "git", "checkout", "-q", "-b", "alt")
+		put(t, dir, "alt.go", "package cov\n\nfunc Alt() int { return 2 }\n")
+		covCommitAll(t, dir, "alt uncovered")
+		command(t, dir, "git", "checkout", "-q", "main")
+
+		out, code := findings.PushGuard([]string{"-C", dir, "push", "--repo=" + originBare, "alt"})
+		if code != findings.ExitPushAllow || out != "" {
+			t.Fatalf("push --repo=<origin> alt = (%q, %d), want allow (pushes clean HEAD main to remote alt)", out, code)
+		}
+	})
+
+	t.Run("positional remote overrides --repo and enforces its remote.push config", func(t *testing.T) {
+		dir := covRepo(t, map[string]string{
+			".tsp.json": `{"gate":"always"}`,
+			"a.go":      "package cov\n\nfunc A() int { return 1 }\n",
+		})
+		originBare := filepath.Join(t.TempDir(), "origin.git")
+		backupBare := filepath.Join(t.TempDir(), "backup.git")
+		command(t, dir, "git", "init", "-q", "--bare", originBare)
+		command(t, dir, "git", "init", "-q", "--bare", backupBare)
+		command(t, dir, "git", "remote", "add", "origin", originBare)
+		command(t, dir, "git", "remote", "add", "backup", backupBare)
+		command(t, dir, "git", "checkout", "-q", "-b", "secret")
+		put(t, dir, "secret.go", "package cov\n\nfunc Secret() int { return 9 }\n")
+		covCommitAll(t, dir, "secret uncovered")
+		command(t, dir, "git", "checkout", "-q", "main")
+		command(t, dir, "git", "branch", "backup", "main")
+		command(t, dir, "git", "config", "remote.backup.push", "refs/heads/secret")
+
+		out, code := findings.PushGuard([]string{"-C", dir, "push", "--repo=" + originBare, "backup"})
+		if code != findings.ExitPushBlock || !strings.Contains(out, "secret") {
+			t.Fatalf("push --repo=<origin> backup = (%q, %d), want block naming secret", out, code)
+		}
+	})
+}
+
+func TestPushGuardPrunableWorktreeFallsBackToRef(t *testing.T) {
+	dir := covRepo(t, map[string]string{
+		".tsp.json": `{"gate":"always"}`,
+		"a.go":      "package cov\n\nfunc A() int { return 1 }\n",
+	})
+
+	cleanWT := filepath.Join(t.TempDir(), "wt-clean")
+	command(t, dir, "git", "worktree", "add", "-q", "-b", "cleanwt", cleanWT, "main")
+	if err := os.RemoveAll(cleanWT); err != nil {
+		t.Fatal(err)
+	}
+	out, code := findings.PushGuard([]string{"-C", dir, "push", "origin", "cleanwt"})
+	if code != findings.ExitPushAllow || out != "" {
+		t.Fatalf("prunable clean worktree push = (%q, %d), want allow", out, code)
+	}
+
+	dirtyWT := filepath.Join(t.TempDir(), "wt-dirty")
+	command(t, dir, "git", "worktree", "add", "-q", "-b", "dirtywt", dirtyWT, "main")
+	put(t, dirtyWT, "a.go", "package cov\n\nfunc A() int { return 42 }\n")
+	covCommitAll(t, dirtyWT, "dirtywt uncovered")
+	if err := os.RemoveAll(dirtyWT); err != nil {
+		t.Fatal(err)
+	}
+	out, code = findings.PushGuard([]string{"-C", dir, "push", "origin", "dirtywt"})
+	if code != findings.ExitPushBlock || !strings.Contains(out, "dirtywt") {
+		t.Fatalf("prunable dirty worktree push = (%q, %d), want block naming dirtywt", out, code)
 	}
 }

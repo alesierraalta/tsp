@@ -252,7 +252,7 @@ func parsePushSubcommand(args []string, dir, gitDir, workTree string, configArgs
 		WorkTree:   workTree,
 		ConfigArgs: configArgs,
 	}
-	var all, tags, del, dryRun, help, hasRepo bool
+	var all, tags, del, dryRun, help bool
 	var repoVal string
 	var pos []string
 	afterDoubleDash := false
@@ -303,7 +303,6 @@ func parsePushSubcommand(args []string, dir, gitDir, workTree string, configArgs
 			case "--help":
 				help = true
 			case "--repo":
-				hasRepo = true
 				if hasEq {
 					repoVal = val
 				} else if i+1 < len(args) {
@@ -311,7 +310,6 @@ func parsePushSubcommand(args []string, dir, gitDir, workTree string, configArgs
 					repoVal = args[i]
 				}
 			case "--no-repo":
-				hasRepo = false
 				repoVal = ""
 			default:
 				if pushValueFlags[name] && !hasEq && i+1 < len(args) {
@@ -338,19 +336,10 @@ func parsePushSubcommand(args []string, dir, gitDir, workTree string, configArgs
 		}
 	}
 
-	if hasRepo {
-		if len(pos) == 0 {
-			parsed.Remote = repoVal
-		} else if len(pos) == 1 {
-			parsed.Remote = repoVal
-			parsed.Refspecs = pos
-		} else {
-			parsed.Remote = pos[0]
-			parsed.Refspecs = pos[1:]
-		}
-	} else if len(pos) == 1 {
-		parsed.Remote = pos[0]
-	} else if len(pos) > 1 {
+	// git-push(1): --repo=<repository> is equivalent to <repository>; positional takes precedence.
+	if len(pos) == 0 {
+		parsed.Remote = repoVal
+	} else {
 		parsed.Remote = pos[0]
 		parsed.Refspecs = pos[1:]
 	}
@@ -454,9 +443,10 @@ const (
 	shellAliasOpaquePush
 )
 
-// parseShellAlias classifies a `!command` git alias. A single direct git command without shell
-// syntax/expansions is returned as shellAliasGit so PushGuard parses it accurately; any other
-// shell alias mentioning `push` as a standalone word is treated conservatively as pushing HEAD.
+// parseShellAlias classifies a `!command` git alias. A single direct git command (including simple
+// env/VAR=val/command/exec prefixes and static `sh -c` wrappers) without shell expansions is
+// returned as shellAliasGit so PushGuard parses its real refspecs; any other shell alias mentioning
+// `push` as a standalone word is treated conservatively as pushing HEAD.
 func parseShellAlias(raw string, trailing []string) (shellAliasKind, []string) {
 	body := strings.TrimSpace(strings.TrimPrefix(raw, "!"))
 	if body == "" {
@@ -465,11 +455,56 @@ func parseShellAlias(raw string, trailing []string) (shellAliasKind, []string) {
 	hasShellMeta := strings.ContainsAny(body, "$`;|&<>\n\r()")
 	if !hasShellMeta {
 		if tokens, ok := splitGitAliasArgs(body); ok && len(tokens) > 0 {
-			if filepath.Base(tokens[0]) == "git" {
-				out := make([]string, 0, len(tokens)-1+len(trailing))
-				out = append(out, tokens[1:]...)
+			i := 0
+			for i < len(tokens) {
+				tok := tokens[i]
+				if isEnvAssignment(tok) {
+					i++
+					continue
+				}
+				base := filepath.Base(tok)
+				switch base {
+				case "env":
+					i++
+					for i < len(tokens) {
+						if tokens[i] == "--" {
+							i++
+							break
+						}
+						if (tokens[i] == "-u" || tokens[i] == "-C" || tokens[i] == "--unset" || tokens[i] == "--chdir") && i+1 < len(tokens) {
+							i += 2
+							continue
+						}
+						if strings.HasPrefix(tokens[i], "-") || isEnvAssignment(tokens[i]) {
+							i++
+							continue
+						}
+						break
+					}
+					continue
+				case "command", "exec":
+					i++
+					for i < len(tokens) && tokens[i] == "--" {
+						i++
+						break
+					}
+					continue
+				}
+				break
+			}
+			if i >= len(tokens) {
+				return shellAliasNone, nil
+			}
+			base := filepath.Base(tokens[i])
+			if base == "git" {
+				out := make([]string, 0, len(tokens)-i-1+len(trailing))
+				out = append(out, tokens[i+1:]...)
 				out = append(out, trailing...)
 				return shellAliasGit, out
+			}
+			if (base == "sh" || base == "bash" || base == "dash" || base == "zsh" || base == "ksh") && i+2 < len(tokens) && tokens[i+1] == "-c" {
+				// Without shell expansions, extra invocation args become $0/$1 and are not appended to the command.
+				return parseShellAlias("!"+tokens[i+2], nil)
 			}
 			return shellAliasNone, nil
 		}
@@ -478,6 +513,22 @@ func parseShellAlias(raw string, trailing []string) (shellAliasKind, []string) {
 		return shellAliasOpaquePush, nil
 	}
 	return shellAliasNone, nil
+}
+
+func isEnvAssignment(tok string) bool {
+	name, _, ok := strings.Cut(tok, "=")
+	if !ok || name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if (i == 0 && !isAlpha) || (i > 0 && !isAlpha && !isDigit) {
+			return false
+		}
+	}
+	return true
 }
 
 func containsPushWord(s string) bool {
