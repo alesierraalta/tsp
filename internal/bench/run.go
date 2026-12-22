@@ -656,9 +656,10 @@ func scheduleUnits(units []unit, order []int, base Options, kept map[int]Result,
 			logf("[%s #%d] kept from an earlier session\n", name, u.run)
 			return res
 		}
+		caseName := filepath.Base(u.caseDir)
 		if u.invalid {
 			logf("[%s] skipped: %v\n", name, u.reason)
-			return Result{Case: name, Invalid: true, InvalidReason: u.reason}
+			return Result{Case: caseName, Invalid: true, InvalidReason: u.reason}
 		}
 		if !underCeiling() {
 			ceiling.Store(true)
@@ -669,6 +670,12 @@ func scheduleUnits(units []unit, order []int, base Options, kept map[int]Result,
 			// A cancelled context is not a cost ceiling: the unit is skipped but the ceiling flag stays false.
 			skipped[i] = true
 			return Result{}
+		}
+		// A unit about to run again may have a leftover workspace from an earlier attempt.
+		// Clean it so the scaffold starts fresh; a .git file is left for the scaffold's guard.
+		ws := filepath.Join(uOpts.Out, caseName, fmt.Sprint(u.run), "ws")
+		if err := cleanWorkspaceForRerun(ws); err != nil {
+			return Result{Case: caseName, Run: u.run, Failed: true, FailReason: "workspace cleanup: " + err.Error()}
 		}
 		res := runOnce(u.caseDir, u.key, u.run, uOpts, queueWait)
 		if base.Runner == RunnerReview {
@@ -957,8 +964,10 @@ func finalizeRun(agg Aggregate, corpus []CorpusCase, code int, opts Options) (Ag
 		code = ExitPartial
 		fmt.Fprintf(opts.Log, "partial: %d failed, %d invalid; recall covers valid cases only\n", agg.Failed, agg.Invalid)
 	}
-	agg.Corpus = CorpusDigest(corpus, opts.Runs)
-	agg.Provenance = provenanceForRun(opts, agg.Corpus, len(corpus))
+	agg.Corpus = CorpusDigest(corpus, agg.Runs)
+	provOpts := opts
+	provOpts.Runs = agg.Runs
+	agg.Provenance = provenanceForRun(provOpts, agg.Corpus, len(corpus))
 	return agg, code
 }
 
@@ -990,7 +999,7 @@ func historyEntry(agg Aggregate, caseDirs []string, opts Options) HistoryEntry {
 		FalsePositives: agg.FalsePositives, CostUSD: agg.CostUSD,
 		Failed: agg.Failed, Invalid: agg.Invalid, NoPlan: agg.NoPlan, Kind: KindRun,
 		SkillVersion: SkillVersion(opts.SkillFile), Corpus: agg.Corpus, Families: agg.Families,
-		LightActivated: agg.LightActivated, MicroActivated: agg.MicroActivated, Runs: opts.Runs,
+		LightActivated: agg.LightActivated, MicroActivated: agg.MicroActivated, Runs: agg.Runs,
 		MetricsVersion: agg.MetricsVersion, UsageMetricsVersion: agg.Provenance.UsageMetricsVersion, UniqueDefects: agg.UniqueDefects, UniqueFound: agg.UniqueFound,
 		UniqueConfirmed: agg.UniqueConfirmed, UniqueCaught: agg.UniqueCaught, DefectRuns: agg.DefectRuns,
 		Controls: agg.Controls, Precision: agg.Precision, PendingAdjudication: agg.PendingAdjudication,

@@ -26,7 +26,7 @@ func TestBenchStagedArmsRunWithTheirOwnConfigs(t *testing.T) {
 	argvLog := filepath.Join(t.TempDir(), "argv.log")
 	script := "#!/bin/sh\n" +
 		"echo \"$@\" >> " + argvLog + "\n" +
-		"echo '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"nothing found\",\"total_cost_usd\":0.01,\"num_turns\":1,\"session_id\":\"fake\")}'\n"
+		"echo '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"nothing found\",\"total_cost_usd\":0.01,\"num_turns\":1,\"session_id\":\"fake\"}'\n"
 	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -68,6 +68,20 @@ func TestBenchStagedArmsRunWithTheirOwnConfigs(t *testing.T) {
 	}
 	if after.SkillVersion == "unknown" || after.SkillVersion == "" {
 		t.Fatalf("the bench arm recorded skill version %q: it ran without the skill file its config holds", after.SkillVersion)
+	}
+	// Both arms' runs must be valid, not failed: the fake claude's result line must be JSON.
+	for _, arm := range []string{"before", "after"} {
+		data, err := os.ReadFile(filepath.Join(out, arm, "case-staged-config", "1", "result.json"))
+		if err != nil {
+			t.Fatalf("read %s result: %v", arm, err)
+		}
+		var res bench.Result
+		if err := json.Unmarshal(data, &res); err != nil {
+			t.Fatalf("parse %s result: %v", arm, err)
+		}
+		if res.Failed || res.Invalid {
+			t.Fatalf("%s arm run failed=%v invalid=%v (%s): the fake claude result line is not valid JSON", arm, res.Failed, res.Invalid, res.FailReason)
+		}
 	}
 	// The agent was invoked with its own config directory for both arms: --setting-sources user,
 	// and slash commands disabled on the bare arm only.

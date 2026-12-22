@@ -39,12 +39,6 @@ func Scaffold(caseDir, ws string, key Key, suiteTimeout time.Duration) (SuiteRes
 	if st, err := os.Stat(src); err != nil || !st.IsDir() {
 		return SuiteResult{}, fmt.Errorf("case %s has no %s directory", caseDir, FixtureDir)
 	}
-	// A previous attempt of this unit may have left its workspace behind (a failed run keeps it).
-	// The scaffold always starts from an empty workspace: a leftover's git state makes the fixture
-	// commit fail with "nothing to commit", and `git add -A` would sweep the agent's files into it.
-	if err := removeTree(ws); err != nil {
-		return SuiteResult{}, err
-	}
 	if err := os.MkdirAll(ws, 0o755); err != nil {
 		return SuiteResult{}, err
 	}
@@ -232,6 +226,17 @@ func verifyScaffoldGitDir(ws string) error {
 // copyTree copies files and directories, following the source's permissions. A symlink is copied as a
 // symlink only when its target stays inside src, so a fixture still cannot reach outside itself; any other
 // link is skipped.
+// cleanWorkspaceForRerun removes a leftover workspace from an earlier attempt of the same unit, so
+// the scaffold starts from an empty workspace. A workspace whose .git is a file is left untouched:
+// that pointer is the hazard refuseGitDirFile exists to refuse, and deleting it would hide the guard.
+func cleanWorkspaceForRerun(ws string) error {
+	gitPath := filepath.Join(ws, ".git")
+	if info, err := os.Lstat(gitPath); err == nil && !info.IsDir() {
+		return nil
+	}
+	return removeTree(ws)
+}
+
 // removeTree deletes path even when it holds read-only directories, as a Go module cache does: each
 // directory is made writable first, because RemoveAll cannot unlink entries from a directory without
 // write permission. A path that is already gone is not an error.

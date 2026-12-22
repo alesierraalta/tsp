@@ -662,7 +662,7 @@ func StagedRun(opts StagedOptions) (StagedResult, int) {
 	stage1 := s.runStage(filterStagedPairsByRun(s.allPairs, stagedFirstLookRuns), 0, 0)
 	aggBefore1, aggAfter1, corpusBefore1, corpusAfter1, codeBefore1, codeAfter1 := buildStagedAggregates(
 		stage1.pairs, stage1.resultsBefore, stage1.resultsAfter, stage1.skippedBefore, stage1.skippedAfter,
-		s.beforeOpts, s.afterOpts, s.supersededBefore, s.supersededAfter, s.opts.TotalRuns)
+		s.beforeOpts, s.afterOpts, s.supersededBefore, s.supersededAfter, stagedFirstLookRuns)
 
 	// Check if the stage was interrupted or hit the ceiling.
 	interrupted := s.opts.Context != nil && s.opts.Context.Err() != nil

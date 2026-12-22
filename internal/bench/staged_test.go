@@ -1000,3 +1000,107 @@ func TestStagedRuleDecisionLogic(t *testing.T) {
 		})
 	}
 }
+
+// TestStagedPairsUnreadableKeyByPlainCaseName verifies that a case with an unreadable KEY.json
+// is recorded in both staged arms under the same plain case name as a bench run over the same
+// cases. The arm label belongs in the log line only, not in the result's Case field.
+func TestStagedPairsUnreadableKeyByPlainCaseName(t *testing.T) {
+	requireNodeAndGit(t)
+	root := t.TempDir()
+	// Create a case with an unreadable KEY.json.
+	caseDir := stagedDefectCase(t, root, "case-unreadable", 2)
+	keyPath := filepath.Join(caseDir, KeyFile)
+	if err := os.Chmod(keyPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(keyPath, 0o644)
+
+	glob := caseDir
+	out, benchDir := t.TempDir(), t.TempDir()
+	agent := &stagedCatchingAgent{cost: 0.1, catchPlan: map[string]int{}, numDefects: 2}
+	opts := stagedTestOpts(glob, out, benchDir, agent.Agent(t))
+	opts.TotalRuns = 1 // first look only
+
+	_, code := StagedRun(opts)
+	if code != 0 && code != ExitPartial {
+		t.Fatalf("staged run exit %d", code)
+	}
+
+	// Both arms must record the same plain case name, not "before/case-unreadable" or "after/case-unreadable".
+	for _, arm := range []string{"before", "after"} {
+		data, err := os.ReadFile(filepath.Join(out, arm, "aggregate.json"))
+		if err != nil {
+			t.Fatalf("read %s aggregate: %v", arm, err)
+		}
+		var agg Aggregate
+		if err := json.Unmarshal(data, &agg); err != nil {
+			t.Fatalf("parse %s aggregate: %v", arm, err)
+		}
+		for _, c := range agg.Cases {
+			if c.Case != "case-unreadable" {
+				t.Fatalf("%s arm case name = %q, want %q (the arm label belongs in the log only)", arm, c.Case, "case-unreadable")
+			}
+		}
+	}
+}
+
+// TestStagedFirstLookDecidesAggregateRecordsCompletedRuns verifies that when the first look
+// decides, the arm aggregate, its provenance and the history row state the repetitions that were
+// completed for the reading (1), while the manifest keeps the planned total (3) so a resume
+// still works.
+func TestStagedFirstLookDecidesAggregateRecordsCompletedRuns(t *testing.T) {
+	requireNodeAndGit(t)
+	root := t.TempDir()
+	caseNames := []string{"case-a", "case-b"}
+	glob := stagedCaseGlob(t, root, caseNames)
+	out, benchDir := t.TempDir(), t.TempDir()
+
+	// Before catches all; after catches none. The first look decides "worse".
+	catchPlan := map[string]int{}
+	for _, name := range caseNames {
+		catchPlan[fmt.Sprintf("before/%s/1", name)] = 2
+		catchPlan[fmt.Sprintf("after/%s/1", name)] = 0
+	}
+	agent := &stagedCatchingAgent{cost: 0.1, catchPlan: catchPlan, numDefects: 2}
+	opts := stagedTestOpts(glob, out, benchDir, agent.Agent(t))
+	opts.TotalRuns = 3
+
+	result, code := StagedRun(opts)
+	if code != 0 && code != ExitPartial {
+		t.Fatalf("staged run exit %d", code)
+	}
+	if result.Decision != "worse" {
+		t.Fatalf("decision = %s, want \"worse\"", result.Decision)
+	}
+
+	// The aggregate must record the completed runs (1), not the planned total (3).
+	for _, arm := range []string{"before", "after"} {
+		data, err := os.ReadFile(filepath.Join(out, arm, "aggregate.json"))
+		if err != nil {
+			t.Fatalf("read %s aggregate: %v", arm, err)
+		}
+		var agg Aggregate
+		if err := json.Unmarshal(data, &agg); err != nil {
+			t.Fatalf("parse %s aggregate: %v", arm, err)
+		}
+		if agg.Runs != 1 {
+			t.Fatalf("%s arm aggregate runs = %d, want 1 (completed repetitions, not planned total)", arm, agg.Runs)
+		}
+		if agg.Provenance.Runs != 1 {
+			t.Fatalf("%s arm provenance runs = %d, want 1", arm, agg.Provenance.Runs)
+		}
+
+		// The manifest must keep the planned total (3) so a resume still works.
+		mdata, err := os.ReadFile(filepath.Join(out, arm, "manifest.json"))
+		if err != nil {
+			t.Fatalf("read %s manifest: %v", arm, err)
+		}
+		var m Manifest
+		if err := json.Unmarshal(mdata, &m); err != nil {
+			t.Fatalf("parse %s manifest: %v", arm, err)
+		}
+		if m.Runs != 3 {
+			t.Fatalf("%s arm manifest runs = %d, want 3 (planned total for resume)", arm, m.Runs)
+		}
+	}
+}
