@@ -111,8 +111,8 @@ func TestTallyTimeEffectiveParallelismAndP90(t *testing.T) {
 	if got.EffectiveParallel == nil || *got.EffectiveParallel != 2.0 {
 		t.Fatalf("effective parallelism = %v, want 2 (70/35)", got.EffectiveParallel)
 	}
-	if got.Concurrency != 2 {
-		t.Fatalf("concurrency = %d, want 2", got.Concurrency)
+	if got.Concurrency == nil || *got.Concurrency != 2 {
+		t.Fatalf("concurrency = %v, want 2", got.Concurrency)
 	}
 	if got.Recorded != 3 || got.Total != 4 {
 		t.Fatalf("recorded %d/%d, want 3/4", got.Recorded, got.Total)
@@ -238,7 +238,7 @@ func TestTimeSectionPrintsNumbersAndSlowest(t *testing.T) {
 			{Case: "mid", Run: 1, Total: 1, PlanFound: true, Phases: Phases{Agent: sptr(15.0), Total: sptr(20.0)}},
 		},
 		Time: TimeTotals{
-			WallClock: sptr(35.0), EffectiveParallel: sptr(2.0), Concurrency: 2, Recorded: 3, Total: 3,
+			WallClock: sptr(35.0), EffectiveParallel: sptr(2.0), Concurrency: sptr(2), Recorded: 3, Total: 3,
 			UnitTotalMedian: sptr(20.0), UnitTotalP90: sptr(40.0), UnitTotalMax: sptr(40.0),
 			AgentMedian: sptr(15.0), AgentP90: sptr(30.0), AgentMax: sptr(30.0),
 			SecondsByPhase: map[string]float64{"queue_wait": 1.5, "agent": 50.0, "total": 70.0},
@@ -355,4 +355,50 @@ func TestRunPersistsPhasesInResultJSON(t *testing.T) {
 		}
 		samePhases(t, stored(t, out, "case-sessions"), agg.Cases[0])
 	})
+}
+
+// A rescore takes no wall clock and runs no worker pool (bench/README.md: "wall clock and
+// effective parallelism are absent because re-scoring takes no wall clock"). The summary must not
+// print "concurrency: 0" as if measured: the rescore did not measure a concurrency, and zero is
+// never a valid worker count. The reading-level fields stay absent.
+func TestRescoreTimeSectionDoesNotPrintZeroConcurrency(t *testing.T) {
+	results := t.TempDir()
+	original := Aggregate{
+		TS: "t0", Model: "m",
+		Cases: []Result{
+			{Case: "c1", Run: 1, Invalid: true, Phases: Phases{Agent: sptr(10.0), Total: sptr(20.0)}},
+		},
+		Time: TimeTotals{
+			WallClock: sptr(100.0), EffectiveParallel: sptr(0.2), Concurrency: sptr(4),
+			Recorded: 1, Total: 1,
+		},
+	}
+	if err := writeJSON(filepath.Join(results, "aggregate.json"), original); err != nil {
+		t.Fatal(err)
+	}
+	lookup := func(string) (string, error) {
+		t.Fatal("an invalid case needs no case directory")
+		return "", nil
+	}
+	got, err := Rescore(results, lookup, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary := Summary(got)
+	if strings.Contains(summary, "concurrency: 0") {
+		t.Fatalf("summary must not print concurrency: 0 after a rescore:\n%s", summary)
+	}
+	if strings.Contains(summary, "wall clock:") {
+		t.Fatalf("summary must not print wall clock after a rescore:\n%s", summary)
+	}
+	if strings.Contains(summary, "effective parallelism:") {
+		t.Fatalf("summary must not print effective parallelism after a rescore:\n%s", summary)
+	}
+	// The case-level aggregates are still recomputed from the cases' phases.
+	if got.Time.Recorded != 1 || got.Time.Total != 1 {
+		t.Fatalf("rescore time recorded = %d/%d, want 1/1", got.Time.Recorded, got.Time.Total)
+	}
+	if got.Time.UnitTotalMedian == nil || *got.Time.UnitTotalMedian != 20.0 {
+		t.Fatalf("rescore unit total median = %v, want 20 from the case phases", got.Time.UnitTotalMedian)
+	}
 }
