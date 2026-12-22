@@ -139,7 +139,7 @@ func (r *Retries) record(cause RetryCause) {
 type TimeTotals struct {
 	WallClock         *float64           `json:"wall_clock_seconds,omitempty"`
 	EffectiveParallel *float64           `json:"effective_parallelism,omitempty"`
-	Concurrency       int                `json:"concurrency"`
+	Concurrency       *int               `json:"concurrency,omitempty"`
 	UnitTotalMedian   *float64           `json:"unit_total_median_seconds,omitempty"`
 	UnitTotalP90      *float64           `json:"unit_total_p90_seconds,omitempty"`
 	UnitTotalMax      *float64           `json:"unit_total_max_seconds,omitempty"`
@@ -156,7 +156,9 @@ type TimeTotals struct {
 // parallelism is the sum of unit totals (each excluding its queue wait) divided by the wall clock.
 func tallyTime(cases []Result, wallClock float64, concurrency int) TimeTotals {
 	var out TimeTotals
-	out.Concurrency = concurrency
+	if concurrency > 0 {
+		out.Concurrency = &concurrency
+	}
 	out.Total = len(cases)
 	if wallClock > 0 {
 		out.WallClock = &wallClock
@@ -260,11 +262,12 @@ func timeSection(agg Aggregate) string {
 	total := len(agg.Cases)
 	var b strings.Builder
 	b.WriteString("\n## Time\n\n")
-	if t.WallClock != nil && t.EffectiveParallel != nil {
+	if t.WallClock != nil && t.EffectiveParallel != nil && t.Concurrency != nil {
 		fmt.Fprintf(&b, "wall clock: %s s · concurrency: %d · effective parallelism: %s\n",
-			formatProfileFloat(*t.WallClock), t.Concurrency, formatProfileFloat(*t.EffectiveParallel))
-	} else {
-		fmt.Fprintf(&b, "concurrency: %d\n", t.Concurrency)
+			formatProfileFloat(*t.WallClock), *t.Concurrency, formatProfileFloat(*t.EffectiveParallel))
+	} else if t.WallClock != nil && t.Concurrency != nil {
+		fmt.Fprintf(&b, "wall clock: %s s · concurrency: %d\n",
+			formatProfileFloat(*t.WallClock), *t.Concurrency)
 	}
 	fmt.Fprintf(&b, "phases recorded: %d/%d case-runs\n\n", t.Recorded, total)
 	if t.SecondsByPhase != nil {
