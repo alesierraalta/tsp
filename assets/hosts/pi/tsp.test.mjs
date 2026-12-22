@@ -7108,3 +7108,131 @@ test("#756: coverage command missing or too old falls back to turn-based checks 
   }
 });
 
+// #757: a dirty production file that was already in a linked worktree when the session started is not the session's
+test("#757: a pre-existing dirty production file in a linked worktree is not attributed to the session", async () => {
+  const g = tempGitRepo("tsp-757-sib-dirty-");
+  const wt2 = join(g.base, "wt2");
+  try {
+    g.git(g.repo, "worktree", "add", "-q", wt2, "-b", "wt2");
+    // Dirty production file in the sibling BEFORE the session starts: it is part of the baseline.
+    g.write(wt2, "src/pre.js", "export const pre = 1;\n");
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: { coverage: covReply("nothing_to_cover") },
+    });
+    await h.start("startup");
+    await h.run("idle turn", []);
+    assert.equal(h.asked.length, 0, "a pre-existing dirty file in a linked worktree must not be attributed to the session");
+    assert.equal(h.piSpawns.length, 0);
+
+    // A new edit in that sibling afterwards IS detected.
+    g.write(wt2, "src/new.js", "export const n = 1;\n");
+    await h.run("new edit in sibling", []);
+    assert.equal(h.asked.length, 1, "a new edit in the sibling worktree is detected");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// #757: a commit that changes no production source moves the baseline, so idle turns after it re-read nothing
+test("#757: a docs-only commit becomes the baseline and later turns read --since past it", async () => {
+  const g = tempGitRepo("tsp-757-docs-");
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: { coverage: covReply("nothing_to_cover") },
+    });
+    await h.start("startup");
+    await h.run("idle", []);
+    assert.equal(h.asked.length, 0);
+
+    g.write(g.repo, "README.md", "# docs\n");
+    const docsHead = g.commit(g.repo, "docs only");
+    await h.run("after docs commit", []);
+    assert.equal(h.asked.length, 0, "a commit without production source owes nothing");
+
+    g.write(g.repo, "src/x.js", "export const x = 1;\n");
+    await h.run("edit x after docs commit", []);
+    assert.equal(h.asked.length, 1, "the production edit after the docs commit is detected");
+    const check = h.calls.find((c) => c.argv[0] === "check");
+    assert.ok(check !== undefined, "the offer ran tsp check");
+    const sinceIdx = check.argv.indexOf("--since");
+    assert.equal(check.argv[sinceIdx + 1], docsHead, "the check reads --since the docs commit, not the older baseline head");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// #757: a committed change made in a linked worktree between turns is caught
+test("#757: a commit in a linked worktree between turns is detected", async () => {
+  const g = tempGitRepo("tsp-757-sib-commit-");
+  const wt2 = join(g.base, "wt2");
+  try {
+    g.git(g.repo, "worktree", "add", "-q", wt2, "-b", "wt2");
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: { coverage: covReply("nothing_to_cover") },
+    });
+    await h.start("startup");
+    await h.run("idle", []);
+    assert.equal(h.asked.length, 0);
+
+    g.write(wt2, "src/c.js", "export const c = 1;\n");
+    g.commit(wt2, "commit in sibling");
+    await h.run("after sibling commit", []);
+    assert.equal(h.asked.length, 1, "a commit made in a linked worktree between turns is detected");
+    const check = h.calls.find((c) => c.argv[0] === "check");
+    assert.ok(check !== undefined && check.cwd === wt2, "the check runs at the sibling worktree's root");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// #756: coverage answering "unknown" (cannot confirm) is not judged: the turn's own check decides
+test("#756: coverage unknown after a run falls back to the turn check for the new committed code", async () => {
+  const g = tempGitRepo("tsp-756-cov-unknown-");
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    let cov = covReply("nothing_to_cover");
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        get coverage() { return cov; },
+        record: { stdout: "recorded", stderr: "", code: 0 },
+      },
+      check: (n, argv) => askVerdict(`debt ${argv.filter((x) => x.endsWith(".js")).join(",")}`),
+      redcheck: { stdout: JSON.stringify({ test_files: [], red: [], pins_nothing: [] }), stderr: "", code: 0 },
+    });
+    await h.start("startup");
+    g.write(g.repo, "src/first.js", "export const f = 1;\n");
+    g.commit(g.repo, "first");
+    cov = covReply("not_covered", { uncovered_files: ["src/first.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
+    await h.run("add first", []);
+    assert.equal(h.asked.length, 1);
+    assert.equal(h.piSpawns.length, 1);
+
+    // Second committed change, coverage cannot confirm -> not judged -> the turn check offers again.
+    g.write(g.repo, "src/second.js", "export const s = 1;\n");
+    g.commit(g.repo, "second");
+    cov = covReply("unknown", { merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
+    await h.run("committed second, coverage unknown", []);
+    assert.equal(h.asked.length, 2, "coverage unknown is not judged: the second committed change offers again");
+    const secondCheck = h.calls.filter((c) => c.argv[0] === "check" && c.argv.includes("--paths")).at(-1);
+    assert.ok(secondCheck !== undefined && secondCheck.argv.includes("src/second.js"), "the fallback check names the new file");
+  } finally {
+    g.cleanup();
+  }
+});
+

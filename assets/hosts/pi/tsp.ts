@@ -2410,6 +2410,17 @@ function makeContentKey(committedKey: string, uncommittedKey: string): string {
   return `c:${committedKey}|u:${uncommittedKey}`;
 }
 
+/**
+ * The uncommitted production content key of a snapshot, with the edit tools' paths added as "edited" when the
+ * snapshot does not carry them yet: their digest is read at the next snapshot, and until then the marker keeps
+ * two turns that edited the same file from comparing equal.
+ */
+function uncommittedKeyFor(snap: RepoSnapshot | undefined, extraPaths: readonly string[] = []): string {
+  const uFiles = new Map(snap?.files ?? []);
+  for (const p of extraPaths) if (isSourcePath(p) && !uFiles.has(p)) uFiles.set(p, "edited");
+  return uncommittedProdKey(uFiles);
+}
+
 interface CoverageFacts {
   state: "covered" | "not_covered" | "nothing_to_cover" | "unknown";
   exit: number;
@@ -2420,7 +2431,6 @@ interface CoverageFacts {
   branch: string;
   round: number;
   uncoveredFiles: string[];
-  uncommittedFiles: string[];
   waiver: boolean;
   waiverReason: string;
   optOut: boolean;
@@ -2447,7 +2457,6 @@ function parseCoverageJson(stdout: string): CoverageFacts | undefined {
     branch: typeof o.branch === "string" ? o.branch : "",
     round: typeof o.round === "number" ? o.round : 0,
     uncoveredFiles: stringList(o.uncovered_files),
-    uncommittedFiles: stringList(o.uncommitted_files),
     waiver: o.waiver === true,
     waiverReason: typeof o.waiver_reason === "string" ? o.waiver_reason : "",
     optOut: o.opt_out === true,
@@ -2776,7 +2785,6 @@ interface ContentEntry {
 }
 
 interface BranchState {
-  baseline?: string;
   baselineHead?: string;
   baselineCommitted?: string;
   baselineFiles?: Record<string, string>;
@@ -3293,7 +3301,6 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
                 }
               }
               const bs: BranchState = { byContent };
-              if (typeof bsObj.baseline === "string") bs.baseline = bsObj.baseline;
               if (typeof bsObj.baselineHead === "string") bs.baselineHead = bsObj.baselineHead;
               if (typeof bsObj.baselineCommitted === "string") bs.baselineCommitted = bsObj.baselineCommitted;
               if (Object.keys(baselineFiles).length > 0 || bsObj.baselineFiles !== undefined) bs.baselineFiles = baselineFiles;
@@ -3379,25 +3386,22 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     const branch = snap.branch ?? "";
     const bs = getBranchState(root, branch);
     if (bs.baselineHead !== undefined && bs.baselineFiles !== undefined) return bs;
-    const uKey = uncommittedProdKey(snap.files);
     bs.baselineHead = snap.head;
     bs.baselineFiles = snapshotToObj(snap.files);
-    bs.baseline = makeContentKey(snap.head !== "" ? `head:${snap.head}` : "", uKey);
     if (legacyRan && bs.hasRun !== true && bs.lastJudged === undefined) bs.legacyBaseline = true;
     knownWorktrees.add(key);
     return bs;
   };
-  const updateBaselineToSnap = (root: string, snap: RepoSnapshot, mergeBase = "") => {
+  const updateBaselineToSnap = (root: string, snap: RepoSnapshot) => {
     const branch = snap.branch ?? "";
     const bs = getBranchState(root, branch);
-    const cKey = mergeBase !== "" || (bs.baselineHead !== undefined && snap.head !== bs.baselineHead)
-      ? (committedProdKeyFromGit(root, mergeBase, snap.head) ?? (snap.head !== "" ? `head:${snap.head}` : ""))
+    const cKey = bs.baselineHead !== undefined && snap.head !== bs.baselineHead
+      ? (committedProdKeyFromGit(root, "", snap.head) ?? (snap.head !== "" ? `head:${snap.head}` : ""))
       : (bs.baselineCommitted ?? (snap.head !== "" ? `head:${snap.head}` : ""));
     const uKey = uncommittedProdKey(snap.files);
     bs.baselineHead = snap.head;
     bs.baselineCommitted = cKey;
     bs.baselineFiles = snapshotToObj(snap.files);
-    bs.baseline = makeContentKey(cKey, uKey);
     bs.legacyBaseline = false;
     knownWorktrees.add(canonicalRoot(root));
     return { bs, cKey, uKey, contentKey: makeContentKey(cKey, uKey) };
@@ -3611,13 +3615,11 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   interface CollectedTurn {
     groups: Map<string, { since: string; files: Set<string>; snap?: RepoSnapshot; committedChanged: boolean; uncommittedChanged: boolean; committedKey: string; uncommittedKey: string }>;
     skipped: string[];
-    branchSwitched: Set<string>;
     snaps: Map<string, RepoSnapshot>;
   }
   const collectByRoot = (of: Turn): CollectedTurn => {
     const groups = new Map<string, { since: string; files: Set<string>; snap?: RepoSnapshot; committedChanged: boolean; uncommittedChanged: boolean; committedKey: string; uncommittedKey: string }>();
     const skipped: string[] = [];
-    const branchSwitched = new Set<string>();
     const snaps = new Map<string, RepoSnapshot>();
     // The settle re-reads get their own total budget: hung worktrees cannot add up to a timeout each (#479).
     const started = Date.now();
@@ -3646,7 +3648,6 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     };
     const compareRoot = (root: string, snapshot: RepoSnapshot, now: RepoSnapshot) => {
       snaps.set(root, now);
-      const rootKey = canonicalRoot(root);
       const wt = getWtRecord(root);
       const branch = now.branch ?? snapshot.branch ?? wt.branch ?? "";
       // Branch switch detection: switching to an existing branch that this session has never seen must NOT
@@ -3656,7 +3657,6 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         wt.branch = now.branch;
         if (existingTarget === undefined) {
           recordBaseline(root, now);
-          branchSwitched.add(rootKey);
           return;
         }
         snapshot = snapshotFromBaseline(existingTarget) ?? now;
@@ -3689,7 +3689,12 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
           for (const path of committedPaths) {
             add(root, snapshot.head, path, { snap: now, committed: true, committedKey: cKey, uncommittedKey: uKey });
           }
-          // Even if `probe.committed` returned empty (e.g. root mock), if cKey changed keep baseline aware via update later.
+          if (!committedPaths.some(isSourcePath)) {
+            // The commit(s) changed no production source (docs, config only): they owe nothing, and adopting
+            // them as the baseline keeps idle turns after them from re-reading the diff on every turn.
+            bs.baselineHead = now.head;
+            bs.baselineCommitted = cKey;
+          }
         } else {
           bs.baselineHead = now.head;
           bs.baselineCommitted = cKey;
@@ -3758,11 +3763,9 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       const snap = snaps.get(root) ?? of.opened.get(root);
       const since = of.opened.get(root)?.head ?? (root === of.root ? of.head : "");
       const cKey = readCommittedKey(root, snap?.head ?? since);
-      const uFiles = new Map(snap?.files ?? []);
-      if (!uFiles.has(path)) uFiles.set(path, "edited");
-      add(root, since, path, { snap, uncommitted: true, committedKey: cKey, uncommittedKey: uncommittedProdKey(uFiles) });
+      add(root, since, path, { snap, uncommitted: true, committedKey: cKey, uncommittedKey: uncommittedKeyFor(snap, [path]) });
     }
-    return { groups, skipped, branchSwitched, snaps };
+    return { groups, skipped, snaps };
   };
   /** The groups that hold at least one path the filter keeps, ready for one check per root. */
   const rootChanges = (groups: CollectedTurn["groups"], keep: (path: string) => boolean): RootChanges[] =>
@@ -3913,7 +3916,6 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       bs.baselineHead = snap.head;
       bs.baselineCommitted = committedKey;
       bs.baselineFiles = snapshotToObj(snap.files);
-      bs.baseline = contentKey;
     } else if (committedKey !== "") {
       bs.baselineCommitted = committedKey;
     }
@@ -3926,9 +3928,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     const runSnap = readState(worktree, undefined, true);
     const branch = keyInfo?.branch ?? runSnap?.branch ?? worktrees.get(canonicalRoot(worktree))?.branch ?? "";
     const committedKey = keyInfo?.committedKey ?? readCommittedKey(worktree, runSnap?.head ?? since);
-    const uFiles = new Map(runSnap?.files ?? []);
-    for (const p of changedPaths) if (isSourcePath(p) && !uFiles.has(p)) uFiles.set(p, "edited");
-    const contentKey = keyInfo?.contentKey ?? makeContentKey(committedKey, uncommittedProdKey(uFiles));
+    const contentKey = keyInfo?.contentKey ?? makeContentKey(committedKey, uncommittedKeyFor(runSnap, changedPaths));
     // The child loads exactly one skill, so a tree without it has nothing to run: no child is spawned to fail on its
     // own. A skill is one `tsp sync` away, though, so this is not a run that ended not verified — the next turn asks
     // again and runs as soon as the skill is there. Only the sentence is said once, as it is for a missing `pi`.
@@ -4104,8 +4104,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       if (tspRequested) {
         const snap = collected.snaps.get(loopCwd) ?? readState(loopCwd, undefined, true);
         const cKey = readCommittedKey(loopCwd, snap?.head ?? turnHead);
-        const uKey = uncommittedProdKey(snap?.files ?? new Map());
-        markWorktreeJudged(loopCwd, snap?.branch ?? "", makeContentKey(cKey, uKey), cKey, snap);
+        markWorktreeJudged(loopCwd, snap?.branch ?? "", makeContentKey(cKey, uncommittedKeyFor(snap)), cKey, snap);
       }
       pending = "";
       return;
@@ -4253,7 +4252,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         const postLoopSnap = readState(loopCwd, undefined, true);
         const postBranch = postLoopSnap?.branch ?? worktrees.get(canonicalRoot(loopCwd))?.branch ?? "";
         const postCommitted = readCommittedKey(loopCwd, postLoopSnap?.head ?? turnHead);
-        const postContent = makeContentKey(postCommitted, uncommittedProdKey(postLoopSnap?.files ?? new Map()));
+        const postContent = makeContentKey(postCommitted, uncommittedKeyFor(postLoopSnap));
         if (fixRun && postLoopSnap !== undefined) {
           // Loop's own fix edits/commits never trigger a fresh offer chain.
           updateBaselineToSnap(loopCwd, postLoopSnap);
@@ -4365,21 +4364,18 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
 
     // Filter each root group against per-worktree state and `tsp findings coverage --json`.
     const sourceGroups: RootChanges[] = [];
-    const groupKeys = new Map<string, { branch: string; contentKey: string; committedKey: string; uncommittedKey: string; committedChanged: boolean; retryOwed: boolean }>();
+    const groupKeys = new Map<string, { branch: string; contentKey: string; committedKey: string; uncommittedKey: string; committedChanged: boolean }>();
     let showOwedOnly = false;
     for (const g of sourceGroupsAll) {
       const info = groups.get(g.root);
       const snap = info?.snap ?? collected.snaps.get(g.root);
-      const rootKey = canonicalRoot(g.root);
       const wt = getWtRecord(g.root);
       const branch = snap?.branch ?? wt.branch ?? "";
       const bs = getBranchState(g.root, branch);
       const cChanged = info?.committedChanged === true;
       const uChanged = info?.uncommittedChanged === true;
       const cKey = info?.committedKey || readCommittedKey(g.root, snap?.head ?? g.since);
-      const uFiles = new Map(snap?.files ?? []);
-      for (const p of g.files) if (isSourcePath(p) && !uFiles.has(p)) uFiles.set(p, "edited");
-      const uKey = uncommittedProdKey(uFiles);
+      const uKey = uncommittedKeyFor(snap, g.files);
       const contentKey = makeContentKey(cKey, uKey);
 
       // Legacy `ran: true` migration: if this is the initial resume baseline and nothing new changed, stay quiet;
@@ -4428,18 +4424,10 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         showOwedOnly = true;
         continue;
       }
-      const isDeclined = isContentDeclined(bs, cKey, uKey, checkFiles, cChanged);
-      // Remembered decline applies to `ask`, never silently to `required` — keep group for `required` check below.
-      groupKeys.set(g.root, { branch, contentKey, committedKey: cKey, uncommittedKey: uKey, committedChanged: cChanged, retryOwed: existing?.outcome === "owed" });
-      if (!isDeclined || cChanged) {
-        sourceGroups.push({ root: g.root, since: g.since, files: checkFiles });
-      } else {
-        // Still keep for `required` policy check only if not declined on exact uncommitted set?
-        // Actually a decline answers one question and cannot silence a later policy (required):
-        // check `required` via checkVerdict below, matching existing promise!
-        sourceGroups.push({ root: g.root, since: g.since, files: checkFiles });
-      }
-      void rootKey;
+      // A remembered decline answers one question and cannot silence a later policy, so the group is always
+      // checked below: a declined `ask` is skipped there, a `required` still runs.
+      groupKeys.set(g.root, { branch, contentKey, committedKey: cKey, uncommittedKey: uKey, committedChanged: cChanged });
+      sourceGroups.push({ root: g.root, since: g.since, files: checkFiles });
     }
 
     if (sourceGroups.length === 0) {
@@ -4553,6 +4541,15 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
           committedKey: wtCommittedKey,
           ...(wtCommittedChanged ? {} : { files: [...new Set(worktreePaths)] }),
         };
+      }
+      if (wtCommittedChanged && wtUncommittedKey === "") {
+        // The committed change is answered: adopting it as the baseline keeps idle turns after the answer
+        // from re-reading the diff on every turn, while a later commit still gets a fresh content key.
+        const postSnap = collected.snaps.get(worktree);
+        if (postSnap !== undefined) {
+          wtBs.baselineHead = postSnap.head;
+          wtBs.baselineCommitted = wtCommittedKey;
+        }
       }
       decision = (showOwedOnly || anyOwedInState()) ? "owed" : undefined; // the human answered: nothing is owed until the next change
       persist();
