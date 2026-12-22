@@ -7,7 +7,7 @@
 // A case with `gap` documents behaviour the extension does not have yet. It passes while the gap is open and FAILS
 // as "gap closed" the moment the wanted behaviour appears, so the marker is removed with the fix that closes it.
 import { spawn, execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,6 +19,7 @@ const TSP_BIN = resolve(process.env.TSP_BIN ?? join(ROOT, "bin", "tsp"));
 const QUIET_MS = 2500; // no event for this long after a settle: the extension has nothing more to do
 const OFFER = "¿Quieres hacer TSP?";
 const TSP_PROMPT = "haz el TSP";
+const CEILING_SENTINEL = "TSP_CEILING_SENTINEL_REACHED"; // completion marker of the #769 live cases: printed only when the bash command runs to the end
 
 const edit = (path, n = 1) => ({ tool: "write", args: { path, content: `export const v = ${n}\n` } });
 const text = (t = "ok") => ({ text: t });
@@ -39,6 +40,14 @@ const isolatedRuns = (r) => r.users.filter((u) => u.startsWith("TSP summary")).l
 const statuses = (r) => r.ui.filter((u) => u.method === "setStatus").map((u) => u.statusText);
 const tspAsked = (r) => r.seen.filter((m) => m.text.startsWith(TSP_PROMPT)).length; // what reached the model: a user message or a continuation
 const checks = (r) => r.tspCalls.filter((c) => c.startsWith("check")).length;
+
+/** A bash tool result exactly as the model received it (the extension's tool_result patches included): the observable the #769 ceiling cases assert on. */
+const captureBash = (r, o) => {
+  if (o.toolName !== "bash") return;
+  const blocks = Array.isArray(o.result?.content) ? o.result.content : [];
+  r.bashResults.push({ isError: !!o.isError, durationMs: o.durationMs ?? null,
+    text: blocks.map((b) => (b && typeof b === "object" && typeof b.text === "string" ? b.text : "")).join("\n") });
+};
 
 /** Each case: what it sets up, what the model does, and the behaviour wanted. */
 const PLAN_WITHOUT_FINDINGS = [
@@ -162,19 +171,41 @@ const CASES = [
       prompts: ["commit second"],
     },
     want: (r) => offers(r).length === 1 && r.settled >= 2 },
-  // #769: during a TSP run, the extension bounds each bash command's timeout to the ceiling. A scripted bash
-  // command that would sleep far longer (120 seconds) is stopped by a short ceiling (2 seconds) set through the
-  // environment variable, and the tool result tells the agent a test probably hangs.
-  { name: "a bash command that would sleep far longer is stopped by the TSP-run timeout ceiling (#769)",
-    env: { TSP_BASH_TIMEOUT_CEILING_SECONDS: "2" },
+  // #769: the f03 bench transcripts show the real activation of the ceiling. The prompt is "haz el testing", the
+  // agent reads the INSTALLED test-strategy skill through the read tool (a copy outside the repository arms the TSP
+  // run through loadsTspSkill), and only then runs bash with a timeout of 120000 — Pi reads seconds, so ~33 hours.
+  // The case installs a real copy of the bundled skill into the sandbox's agent dir (never the operator's config),
+  // sets the ceiling to 2s, and runs a safe `sleep 5 && echo <sentinel>`: clamped, the command is killed before the
+  // sentinel and the tool result tells the agent a test probably hangs. The proof write only fires when the model's
+  // own context carries that text, so the case fails unless the agent really saw the feedback — not just settled.
+  { name: "reading the installed test-strategy skill arms the #769 bash timeout ceiling (#769)",
+    mode: "json", installedSkill: true, env: { TSP_BASH_TIMEOUT_CEILING_SECONDS: "2" },
     script: [
-      edit("src/add.js"),
-      { tool: "bash", args: { command: "sleep 120", timeout: 120 }, requiresToolText: "test probably hangs" },
-      text("waited"),
+      { tool: "read", args: { path: "{agent}/skills/test-strategy/SKILL.md" } },
+      { tool: "bash", args: { command: `sleep 5 && echo ${CEILING_SENTINEL}`, timeout: 120000 } },
+      { tool: "write", args: { path: "src/ceiling-proof.test.js", content: "test('the ceiling feedback reached the agent', () => {});\n" }, requiresToolText: "test probably hangs" },
+      text("done"),
     ],
-    prompts: ["haz el TSP"], answer: () => "No",
-    want: (r) => r.settled >= 1,
-  },
+    prompts: ["haz el testing"],
+    want: (r) => {
+      const hit = (r.bashResults ?? []).find((b) => b.text.includes("test probably hangs"));
+      return !!hit && hit.isError === true && !hit.text.includes(CEILING_SENTINEL) && r.changed.includes("src/ceiling-proof.test.js");
+    } },
+  // Negative control: the same ceiling env and the same bash call, but a normal unrelated prompt and no skill read.
+  // No TSP run is active, so nothing is clamped: the command runs to the end, the sentinel is in the tool result,
+  // and no ceiling feedback is patched in.
+  { name: "a normal prompt outside a TSP run is not clamped by the #769 ceiling (negative control)",
+    mode: "json", env: { TSP_BASH_TIMEOUT_CEILING_SECONDS: "2" },
+    script: [
+      { tool: "bash", args: { command: `sleep 5 && echo ${CEILING_SENTINEL}`, timeout: 120000 } },
+      { tool: "write", args: { path: "src/ceiling-control.test.js", content: "test('the control command was not clamped', () => {});\n" }, requiresToolText: CEILING_SENTINEL },
+      text("done"),
+    ],
+    prompts: ["what does this repo do?"],
+    want: (r) => {
+      const hit = (r.bashResults ?? []).find((b) => b.text.includes(CEILING_SENTINEL));
+      return !!hit && hit.isError === false && !hit.text.includes("test probably hangs") && r.changed.includes("src/ceiling-control.test.js");
+    } },
 
 ];
 
@@ -211,6 +242,13 @@ function sandbox(c) {
   writeFileSync(join(repo, "src/add.js"), "export const add = (a, b) => a + b\n");
   writeFileSync(join(repo, "package.json"), '{"name":"x","scripts":{"test":"echo ok"}}\n');
   for (const [name, body] of Object.entries(c.files ?? {})) { mkdirSync(dirname(join(repo, name)), { recursive: true }); writeFileSync(join(repo, name), body); }
+  // A case may install a real copy of the bundled test-strategy skill where Pi looks for installed skills
+  // ($PI_CODING_AGENT_DIR/skills/test-strategy/SKILL.md): outside the fixture repository, never the operator's config.
+  if (c.installedSkill) {
+    const dest = join(agent, "skills", "test-strategy");
+    mkdirSync(dest, { recursive: true });
+    copyFileSync(join(ROOT, "assets", "skills", "test-strategy", "SKILL.md"), join(dest, "SKILL.md"));
+  }
   const git = (...a) => execFileSync("git", ["-C", repo, ...a], { stdio: "ignore" });
   git("init", "-q"); git("config", "user.email", "live@example.test"); git("config", "user.name", "live");
   git("add", "-A"); git("commit", "-qm", "init");
@@ -249,9 +287,8 @@ const BASE_FLAGS = ["--no-extensions", ...(process.env.PI_LIVE_WITHOUT_TSP ? [] 
 const piFlags = (sb, { persist = false, cont = false, gentle = false } = {}) =>
   [...BASE_FLAGS, ...(gentle ? ["--extension", join(HERE, "gentle-stub.ts")] : []),
     ...(persist ? ["--session-dir", join(sb.dir, "sessions"), ...(cont ? ["--continue"] : [])] : ["--no-session"])];
-/** A case script may name the linked worktree as `{wt}`; it is replaced by its absolute path (a skill read only
- * counts as a run through an absolute path, and the sandbox directory is random). */
-const resolvePlaceholders = (v, sb) => typeof v === "string" ? v.split("{wt}").join(sb.worktree ?? "")
+/** A case script may name the linked worktree as `{wt}` or the sandbox agent dir (the installed-skills location) as `{agent}`; they are replaced by their absolute paths. */
+const resolvePlaceholders = (v, sb) => typeof v === "string" ? v.split("{wt}").join(sb.worktree ?? "").split("{agent}").join(join(sb.dir, "agent"))
   : Array.isArray(v) ? v.map((x) => resolvePlaceholders(x, sb))
   : v !== null && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, resolvePlaceholders(x, sb)])) : v;
 const scriptEnv = (sb, c) => ({ ...sb.env, PI_LIVE_SCRIPT: JSON.stringify(resolvePlaceholders(c.script, sb)), PI_LIVE_SEEN: join(sb.dir, "seen.jsonl") });
@@ -259,7 +296,7 @@ const scriptEnv = (sb, c) => ({ ...sb.env, PI_LIVE_SCRIPT: JSON.stringify(resolv
 /** One RPC session: send each prompt, answer dialogs, and wait for the extension to go quiet after the run settles. */
 function runRpc(c, sb, session) {
   return new Promise((done) => {
-    const r = { ui: [], users: [], events: new Set(), settled: 0, aborted: [], tspCalls: [] };
+    const r = { ui: [], users: [], events: new Set(), settled: 0, aborted: [], tspCalls: [], bashResults: [] };
     const p = spawn("pi", ["--mode", "rpc", ...piFlags(sb, { ...session, gentle: c.gentle })], { cwd: sb.repo, env: scriptEnv(sb, c) });
     let buf = "", last = Date.now(), queue = [...c.prompts], busy = false, asked = 0;
     const send = (o) => p.stdin.write(JSON.stringify(o) + "\n");
@@ -273,7 +310,7 @@ function runRpc(c, sb, session) {
           r.ui.push(o);
           if (["select", "confirm", "input", "editor"].includes(o.method)) send({ type: "extension_ui_response", id: o.id, value: c.answer(asked++, o) });
         } else if (o.type === "message_start" && (o.message?.role === "user" || o.message?.customType)) r.users.push(textOf(o.message));
-        else if (o.type === "tool_execution_end" && c.abortAfterTool) send({ type: "abort" });
+        else if (o.type === "tool_execution_end") { captureBash(r, o); if (c.abortAfterTool) send({ type: "abort" }); }
         else if (o.type === "agent_settled") { r.settled++; r.aborted.push(o.aborted); busy = false; }
       }
     });
@@ -290,7 +327,7 @@ function runRpc(c, sb, session) {
 /** Single-shot JSON mode: no UI exists, so any offer or dialog would be a defect. */
 function runJson(c, sb) {
   return new Promise((done) => {
-    const r = { ui: [], users: [], events: new Set(), settled: 0, aborted: [], tspCalls: [] };
+    const r = { ui: [], users: [], events: new Set(), settled: 0, aborted: [], tspCalls: [], bashResults: [] };
     const p = spawn("pi", ["-p", c.prompts[0], "--mode", "json", ...piFlags(sb, { gentle: c.gentle })], { cwd: sb.repo, env: scriptEnv(sb, c), stdio: ["ignore", "pipe", "pipe"] });
     let buf = "";
     p.stdout.on("data", (d) => {
@@ -300,6 +337,7 @@ function runJson(c, sb) {
         let o; try { o = JSON.parse(line); } catch { continue; }
         r.events.add(o.type);
         if (o.type === "message_start" && (o.message?.role === "user" || o.message?.customType)) r.users.push(textOf(o.message));
+        if (o.type === "tool_execution_end") captureBash(r, o);
         if (o.type === "agent_settled") { r.settled++; r.aborted.push(o.aborted); }
       }
     });
@@ -331,7 +369,7 @@ for (const c of CASES.filter((x) => !filter || x.name.includes(filter))) {
   for (const [i, phase] of phases.entries()) {
     if (i > 0 && c.between) c.between(sb);
     const part = await (phase.mode === "json" ? runJson : runRpc)(phase, sb, { persist: phases.length > 1, cont: i > 0 });
-    r = r ? { ...part, ui: [...r.ui, ...part.ui], users: [...r.users, ...part.users], events: new Set([...r.events, ...part.events]), settled: r.settled + part.settled, aborted: [...r.aborted, ...part.aborted] } : part;
+    r = r ? { ...part, ui: [...r.ui, ...part.ui], users: [...r.users, ...part.users], events: new Set([...r.events, ...part.events]), settled: r.settled + part.settled, aborted: [...r.aborted, ...part.aborted], bashResults: [...(r.bashResults ?? []), ...(part.bashResults ?? [])] } : part;
   }
   // A case only counts when the session ran AND the repository really changed: a sed that matched nothing would fake a gap.
   r.seen = readLines(join(sb.dir, "seen.jsonl")).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } });
@@ -346,6 +384,7 @@ for (const c of CASES.filter((x) => !filter || x.name.includes(filter))) {
   console.log(`${verdict.padEnd(14)} ${c.name}`);
   console.log(`               statuses=${JSON.stringify(statuses(r))}`);
   console.log(`               offers=${offers(r).length} tsp-runs=${tspRuns(r)} check-calls=${checks(r)} settled=${r.settled} changed=${JSON.stringify(r.changed.split("\n").filter(Boolean).map((l) => l.slice(3)).join(","))} aborted=${JSON.stringify(r.aborted)} users=${JSON.stringify(r.users.map((u) => u.slice(0, 24)))}`);
+  console.log(`               bash=${JSON.stringify((r.bashResults ?? []).map((b) => ({ err: b.isError, ms: b.durationMs, text: b.text.slice(0, 200) })))}`);
   r.events.forEach((e) => seenEvents.add(e));
   r.ui.forEach((u) => { seenMethods.add(u.method); Object.keys(u).forEach((k) => seenUiKeys.add(k)); });
   rmSync(sb.dir, { recursive: true, force: true });
