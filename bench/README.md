@@ -443,6 +443,53 @@ Trimming the corpus is the lever that does cost quality. Of the fifteen cases in
 different numbers across the four skill versions measured so far; only `n01` and `n05` were
 identical every time. There is little to remove.
 
+## Staged comparison (`bench staged`)
+
+`tsp bench staged` compares two configurations on the full corpus without waiting for the full
+three runs per case. It runs in stages: stage 1 takes one run per case in both arms and applies
+the first look at 99% confidence. If the first look decides (or too few cases pair), the
+comparison stops and no second-stage agent starts. Only when the first look is "undecided" does
+stage 2 run the remaining repetitions (default 3 runs in total), keeping stage 1's results, and
+the final look decides.
+
+```sh
+tsp bench staged --before-config bench --after-config none --out bench/results/staged-<ts> --runs 3
+```
+
+Both arms run interleaved through ONE worker pool: every case and run puts its two arms next to
+each other, and which arm goes first alternates from pair to pair, so a drift between windows
+reaches both. `--max-cost-usd` is a ceiling for both arms together. Each arm is a normal reading
+in `<dir>/before` and `<dir>/after`: own manifest, results and aggregate, readable by
+`bench compare`, `bench rescore` and `bench run --resume`.
+
+A cancelled or ceiling-stopped stage never yields a decision: the page says "not decided:
+interrupted" or "not decided: cost ceiling". Both arm configurations are printed on the page
+because the two arms deliberately use different configs. Wall clock is recorded once for the
+whole staged reading, not per arm.
+
+The stopping rule is fixed in code and written to `<dir>/staged.json` before the first agent
+starts. A resume that finds a different rule is refused. The rule:
+
+- Primary metric: caught rate, difference after minus before, paired by case.
+- First look after 1 run per case in both arms at 99%. Interval excludes 0: stop, "better" or
+  "worse". Interval inside ±0.05: stop, "no important change". Otherwise run the remaining
+  repetitions.
+- Final look over all runs at 96%, same rules, else "undecided".
+- Total chance of a false difference over the two looks: 1% + 4% = 5%, by splitting it.
+- Only the primary metric decides stopping. Stopping early makes the printed difference slightly
+  optimistic.
+- When under 90% of cases can be paired at a look, that look does not decide; the comparison
+  stops with a clear message.
+
+`bench staged --replay <before> <after>` applies the same rule to two finished readings without
+running any agent. It writes nothing and allows different skill versions. Replay over kept
+readings shows that the first look alone decides a known regression (core92 to core93: worse in
+9 of 9 pairings) while an A/A pair (core91 to core91b) crosses zero in all pairings and correctly
+runs the second stage.
+
+See [`docs/measurements/reading-protocol.md`](../docs/measurements/reading-protocol.md) for the
+full protocol.
+
 ## Resuming a reading and starting long cases first
 
 Every reading writes `manifest.json` in its results directory when it starts, atomically, recording

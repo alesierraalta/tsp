@@ -261,15 +261,19 @@ type Aggregate struct {
 	Runs int `json:"runs"`
 	// KeptRuns and NewRuns say how many case-runs a resumed reading reused from its earlier sessions
 	// and how many it ran in this session; a fresh run kept none.
-	KeptRuns          int `json:"kept_runs"`
-	NewRuns           int `json:"new_runs"`
-	UniqueDefects     int `json:"unique_defects"`
-	UniqueFound       int `json:"unique_found"`
-	UniqueConfirmed   int `json:"unique_confirmed"`
-	UniqueCaught      int `json:"unique_caught"`
-	DefectRuns        int `json:"defect_runs"`
-	Controls          int `json:"controls"`
-	ControlInventions int `json:"control_inventions,omitempty"`
+	KeptRuns int `json:"kept_runs"`
+	NewRuns  int `json:"new_runs"`
+	// SupersededCostUSD is the cost of a failed or invalid run that a resume ran again. That cost was
+	// already paid in an earlier session and is recorded here, counted towards --max-cost-usd, but
+	// never added to the per-run cost metrics.
+	SupersededCostUSD float64 `json:"superseded_cost_usd,omitempty"`
+	UniqueDefects     int     `json:"unique_defects"`
+	UniqueFound       int     `json:"unique_found"`
+	UniqueConfirmed   int     `json:"unique_confirmed"`
+	UniqueCaught      int     `json:"unique_caught"`
+	DefectRuns        int     `json:"defect_runs"`
+	Controls          int     `json:"controls"`
+	ControlInventions int     `json:"control_inventions,omitempty"`
 	// False-alarm rates per run, each with its denominator. Both stay nil when the denominator is zero: a reading
 	// with no clean control run that wrote a plan cannot rate inventions on controls, and a reading whose defect
 	// runs wrote no plan measured no rows to rate. Planless runs measured nothing, so they stay out of both
@@ -414,15 +418,17 @@ func Run(opts Options) (Aggregate, int) {
 	units := buildUnits(caseDirs, opts.Runs)
 	selection := corpusOfUnits(units)
 	var kept map[int]Result
+	var supersededCost float64
 	if opts.Resume != "" {
 		// The refusal happens before anything is written and before any agent starts.
 		if err := checkResume(opts, selection); err != nil {
 			fmt.Fprintln(opts.Log, "resume refused:", err)
 			return agg, 1
 		}
-		kept = scanKept(opts.Out, units, opts.Log)
+		kept, supersededCost = scanKept(opts.Out, units, opts.Log)
 		fmt.Fprintf(opts.Log, "resume: kept %d of %d case-runs from earlier sessions\n", len(kept), len(units))
 	}
+	agg.SupersededCostUSD = supersededCost
 	if !prepareOutput(opts) {
 		return agg, 1
 	}
@@ -434,7 +440,7 @@ func Run(opts Options) (Aggregate, int) {
 		}
 	}
 	order := unitOrder(units, durationsFor(opts, kept, units))
-	results, skipped := runUnits(units, opts, kept, order)
+	results, skipped := runUnits(units, opts, kept, order, supersededCost)
 	wallClock := phaseNow().Sub(wallStarted).Seconds()
 	if !opts.DryRun {
 		if opts.Resume != "" {
@@ -588,9 +594,9 @@ func buildUnits(caseDirs []string, runs int) []unit {
 // says what it found the moment it finishes, in completion order. The pass after this one is the opposite and stays
 // in unit order, so the report cannot depend on who was first. The mutex keeps two workers from interleaving halves
 // of a line.
-func runUnits(units []unit, opts Options, kept map[int]Result, order []int) ([]Result, []bool) {
+func runUnits(units []unit, opts Options, kept map[int]Result, order []int, supersededCost float64) ([]Result, []bool) {
 	var spentMu sync.Mutex
-	spent := 0.0
+	spent := supersededCost
 	for _, res := range kept {
 		spent += res.CostUSD
 	}
@@ -1600,6 +1606,9 @@ func aggregateTotals(agg Aggregate) string {
 		precisionSummary(agg.Precision, agg.PrecisionLower, agg.PrecisionUpper, agg.AdjudicatedTrue, agg.AdjudicatedFalse, agg.PendingAdjudication), agg.OutOfScope, agg.Inconclusive, controlRuns(agg),
 		controlInventions(agg), agg.FalsePositives, agg.SettledRows,
 		agg.Failed, agg.Invalid, agg.NoPlan, agg.LightActivated, agg.MicroActivated, agg.CostUSD)
+	if agg.SupersededCostUSD > 0 {
+		line += fmt.Sprintf(" · superseded cost (USD): $%.3f", agg.SupersededCostUSD)
+	}
 	if len(agg.UnstableCases) > 0 {
 		line += " · unstable cases: " + strings.Join(agg.UnstableCases, ", ")
 	}

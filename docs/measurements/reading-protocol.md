@@ -54,6 +54,95 @@ Recorded readings put a case-run near US$0.005 (85 cases × 2 runs = US$0.29 on 
 dollars, and hours of wall clock rather than minutes. A cheaper reading is allowed; it must say on its
 page that it is descriptive and cannot carry a decision.
 
+## The staged reading
+
+A full-corpus reading at three runs per case takes about three hours per arm. The staged reading
+(`bench staged`) shortens the wait without losing the ability to decide: it takes one run per case
+in both arms, looks at the paired difference, and only runs the remaining repetitions when the first
+look does not decide.
+
+### When to use it
+
+Use `bench staged` when you need to compare two configurations (before and after) on the full
+corpus and want the answer sooner than a full three-run reading. It is the right tool when the
+first look is expected to decide (a known regression, a clear improvement) or when the cost of the
+second stage is a concern.
+
+### The rule
+
+The stopping rule is fixed in code and written to `<dir>/staged.json` before the first agent
+starts. A resume that finds a different rule is refused.
+
+- **Primary metric**: caught rate, difference after minus before, paired by case over cases valid
+  in both arms.
+- **First look**: after 1 run per case in both arms, at 99% confidence. If the interval excludes
+  zero, stop with "better" or "worse". If the interval is inside ±0.05, stop with "no important
+  change". Otherwise run the remaining repetitions (default 3 runs in total).
+- **Final look**: over all runs at 96% confidence, same rules, else "undecided".
+- **Total false-difference chance**: 1% + 4% = 5%, by splitting it, which holds however the looks
+  are correlated.
+- **Only the primary metric decides stopping.** The other metrics print through the Metrics table
+  for information. Stopping early makes the printed difference slightly optimistic.
+- **Too many failed or invalid runs**: when under 90% of the cases can be paired at a look, that
+  look does not decide; the comparison stops with a clear message instead of spending more.
+
+### The command
+
+```sh
+tsp bench staged --before-config bench --after-config none --out <dir> --runs 3
+```
+
+Both arms run interleaved through ONE worker pool: every case and run puts its two arms next to
+each other, and which arm goes first alternates from pair to pair, so a drift between windows
+reaches both. With `--durations`, order the pairs longest first. `--max-cost-usd` is a ceiling for
+both arms together. Each arm is a normal reading in `<dir>/before` and `<dir>/after`: own manifest,
+results and aggregate, readable by `bench compare`, `bench rescore` and `bench run --resume`.
+
+The comparison runs in **stages**. Stage 1 runs run 1 of every case in both arms, then applies the
+first look. If the first look decides ("better", "worse" or "no important change") or too few cases
+pair, the comparison stops: no second-stage agent starts. Only when the first look is "undecided"
+does stage 2 run repetitions 2..N, keeping stage 1's results, and the final look decides.
+
+A cancelled or ceiling-stopped stage never yields a decision: the page says "not decided:
+interrupted" or "not decided: cost ceiling" instead. Both arm configurations are printed on the
+page because the two arms deliberately use different configs (that is the A/B test). Wall clock and
+effective parallelism are recorded once for the whole staged reading, not per arm: both arms run in
+one window, so an arm's own effective parallelism is not measured.
+
+Running the same command on an existing `<dir>` resumes both arms.
+
+### Resuming
+
+`bench staged` with the same `--out` directory resumes: kept valid runs are reused, missing or
+failed ones run again, and a changed stopping rule is refused. Each arm's manifest is checked
+like a normal `bench run --resume`.
+
+### The replay table
+
+`bench staged --replay <before> <after>` applies the same rule to two finished readings without
+running any agent. It uses run 1 as the first look and also prints the decision with every other
+pairing of before run i with after run j as the first look. It writes nothing and allows different
+skill versions.
+
+Replay over kept readings shows how many runs each outcome saves:
+
+| pairing | first look (99%) | runs saved |
+|---|---|---|
+| core92 → core93 (known regression) | worse in 9 of 9 pairings | 2 of 3 runs per case |
+| core91 → core93 | worse in 9 of 9 pairings | 2 of 3 runs per case |
+| core91 → core91b (A/A pair) | crosses zero in 9 of 9 pairings | 0 of 3 (second stage runs) |
+| core91 → core92 | crosses zero in 9 of 9 pairings | 0 of 3 (second stage runs) |
+
+### Limits
+
+- Few pairs: the rule is validated on readings with 3 runs per case over the full corpus.
+- All from one model and one corpus: the interval is conditional on the model that produced the
+  runs.
+- A true change under about 5 points usually needs the second stage: the first look's interval is
+  too wide to exclude zero for small differences.
+- Small panels were rejected: a 42-case panel missed the core92 to core93 regression that the
+  full corpus catches at one run per case.
+
 ## Boundaries
 
 - This page states a size. It adds no flag, gate or threshold: `bench run` and `bench compare` keep the

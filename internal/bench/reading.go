@@ -235,6 +235,14 @@ const (
 // draw the same case in a replicate, so a difference between the arms is what varies, never which
 // case was drawn.
 func (cc caughtClusters) bounds() (float64, float64) {
+	return cc.boundsAt(0.95)
+}
+
+// boundsAt is the percentile interval of the caught difference at the given confidence level.
+// Both arms draw the same case in a replicate, so a difference between the arms is what varies,
+// never which case was drawn. The staged comparison uses this at 99% for the first look and 96%
+// for the final look.
+func (cc caughtClusters) boundsAt(level float64) (float64, float64) {
 	rng := rand.New(rand.NewSource(caughtBootstrapSeed))
 	draws := make([]float64, caughtBootstrapResamples)
 	for i := range draws {
@@ -249,7 +257,8 @@ func (cc caughtClusters) bounds() (float64, float64) {
 		draws[i] = float64(ca)/float64(da) - float64(cb)/float64(db)
 	}
 	slices.Sort(draws)
-	return percentile(draws, 0.025), percentile(draws, 0.975)
+	alpha := (1 - level) / 2
+	return percentile(draws, alpha), percentile(draws, 1-alpha)
 }
 
 func percentile(sorted []float64, p float64) float64 {
@@ -501,5 +510,9 @@ func controlTotals(a Aggregate) (runs, inventions int) {
 }
 
 func planlessTotals(a Aggregate) string {
-	return fmt.Sprintf("caught (defect-runs): %d/%d · caught (unique defects): %d/%d · failed: %d runs · invalid: %d runs · controls: %d runs · inventions on controls: %d finding rows · cost (USD): $%.3f", a.Caught, a.Defects, a.UniqueCaught, a.UniqueDefects, a.Failed, a.Invalid, controlRuns(a), controlInventions(a), a.CostUSD)
+	line := fmt.Sprintf("caught (defect-runs): %d/%d · caught (unique defects): %d/%d · failed: %d runs · invalid: %d runs · controls: %d runs · inventions on controls: %d finding rows · cost (USD): $%.3f", a.Caught, a.Defects, a.UniqueCaught, a.UniqueDefects, a.Failed, a.Invalid, controlRuns(a), controlInventions(a), a.CostUSD)
+	if a.SupersededCostUSD > 0 {
+		line += fmt.Sprintf(" · superseded cost (USD): $%.3f", a.SupersededCostUSD)
+	}
+	return line
 }

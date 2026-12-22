@@ -239,6 +239,16 @@ bench compare [--skill-versions] <before-results> <after-results>
            worse or changed requires the adjusted interval to exclude zero; when only the 95%
            interval does, the verdict is "unclear". The comparison also prints a per-family
            caught table, the 10 most-moved cases, and per-file skill reads.)
+bench staged [--before-config bench|none|product|<dir>] [--after-config bench|none|product|<dir>]
+             [--cases <glob>] [--runner pi|claude|codex|agy] [--model <m>] [--runs N]
+             [--max-cost-usd N] [--out <dir>] [--bench-dir <dir>] [--dry-run] [--keep]
+             [--concurrency N] [--durations <reading>] [--resume <dir>]
+             (compares two configurations on the full corpus in stages: stage 1 runs one run per
+              case in both arms and applies the first look at 99%; if it decides, no second-stage
+              agent starts; only an undecided first look runs the remaining repetitions;
+              both arms interleave through one worker pool; --max-cost-usd is a ceiling for
+              both arms together; each arm is a normal reading in <dir>/before and <dir>/after;
+              --replay <before> <after> applies the same rule to two finished readings)
 bench verify-oracle --run <reading> [--runner pi|claude|codex|agy] [--model <m>]
                    [--concurrency N] [--timeout d] [--dry-run]
   Blind post-hoc contract judge; requires kept workspaces. Writes only <reading>/oracle/.

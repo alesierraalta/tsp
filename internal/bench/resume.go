@@ -225,10 +225,12 @@ func refuseResumeMismatch(m Manifest, opts Options, corpus []CorpusCase) error {
 
 // scanKept reads the result each unit left in the reading directory and keeps the ones a resume may
 // reuse: present, parseable, valid, belonging to this case and run number, and scored by the current
-// metrics version. Anything else runs again, and a superseded failed run says what happens to its
-// cost.
-func scanKept(out string, units []unit, log io.Writer) map[int]Result {
-	kept := map[int]Result{}
+// metrics version. Anything else runs again. It returns the kept results and the superseded cost:
+// the cost of a failed or invalid run that runs again has already been paid and is recorded in the
+// aggregate as superseded_cost_usd, counted towards the cost ceiling but never added to the
+// per-run cost metrics.
+func scanKept(out string, units []unit, log io.Writer) (kept map[int]Result, supersededCost float64) {
+	kept = map[int]Result{}
 	for i, u := range units {
 		if u.invalid {
 			continue
@@ -250,6 +252,7 @@ func scanKept(out string, units []unit, log io.Writer) map[int]Result {
 				state = "invalid"
 			}
 			fmt.Fprintf(log, "resume: %s #%d left a %s result (cost $%.3f); it runs again and that cost is superseded, not carried into the aggregate\n", name, u.run, state, res.CostUSD)
+			supersededCost += res.CostUSD
 		case res.Case != name || res.Run != u.run:
 			fmt.Fprintf(log, "resume: %s #%d result.json belongs to another case or run; running it again\n", name, u.run)
 		case res.MetricsVersion != MetricsVersion:
@@ -258,5 +261,5 @@ func scanKept(out string, units []unit, log io.Writer) map[int]Result {
 			kept[i] = res
 		}
 	}
-	return kept
+	return kept, supersededCost
 }

@@ -34,6 +34,8 @@ func runBench(args []string) int {
 		return runBenchHistory(args[1:])
 	case "compare":
 		return runBenchCompare(args[1:])
+	case "staged":
+		return runBenchStaged(args[1:])
 	case "verify-oracle":
 		return runBenchVerifyOracle(args[1:])
 	case "rescore":
