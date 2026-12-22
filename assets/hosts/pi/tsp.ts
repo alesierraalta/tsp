@@ -3128,7 +3128,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         // answered ends the loop, because asking again would never end (#471, #505). The turn this asks for is a
         // loop turn, so it records the round and asks next again.
         if (commitPending) {
-          const stillChanged = probe.state(loopCwd);
+          const stillChanged = readState(loopCwd);
           const remaining = stillChanged === undefined ? [] : [...stillChanged.files.keys()].sort();
           const why = remaining.length > 0
             ? `uncommitted paths remain after the commit request (${remaining.join(", ")}), so the loop stopped: ${step.refused}`

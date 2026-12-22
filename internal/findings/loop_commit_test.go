@@ -3,6 +3,7 @@ package findings_test
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -538,4 +539,455 @@ func TestDirtyTreeRefusalsWithPlanAndGuards(t *testing.T) {
 			assertRegistryUnchanged(t, before)
 		})
 	}
+}
+
+func TestPlanGitStatusAndConfigMatrix(t *testing.T) {
+	wantRecord := "tsp findings: the working tree has uncommitted changes: commit them, then record, so the loop judges a commit\n"
+	allowed := []struct {
+		name  string
+		setup func(t *testing.T, d string)
+	}{
+		{
+			name: "staged new plan (A )",
+			setup: func(t *testing.T, d string) {
+				put(t, d, "docs/testing/test-plan.md", "# plan\n")
+				command(t, d, "git", "add", "docs/testing/test-plan.md")
+			},
+		},
+		{
+			name: "staged new plan then modified (AM)",
+			setup: func(t *testing.T, d string) {
+				put(t, d, "docs/testing/test-plan.md", "# staged\n")
+				command(t, d, "git", "add", "docs/testing/test-plan.md")
+				put(t, d, "docs/testing/test-plan.md", "# modified\n")
+			},
+		},
+		{
+			name: "empty 0-byte default plan",
+			setup: func(t *testing.T, d string) {
+				put(t, d, "docs/testing/test-plan.md", "")
+			},
+		},
+		{
+			name: "status.showUntrackedFiles=no with only untracked plan",
+			setup: func(t *testing.T, d string) {
+				command(t, d, "git", "config", "status.showUntrackedFiles", "no")
+				put(t, d, "docs/testing/test-plan.md", "# plan\n")
+			},
+		},
+		{
+			name: "core.quotepath=true with non-ASCII declared plan",
+			setup: func(t *testing.T, d string) {
+				command(t, d, "git", "config", "core.quotepath", "true")
+				put(t, d, "docs/testing/計画.md", "# plan\n")
+			},
+		},
+		{
+			name: "gitignored .tsp.json declaring Markdown plan",
+			setup: func(t *testing.T, d string) {
+				put(t, d, ".tsp.json", `{"planPath":"docs/local.md"}`+"\n")
+				put(t, d, "docs/local.md", "# plan\n")
+			},
+		},
+		{
+			name: "gitignored .rdd-plus.json declaring Markdown plan",
+			setup: func(t *testing.T, d string) {
+				put(t, d, ".rdd-plus.json", `{"planPath":"docs/legacy.md"}`+"\n")
+				put(t, d, "docs/legacy.md", "# plan\n")
+			},
+		},
+		{
+			name: "leading dot-slash planPath",
+			setup: func(t *testing.T, d string) {
+				put(t, d, "docs/testing/test-plan.md", "# plan\n")
+			},
+		},
+		{
+			name: "tracked plan staged modification (M )",
+			setup: func(t *testing.T, d string) {
+				put(t, d, "docs/testing/test-plan.md", "# v2\n")
+				command(t, d, "git", "add", "docs/testing/test-plan.md")
+			},
+		},
+		{
+			name: "tracked plan staged and unstaged modification (MM)",
+			setup: func(t *testing.T, d string) {
+				put(t, d, "docs/testing/test-plan.md", "# v2\n")
+				command(t, d, "git", "add", "docs/testing/test-plan.md")
+				put(t, d, "docs/testing/test-plan.md", "# v3\n")
+			},
+		},
+	}
+	allowedBefore := map[string]func(t *testing.T, d string){
+		"core.quotepath=true with non-ASCII declared plan": func(t *testing.T, d string) {
+			put(t, d, ".tsp.json", `{"planPath":"docs/testing/計画.md"}`+"\n")
+		},
+		"gitignored .tsp.json declaring Markdown plan": func(t *testing.T, d string) {
+			put(t, d, ".gitignore", ".tsp.json\n")
+		},
+		"gitignored .rdd-plus.json declaring Markdown plan": func(t *testing.T, d string) {
+			put(t, d, ".gitignore", ".rdd-plus.json\n")
+		},
+		"leading dot-slash planPath": func(t *testing.T, d string) {
+			put(t, d, ".tpp.json", `{"planPath":"./docs/testing/test-plan.md"}`+"\n")
+		},
+		"tracked plan staged modification (M )": func(t *testing.T, d string) {
+			put(t, d, "docs/testing/test-plan.md", "# v1\n")
+		},
+		"tracked plan staged and unstaged modification (MM)": func(t *testing.T, d string) {
+			put(t, d, "docs/testing/test-plan.md", "# v1\n")
+		},
+	}
+	for _, tc := range allowed {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			d := repo(t)
+			put(t, d, "value_test.go", redTest)
+			if before := allowedBefore[tc.name]; before != nil {
+				before(t, d)
+			}
+			commitAll(t, d, "round one")
+			tc.setup(t, d)
+			out, code := findings.Record(d, "", "", wait)
+			if code != 0 || !strings.Contains(out, "F1 recorded value_test.go") {
+				t.Fatalf("record exit=%d out=%q", code, out)
+			}
+			a, code := findings.Next(d, wait)
+			if code != 1 || a.Next != "fix" {
+				t.Fatalf("next exit=%d answer=%+v", code, a)
+			}
+		})
+	}
+
+	refused := []struct {
+		name     string
+		before   func(t *testing.T, d string)
+		dirty    func(t *testing.T, d string)
+		wantCode int
+		wantSub  string
+	}{
+		{
+			name:   "tracked plan deleted in worktree ( D)",
+			before: func(t *testing.T, d string) { put(t, d, "docs/testing/test-plan.md", "# plan\n") },
+			dirty: func(t *testing.T, d string) {
+				if err := os.Remove(filepath.Join(d, "docs/testing/test-plan.md")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantCode: 3,
+		},
+		{
+			name:     "tracked plan staged delete (D )",
+			before:   func(t *testing.T, d string) { put(t, d, "docs/testing/test-plan.md", "# plan\n") },
+			dirty:    func(t *testing.T, d string) { command(t, d, "git", "rm", "-q", "docs/testing/test-plan.md") },
+			wantCode: 3,
+		},
+		{
+			name:   "tracked plan staged rename away (R )",
+			before: func(t *testing.T, d string) { put(t, d, "docs/testing/test-plan.md", "# plan\n") },
+			dirty: func(t *testing.T, d string) {
+				command(t, d, "git", "mv", "docs/testing/test-plan.md", "docs/testing/moved.md")
+			},
+			wantCode: 3,
+		},
+		{
+			name:   "another file staged rename onto planPath (R )",
+			before: func(t *testing.T, d string) { put(t, d, "docs/other.md", "# other\n") },
+			dirty: func(t *testing.T, d string) {
+				if err := os.MkdirAll(filepath.Join(d, "docs/testing"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				command(t, d, "git", "mv", "docs/other.md", "docs/testing/test-plan.md")
+			},
+			wantCode: 3,
+		},
+		{
+			name:   "tracked regular plan replaced by symlink ( T)",
+			before: func(t *testing.T, d string) { put(t, d, "docs/testing/test-plan.md", "# plan\n") },
+			dirty: func(t *testing.T, d string) {
+				p := filepath.Join(d, "docs/testing/test-plan.md")
+				if err := os.Remove(p); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("../../value.go", p); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantCode: 3,
+		},
+		{
+			name: "staged symlink replaced by regular file (AT)",
+			dirty: func(t *testing.T, d string) {
+				p := filepath.Join(d, "docs/testing/test-plan.md")
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("../../value.go", p); err != nil {
+					t.Fatal(err)
+				}
+				command(t, d, "git", "add", "docs/testing/test-plan.md")
+				if err := os.Remove(p); err != nil {
+					t.Fatal(err)
+				}
+				put(t, d, "docs/testing/test-plan.md", "# fake regular plan\n")
+			},
+			wantCode: 3,
+		},
+		{
+			name: "intent-to-add default plan ( A)",
+			dirty: func(t *testing.T, d string) {
+				put(t, d, "docs/testing/test-plan.md", "# plan\n")
+				command(t, d, "git", "add", "-N", "docs/testing/test-plan.md")
+			},
+			wantCode: 3,
+		},
+		{
+			name:   "tracked plan staged modified then deleted (MD)",
+			before: func(t *testing.T, d string) { put(t, d, "docs/testing/test-plan.md", "# v1\n") },
+			dirty: func(t *testing.T, d string) {
+				put(t, d, "docs/testing/test-plan.md", "# v2\n")
+				command(t, d, "git", "add", "docs/testing/test-plan.md")
+				if err := os.Remove(filepath.Join(d, "docs/testing/test-plan.md")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantCode: 3,
+		},
+		{
+			name: "status.showUntrackedFiles=no does not hide untracked source",
+			before: func(t *testing.T, d string) {
+				command(t, d, "git", "config", "status.showUntrackedFiles", "no")
+			},
+			dirty:    func(t *testing.T, d string) { put(t, d, "extra.go", "package sample\n") },
+			wantCode: 3,
+		},
+		{
+			name: "committed .tsp.json plus gitignored .tpp.json fails closed",
+			before: func(t *testing.T, d string) {
+				put(t, d, ".gitignore", ".tpp.json\n")
+				put(t, d, ".tsp.json", `{"planPath":"docs/a.md"}`+"\n")
+			},
+			dirty: func(t *testing.T, d string) {
+				put(t, d, ".tpp.json", `{"planPath":"docs/b.md"}`+"\n")
+				put(t, d, "docs/a.md", "# a\n")
+			},
+			wantCode: 2,
+			wantSub:  "multiple declarations",
+		},
+		{
+			name: "gitignored malformed .tpp.json fails closed on dirty plan",
+			before: func(t *testing.T, d string) {
+				put(t, d, ".gitignore", ".tpp.json\n")
+			},
+			dirty: func(t *testing.T, d string) {
+				put(t, d, ".tpp.json", `{broken`)
+				put(t, d, "docs/testing/test-plan.md", "# plan\n")
+			},
+			wantCode: 2,
+			wantSub:  ".tpp.json:",
+		},
+		{
+			name: "gitignored .tpp.json cannot hide JS test under docs",
+			before: func(t *testing.T, d string) {
+				put(t, d, ".gitignore", ".tpp.json\n")
+				put(t, d, "docs/testing/value.test.js", "// test\n")
+			},
+			dirty: func(t *testing.T, d string) {
+				put(t, d, ".tpp.json", `{"planPath":"docs/testing/value.test.js"}`+"\n")
+				put(t, d, "docs/testing/value.test.js", "// edited\n")
+			},
+			wantCode: 3,
+		},
+		{
+			name: "default plan dirty when .tpp.json declares a different plan",
+			before: func(t *testing.T, d string) {
+				put(t, d, ".tpp.json", `{"planPath":"docs/testing/custom.md"}`+"\n")
+			},
+			dirty:    func(t *testing.T, d string) { put(t, d, "docs/testing/test-plan.md", "# wrong plan\n") },
+			wantCode: 3,
+		},
+		{
+			name: "case mismatch between declaration and disk file",
+			before: func(t *testing.T, d string) {
+				put(t, d, ".tpp.json", `{"planPath":"Docs/Testing/Test-Plan.md"}`+"\n")
+			},
+			dirty:    func(t *testing.T, d string) { put(t, d, "docs/testing/test-plan.md", "# plan\n") },
+			wantCode: 3,
+		},
+		{
+			name: "near-Markdown extension .mdx",
+			before: func(t *testing.T, d string) {
+				put(t, d, ".tpp.json", `{"planPath":"docs/testing/plan.mdx"}`+"\n")
+			},
+			dirty:    func(t *testing.T, d string) { put(t, d, "docs/testing/plan.mdx", "# mdx\n") },
+			wantCode: 3,
+		},
+		{
+			name: "near-Markdown extension .md.bak",
+			before: func(t *testing.T, d string) {
+				put(t, d, ".tpp.json", `{"planPath":"docs/testing/plan.md.bak"}`+"\n")
+			},
+			dirty:    func(t *testing.T, d string) { put(t, d, "docs/testing/plan.md.bak", "# bak\n") },
+			wantCode: 3,
+		},
+		{
+			name: "symlink parent directory for declared plan",
+			before: func(t *testing.T, d string) {
+				put(t, d, ".tpp.json", `{"planPath":"docs/link/plan.md"}`+"\n")
+				if err := os.MkdirAll(filepath.Join(d, "real"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				put(t, d, "real/plan.md", "# real\n")
+			},
+			dirty: func(t *testing.T, d string) {
+				if err := os.MkdirAll(filepath.Join(d, "docs"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("../real", filepath.Join(d, "docs/link")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantCode: 3,
+		},
+		{
+			name: "directory at default planPath",
+			dirty: func(t *testing.T, d string) {
+				put(t, d, "docs/testing/test-plan.md/inside.md", "# inside\n")
+			},
+			wantCode: 3,
+		},
+		{
+			name: "plan hard-linked to tracked source and modified",
+			before: func(t *testing.T, d string) {
+				put(t, d, ".tpp.json", `{"planPath":"docs/hard.md"}`+"\n")
+			},
+			dirty: func(t *testing.T, d string) {
+				if err := os.MkdirAll(filepath.Join(d, "docs"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Link(filepath.Join(d, "value.go"), filepath.Join(d, "docs/hard.md")); err != nil {
+					t.Fatal(err)
+				}
+				put(t, d, "docs/hard.md", fixedValue)
+			},
+			wantCode: 3,
+		},
+		{
+			name: "merge conflict in default plan (UU)",
+			before: func(t *testing.T, d string) {
+				put(t, d, "docs/testing/test-plan.md", "# base\n")
+			},
+			dirty: func(t *testing.T, d string) {
+				command(t, d, "git", "checkout", "-q", "-b", "side")
+				put(t, d, "docs/testing/test-plan.md", "# side\n")
+				command(t, d, "git", "commit", "-qam", "side")
+				command(t, d, "git", "checkout", "-q", "-")
+				put(t, d, "docs/testing/test-plan.md", "# main\n")
+				command(t, d, "git", "commit", "-qam", "main")
+				cmd := exec.Command("git", "-C", d, "merge", "--no-edit", "side")
+				_ = cmd.Run()
+			},
+			wantCode: 3,
+		},
+	}
+	for _, tc := range refused {
+		t.Run("refuse/"+tc.name, func(t *testing.T) {
+			d := repo(t)
+			put(t, d, "value_test.go", redTest)
+			if tc.before != nil {
+				tc.before(t, d)
+			}
+			commitAll(t, d, "round one")
+			tc.dirty(t, d)
+			out, code := findings.Record(d, "", "", wait)
+			if code != tc.wantCode {
+				t.Fatalf("record exit=%d want %d: %q", code, tc.wantCode, out)
+			}
+			if tc.wantCode == 3 && out != wantRecord {
+				t.Fatalf("record out=%q want %q", out, wantRecord)
+			}
+			if tc.wantSub != "" && !strings.Contains(out, tc.wantSub) {
+				t.Fatalf("record out=%q want substring %q", out, tc.wantSub)
+			}
+		})
+	}
+}
+
+func TestIgnoredPlanCommittedLaterAndUnchangedHook(t *testing.T) {
+	t.Run("committing ignored plan with fix keeps round scope and converges", func(t *testing.T) {
+		d := repo(t)
+		put(t, d, "value_test.go", redTest)
+		round1 := commitAll(t, d, "round one")
+		put(t, d, "docs/testing/test-plan.md", "# round 1 plan\n")
+		if out, code := findings.Record(d, "", "", wait); code != 0 || !strings.Contains(out, "F1 recorded") {
+			t.Fatalf("record 1 exit=%d out=%q", code, out)
+		}
+		if a, code := findings.Next(d, wait); code != 1 || a.Next != "fix" || a.Tree != round1 {
+			t.Fatalf("next 1 exit=%d answer=%+v", code, a)
+		}
+		// Commit only the plan first: must not start round 2 or converge while F1 is still red.
+		planOnly := commitAll(t, d, "commit plan only")
+		if a, code := findings.Next(d, wait); code != 1 || a.Next != "fix" || a.Round != 1 || a.Tree != planOnly {
+			t.Fatalf("next after plan-only commit exit=%d answer=%+v", code, a)
+		}
+		// Now fix value.go and update+commit the plan together.
+		put(t, d, "value.go", fixedValue)
+		put(t, d, "docs/testing/test-plan.md", "# updated plan\n")
+		fixCommit := commitAll(t, d, "fix and update plan")
+		a, code := findings.Next(d, wait)
+		if code != 1 || a.Next != "tsp" || a.Round != 2 || a.Scope == nil {
+			t.Fatalf("next after fix exit=%d answer=%+v", code, a)
+		}
+		if a.Scope.Since != round1 || a.Scope.Base != fixCommit || strings.Join(a.Scope.Paths, ",") != "value.go" {
+			t.Fatalf("unexpected scope: %+v (round1=%s fix=%s)", a.Scope, round1, fixCommit)
+		}
+		// Round 2 leaves the plan modified and commits a passing test.
+		put(t, d, "docs/testing/test-plan.md", "# round 2 plan\n")
+		put(t, d, "value_extra_test.go", "package sample\n\nimport \"testing\"\n\nfunc TestExtra(t *testing.T) { if Value() != 1 { t.Fatal(\"bad\") } }\n")
+		commitAll(t, d, "round two")
+		if out, code := findings.Record(d, "", "", wait); code != 1 {
+			t.Fatalf("record 2 exit=%d out=%q", code, out)
+		}
+		if a, code := findings.Next(d, wait); code != 0 || a.Next != "done" {
+			t.Fatalf("next 2 exit=%d answer=%+v", code, a)
+		}
+	})
+
+	t.Run("unchanged hook tolerates plan edits and refuses other dirty files", func(t *testing.T) {
+		d := repo(t)
+		put(t, d, "value_test.go", redTest)
+		commitAll(t, d, "round one")
+		record(t, d)
+		t.Cleanup(func() { findings.SetNextJudgedHook(nil) })
+
+		findings.SetNextJudgedHook(func(top string) {
+			put(t, top, "docs/testing/test-plan.md", "# written during next\n")
+		})
+		if a, code := findings.Next(d, wait); code != 1 || a.Next != "fix" {
+			t.Fatalf("plan edit during next should not fail: exit=%d answer=%+v", code, a)
+		}
+
+		findings.SetNextJudgedHook(func(top string) {
+			put(t, top, "docs/notes.md", "# unexpected dirty file\n")
+		})
+		a, code := findings.Next(d, wait)
+		if code != 2 || a.Next != "error" || !strings.Contains(a.Reason, "the commit changed while next judged it") {
+			t.Fatalf("non-plan edit during next must fail: exit=%d answer=%+v", code, a)
+		}
+	})
+
+	t.Run("record --since ignores untracked default plan", func(t *testing.T) {
+		d := repo(t)
+		base := head(t, d)
+		put(t, d, "value_test.go", redTest)
+		end := commitAll(t, d, "round one")
+		put(t, d, "docs/testing/test-plan.md", "# plan\n")
+		out, code := findings.Record(d, "", base, wait)
+		if code != 0 || !strings.Contains(out, "F1 recorded") {
+			t.Fatalf("record --since exit=%d out=%q", code, out)
+		}
+		rounds := storedLoop(t).Rounds
+		if len(rounds) != 1 || rounds[0].Base != base || rounds[0].End != end {
+			t.Fatalf("unexpected rounds: %+v (base=%s end=%s)", rounds, base, end)
+		}
+	})
 }
