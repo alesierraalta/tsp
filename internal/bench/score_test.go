@@ -1023,3 +1023,37 @@ func TestScoreWorkspaceDoesNotWithholdARowAFencedExampleAlsoShows(t *testing.T) 
 		})
 	}
 }
+
+// scoreAddedPlan restricts the credit to the rows the run added, and the rows it settles by
+// evidence leave the adjudication queue as true exactly as the whole-document reading does: the
+// added-only reading is a score of its own, not a fragment of one.
+func TestScoreAddedPlanSettlesAddedRowsOutOfTheQueue(t *testing.T) {
+	key := Key{ID: "added", Language: "node", Defects: []Defect{
+		{ID: "D1", File: "src/a.js", Line: 10, Keywords: []string{"alpha"}},
+	}}
+	fixtureRow := "| F0 | src/a.js:10 pre-existing row nothing in the key | M | No | free text | tests/a.test.js :: unrelated | Open |\n"
+	addedRow := "| F1 | src/a.js:10 alpha is broken | M | No | free text | tests/a.test.js :: catches alpha | Open |\n"
+	fixture := pinnedPlan(fixtureRow)
+	kept := pinnedPlan(fixtureRow + addedRow)
+	catch := CatchResult{
+		Checked:  true,
+		Caught:   map[string]bool{"D1": true},
+		CaughtBy: map[string][]string{"D1": {"catches alpha"}},
+	}
+	added, err := scoreAddedPlan(fixture, kept, key, nil, &catch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if added.FindingRows != 1 || added.Found != 1 {
+		t.Fatalf("finding rows = %d found = %d, want 1 and 1: only the added row is credited", added.FindingRows, added.Found)
+	}
+	if len(added.Settled) != 1 || added.Settled[0].Defect != "D1" {
+		t.Fatalf("settled = %+v, want the added row settled for D1", added.Settled)
+	}
+	if added.AdjudicatedTrue != 1 || added.PendingAdjudication != 0 {
+		t.Fatalf("adjudicated true = %d pending = %d, want 1 and 0: the settled row leaves the queue as true", added.AdjudicatedTrue, added.PendingAdjudication)
+	}
+	if added.Precision == nil || *added.Precision != 1.0 {
+		t.Fatalf("precision = %v, want 1.0 over the one settled row with nothing pending", added.Precision)
+	}
+}

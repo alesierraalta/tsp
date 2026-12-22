@@ -235,10 +235,27 @@ func adjudicatePending(in adjudicateInput) int {
 		return 1
 	}
 	rows := bench.FindingRowsText(string(plan))
+	// Rows the run's own score settled by evidence have left the queue: result.json records them with the
+	// mechanism, so the pending list names only what still needs a human or a model. The row numbers only line
+	// up when the kept plan holds the same rows the score counted, so a mismatch leaves the list untouched.
+	settled := map[int]bench.Settlement{}
+	var info struct {
+		FindingRows int                `json:"finding_rows"`
+		Settled     []bench.Settlement `json:"settled"`
+	}
+	if data, err := os.ReadFile(filepath.Join(in.runDir, "result.json")); err == nil && json.Unmarshal(data, &info) == nil && info.FindingRows == len(rows) {
+		for _, s := range info.Settled {
+			settled[s.Row] = s
+		}
+	}
 	pending := 0
 	for i := range rows {
 		row := i + 1
 		if decided[row] {
+			continue
+		}
+		if s, ok := settled[row]; ok {
+			fmt.Printf("row %d settled by %s evidence linking %s\n", row, s.Mechanism, s.Defect)
 			continue
 		}
 		pending++

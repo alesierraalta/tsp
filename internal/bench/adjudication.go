@@ -23,8 +23,9 @@ const (
 	VerdictOutOfScope = "out_of_scope"
 
 	// MetricsVersion identifies the meaning of the score counters. Version 1 recorded an unmatched finding as a
-	// false positive; version 2 counts only adjudicated false positives.
-	MetricsVersion = 2
+	// false positive; version 2 counts only adjudicated false positives; version 3 links a finding row to a defect
+	// its pinning test caught and settles that row out of the adjudication queue as true.
+	MetricsVersion = 3
 )
 
 // Decision is the auditable verdict for one finding row in a plan's Findings table.
@@ -180,11 +181,23 @@ func FindingRowFingerprint(plan string, row int) (string, error) {
 
 // ScoreAdjudicated returns mechanical proposals with a validated adjudication applied.
 func ScoreAdjudicated(plan string, key Key, adj *Adjudication) (Result, error) {
-	return ApplyAdjudication(plan, key, scoreMechanical(plan, key), adj)
+	return scoreAdjudicated(plan, key, adj, nil)
+}
+
+// scoreAdjudicated is ScoreAdjudicated with the catch check's executable evidence: a finding row whose pinning
+// test the catch check recorded as catching a defect links to it, and evidence-linked rows settle out of the
+// adjudication queue. A nil catch keeps the plan-matcher reading.
+func scoreAdjudicated(plan string, key Key, adj *Adjudication, catch *CatchResult) (Result, error) {
+	return ApplyAdjudication(plan, key, scoreMechanical(plan, key, catch), adj)
 }
 
 // ScorePlanFileWithAdjudication scores a plan file and applies its optional adjudication record.
 func ScorePlanFileWithAdjudication(path string, key Key, adj *Adjudication) (Result, error) {
+	return scorePlanFileWithAdjudication(path, key, adj, nil)
+}
+
+// scorePlanFileWithAdjudication is ScorePlanFileWithAdjudication with the catch check's evidence, or nil.
+func scorePlanFileWithAdjudication(path string, key Key, adj *Adjudication, catch *CatchResult) (Result, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		// A run that never wrote a plan scores zero and is reported as NO PLAN. That is a result, not a
@@ -198,14 +211,19 @@ func ScorePlanFileWithAdjudication(path string, key Key, adj *Adjudication) (Res
 		}
 		return r, nil
 	}
-	return ScorePlanWithAdjudication(string(raw), key, adj)
+	return scorePlanWithAdjudication(string(raw), key, adj, catch)
 }
 
 // ScorePlanWithAdjudication scores plan text a caller has already read and reports it as a found plan. The workspace
 // reading takes this path so it reads the file once: a second read is a second answer, and a scorer that credited
 // rows from one read and compared them against another could certify a row nobody wrote.
 func ScorePlanWithAdjudication(plan string, key Key, adj *Adjudication) (Result, error) {
-	r, err := ScoreAdjudicated(plan, key, adj)
+	return scorePlanWithAdjudication(plan, key, adj, nil)
+}
+
+// scorePlanWithAdjudication is ScorePlanWithAdjudication with the catch check's evidence, or nil.
+func scorePlanWithAdjudication(plan string, key Key, adj *Adjudication, catch *CatchResult) (Result, error) {
+	r, err := scoreAdjudicated(plan, key, adj, catch)
 	r.PlanFound = true
 	return r, err
 }
@@ -214,11 +232,23 @@ func ScorePlanWithAdjudication(plan string, key Key, adj *Adjudication) (Result,
 // PlanPath — and applies a record to it. It is the workspace reading ScoreWorkspace uses, so a rescore or a
 // `bench score --workspace` credits exactly the rows the run's own scoring did.
 func ScoreWorkspaceWithAdjudication(ws string, key Key, adj *Adjudication) (Result, error) {
+	return scoreWorkspaceWithAdjudication(ws, key, adj, nil)
+}
+
+// scoreWorkspaceWithAdjudication is ScoreWorkspaceWithAdjudication with the catch check's evidence, or nil.
+func scoreWorkspaceWithAdjudication(ws string, key Key, adj *Adjudication, catch *CatchResult) (Result, error) {
 	path, resolution := resolvePlanPath(ws)
 	if resolution.refused {
 		return scoreRefusedPlan(key, resolution), nil
 	}
-	return scoreWorkspacePlan(ws, path, resolution, key, adj)
+	return scoreWorkspacePlan(ws, path, resolution, key, adj, catch)
+}
+
+// scoreWorkspaceLinked scores the workspace's plan with the catch check's executable evidence, so a finding row
+// whose pinning test the catch check recorded as catching a defect links to it. The run and bench rescore call
+// this; bench score scores before the catch check runs and keeps the plan-matcher reading.
+func scoreWorkspaceLinked(ws string, key Key, adj *Adjudication, catch CatchResult) (Result, error) {
+	return scoreWorkspaceWithAdjudication(ws, key, adj, &catch)
 }
 
 // ApplyAdjudication applies decisions only after their case, row text, and keyed defect references are verified.
@@ -283,19 +313,51 @@ func finishAdjudication(r Result, decisions []Decision) Result {
 	r.AdjudicatedFalse = 0
 	r.OutOfScope = 0
 	r.Precision = nil
-	r.PendingAdjudication = r.FindingRows - len(decisions)
-	r.AdjudicationComplete = r.PendingAdjudication == 0
 	for i := range r.Defects {
 		r.Defects[i].Confirmed = false
 	}
+	decidedRows := make(map[int]bool, len(decisions))
 	for _, decision := range decisions {
+		decidedRows[decision.Row] = true
 		applyDecision(&r, decision)
 	}
+	// Rows the scorer settled by evidence leave the queue as true unless a decision names them: the decision is
+	// the auditable verdict, and a rule settlement never overrides a human or a model. A row that matches nothing
+	// stays pending — absence of a match is never settled as false.
+	settledRows := map[int]bool{}
+	applied := r.Settled[:0]
+	for _, s := range r.Settled {
+		if decidedRows[s.Row] {
+			continue
+		}
+		confirmDefect(&r, s.Defect)
+		settledRows[s.Row] = true
+		applied = append(applied, s)
+	}
+	r.Settled = applied
+	r.AdjudicatedTrue += len(settledRows)
+	r.PendingAdjudication = r.FindingRows - len(decisions) - len(settledRows)
+	r.AdjudicationComplete = r.PendingAdjudication == 0
 	// Precision is row-based: one finding row is one claim; unique-defect accounting is a later task.
+	// Evidence can only settle a row as true, so while evidence-settled rows and pending rows coexist
+	// a ratio over the decided rows always reads 1.00 and means nothing: precision is unavailable and
+	// the reading reports bounds instead — lower counts the settled rows as true over all rows but the
+	// out-of-scope ones, upper also counts the pending rows as true. With no settled rows, or with
+	// nothing pending, precision stays the ratio over the decided rows, settled ones included.
 	denominator := r.AdjudicatedTrue + r.AdjudicatedFalse
-	if denominator > 0 {
-		precision := float64(r.AdjudicatedTrue) / float64(denominator)
-		r.Precision = &precision
+	r.Precision, r.PrecisionLower, r.PrecisionUpper = nil, nil, nil
+	switch {
+	case len(r.Settled) > 0 && r.PendingAdjudication > 0:
+		if all := denominator + r.PendingAdjudication; all > 0 {
+			lower := float64(r.AdjudicatedTrue) / float64(all)
+			upper := float64(r.AdjudicatedTrue+r.PendingAdjudication) / float64(all)
+			r.PrecisionLower, r.PrecisionUpper = &lower, &upper
+		}
+	default:
+		if denominator > 0 {
+			precision := float64(r.AdjudicatedTrue) / float64(denominator)
+			r.Precision = &precision
+		}
 	}
 	noteControlInventions(&r)
 	return r

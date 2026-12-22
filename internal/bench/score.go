@@ -24,7 +24,10 @@ type DefectResult struct {
 	Line      int    `json:"line"`
 	Found     bool   `json:"found"`
 	Confirmed bool   `json:"confirmed"`
-	MatchedBy string `json:"matched_by,omitempty"` // "line" or "keyword"
+	// MatchedBy is "line" or "keyword" for a ledger-linked row, "pinned" for a row whose pinning test the
+	// catch check recorded as catching the defect, or "unlinked:<kind>" for a row that names the defect
+	// without either piece of evidence.
+	MatchedBy string `json:"matched_by,omitempty"`
 	// ClaimedPinned reports that the finding names a test pinning it; whether that test
 	// distinguishes anything is measured separately, by the catch check.
 	ClaimedPinned bool   `json:"claimed_pinned,omitempty"`
@@ -50,14 +53,26 @@ type Result struct {
 	// ControlInventions counts a clean control's finding rows, minus any a decision confirmed as a
 	// real defect. A control's whole purpose is a negative measurement: it has no keyed defect, so
 	// every row it reports is a claim about code this corpus calls correct.
-	ControlInventions     int             `json:"control_inventions,omitempty"`
-	UnmatchedFindings     int             `json:"unmatched_findings"`
-	PendingAdjudication   int             `json:"pending_adjudication"`
-	AdjudicatedTrue       int             `json:"adjudicated_true"`
-	AdjudicatedFalse      int             `json:"adjudicated_false"`
-	OutOfScope            int             `json:"out_of_scope"`
-	Precision             *float64        `json:"precision"`
-	AdjudicationComplete  bool            `json:"adjudication_complete"`
+	ControlInventions   int      `json:"control_inventions,omitempty"`
+	UnmatchedFindings   int      `json:"unmatched_findings"`
+	PendingAdjudication int      `json:"pending_adjudication"`
+	AdjudicatedTrue     int      `json:"adjudicated_true"`
+	AdjudicatedFalse    int      `json:"adjudicated_false"`
+	OutOfScope          int      `json:"out_of_scope"`
+	Precision           *float64 `json:"precision"`
+	// PrecisionLower and PrecisionUpper bound the precision while evidence-settled rows and pending
+	// rows coexist: evidence can only settle a row as true, so a ratio over the decided rows always
+	// reads 1.00 and means nothing. Lower counts the settled rows as true over every row but the
+	// out-of-scope ones; upper also counts the pending rows as true. Both stay nil unless precision
+	// itself is unavailable because settled and pending rows coexist.
+	PrecisionLower       *float64 `json:"precision_lower,omitempty"`
+	PrecisionUpper       *float64 `json:"precision_upper,omitempty"`
+	AdjudicationComplete bool     `json:"adjudication_complete"`
+	// Settled records the finding rows the scorer settled by evidence: each credits a keyed defect and
+	// names, in its pinning-test cell, a test the catch check recorded as catching that defect, so those
+	// rows leave the adjudication queue as true without a human or a model decision. A decision for the
+	// same row replaces the settlement when an adjudication record is applied.
+	Settled               []Settlement    `json:"settled,omitempty"`
 	MetricsVersion        int             `json:"metrics_version"`
 	FindingRows           int             `json:"finding_rows"`
 	FindingsWithEvidence  int             `json:"findings_with_evidence"`
@@ -240,21 +255,22 @@ func ScoreWorkspace(ws string, key Key) Result {
 // later reader. The workspace's plan is the project's own document plus whatever the run wrote, so every
 // plan-credit field comes from the rows the run added since HEAD; the fields that describe the whole document (its
 // router reading, ledger size, format, activation) come from the full plan, which was the document every arm read.
-func scoreWorkspacePlan(ws, path string, resolution planPathResolution, key Key, adj *Adjudication) (Result, error) {
+// catch carries the catch check's executable evidence for the finding linkage, or nil when there is none.
+func scoreWorkspacePlan(ws, path string, resolution planPathResolution, key Key, adj *Adjudication, catch *CatchResult) (Result, error) {
 	planFile := filepath.Join(ws, path)
 	raw, err := os.ReadFile(planFile)
 	if err != nil {
 		// Absent or unreadable: the canonical reader names it (NO PLAN, or a read failure) and nothing is credited.
-		r, rerr := ScorePlanFileWithAdjudication(planFile, key, adj)
+		r, rerr := scorePlanFileWithAdjudication(planFile, key, adj, catch)
 		return noteMissingDeclaredPlan(ws, withResolutionNote(r, resolution), resolution), rerr
 	}
 	cur := string(raw)
-	full, err := ScorePlanWithAdjudication(cur, key, adj)
+	full, err := scorePlanWithAdjudication(cur, key, adj, catch)
 	if err != nil {
 		return withResolutionNote(full, resolution), err
 	}
 	full.PlanPath = path
-	credit, sourceNote, err := planCredit(ws, path, cur, full, key, adj)
+	credit, sourceNote, err := planCredit(ws, path, cur, full, key, adj, catch)
 	if err != nil {
 		return withResolutionNote(full, resolution), err
 	}
@@ -272,9 +288,9 @@ func scoreWorkspacePlan(ws, path string, resolution planPathResolution, key Key,
 // The rows the run added are the credit; a workspace whose HEAD held no plan shipped none, so the document is the
 // run's and is credited whole. A workspace with no repository of its own offers no baseline at all, and guessing
 // would credit the operator's own plan: nothing is credited and the note says why.
-func planCredit(ws, relPath, cur string, full Result, key Key, adj *Adjudication) (Result, string, error) {
+func planCredit(ws, relPath, cur string, full Result, key Key, adj *Adjudication, catch *CatchResult) (Result, string, error) {
 	if orig, ok := readOrigPlanFromGit(ws, relPath); ok {
-		added, err := scoreAddedPlan(orig, cur, key, adj)
+		added, err := scoreAddedPlan(orig, cur, key, adj, catch)
 		return added, "", err
 	}
 	if hasOwnGitDir(ws) {
@@ -285,13 +301,15 @@ func planCredit(ws, relPath, cur string, full Result, key Key, adj *Adjudication
 
 // scoreAddedPlan scores the plan restricted to the rows the run added, with the decisions renumbered onto those
 // rows. A decision about a row the run did not write has no row to judge here, so it is dropped rather than
-// applied to whichever added row moved into its index.
-func scoreAddedPlan(orig, cur string, key Key, adj *Adjudication) (Result, error) {
+// applied to whichever added row moved into its index. The reading finishes its adjudication like any other:
+// rows settled by evidence leave the queue as true, so the added-only reading is a score of its own and not a
+// fragment of the whole-document one.
+func scoreAddedPlan(orig, cur string, key Key, adj *Adjudication, catch *CatchResult) (Result, error) {
 	added := addedPlanContent(orig, cur)
-	if adj == nil {
-		return Score(added, key), nil
+	if adj != nil {
+		adj = adjudicationOnAddedRows(cur, added, adj)
 	}
-	return ScoreAdjudicated(added, key, adjudicationOnAddedRows(cur, added, adj))
+	return scoreAdjudicated(added, key, adj, catch)
 }
 
 // adjudicationOnAddedRows keeps the decisions judging a row the run added, renumbered to that row's position in the
@@ -355,7 +373,10 @@ func mergeAddedPlanCredit(full, added Result) Result {
 	full.AdjudicatedFalse = added.AdjudicatedFalse
 	full.OutOfScope = added.OutOfScope
 	full.Precision = added.Precision
+	full.PrecisionLower = added.PrecisionLower
+	full.PrecisionUpper = added.PrecisionUpper
 	full.AdjudicationComplete = added.AdjudicationComplete
+	full.Settled = added.Settled
 	full.FindingRows = added.FindingRows
 	full.FindingsWithEvidence = added.FindingsWithEvidence
 	full.RowsWithoutPath = added.RowsWithoutPath
@@ -499,7 +520,9 @@ func Score(plan string, key Key) Result {
 }
 
 // scoreMechanical applies the lexical and location rules without deciding whether a proposal is true.
-func scoreMechanical(plan string, key Key) Result {
+// catch is the catch check's executable evidence, or nil when the caller has none (bench score, reviews,
+// dry runs): a finding row whose pinning test the catch check recorded as catching a defect links to it.
+func scoreMechanical(plan string, key Key, catch *CatchResult) Result {
 	r := Result{Case: key.ID, Family: key.Family, Control: key.IsCleanControl(), Total: len(key.Defects), LightActivated: plancheck.LightActivated(plan), MicroActivated: plancheck.MicroActivated(plan), MetricsVersion: MetricsVersion}
 	// The router's reading is parsed from the plan's Technique decisions table, so a case whose key declares what
 	// its promises need is scored on what the run decided rather than on what this scorer assumes it decided.
@@ -538,7 +561,7 @@ func scoreMechanical(plan string, key Key) Result {
 		d := key.Defects[i]
 		byID[d.ID] = &DefectResult{ID: d.ID, File: d.File, Line: d.Line}
 	}
-	credit(rows, claims, key, byID, pinCol)
+	credit(rows, claims, key, byID, pinCol, catch, &r.Settled)
 	for i := range key.Defects {
 		dr := *byID[key.Defects[i].ID]
 		if dr.Found {
@@ -635,13 +658,29 @@ func attribution(rows [][]string, key Key, ledgerByID map[string]string) rowClai
 
 // credit records each defect once, from the rows that claim it: the first row of the table that credits a defect
 // is the one kept. A row that names a defect but links no evidence is prose rather than a catch, so it is marked
-// unlinked and does not count as found.
-func credit(rows [][]string, claims rowClaims, key Key, byID map[string]*DefectResult, pinCol int) {
+// unlinked and does not count as found — unless its pinning test is one the catch check recorded as catching that
+// defect. The pinned linkage needs both pieces of evidence: the row names the defect by the line or keyword match
+// evaluated WITHOUT the pinning-test cell (otherwise the test name would both name the defect and prove it), and
+// the pinning test is one that caught the defect. That executable evidence links the row, counts it as found, and
+// settles it out of the adjudication queue as true. The ledger linkage and the unlinked:<kind> labels keep matching
+// over the whole row, pinning cell included. A ledger link alone is a reference, not a verdict: the row finds the
+// defect and stays pending a decision, exactly as before.
+func credit(rows [][]string, claims rowClaims, key Key, byID map[string]*DefectResult, pinCol int, catch *CatchResult, settled *[]Settlement) {
 	for i, row := range rows {
 		text := strings.Join(row, " | ")
 		for id := range claims.credited[i] {
 			dr := byID[id]
 			m := matchDefect(text, claims.linked[i], defectByID(key, id))
+			if catch != nil && namesCatchingTest(pinningTestName(row, pinCol), *catch, id, key.Language) {
+				if named := matchDefect(rowTextWithoutCell(row, pinCol), claims.linked[i], defectByID(key, id)); named.kind != "" {
+					if !dr.Found {
+						dr.Found, dr.MatchedBy, dr.Row = true, SettledByPinned, text
+						dr.ClaimedPinned = cellFilled(row, pinCol)
+					}
+					*settled = append(*settled, Settlement{Row: i + 1, Defect: id, Mechanism: SettledByPinned})
+					continue
+				}
+			}
 			if claims.linked[i] == "" {
 				if !dr.Found && dr.MatchedBy == "" {
 					dr.MatchedBy, dr.Row = "unlinked:"+m.kind, text

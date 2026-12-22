@@ -115,3 +115,90 @@ func TestPlanlessControlNeverReadsAsClean(t *testing.T) {
 		t.Fatalf("summary = %s, want the control totals still named when no plan exists", summary)
 	}
 }
+
+// falseAlarmLine extracts the summary's false-alarm section so an assertion never matches another
+// section so an assertion never matches another section's wording in the same summary.
+func falseAlarmLine(t *testing.T, summary string) string {
+	t.Helper()
+	for _, line := range strings.Split(summary, "\n") {
+		if strings.HasPrefix(line, "false-alarm rates:") {
+			return line
+		}
+	}
+	t.Fatalf("summary has no false-alarm rates section:\n%s", summary)
+	return ""
+}
+
+// The false-alarm rates divide by the runs that could have produced a row: a clean control run that
+// wrote a plan for inventions, a defect-case run that wrote a plan for unmatched rows. Planless runs
+// measured nothing and stay out of both denominators.
+func TestFalseAlarmRatesDivideByRunsWithAPlan(t *testing.T) {
+	agg := Aggregate{Cases: []Result{
+		{Case: "c01-clean", Run: 1, Control: true, PlanFound: true, FindingRows: 2, ControlInventions: 2},
+		{Case: "c02-clean", Run: 1, Control: true}, // planless control: measured nothing
+		{Case: "n11-html-escape", Run: 1, PlanFound: true, Total: 2, FindingRows: 1, UnmatchedFindings: 1},
+		{Case: "n02-money-rounding", Run: 1}, // planless defect run
+	}}
+	finalizeAggregate(&agg)
+	if agg.ControlRunsWithPlan != 1 || agg.ControlInventionRate == nil || *agg.ControlInventionRate != 2 {
+		t.Fatalf("control runs with plan = %d, invention rate = %v, want 1 and 2.0", agg.ControlRunsWithPlan, agg.ControlInventionRate)
+	}
+	if agg.DefectRunsWithPlan != 1 || agg.UnmatchedFindings != 1 || agg.UnmatchedRowRate == nil || *agg.UnmatchedRowRate != 1 {
+		t.Fatalf("defect runs with plan = %d, unmatched = %d, rate = %v, want 1, 1 and 1.0", agg.DefectRunsWithPlan, agg.UnmatchedFindings, agg.UnmatchedRowRate)
+	}
+	line := falseAlarmLine(t, Summary(agg))
+	if !strings.Contains(line, "inventions per clean control run: 2.00 (2 / 1)") {
+		t.Fatalf("false-alarm section = %s, want the invention rate with its denominator", line)
+	}
+	if !strings.Contains(line, "unmatched rows per defect run: 1.00 (1 / 1)") {
+		t.Fatalf("false-alarm section = %s, want the unmatched-row rate with its denominator", line)
+	}
+	// A zero numerator over runs that could have produced a row is a measured zero, not an unavailable rate.
+	zero := Aggregate{Cases: []Result{
+		{Case: "c01-clean", Run: 1, Control: true, PlanFound: true},
+		{Case: "c02-clean", Run: 1, Control: true, PlanFound: true},
+		{Case: "n11-html-escape", Run: 1, PlanFound: true, Total: 1, FindingRows: 1},
+	}}
+	finalizeAggregate(&zero)
+	zline := falseAlarmLine(t, Summary(zero))
+	if !strings.Contains(zline, "inventions per clean control run: 0.00 (0 / 2)") {
+		t.Fatalf("false-alarm section = %s, want a measured zero over two control runs with a plan", zline)
+	}
+	if !strings.Contains(zline, "unmatched rows per defect run: 0.00 (0 / 1)") {
+		t.Fatalf("false-alarm section = %s, want a measured zero over the one defect run with a plan", zline)
+	}
+}
+
+// A zero denominator is not a zero rate: with no clean control run that wrote a plan, inventions per
+// control run is unavailable, and the summary says so instead of reporting zero. A reading where no
+// run wrote a plan at all records neither rate, and its planless summary names both as unavailable.
+func TestFalseAlarmRatesAreNotRecordedWithoutARunWithAPlan(t *testing.T) {
+	agg := Aggregate{Cases: []Result{
+		{Case: "c01-clean", Run: 1, Control: true}, // planless control
+		{Case: "n11-html-escape", Run: 1, PlanFound: true, Total: 1, FindingRows: 1, UnmatchedFindings: 1},
+	}}
+	finalizeAggregate(&agg)
+	if agg.ControlInventionRate != nil {
+		t.Fatalf("control invention rate = %v, want nil (not recorded) with no control run that wrote a plan", agg.ControlInventionRate)
+	}
+	if agg.UnmatchedRowRate == nil || *agg.UnmatchedRowRate != 1 {
+		t.Fatalf("unmatched row rate = %v, want 1.0 over the one defect run with a plan", agg.UnmatchedRowRate)
+	}
+	line := falseAlarmLine(t, Summary(agg))
+	if !strings.Contains(line, "inventions per clean control run: unavailable (no clean control run with a plan)") {
+		t.Fatalf("false-alarm section = %s, want the rate named unavailable", line)
+	}
+	if !strings.Contains(line, "unmatched rows per defect run: 1.00 (1 / 1)") {
+		t.Fatalf("false-alarm section = %s, want the measured rate with its denominator", line)
+	}
+	planless := Aggregate{Cases: []Result{{Case: "c01-clean", Run: 1, Control: true}, {Case: "n11-html-escape", Run: 1}}}
+	finalizeAggregate(&planless)
+	if planless.ControlInventionRate != nil || planless.UnmatchedRowRate != nil {
+		t.Fatalf("planless rates = %v / %v, want both unrecorded", planless.ControlInventionRate, planless.UnmatchedRowRate)
+	}
+	pline := falseAlarmLine(t, Summary(planless))
+	if !strings.Contains(pline, "inventions per clean control run: unavailable (no clean control run with a plan)") ||
+		!strings.Contains(pline, "unmatched rows per defect run: unavailable (no defect-case run with a plan)") {
+		t.Fatalf("planless false-alarm section = %s, want both rates named unavailable", pline)
+	}
+}
