@@ -2348,6 +2348,21 @@ function canonicalRoot(root: string): string {
   return slashPath(trimmed);
 }
 
+/** Stable filesystem identity of a directory: device:inode, with birthtime when the filesystem provides it.
+ * A directory deleted and recreated at the same path gets a new inode (and usually a new birthtime), so this
+ * distinguishes worktree incarnations without spawning a git process. Returns undefined when the path cannot
+ * be statted (missing, unreadable, or a non-directory). */
+function fsIdentityOf(root: string): string | undefined {
+  try {
+    const st = statSync(root);
+    if (!st.isDirectory()) return undefined;
+    const birth = typeof st.birthtimeMs === "number" && st.birthtimeMs > 0 ? `:${st.birthtimeMs}` : "";
+    return `${st.dev}:${st.ino}${birth}`;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Skip `n` space-separated fields in a porcelain v2 line and return the remainder (the path, preserving spaces). */
 function afterFields(line: string, count: number): string | undefined {
   let idx = 0;
@@ -2838,6 +2853,10 @@ interface BranchState {
 interface WorktreeRecord {
   branch?: string;
   branches: Record<string, BranchState>;
+  /** Filesystem identity of the worktree root directory (dev:ino[:birthtimeMs]). A worktree replaced at the
+   * same path is a different incarnation: its stale judged/declined/hasRun entries must not suppress new offers.
+   * Absent on legacy state written before this field existed, which is kept for backwards compatibility. */
+  fsId?: string;
 }
 
 /** What the offer remembers on the session branch: a reload, a resume or a fork rebuilds exactly this. */
@@ -3241,7 +3260,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       for (const [bName, bs] of Object.entries(branches)) {
         cleanBranches[bName] = { ...bs, byContent: pruneRecord(bs.byContent, MAX_TRACKED_CONTENT, bs.lastJudged) };
       }
-      out[k] = { ...(wt.branch === undefined ? {} : { branch: wt.branch }), branches: cleanBranches };
+      out[k] = { ...(wt.branch === undefined ? {} : { branch: wt.branch }), ...(wt.fsId === undefined ? {} : { fsId: wt.fsId }), branches: cleanBranches };
     }
     return out;
   };
@@ -3251,7 +3270,8 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     const key = canonicalRoot(root);
     let wt = worktrees.get(key);
     if (wt === undefined) {
-      wt = { branches: {} };
+      const fsId = fsIdentityOf(root);
+      wt = { branches: {}, ...(fsId === undefined ? {} : { fsId }) };
       worktrees.set(key, wt);
     }
     return wt;
@@ -3360,6 +3380,12 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
           }
           const wtRec: WorktreeRecord = { branches };
           if (typeof wtObj.branch === "string") wtRec.branch = wtObj.branch;
+          if (typeof wtObj.fsId === "string") wtRec.fsId = wtObj.fsId;
+          // A worktree replaced at the same path is a different filesystem incarnation: if the restored fsId
+          // does not match the directory now at that path, the record belongs to the old incarnation and its
+          // judged/declined/hasRun entries must not suppress new offers. Legacy state without fsId is kept.
+          const currentFsId = fsIdentityOf(rootKey);
+          if (wtRec.fsId !== undefined && currentFsId !== undefined && wtRec.fsId !== currentFsId) continue;
           worktrees.set(canonicalRoot(rootKey), wtRec);
           knownWorktrees.add(canonicalRoot(rootKey));
         }

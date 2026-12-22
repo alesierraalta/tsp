@@ -6,7 +6,7 @@ import { mock, test } from "node:test";
 import childProcess from "node:child_process";
 const { execFileSync, spawn, spawnSync } = childProcess;
 import { registerHooks, syncBuiltinESMExports } from "node:module";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -7698,6 +7698,197 @@ test("a required gate is still evaluated when the restored state belongs to a di
       const i = argv.indexOf("--since");
       assert.notEqual(i >= 0 ? argv[i + 1] : "", "0123456789abcdef0123456789abcdef01234567", "no check reads --since from the foreign repository's commit");
     }
+  } finally {
+    g.cleanup();
+  }
+});
+
+// #756 corrective slice: a worktree replaced at the same path with the SAME commit is a different filesystem
+// incarnation (new directory inode), but the restored state is keyed by path only. The previous fix
+// (dropForeignRestoredRoot) only drops state whose baselineHead commit does not exist in this repository;
+// when the same commit exists, the stale hasRun/judged/declined entries from the old incarnation suppress
+// new offers. A required gate must still be evaluated.
+test("same-path same-commit replacement does not let stale hasRun suppress an uncommitted edit offer", async () => {
+  const g = tempGitRepo("tsp-stale-samecommit-");
+  const entries = [];
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    let cov = covReply("nothing_to_cover");
+    const make = (check) => offerHarness({
+      cwd: g.repo, env: g.env, entries,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: { get coverage() { return cov; }, record: { stdout: "recorded", stderr: "", code: 0 } },
+      redcheck: { stdout: JSON.stringify({ test_files: [], red: [], pins_nothing: [] }), stderr: "", code: 0 },
+      check,
+    });
+
+    // Phase 1: a real run on this repository leaves hasRun=true and a judged entry in the persisted state.
+    const first = make(askVerdict("debt src/one.js"));
+    await first.start("startup");
+    g.write(g.repo, "src/one.js", "export const one = 1;\n");
+    g.commit(g.repo, "one");
+    cov = covReply("not_covered", { uncovered_files: ["src/one.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
+    await first.run("commit one", []);
+    assert.equal(first.piSpawns.length, 1, "the first change ran TSP");
+
+    // Capture the state: it carries hasRun=true and a judged content entry keyed by the worktree path.
+    const state = tspState(entries);
+    const key = Object.keys(state.worktrees)[0];
+    const wt = state.worktrees[key];
+    const branch = wt.branch ?? Object.keys(wt.branches)[0];
+    const bs = wt.branches[branch];
+    assert.equal(bs.hasRun, true, "the first run set hasRun=true");
+    assert.ok(Object.keys(bs.byContent).length > 0, "the first run recorded a content entry");
+
+    // Replace the worktree directory at the same path: same commit (the .git directory is copied), but a
+    // new filesystem incarnation (new inode). dropForeignRestoredRoot does NOT trigger because the
+    // baselineHead commit still exists in this repository.
+    // renameSync moves the original (same inode); cpSync recreates it at the original path with a NEW inode.
+    const backup = join(g.base, "backup-repo");
+    renameSync(g.repo, backup);
+    cpSync(backup, g.repo, { recursive: true });
+    const head = g.git(g.repo, "rev-parse", "HEAD");
+    assert.equal(head, g.git(backup, "rev-parse", "HEAD"), "the replacement has the same commit");
+
+    // Phase 2: resume into the recreated worktree; an uncommitted edit must be offered, not silenced by
+    // the old incarnation's hasRun=true.
+    const second = make((_n, argv) => askVerdict("debt src/two.js"));
+    await second.start("resume");
+    g.write(g.repo, "src/two.js", "export const two = 2;\n");
+    await second.run("edit two uncommitted", [["edit", "src/two.js"]]);
+    const checkCalls = second.calls.filter((c) => c.argv[0] === "check").length;
+    assert.ok(checkCalls >= 1, `the gate was evaluated (checkCalls=${checkCalls})`);
+    assert.equal(second.asked.length, 1, `the uncommitted edit is offered, not silenced by stale hasRun: offers=${second.asked.length} checks=${checkCalls}`);
+  } finally {
+    g.cleanup();
+  }
+});
+
+// #756 corrective slice: a worktree replaced at the same path with the SAME commit is a different filesystem
+// incarnation (new inode). A REQUIRED gate (decision: "required") must still trigger exactly one isolated run
+// with zero dialogs after replacement — the stale hasRun=true from the old incarnation must not suppress it.
+// Same-directory resume (no replacement) keeps the valid state and does NOT re-run.
+test("same-path same-commit replacement does not let stale hasRun suppress a required gate", async () => {
+  const g = tempGitRepo("tsp-stale-required-");
+  const entries = [];
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    let cov = covReply("nothing_to_cover");
+    const make = (check) => offerHarness({
+      cwd: g.repo, env: g.env, entries,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: { get coverage() { return cov; }, record: { stdout: "recorded", stderr: "", code: 0 } },
+      redcheck: { stdout: JSON.stringify({ test_files: [], red: [], pins_nothing: [] }), stderr: "", code: 0 },
+      check,
+    });
+
+    // Phase 1: a required gate triggers one automatic isolated run (no dialog), leaving hasRun=true.
+    const first = make(requiredVerdict("debt src/one.js"));
+    await first.start("startup");
+    g.write(g.repo, "src/one.js", "export const one = 1;\n");
+    g.commit(g.repo, "one");
+    cov = covReply("not_covered", { uncovered_files: ["src/one.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
+    await first.run("commit one", []);
+    assert.equal(first.piSpawns.length, 1, "the required gate ran TSP automatically");
+    assert.equal(first.asked.length, 0, "required gate with UI runs automatically, no dialog");
+
+    // Capture the state: it carries hasRun=true from the run.
+    const state = tspState(entries);
+    const key = Object.keys(state.worktrees)[0];
+    const wt = state.worktrees[key];
+    const branch = wt.branch ?? Object.keys(wt.branches)[0];
+    const bs = wt.branches[branch];
+    assert.equal(bs.hasRun, true, "the first run set hasRun=true");
+
+    // Replace the worktree directory at the same path: same commit, new inode.
+    const backup = join(g.base, "backup-repo");
+    renameSync(g.repo, backup);
+    cpSync(backup, g.repo, { recursive: true });
+    assert.equal(g.git(g.repo, "rev-parse", "HEAD"), g.git(backup, "rev-parse", "HEAD"), "same commit");
+
+    // Phase 2a: resume into the recreated worktree. The required gate must STILL trigger exactly one
+    // automatic run for an UNCOMMITTED edit — the stale hasRun=true from the old incarnation must not
+    // suppress it (hasRun suppresses uncommitted-only changes at the group-collection stage).
+    const second = make(requiredVerdict("debt src/two.js"));
+    await second.start("resume");
+    g.write(g.repo, "src/two.js", "export const two = 2;\n");
+    await second.run("edit two uncommitted after replacement", [["edit", "src/two.js"]]);
+    assert.equal(second.piSpawns.length, 1, `required gate ran exactly one isolated run after replacement: spawns=${second.piSpawns.length}`);
+    assert.equal(second.asked.length, 0, `zero dialogs after replacement: asked=${second.asked.length}`);
+
+    // Phase 2b (control): same-directory resume WITHOUT replacement. The valid hasRun=true state
+    // suppresses the required gate for an uncommitted-only change.
+    const control = make(requiredVerdict("debt src/one.js"));
+    await control.start("resume");
+    g.write(g.repo, "src/three.js", "export const three = 3;\n");
+    await control.run("edit three same directory", [["edit", "src/three.js"]]);
+    assert.equal(control.piSpawns.length, 0, "same-directory resume does not re-run: valid hasRun suppresses uncommitted edit");
+    assert.equal(control.asked.length, 0, "no dialog on same-directory resume");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// #756 corrective slice: a worktree replaced at the same path with the SAME commit is a different filesystem
+// incarnation (new inode). A DECLINED offer (answer "No") from the old incarnation must NOT be inherited by
+// the replacement — the same code is offered again. Same-directory resume keeps the decline valid.
+test("same-path same-commit replacement does not inherit a stale declined offer", async () => {
+  const g = tempGitRepo("tsp-stale-declined-");
+  const entries = [];
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    const make = (answer) => offerHarness({
+      cwd: g.repo, env: g.env, entries, answer,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/one.js"] }),
+        record: { stdout: "recorded", stderr: "", code: 0 },
+      },
+    });
+
+    // Phase 1: uncommitted edit offers, the user declines ("No"), leaving a declined entry.
+    const first = make("No");
+    await first.start("startup");
+    g.write(g.repo, "src/one.js", "export const one = 1;\n");
+    await first.run("edit one uncommitted", []);
+    assert.equal(first.asked.length, 1, "the uncommitted edit offers");
+    assert.equal(first.piSpawns.length, 0, "zero child runs after decline");
+
+    // Verify the decline is recorded in the persisted state.
+    const state = tspState(entries);
+    const key = Object.keys(state.worktrees)[0];
+    const wt = state.worktrees[key];
+    const branch = wt.branch ?? Object.keys(wt.branches)[0];
+    const bs = wt.branches[branch];
+    const declined = Object.values(bs.byContent).filter((e) => e.outcome === "declined");
+    assert.ok(declined.length > 0, "the decline recorded a declined entry");
+
+    // Phase 2b (control): same-directory resume WITHOUT replacement. The valid decline suppresses
+    // the same uncommitted file (different content triggers change detection; same path matches the decline).
+    const control = make("No");
+    await control.start("resume");
+    g.write(g.repo, "src/one.js", "export const one = 2;\n");
+    await control.run("edit one same directory", []);
+    assert.equal(control.asked.length, 0, "same-directory resume keeps the decline valid: no re-offer");
+    assert.equal(control.piSpawns.length, 0, "zero child runs on same-directory resume");
+
+    // Clean the dirty file before replacement so it is not copied as a preexisting change.
+    rmSync(join(g.repo, "src/one.js"));
+
+    // Replace the worktree directory at the same path: same commit, new inode.
+    const backup = join(g.base, "backup-repo");
+    renameSync(g.repo, backup);
+    cpSync(backup, g.repo, { recursive: true });
+    assert.equal(g.git(g.repo, "rev-parse", "HEAD"), g.git(backup, "rev-parse", "HEAD"), "same commit");
+
+    // Phase 2a: resume into the recreated worktree. The stale decline must NOT be inherited —
+    // the same uncommitted edit is offered again.
+    const second = make("No");
+    await second.start("resume");
+    g.write(g.repo, "src/one.js", "export const one = 1;\n");
+    await second.run("edit one after replacement", []);
+    assert.equal(second.asked.length, 1, `the same edit is offered again after replacement: offers=${second.asked.length}`);
+    assert.equal(second.piSpawns.length, 0, "zero child runs after decline in replacement");
   } finally {
     g.cleanup();
   }
