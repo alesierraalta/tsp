@@ -2390,8 +2390,68 @@ test("headless: a pending commit request survives a resume, so a reload does not
   const resumed = offerHarness({ hasUI: false, entries, findings: { record: { stdout: UNCOMMITTED_RECORD + "\n", stderr: "", code: 2 } } });
   await resumed.start("resume");
   await resumed.run(first.sent[0], []);
-  assert.deepEqual(resumed.sent, ["The TSP run finished: the agent did not commit after the commit request, so the loop stopped: tsp findings: the working tree has uncommitted changes: commit them, then record, so the loop judges a commit. Tell the user what this TSP run found, what it changed, and what remains."], "after a resume the unanswered request still ends the loop");
+  assert.deepEqual(resumed.sent, ["The TSP run finished: uncommitted changes remain after the commit request, so the loop stopped: tsp findings: the working tree has uncommitted changes: commit them, then record, so the loop judges a commit. Tell the user what this TSP run found, what it changed, and what remains."], "after a resume the unanswered request still ends the loop");
   assert.ok(loopErrors(resumed).some((e) => e.data.command === "commit-request-unanswered"));
+});
+
+test("headless: after tests are committed and docs/notes.md remains uncommitted, the stop message names docs/notes.md", async () => {
+  const files = new Map([["tests/a.test.js", "1"], ["docs/testing/test-plan.md", "2"], ["docs/notes.md", "3"]]);
+  const h = offerHarness({
+    hasUI: false,
+    probe: dirtyTreeProbe(files),
+    findings: { record: { stdout: "", stderr: UNCOMMITTED_RECORD + "\n", code: 3 } },
+  });
+  await h.run("haz el TSP", [["write", "tests/a.test.js"], ["write", "docs/testing/test-plan.md"], ["write", "docs/notes.md"]]);
+  assert.equal(h.sent.length, 1);
+  assert.ok(h.sent[0].startsWith(COMMIT_LEAD), h.sent[0]);
+  assert.match(h.sent[0], /tests\/a\.test\.js/);
+  assert.ok(!h.sent[0].includes("docs/testing/test-plan.md"));
+  files.delete("tests/a.test.js"); // agent committed the requested test file
+  await h.run(h.sent[0], [["bash", "git add -- 'tests/a.test.js' && git commit -qm tests"]]);
+  assert.equal(h.sent.length, 2);
+  assert.doesNotMatch(h.sent[1], /did not commit/, h.sent[1]);
+  assert.match(h.sent[1], /docs\/notes\.md/, h.sent[1]);
+});
+
+test("headless: tests committed with plan left untracked proceeds to findings next", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-plan-untracked-"));
+  const git = (...args) => childProcess.execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" });
+  try {
+    mkdirSync(join(dir, "tests"), { recursive: true });
+    mkdirSync(join(dir, "docs", "testing"), { recursive: true });
+    writeFileSync(join(dir, "app.js"), "export const v = 1\n");
+    git("init", "-q"); git("config", "user.email", "t@example.test"); git("config", "user.name", "t"); git("add", "-A"); git("commit", "-qm", "init");
+    writeFileSync(join(dir, "tests/app.test.js"), "test('v', () => {})\n");
+    writeFileSync(join(dir, "docs/testing/test-plan.md"), "# plan\n");
+    let calls = 0;
+    const h = offerHarness({
+      hasUI: false,
+      cwd: dir,
+      probe: gitProbe,
+      findings: {
+        get record() {
+          calls += 1;
+          const status = git("status", "--porcelain", "-z", "-uall").split("\0").filter(Boolean);
+          const nonPlan = status.filter((entry) => entry.slice(3) !== "docs/testing/test-plan.md");
+          if (nonPlan.length > 0) return { stdout: "", stderr: UNCOMMITTED_RECORD + "\n", code: 3 };
+          return { stdout: "F1 recorded tests/app.test.js TestApp\n", stderr: "", code: 0 };
+        },
+        next: FIX_REPLY("t1"),
+      },
+    });
+    await h.run("haz el TSP", [["write", "tests/app.test.js"], ["write", "docs/testing/test-plan.md"]]);
+    assert.ok(h.sent[0].startsWith(COMMIT_LEAD), h.sent[0]);
+    assert.match(h.sent[0], /tests\/app\.test\.js/);
+    assert.ok(!h.sent[0].includes("docs/testing/test-plan.md"));
+    git("add", "--", "tests/app.test.js");
+    git("commit", "-qm", "tests");
+    await h.run(h.sent[0], [["bash", "git add -- 'tests/app.test.js' && git commit -qm tests"]]);
+    assert.ok(calls >= 2);
+    assert.ok(h.calls.some((c) => c.argv[0] === "findings" && c.argv[1] === "next"), "loop proceeded to findings next");
+    assert.ok(h.sent[1].startsWith(FIX_LEAD), h.sent[1]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // The headless loop is its own opt-in feature, not a consequence of auto-run: the hard23 product-arm A/B read flat
@@ -5087,7 +5147,8 @@ test("a commit request nobody answered ends the loop with its existing message, 
   await h.run(h.sent[1], []); // the agent does not commit
   assert.equal(commitRequests(h).length, 1, "an unanswered request is never sent again");
   assert.equal(h.sent.length, 3);
-  assert.match(h.sent[2], /^The TSP run finished: the agent did not commit after the commit request/, h.sent[2]);
+  assert.match(h.sent[2], /^The TSP run finished: uncommitted paths remain after the commit request \(src\/a\.ts, src\/a_test\.go\)/, h.sent[2]);
+  assert.doesNotMatch(h.sent[2], /did not commit/, h.sent[2]);
 });
 
 test("an unavailable pi is named once and never retried by the automatic path (S4)", async () => {

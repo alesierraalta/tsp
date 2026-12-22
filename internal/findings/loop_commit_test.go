@@ -170,3 +170,192 @@ func TestACommittedRoundKeepsItsWitnessFile(t *testing.T) {
 		t.Fatal("git status needs no output")
 	}
 }
+
+func assertNoRegistry(t *testing.T) {
+	t.Helper()
+	files, _ := filepath.Glob(filepath.Join(os.Getenv("TSP_HOME"), "findings", "*", "*.json"))
+	if len(files) != 0 {
+		t.Fatalf("expected nothing stored, found registry files: %v", files)
+	}
+}
+
+func assertRegistryUnchanged(t *testing.T, before []byte) {
+	t.Helper()
+	after, err := os.ReadFile(registryFile(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatalf("expected registry unchanged:\nbefore: %s\nafter:  %s", before, after)
+	}
+}
+
+func TestPlanFileDoesNotBlockRecordOrNext(t *testing.T) {
+	cases := []struct {
+		name      string
+		config    string
+		planPath  string
+		trackPlan bool
+	}{
+		{name: "untracked default plan", planPath: "docs/testing/test-plan.md"},
+		{name: "modified tracked default plan", planPath: "docs/testing/test-plan.md", trackPlan: true},
+		{name: "untracked plan declared in .tpp.json", config: `{"planPath":"notes/my plan — año.md"}` + "\n", planPath: "notes/my plan — año.md"},
+		{name: "modified tracked plan declared in .tpp.json", config: `{"planPath":"notes/my plan — año.md"}` + "\n", planPath: "notes/my plan — año.md", trackPlan: true},
+		{name: "untracked non-ASCII default-like plan in .tpp.json", config: `{"planPath":"docs/testing/テスト計画.md"}` + "\n", planPath: "docs/testing/テスト計画.md"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := repo(t)
+			put(t, d, "value_test.go", redTest)
+			if tc.config != "" {
+				put(t, d, ".tpp.json", tc.config)
+			}
+			if tc.trackPlan {
+				put(t, d, tc.planPath, "# initial plan\n")
+			}
+			commitAll(t, d, "round one")
+			put(t, d, tc.planPath, "# updated plan\n")
+
+			out, code := findings.Record(d, "", "", wait)
+			if code != 0 || !strings.Contains(out, "F1 recorded value_test.go") {
+				t.Fatalf("record exit=%d out=%q", code, out)
+			}
+			a, code := findings.Next(d, wait)
+			if code != 1 || a.Next != "fix" {
+				t.Fatalf("next exit=%d answer=%+v", code, a)
+			}
+		})
+	}
+}
+
+func TestDirtyTreeRefusalsWithPlanAndGuards(t *testing.T) {
+	wantRecord := "tsp findings: the working tree has uncommitted changes: commit them, then record, so the loop judges a commit\n"
+	wantNext := "the working tree has uncommitted changes: commit the fix, then run `tsp findings next`"
+	cases := []struct {
+		name       string
+		config     string
+		commitCfg  bool
+		dirty      map[string]string
+		wantRec    string
+		wantRecSub string
+		wantRecCod int
+		wantNxt    string
+		wantNxtSub string
+	}{
+		{
+			name:       "plan plus another dirty file",
+			dirty:      map[string]string{"docs/testing/test-plan.md": "# plan\n", "wip.txt": "wip\n"},
+			wantRec:    wantRecord,
+			wantRecCod: 3,
+			wantNxt:    wantNext,
+		},
+		{
+			name:       "another untracked file under docs alone",
+			dirty:      map[string]string{"docs/notes.md": "notes\n"},
+			wantRec:    wantRecord,
+			wantRecCod: 3,
+			wantNxt:    wantNext,
+		},
+		{
+			name:       "plan plus another untracked file under docs",
+			dirty:      map[string]string{"docs/testing/test-plan.md": "# plan\n", "docs/notes.md": "notes\n"},
+			wantRec:    wantRecord,
+			wantRecCod: 3,
+			wantNxt:    wantNext,
+		},
+		{
+			name:       "uncommitted .tpp.json with untracked declared plan",
+			dirty:      map[string]string{".tpp.json": `{"planPath":"docs/testing/custom.md"}` + "\n", "docs/testing/custom.md": "# plan\n"},
+			wantRec:    wantRecord,
+			wantRecCod: 3,
+			wantNxt:    wantNext,
+		},
+		{
+			name:       ".tpp.json escaping repository is refused",
+			config:     `{"planPath":"../outside.md"}` + "\n",
+			commitCfg:  true,
+			dirty:      map[string]string{"docs/testing/test-plan.md": "# plan\n"},
+			wantRecSub: "escapes the worktree",
+			wantRecCod: 2,
+			wantNxtSub: "escapes the worktree",
+		},
+		{
+			name:       "plan path pointing to source file is not ignored",
+			config:     `{"planPath":"value.go"}` + "\n",
+			commitCfg:  true,
+			dirty:      map[string]string{"value.go": fixedValue},
+			wantRec:    wantRecord,
+			wantRecCod: 3,
+			wantNxt:    wantNext,
+		},
+		{
+			name:       "plan path pointing to test file is not ignored",
+			config:     `{"planPath":"value_test.go"}` + "\n",
+			commitCfg:  true,
+			dirty:      map[string]string{"value_test.go": passingTest},
+			wantRec:    wantRecord,
+			wantRecCod: 3,
+			wantNxt:    wantNext,
+		},
+		{
+			name:       "plan path pointing to docs test file is not ignored",
+			config:     `{"planPath":"docs/testing/value_test.go"}` + "\n",
+			commitCfg:  true,
+			dirty:      map[string]string{"docs/testing/value_test.go": passingTest},
+			wantRec:    wantRecord,
+			wantRecCod: 3,
+			wantNxt:    wantNext,
+		},
+	}
+	for _, tc := range cases {
+		t.Run("record/"+tc.name, func(t *testing.T) {
+			d := repo(t)
+			put(t, d, "value_test.go", redTest)
+			if tc.commitCfg {
+				put(t, d, ".tpp.json", tc.config)
+			}
+			commitAll(t, d, "round one")
+			for rel, body := range tc.dirty {
+				put(t, d, rel, body)
+			}
+			out, code := findings.Record(d, "", "", wait)
+			if code != tc.wantRecCod {
+				t.Fatalf("record exit=%d want %d: %q", code, tc.wantRecCod, out)
+			}
+			if tc.wantRec != "" && out != tc.wantRec {
+				t.Fatalf("record out=%q want %q", out, tc.wantRec)
+			}
+			if tc.wantRecSub != "" && !strings.Contains(out, tc.wantRecSub) {
+				t.Fatalf("record out=%q want substring %q", out, tc.wantRecSub)
+			}
+			assertNoRegistry(t)
+		})
+		t.Run("next/"+tc.name, func(t *testing.T) {
+			d := repo(t)
+			put(t, d, "value_test.go", redTest)
+			if tc.commitCfg {
+				put(t, d, ".tpp.json", tc.config)
+			}
+			commitAll(t, d, "round one")
+			record(t, d)
+			before, err := os.ReadFile(registryFile(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for rel, body := range tc.dirty {
+				put(t, d, rel, body)
+			}
+			a, code := findings.Next(d, wait)
+			if code != 2 || a.Next != "error" {
+				t.Fatalf("next exit=%d answer=%+v", code, a)
+			}
+			if tc.wantNxt != "" && (a.Reason != tc.wantNxt || a.Message != tc.wantNxt) {
+				t.Fatalf("next reason=%q message=%q want %q", a.Reason, a.Message, tc.wantNxt)
+			}
+			if tc.wantNxtSub != "" && !strings.Contains(a.Reason, tc.wantNxtSub) {
+				t.Fatalf("next reason=%q want substring %q", a.Reason, tc.wantNxtSub)
+			}
+			assertRegistryUnchanged(t, before)
+		})
+	}
+}
