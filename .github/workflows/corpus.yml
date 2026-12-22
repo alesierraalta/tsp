@@ -41,5 +41,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # Corpus cases carry Python suites (`python3 -m pytest`); without pytest they would fail here for the wrong reason.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: install pytest
+        run: python3 -m pip install --quiet pytest==9.2.0
       - name: every corpus suite is green on every variant
         run: go test ./internal/bench/ -count=1 -run '^TestCorpusSuitesAreGreenOnEveryVariant$' -v

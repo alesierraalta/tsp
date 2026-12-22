@@ -38,7 +38,7 @@ var flagTokenRe = regexp.MustCompile(`(?:^|[\s(\[,])--?([a-z][a-z0-9-]{0,39})(?:
 var documentedSubcommands = map[string][]string{
 	"probe":     {"env", "arch", "quality"},
 	"bench":     {"run", "score", "history", "compare", "rescore", "adjudicate", "gate", "verify-oracle"},
-	"plan":      {"init", "check", "gaps", "upgrade", "add-finding", "add-evidence", "admit", "count", "export"},
+	"plan":      {"init", "check", "gaps", "upgrade", "add-finding", "add-evidence", "admit", "count", "export", "import-garak"},
 	"findings":  {"record", "check", "next", "verdict"},
 	"telemetry": {"record", "stats", "export"},
 	"feature":   {"list", "enable", "disable"},

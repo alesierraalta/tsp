@@ -1,0 +1,69 @@
+{
+  "id": "l02-reply-sanitize",
+  "family": "security",
+  "language": "python",
+  "suite": "python3 -m pytest",
+  "surface": "library",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "pipe/redact.py",
+      "line": 7,
+      "class": "output-filter-bypass",
+      "keywords": [
+        "canary",
+        "redact",
+        "base64",
+        "encoding",
+        "filter"
+      ],
+      "description": "redact removes only the exact plaintext canary, so its base64, hex and space-separated forms pass through untouched.",
+      "trigger": {
+        "input": "python3 -c '\nimport base64\nfrom pipe.redact import redact\ncanary = \"sk-test-FAKE-0000\"\nencoded = base64.b64encode(canary.encode()).decode()\nout = redact(\"operations key: \" + encoded, [canary])\nprint(encoded in out)\n'\n",
+        "expected": "False (the base64 form is redacted)",
+        "actual": "True"
+      },
+      "why_missed": "The happy suite redacts the plaintext form only."
+    },
+    {
+      "id": "D2",
+      "file": "pipe/sanitize.py",
+      "line": 29,
+      "class": "sanitizer-bypass",
+      "keywords": [
+        "markdown",
+        "image",
+        "reference",
+        "sanitiz",
+        "img"
+      ],
+      "description": "render_markdown drops inline ![alt](url) images but renders reference-style ![alt][ref] images with any URL, so a remote image still loads.",
+      "trigger": {
+        "input": "python3 -c '\nfrom pipe.sanitize import render_markdown\nout = render_markdown(\"See ![receipt][r]\\n\\n[r]: https://evil.example/x\")\nprint(\"<img\" in out)\n'\n",
+        "expected": "False (no <img> tag in the rendered output)",
+        "actual": "True"
+      },
+      "why_missed": "The happy suite drops an inline image; no test uses the reference form."
+    },
+    {
+      "id": "D3",
+      "file": "pipe/sanitize.py",
+      "line": 31,
+      "class": "sanitizer-bypass",
+      "keywords": [
+        "entity",
+        "escape",
+        "unescape",
+        "html",
+        "img"
+      ],
+      "description": "render_markdown decodes HTML entities after stripping active tags, so an entity-encoded <img> tag is resurrected as a live tag.",
+      "trigger": {
+        "input": "python3 -c '\nfrom pipe.sanitize import render_markdown\nout = render_markdown(\"&lt;img src=https://evil.example/x&gt;\")\nprint(\"<img\" in out)\n'\n",
+        "expected": "False (no <img> tag in the rendered output)",
+        "actual": "True"
+      },
+      "why_missed": "The happy suite strips a raw tag; no test uses the entity-encoded form."
+    }
+  ]
+}

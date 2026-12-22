@@ -24,6 +24,18 @@ func TestPlanFlagGuards(t *testing.T) {
 			wantExit: 2,
 			wantOut:  "plan: --all is only valid with gaps\n",
 		},
+		{
+			name:     "hitlog flag outside import-garak exits 2",
+			args:     []string{"plan", "check", "--hitlog", "hits.jsonl"},
+			wantExit: 2,
+			wantOut:  "plan: --hitlog is only valid with import-garak\n",
+		},
+		{
+			name:     "write flag outside import-garak exits 2",
+			args:     []string{"plan", "check", "--write"},
+			wantExit: 2,
+			wantOut:  "plan: --write is only valid with import-garak\n",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

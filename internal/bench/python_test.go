@@ -49,7 +49,13 @@ func TestPytestJudgesWhatCollects(t *testing.T) {
 	// containing only the uncollectable file for the empty-collection diagnostic.
 	empty := redCheckRepo(t)
 	writeFile(t, empty, "test_bad.py", "import tsp_missing_dependency_123456\n")
+	// An inferred run on the host python3 reports a missing environment (#683), whereas an
+	// explicit suite reports the uncollected file diagnostic.
 	_, err = RedCheck(empty, "", 30*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "no environment of its own") || !strings.Contains(err.Error(), "uv run pytest") {
+		t.Fatalf("empty inferred collection: %v", err)
+	}
+	_, err = RedCheck(empty, "python3 -m pytest", 30*time.Second)
 	if err == nil || !strings.Contains(err.Error(), "could not collect: test_bad.py (ModuleNotFoundError:") || !strings.Contains(err.Error(), `--suite "<venv>/bin/python -m pytest ..."`) {
 		t.Fatalf("empty collection: %v", err)
 	}
