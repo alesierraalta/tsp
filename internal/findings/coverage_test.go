@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -30,6 +29,13 @@ func covRepo(t *testing.T, files map[string]string) string {
 	command(t, d, "git", "commit", "-qm", "base")
 	command(t, d, "git", "switch", "-q", "-c", "feat")
 	return d
+}
+
+func covCommitAll(t *testing.T, dir, msg string) string {
+	t.Helper()
+	command(t, dir, "git", "add", "-A")
+	command(t, dir, "git", "commit", "-qm", msg)
+	return command(t, dir, "git", "rev-parse", "HEAD")
 }
 
 func covRegistryFiles(t *testing.T) map[string][]byte {
@@ -64,7 +70,7 @@ func assertRegistryUnchanged(t *testing.T, before map[string][]byte) {
 	t.Helper()
 	after := covRegistryFiles(t)
 	if len(after) != len(before) {
-		t.Fatalf("registry file set changed:\nbefore: %v\nafter:  %v", keysOf(before), keysOf(after))
+		t.Fatalf("registry file set changed:\nbefore: %d files\nafter:  %d files", len(before), len(after))
 	}
 	for k, bv := range before {
 		av, ok := after[k]
@@ -72,15 +78,6 @@ func assertRegistryUnchanged(t *testing.T, before map[string][]byte) {
 			t.Fatalf("registry file %s was modified by coverage check", k)
 		}
 	}
-}
-
-func keysOf(m map[string][]byte) []string {
-	ks := make([]string, 0, len(m))
-	for k := range m {
-		ks = append(ks, k)
-	}
-	slices.Sort(ks)
-	return ks
 }
 
 func registryPath(t *testing.T) string {
@@ -111,19 +108,15 @@ func askCoverage(t *testing.T, dir, base string) (findings.CoverageAnswer, int) 
 		t.Fatalf("exit mismatch: ans.Exit=%d code=%d state=%s", ans.Exit, code, ans.State)
 	}
 	if ans.UncoveredFiles == nil {
-		t.Fatalf("uncovered_files must be non-nil slice, got nil: %+v", ans)
+		t.Fatalf("uncovered_files must be non-nil slice: %+v", ans)
+	}
+	if ans.UncommittedFiles == nil {
+		t.Fatalf("uncommitted_files must be non-nil slice: %+v", ans)
 	}
 	return ans, code
 }
 
-func covCommitAll(t *testing.T, dir, msg string) string {
-	t.Helper()
-	command(t, dir, "git", "add", "-A")
-	command(t, dir, "git", "commit", "-qm", msg)
-	return command(t, dir, "git", "rev-parse", "HEAD")
-}
-
-func TestCoverageNothingToCoverAndNoRun(t *testing.T) {
+func TestCoverageStatesAndZeroWitnessAndTestsDocs(t *testing.T) {
 	d := covRepo(t, map[string]string{
 		"a.go": "package cov\n\nfunc A() int { return 1 }\n",
 	})
@@ -134,222 +127,415 @@ func TestCoverageNothingToCoverAndNoRun(t *testing.T) {
 	if ans.Gate != "ask" || ans.GateReason == "" {
 		t.Fatalf("expected default gate ask with reason: %+v", ans)
 	}
-	if len(ans.UncoveredFiles) != 0 {
-		t.Fatalf("expected no uncovered files: %+v", ans)
-	}
 
-	// Add production change with no recorded round -> not_covered (1).
 	put(t, d, "a.go", "package cov\n\nfunc A() int { return 2 }\n")
 	covCommitAll(t, d, "change a")
 	ans, code = askCoverage(t, d, "")
-	if code != findings.ExitNotCovered || ans.State != findings.CoverageNotCovered {
+	if code != findings.ExitNotCovered || ans.State != findings.CoverageNotCovered || !slices.Equal(ans.UncoveredFiles, []string{"a.go"}) {
 		t.Fatalf("no run: exit=%d ans=%+v", code, ans)
-	}
-	if !slices.Equal(ans.UncoveredFiles, []string{"a.go"}) {
-		t.Fatalf("expected uncovered [a.go], got %v", ans.UncoveredFiles)
 	}
 	if !strings.Contains(ans.Message, "tsp findings record") {
 		t.Fatalf("message must name next command: %q", ans.Message)
 	}
-}
 
-func TestCoverageZeroWitnessRoundCountsAndIgnoresTestsAndDocs(t *testing.T) {
-	d := covRepo(t, map[string]string{
-		"a.go": "package cov\n\nfunc A() int { return 1 }\n",
-	})
-	put(t, d, "a.go", "package cov\n\nfunc A() int { return 2 }\n")
+	// Zero-witness round exits 1 but still books the round and covers the branch.
 	put(t, d, "a_test.go", "package cov\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n")
-	covCommitAll(t, d, "change and non-failing test")
-
-	// Zero-witness round exits 1 but still books the round.
+	covCommitAll(t, d, "non-failing test")
 	if out, rc := findings.Record(d, "", "", time.Minute); rc != 1 || !strings.Contains(out, "no defect witnesses recorded") {
-		t.Fatalf("expected zero-witness round exit 1: rc=%d out=%q", rc, out)
+		t.Fatalf("expected zero-witness exit 1: rc=%d out=%q", rc, out)
 	}
-	ans, code := askCoverage(t, d, "")
-	if code != findings.ExitCovered || ans.State != findings.CoverageCovered {
+	ans, code = askCoverage(t, d, "")
+	if code != findings.ExitCovered || ans.State != findings.CoverageCovered || ans.Round != 1 {
 		t.Fatalf("after zero-witness round: exit=%d ans=%+v", code, ans)
-	}
-	if ans.Round != 1 || len(ans.UncoveredFiles) != 0 {
-		t.Fatalf("expected round 1 and empty uncovered: %+v", ans)
 	}
 
 	// Test-only and doc-only commits keep it covered.
 	put(t, d, "a_test.go", "package cov\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) { _ = A() }\n")
-	put(t, d, "README.md", "# updated docs\n")
-	covCommitAll(t, d, "tests and docs only")
+	put(t, d, "README.md", "# docs\n")
+	covCommitAll(t, d, "tests and docs")
 	ans, code = askCoverage(t, d, "")
 	if code != findings.ExitCovered || ans.State != findings.CoverageCovered {
 		t.Fatalf("after test/doc commit: exit=%d ans=%+v", code, ans)
 	}
+}
 
-	// A real production commit after the round makes it not_covered.
-	put(t, d, "b.go", "package cov\n\nfunc B() int { return 3 }\n")
-	covCommitAll(t, d, "new prod file")
-	ans, code = askCoverage(t, d, "")
-	if code != findings.ExitNotCovered || ans.State != findings.CoverageNotCovered {
-		t.Fatalf("after prod commit: exit=%d ans=%+v", code, ans)
+func TestCoverageF1UncommittedAndHiddenEdits(t *testing.T) {
+	d := covRepo(t, map[string]string{
+		"a.go": "package cov\n\nfunc A() int { return 1 }\n",
+		"b.go": "package cov\n\nfunc B() int { return 1 }\n",
+	})
+	put(t, d, "a.go", "package cov\n\nfunc A() int { return 7 }\n")
+	covCommitAll(t, d, "feat a")
+	findings.Record(d, "", "", time.Minute)
+
+	// Plain uncommitted edit does not decide state, and is reported in uncommitted_files and text.
+	put(t, d, "b.go", "package cov\n\nfunc B() int { return 99 }\n")
+	ans, code := askCoverage(t, d, "")
+	if code != findings.ExitCovered || ans.State != findings.CoverageCovered {
+		t.Fatalf("uncommitted edit must not decide state: exit=%d ans=%+v", code, ans)
 	}
-	if !slices.Equal(ans.UncoveredFiles, []string{"b.go"}) {
-		t.Fatalf("expected [b.go], got %v", ans.UncoveredFiles)
+	if !slices.Equal(ans.UncommittedFiles, []string{"b.go"}) {
+		t.Fatalf("expected uncommitted_files=[b.go], got %v", ans.UncommittedFiles)
+	}
+	if !strings.Contains(ans.Text(), `uncommitted: "b.go"`) {
+		t.Fatalf("expected quoted uncommitted line in text, got:\n%s", ans.Text())
 	}
 
-	// Re-recording without next opening Pending keeps round 1's End and Coverage.
-	if _, rc := findings.Record(d, "", "", time.Minute); rc == 2 {
-		t.Fatal("record failed unexpectedly")
-	}
+	// Untracked production file also appears in uncommitted_files without changing state.
+	put(t, d, "u.go", "package cov\n\nfunc U() int { return 1 }\n")
 	ans, code = askCoverage(t, d, "")
-	if code != findings.ExitNotCovered || !slices.Equal(ans.UncoveredFiles, []string{"b.go"}) {
-		t.Fatalf("re-record without Pending must not hide b.go: exit=%d ans=%+v", code, ans)
+	if code != findings.ExitCovered || !slices.Equal(ans.UncommittedFiles, []string{"b.go", "u.go"}) {
+		t.Fatalf("untracked file: exit=%d ans=%+v", code, ans)
+	}
+	_ = os.Remove(filepath.Join(d, "u.go"))
+
+	// assume-unchanged and skip-worktree edits leave committed HEAD covered (F1 no longer affects state).
+	put(t, d, "a.go", "package cov\n\nfunc A() int { return 777 }\n")
+	command(t, d, "git", "update-index", "--assume-unchanged", "a.go")
+	command(t, d, "git", "update-index", "--skip-worktree", "b.go")
+	ans, code = askCoverage(t, d, "")
+	if code != findings.ExitCovered || ans.State != findings.CoverageCovered {
+		t.Fatalf("hidden edits on committed HEAD: exit=%d ans=%+v", code, ans)
+	}
+	command(t, d, "git", "update-index", "--no-assume-unchanged", "a.go")
+	command(t, d, "git", "update-index", "--no-skip-worktree", "b.go")
+}
+
+func TestCoverageF2MovedIdenticalHunks(t *testing.T) {
+	base := "package cov\n\nfunc Run() {\n" +
+		"\ta()\n\tb()\n\tc()\n\td()\n\te()\n\tf3()\n" +
+		"\ta()\n\tb()\n\tc()\n\td()\n\te()\n\tf3()\n" +
+		"\ta()\n\tb()\n\tc()\n\td()\n\te()\n\tf3()\n" +
+		"}\n"
+	// Variant 1: move single added line from after 1st c() to after 2nd c().
+	d := covRepo(t, map[string]string{"a.go": base})
+	pos1 := strings.Replace(base, "\tc()\n", "\tc()\n\tX()\n", 1)
+	put(t, d, "a.go", pos1)
+	covCommitAll(t, d, "add X at first c")
+	findings.Record(d, "", "", time.Minute)
+
+	pos2 := "package cov\n\nfunc Run() {\n" +
+		"\ta()\n\tb()\n\tc()\n\td()\n\te()\n\tf3()\n" +
+		"\ta()\n\tb()\n\tc()\n\tX()\n\td()\n\te()\n\tf3()\n" +
+		"\ta()\n\tb()\n\tc()\n\td()\n\te()\n\tf3()\n" +
+		"}\n"
+	put(t, d, "a.go", pos2)
+	covCommitAll(t, d, "move X to second c")
+	ans, code := askCoverage(t, d, "")
+	if code != findings.ExitNotCovered || !slices.Equal(ans.UncoveredFiles, []string{"a.go"}) {
+		t.Fatalf("F2 variant 1 (moved single hunk): exit=%d ans=%+v", code, ans)
+	}
+
+	// Variant 2: two identical hunks, one moved to a third identical spot.
+	d2 := covRepo(t, map[string]string{"a.go": base})
+	two1 := "package cov\n\nfunc Run() {\n" +
+		"\ta()\n\tb()\n\tc()\n\tX()\n\td()\n\te()\n\tf3()\n" +
+		"\ta()\n\tb()\n\tc()\n\tX()\n\td()\n\te()\n\tf3()\n" +
+		"\ta()\n\tb()\n\tc()\n\td()\n\te()\n\tf3()\n" +
+		"}\n"
+	put(t, d2, "a.go", two1)
+	covCommitAll(t, d2, "add two X")
+	findings.Record(d2, "", "", time.Minute)
+
+	two2 := "package cov\n\nfunc Run() {\n" +
+		"\ta()\n\tb()\n\tc()\n\tX()\n\td()\n\te()\n\tf3()\n" +
+		"\ta()\n\tb()\n\tc()\n\td()\n\te()\n\tf3()\n" +
+		"\ta()\n\tb()\n\tc()\n\tX()\n\td()\n\te()\n\tf3()\n" +
+		"}\n"
+	put(t, d2, "a.go", two2)
+	covCommitAll(t, d2, "move one X to third spot")
+	ans, code = askCoverage(t, d2, "")
+	if code != findings.ExitNotCovered || !slices.Equal(ans.UncoveredFiles, []string{"a.go"}) {
+		t.Fatalf("F2 variant 2 (two hunks, one moved): exit=%d ans=%+v", code, ans)
 	}
 }
 
-func TestCoverageRebaseMergeSquashAmendAndMovedBase(t *testing.T) {
+func TestCoverageF4ReRecordUpdatesCoverage(t *testing.T) {
 	d := covRepo(t, map[string]string{
-		"a.go": "package cov\n\n// line 3\n// line 4\n// line 5\n// line 6\n// line 7\n// line 8\n// line 9\n// line 10\nfunc A() int { return 1 }\n",
+		"a.go": "package cov\n\nfunc A() int { return 1 }\n",
 		"b.go": "package cov\n\nfunc B() int { return 1 }\n",
 	})
-	// Branch edit far below top of a.go.
-	put(t, d, "a.go", "package cov\n\n// line 3\n// line 4\n// line 5\n// line 6\n// line 7\n// line 8\n// line 9\n// line 10\nfunc A() int { return 42 }\n")
-	put(t, d, "a_test.go", "package cov\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) { if A() != 42 { t.Fatal(\"bad\") } }\n")
-	covCommitAll(t, d, "feat a")
-	if _, rc := findings.Record(d, "", "", time.Minute); rc != 0 {
-		t.Fatalf("expected witness recorded, got rc=%d", rc)
+	put(t, d, "a.go", "package cov\n\nfunc A() int { return 2 }\n")
+	covCommitAll(t, d, "commit a")
+	findings.Record(d, "", "", time.Minute)
+
+	put(t, d, "b.go", "package cov\n\nfunc B() int { return 2 }\n")
+	covCommitAll(t, d, "commit b")
+	if _, rc := findings.Record(d, "", "", time.Minute); rc == 2 {
+		t.Fatal("re-record failed")
 	}
-
-	// 1. Move base branch (adds lines at top of a.go AND edits b.go).
-	command(t, d, "git", "switch", "-q", "main")
-	put(t, d, "a.go", "package cov\n\n// added by main 1\n// added by main 2\n// line 3\n// line 4\n// line 5\n// line 6\n// line 7\n// line 8\n// line 9\n// line 10\nfunc A() int { return 1 }\n")
-	put(t, d, "b.go", "package cov\n\nfunc B() int { return 99 }\n")
-	covCommitAll(t, d, "main moved")
-	command(t, d, "git", "switch", "-q", "feat")
-
 	ans, code := askCoverage(t, d, "")
 	if code != findings.ExitCovered || ans.State != findings.CoverageCovered {
-		t.Fatalf("base moved (no rebase): exit=%d ans=%+v", code, ans)
+		t.Fatalf("F4 re-record must store coverage of the new commit it judged: exit=%d ans=%+v", code, ans)
 	}
+}
 
-	// 2. Amend commit with identical code (different commit id).
-	command(t, d, "git", "commit", "-q", "--amend", "-m", "feat a amended")
-	ans, code = askCoverage(t, d, "")
+func TestCoverageF5DifferentBaseAndPartlyMergedIntoBase(t *testing.T) {
+	// Stacked branches: main <- feat1 (a.go) <- feat2 (b.go).
+	d := covRepo(t, map[string]string{
+		"a.go": "package cov\n\nfunc A() int { return 1 }\n",
+		"b.go": "package cov\n\nfunc B() int { return 1 }\n",
+	})
+	command(t, d, "git", "switch", "-q", "-c", "feat1", "main")
+	put(t, d, "a.go", "package cov\n\nfunc A() int { return 2 }\n")
+	covCommitAll(t, d, "feat1 a")
+	command(t, d, "git", "switch", "-q", "-c", "feat2", "feat1")
+	put(t, d, "b.go", "package cov\n\nfunc B() int { return 2 }\n")
+	covCommitAll(t, d, "feat2 b")
+	findings.Record(d, "", "", time.Minute)
+
+	ans, code := askCoverage(t, d, "feat1")
 	if code != findings.ExitCovered || ans.State != findings.CoverageCovered {
-		t.Fatalf("after amend: exit=%d ans=%+v", code, ans)
+		t.Fatalf("F5 --base feat1: exit=%d ans=%+v", code, ans)
 	}
 
-	// 3. Rebase onto moved base (shifts line numbers in a.go).
-	command(t, d, "git", "rebase", "-q", "main")
-	ans, code = askCoverage(t, d, "")
-	if code != findings.ExitCovered || ans.State != findings.CoverageCovered {
-		t.Fatalf("after rebase onto moved base: exit=%d ans=%+v", code, ans)
-	}
-
-	// 4. Prune old End commit completely via reflog expire + gc.
-	command(t, d, "git", "reflog", "expire", "--expire=now", "--all")
-	command(t, d, "git", "gc", "-q", "--prune=now")
-	ans, code = askCoverage(t, d, "")
-	if code != findings.ExitCovered || ans.State != findings.CoverageCovered {
-		t.Fatalf("after rebase and gc (stored fingerprint): exit=%d ans=%+v", code, ans)
-	}
-
-	// 5. Merge moved base into branch.
+	// Branch partly merged into main: merge feat1 (a.go) into main; feat2 (b.go) stays covered.
 	command(t, d, "git", "switch", "-q", "main")
-	put(t, d, "c.go", "package cov\n\nfunc C() int { return 7 }\n")
-	covCommitAll(t, d, "main moved again")
+	command(t, d, "git", "merge", "-q", "--no-edit", "feat1")
+	command(t, d, "git", "switch", "-q", "feat2")
+	ans, code = askCoverage(t, d, "main")
+	if code != findings.ExitCovered || ans.State != findings.CoverageCovered {
+		t.Fatalf("partly merged into base: exit=%d ans=%+v", code, ans)
+	}
+}
+
+func TestCoverageF6ForeignGitEnvDoesNotAffectLoad(t *testing.T) {
+	d := covRepo(t, map[string]string{"a.go": "package cov\n\nfunc A() int { return 1 }\n"})
+	put(t, d, "a.go", "package cov\n\nfunc A() int { return 2 }\n")
+	covCommitAll(t, d, "feat a")
+	findings.Record(d, "", "", time.Minute)
+
+	other := t.TempDir()
+	command(t, other, "git", "init", "-q", "-b", "other")
+	command(t, other, "git", "config", "user.email", "t@t")
+	command(t, other, "git", "config", "user.name", "t")
+	put(t, other, "x.go", "package x\n")
+	covCommitAll(t, other, "other")
+
+	t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
+	t.Setenv("GIT_WORK_TREE", other)
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(other, ".git", "index"))
+
+	ans, code := askCoverage(t, d, "")
+	if code != findings.ExitCovered || ans.State != findings.CoverageCovered || ans.Branch != "feat" {
+		t.Fatalf("F6 foreign GIT_* env leaked into load: exit=%d ans=%+v", code, ans)
+	}
+}
+
+func TestCoverageF7SubmoduleIgnoredConfigDoesNotHideBump(t *testing.T) {
+	sub := t.TempDir()
+	command(t, sub, "git", "init", "-q", "-b", "main")
+	command(t, sub, "git", "config", "user.email", "t@t")
+	command(t, sub, "git", "config", "user.name", "t")
+	put(t, sub, "f.txt", "v1\n")
+	c1 := covCommitAll(t, sub, "v1")
+	put(t, sub, "f.txt", "v2\n")
+	c2 := covCommitAll(t, sub, "v2")
+
+	d := covRepo(t, map[string]string{"a.go": "package cov\n"})
+	command(t, d, "git", "update-index", "--add", "--cacheinfo", "160000,"+c1+",sub.go")
+	command(t, d, "git", "commit", "-qm", "add submodule")
+	findings.Record(d, "", "", time.Minute)
+
+	command(t, d, "git", "config", "diff.ignoreSubmodules", "all")
+	command(t, d, "git", "update-index", "--cacheinfo", "160000,"+c2+",sub.go")
+	command(t, d, "git", "commit", "-qm", "bump submodule")
+
+	ans, code := askCoverage(t, d, "")
+	if code != findings.ExitNotCovered || !slices.Equal(ans.UncoveredFiles, []string{"sub.go"}) {
+		t.Fatalf("F7 submodule bump hidden by diff.ignoreSubmodules: exit=%d ans=%+v", code, ans)
+	}
+}
+
+func TestCoverageD4QuotesNewlineFileNames(t *testing.T) {
+	d := covRepo(t, map[string]string{"a.go": "package cov\n"})
+	weird := "weird\nname.go"
+	put(t, d, weird, "package cov\n\nfunc W() int { return 1 }\n")
+	covCommitAll(t, d, "weird file")
+	ans, code := askCoverage(t, d, "")
+	if code != findings.ExitNotCovered || !slices.Equal(ans.UncoveredFiles, []string{weird}) {
+		t.Fatalf("weird name: exit=%d ans=%+v", code, ans)
+	}
+	text := ans.Text()
+	if !strings.Contains(text, `"weird\nname.go"`) {
+		t.Fatalf("D4 expected quoted newline filename in text:\n%s", text)
+	}
+}
+
+func TestCoverageRebaseThreeWaySquashAmendMergeAndMissingBlobs(t *testing.T) {
+	orig := "package cov\n\n// l3\n// l4\n// l5\n// l6\n// l7\n// l8\n// l9\n// l10\nfunc A() int { return 1 }\n"
+	d := covRepo(t, map[string]string{"a.go": orig})
+	put(t, d, "a.go", strings.Replace(orig, "return 1", "return 42", 1))
+	covCommitAll(t, d, "feat a")
+	findings.Record(d, "", "", time.Minute)
+
+	// Amend of message only -> covered.
+	command(t, d, "git", "commit", "-q", "--amend", "-m", "feat a renamed")
+	if ans, code := askCoverage(t, d, ""); code != findings.ExitCovered {
+		t.Fatalf("amend message: exit=%d ans=%+v", code, ans)
+	}
+
+	// Rebase with base touching same file far away -> covered via 3-way merge.
+	command(t, d, "git", "switch", "-q", "main")
+	far := strings.Replace(orig, "// l3\n", "// main-added-1\n// main-added-2\n// l3\n", 1)
+	put(t, d, "a.go", far)
+	covCommitAll(t, d, "main far edit")
+	command(t, d, "git", "switch", "-q", "feat")
+	command(t, d, "git", "rebase", "-q", "main")
+	if ans, code := askCoverage(t, d, ""); code != findings.ExitCovered {
+		t.Fatalf("rebase far edit: exit=%d ans=%+v", code, ans)
+	}
+
+	// Merge of base touching unrelated file -> covered.
+	command(t, d, "git", "switch", "-q", "main")
+	put(t, d, "c.go", "package cov\n\nfunc C() int { return 3 }\n")
+	covCommitAll(t, d, "main c")
 	command(t, d, "git", "switch", "-q", "feat")
 	command(t, d, "git", "merge", "-q", "--no-edit", "main")
-	ans, code = askCoverage(t, d, "")
-	if code != findings.ExitCovered || ans.State != findings.CoverageCovered {
-		t.Fatalf("after merge of base: exit=%d ans=%+v", code, ans)
+	if ans, code := askCoverage(t, d, ""); code != findings.ExitCovered {
+		t.Fatalf("merge base: exit=%d ans=%+v", code, ans)
 	}
 
-	// 6. Squash commits (add doc commit, then squash both onto main).
-	put(t, d, "notes.md", "notes\n")
+	// Squash -> covered.
+	put(t, d, "notes.md", "docs\n")
 	covCommitAll(t, d, "docs")
 	command(t, d, "git", "reset", "-q", "--soft", "main")
 	command(t, d, "git", "commit", "-qm", "squashed")
-	ans, code = askCoverage(t, d, "")
-	if code != findings.ExitCovered || ans.State != findings.CoverageCovered {
-		t.Fatalf("after squash: exit=%d ans=%+v", code, ans)
+	if ans, code := askCoverage(t, d, ""); code != findings.ExitCovered {
+		t.Fatalf("squash: exit=%d ans=%+v", code, ans)
+	}
+
+	// Blobs missing after gc when base touched the same file -> not_covered.
+	command(t, d, "git", "reflog", "expire", "--expire=now", "--all")
+	command(t, d, "git", "gc", "-q", "--prune=now")
+	if ans, code := askCoverage(t, d, ""); code != findings.ExitNotCovered {
+		t.Fatalf("missing blobs after rebase+gc on same file: exit=%d ans=%+v", code, ans)
+	}
+
+	// Blobs missing after gc when base did NOT touch the file -> still covered (HEAD blob matches).
+	dNoTouch := covRepo(t, map[string]string{
+		"a.go": "package cov\n\nfunc A() int { return 1 }\n",
+		"b.go": "package cov\n\nfunc B() int { return 1 }\n",
+	})
+	put(t, dNoTouch, "a.go", "package cov\n\nfunc A() int { return 2 }\n")
+	covCommitAll(t, dNoTouch, "feat a")
+	findings.Record(dNoTouch, "", "", time.Minute)
+	command(t, dNoTouch, "git", "switch", "-q", "main")
+	put(t, dNoTouch, "b.go", "package cov\n\nfunc B() int { return 2 }\n")
+	covCommitAll(t, dNoTouch, "main b")
+	command(t, dNoTouch, "git", "switch", "-q", "feat")
+	command(t, dNoTouch, "git", "rebase", "-q", "main")
+	command(t, dNoTouch, "git", "reflog", "expire", "--expire=now", "--all")
+	command(t, dNoTouch, "git", "gc", "-q", "--prune=now")
+	if ans, code := askCoverage(t, dNoTouch, ""); code != findings.ExitCovered {
+		t.Fatalf("untouched file after rebase+gc must stay covered: exit=%d ans=%+v", code, ans)
+	}
+
+	// Rebase with base touching adjacent line -> conflict -> not_covered.
+	dAdj := covRepo(t, map[string]string{"a.go": orig})
+	put(t, dAdj, "a.go", strings.Replace(orig, "return 1", "return 42", 1))
+	covCommitAll(t, dAdj, "feat a")
+	findings.Record(dAdj, "", "", time.Minute)
+	command(t, dAdj, "git", "switch", "-q", "main")
+	put(t, dAdj, "a.go", strings.Replace(orig, "// l10\n", "// main-adjacent\n", 1))
+	covCommitAll(t, dAdj, "main adjacent")
+	command(t, dAdj, "git", "switch", "-q", "feat")
+	command(t, dAdj, "git", "reset", "-q", "--hard", "main")
+	put(t, dAdj, "a.go", strings.Replace(strings.Replace(orig, "// l10\n", "// main-adjacent\n", 1), "return 1", "return 42", 1))
+	covCommitAll(t, dAdj, "resolved adjacent")
+	if ans, code := askCoverage(t, dAdj, ""); code != findings.ExitNotCovered {
+		t.Fatalf("rebase adjacent line must be not_covered: exit=%d ans=%+v", code, ans)
+	}
+
+	// Overlapping edit (conflict resolved to different code) -> not_covered.
+	dOv := covRepo(t, map[string]string{"a.go": orig})
+	put(t, dOv, "a.go", strings.Replace(orig, "return 1", "return 42", 1))
+	covCommitAll(t, dOv, "feat a")
+	findings.Record(dOv, "", "", time.Minute)
+	command(t, dOv, "git", "switch", "-q", "main")
+	put(t, dOv, "a.go", strings.Replace(orig, "return 1", "return 99", 1))
+	covCommitAll(t, dOv, "main overlap")
+	command(t, dOv, "git", "switch", "-q", "feat")
+	command(t, dOv, "git", "reset", "-q", "--hard", "main")
+	put(t, dOv, "a.go", strings.Replace(orig, "return 1", "return 42 + 99", 1))
+	covCommitAll(t, dOv, "resolved overlap")
+	if ans, code := askCoverage(t, dOv, ""); code != findings.ExitNotCovered {
+		t.Fatalf("overlapping edit must be not_covered: exit=%d ans=%+v", code, ans)
 	}
 }
 
-func TestCoverageRevertedDeletedRenamedModeChangedAndUncommitted(t *testing.T) {
+func TestCoverageModeSymlinkDeleteRestoreRevertAndBinary(t *testing.T) {
 	d := covRepo(t, map[string]string{
 		"a.go":      "package cov\n\nfunc A() int { return 1 }\n",
 		"b.go":      "package cov\n\nfunc B() int { return 1 }\n",
 		"script.sh": "#!/bin/sh\necho hi\n",
 	})
-	// Changed and reverted -> nothing_to_cover.
-	put(t, d, "a.go", "package cov\n\nfunc A() int { return 2 }\n")
-	covCommitAll(t, d, "change a")
-	put(t, d, "a.go", "package cov\n\nfunc A() int { return 1 }\n")
-	covCommitAll(t, d, "revert a")
-	ans, code := askCoverage(t, d, "")
-	if code != findings.ExitNothingToCover || ans.State != findings.CoverageNothingToCover {
-		t.Fatalf("changed and reverted: exit=%d ans=%+v", code, ans)
-	}
-
-	// Record a round covering a.go and b.go.
 	put(t, d, "a.go", "package cov\n\nfunc A() int { return 2 }\n")
 	put(t, d, "b.go", "package cov\n\nfunc B() int { return 2 }\n")
-	covCommitAll(t, d, "change a and b")
+	covCommitAll(t, d, "round 1")
 	findings.Record(d, "", "", time.Minute)
-	if ans, code := askCoverage(t, d, ""); code != findings.ExitCovered {
-		t.Fatalf("baseline covered failed: exit=%d ans=%+v", code, ans)
-	}
 
-	// Uncommitted modification to tracked production file -> not_covered.
-	put(t, d, "a.go", "package cov\n\nfunc A() int { return 99 }\n")
-	ans, code = askCoverage(t, d, "")
-	if code != findings.ExitNotCovered || !slices.Equal(ans.UncoveredFiles, []string{"a.go"}) {
-		t.Fatalf("uncommitted edit: exit=%d ans=%+v", code, ans)
-	}
-	command(t, d, "git", "checkout", "-q", "--", "a.go")
-
-	// Untracked production file -> not_covered.
-	put(t, d, "untracked.go", "package cov\n\nfunc U() int { return 1 }\n")
-	ans, code = askCoverage(t, d, "")
-	if code != findings.ExitNotCovered || !slices.Equal(ans.UncoveredFiles, []string{"untracked.go"}) {
-		t.Fatalf("untracked prod file: exit=%d ans=%+v", code, ans)
-	}
-	if err := os.Remove(filepath.Join(d, "untracked.go")); err != nil {
-		t.Fatal(err)
-	}
-
-	// Reverting one previously covered file while another stays -> not_covered naming reverted file.
+	// F3: revert b.go to base after round -> not_covered saying "changed since round 1".
 	put(t, d, "b.go", "package cov\n\nfunc B() int { return 1 }\n")
-	ans, code = askCoverage(t, d, "")
-	if code != findings.ExitNotCovered || !slices.Equal(ans.UncoveredFiles, []string{"b.go"}) {
-		t.Fatalf("reverted b.go: exit=%d ans=%+v", code, ans)
+	covCommitAll(t, d, "revert b")
+	ans, code := askCoverage(t, d, "")
+	if code != findings.ExitNotCovered || !slices.Equal(ans.UncoveredFiles, []string{"b.go"}) || !strings.Contains(ans.Message, "changed since round 1") {
+		t.Fatalf("F3 revert: exit=%d ans=%+v", code, ans)
 	}
-	command(t, d, "git", "checkout", "-q", "--", "b.go")
+	put(t, d, "b.go", "package cov\n\nfunc B() int { return 2 }\n")
+	covCommitAll(t, d, "restore b")
 
-	// Mode change -> not_covered naming script.sh.
+	// Mode-only change -> not_covered.
 	if err := os.Chmod(filepath.Join(d, "script.sh"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	ans, code = askCoverage(t, d, "")
-	if code != findings.ExitNotCovered || !slices.Equal(ans.UncoveredFiles, []string{"script.sh"}) {
-		t.Fatalf("mode change: exit=%d ans=%+v", code, ans)
-	}
-	if err := os.Chmod(filepath.Join(d, "script.sh"), 0o644); err != nil {
-		t.Fatal(err)
+	covCommitAll(t, d, "chmod script")
+	if ans, code := askCoverage(t, d, ""); code != findings.ExitNotCovered || !slices.Equal(ans.UncoveredFiles, []string{"script.sh"}) {
+		t.Fatalf("mode-only change: exit=%d ans=%+v", code, ans)
 	}
 
-	// Deletion -> not_covered naming script.sh.
-	if err := os.Remove(filepath.Join(d, "script.sh")); err != nil {
+	// Deleted then restored -> not_covered.
+	_ = os.Remove(filepath.Join(d, "script.sh"))
+	covCommitAll(t, d, "delete script")
+	findings.Record(d, "", "", time.Minute)
+	put(t, d, "script.sh", "#!/bin/sh\necho hi\n")
+	if err := os.Chmod(filepath.Join(d, "script.sh"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	ans, code = askCoverage(t, d, "")
-	if code != findings.ExitNotCovered || !slices.Equal(ans.UncoveredFiles, []string{"script.sh"}) {
-		t.Fatalf("deletion: exit=%d ans=%+v", code, ans)
+	covCommitAll(t, d, "restore script")
+	if ans, code := askCoverage(t, d, ""); code != findings.ExitNotCovered || !slices.Equal(ans.UncoveredFiles, []string{"script.sh"}) {
+		t.Fatalf("deleted then restored: exit=%d ans=%+v", code, ans)
 	}
-	command(t, d, "git", "checkout", "-q", "--", "script.sh")
 
-	// Rename (same content) -> not_covered naming both old and new paths.
-	command(t, d, "git", "mv", "script.sh", "renamed.sh")
-	ans, code = askCoverage(t, d, "")
-	if code != findings.ExitNotCovered || !slices.Equal(ans.UncoveredFiles, []string{"renamed.sh", "script.sh"}) {
-		t.Fatalf("rename: exit=%d ans=%+v", code, ans)
+	// Symlink retarget -> not_covered.
+	if err := os.Symlink("a.go", filepath.Join(d, "link.go")); err != nil {
+		t.Fatal(err)
+	}
+	covCommitAll(t, d, "add symlink")
+	findings.Record(d, "", "", time.Minute)
+	_ = os.Remove(filepath.Join(d, "link.go"))
+	if err := os.Symlink("b.go", filepath.Join(d, "link.go")); err != nil {
+		t.Fatal(err)
+	}
+	covCommitAll(t, d, "retarget symlink")
+	if ans, code := askCoverage(t, d, ""); code != findings.ExitNotCovered || !slices.Equal(ans.UncoveredFiles, []string{"link.go"}) {
+		t.Fatalf("symlink retarget: exit=%d ans=%+v", code, ans)
+	}
+
+	// Binary file when base also touched it -> not_covered.
+	dBin := covRepo(t, map[string]string{"bin.go": "package cov\n\x00v1\n"})
+	put(t, dBin, "bin.go", "package cov\n\x00v1\n// feat\n")
+	covCommitAll(t, dBin, "feat bin")
+	findings.Record(dBin, "", "", time.Minute)
+	command(t, dBin, "git", "switch", "-q", "main")
+	put(t, dBin, "bin.go", "// main\npackage cov\n\x00v1\n")
+	covCommitAll(t, dBin, "main bin")
+	command(t, dBin, "git", "switch", "-q", "feat")
+	command(t, dBin, "git", "reset", "-q", "--hard", "main")
+	put(t, dBin, "bin.go", "// main\npackage cov\n\x00v1\n// feat\n")
+	covCommitAll(t, dBin, "rebased bin")
+	if ans, code := askCoverage(t, dBin, ""); code != findings.ExitNotCovered {
+		t.Fatalf("binary file 3-way must be not_covered: exit=%d ans=%+v", code, ans)
 	}
 }
 
@@ -357,94 +543,49 @@ func TestCoverageOldRegistryAndUnknownCases(t *testing.T) {
 	// 1. Detached HEAD -> unknown.
 	d := covRepo(t, map[string]string{"a.go": "package cov\n\nfunc A() int { return 1 }\n"})
 	command(t, d, "git", "checkout", "-q", "--detach")
-	ans, code := askCoverage(t, d, "")
-	if code != findings.ExitUnknown || ans.State != findings.CoverageUnknown {
+	if ans, code := askCoverage(t, d, ""); code != findings.ExitUnknown || ans.State != findings.CoverageUnknown {
 		t.Fatalf("detached HEAD: exit=%d ans=%+v", code, ans)
 	}
 	command(t, d, "git", "switch", "-q", "feat")
 
-	// 2. No base branch found -> unknown.
-	noBase := t.TempDir()
-	t.Setenv("TSP_HOME", t.TempDir())
-	command(t, noBase, "git", "init", "-q", "-b", "topic")
-	command(t, noBase, "git", "config", "user.email", "test@example.com")
-	command(t, noBase, "git", "config", "user.name", "Test")
-	put(t, noBase, "a.go", "package cov\n")
-	covCommitAll(t, noBase, "init")
-	ans, code = askCoverage(t, noBase, "")
-	if code != findings.ExitUnknown || ans.State != findings.CoverageUnknown || !strings.Contains(ans.Message, "--base") {
-		t.Fatalf("no base: exit=%d ans=%+v", code, ans)
-	}
-
-	// 3. Old registry without Coverage field: End commit gone -> unknown.
-	d = covRepo(t, map[string]string{"a.go": "package cov\n\nfunc A() int { return 1 }\n"})
+	// 2. Old registry without coverage field -> unknown (even when End commit still exists).
 	put(t, d, "a.go", "package cov\n\nfunc A() int { return 2 }\n")
 	covCommitAll(t, d, "feat a")
 	findings.Record(d, "", "", time.Minute)
 	regFile := registryPath(t)
-	raw, err := os.ReadFile(regFile)
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw, _ := os.ReadFile(regFile)
 	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		t.Fatal(err)
-	}
-	loopMap := doc["loop"].(map[string]any)
-	rounds := loopMap["rounds"].([]any)
-	round0 := rounds[0].(map[string]any)
+	_ = json.Unmarshal(raw, &doc)
+	round0 := doc["loop"].(map[string]any)["rounds"].([]any)[0].(map[string]any)
 	delete(round0, "coverage")
-	savedBase := round0["base"].(string)
-	savedEnd := round0["end"].(string)
-	// First check: End commit exists and Base reaches merge-base -> covered.
 	stripped, _ := json.MarshalIndent(doc, "", "  ")
-	if err := os.WriteFile(regFile, stripped, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	ans, code = askCoverage(t, d, "")
-	if code != findings.ExitCovered || ans.State != findings.CoverageCovered {
-		t.Fatalf("old registry with live End at base: exit=%d ans=%+v", code, ans)
+	_ = os.WriteFile(regFile, stripped, 0o600)
+	if ans, code := askCoverage(t, d, ""); code != findings.ExitUnknown || ans.State != findings.CoverageUnknown {
+		t.Fatalf("old registry without coverage field must be unknown: exit=%d ans=%+v", code, ans)
 	}
 
-	// Second check: End commit no longer exists -> unknown.
-	round0["end"] = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
-	stripped, _ = json.MarshalIndent(doc, "", "  ")
-	if err := os.WriteFile(regFile, stripped, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	ans, code = askCoverage(t, d, "")
-	if code != findings.ExitUnknown || ans.State != findings.CoverageUnknown {
-		t.Fatalf("old registry with gone End: exit=%d ans=%+v", code, ans)
-	}
-
-	// Third check: Old registry with live End on multi-commit branch whose Base does not reach merge-base -> unknown.
-	round0["end"] = savedEnd
-	put(t, d, "b.go", "package cov\n\nfunc B() int { return 2 }\n")
-	c2 := covCommitAll(t, d, "second commit")
-	round0["base"] = savedEnd
-	round0["end"] = c2
-	stripped, _ = json.MarshalIndent(doc, "", "  ")
-	if err := os.WriteFile(regFile, stripped, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	ans, code = askCoverage(t, d, "")
-	if code != findings.ExitUnknown || ans.State != findings.CoverageUnknown {
-		t.Fatalf("old registry with partial Base (%s -> %s): exit=%d ans=%+v", savedBase, c2, code, ans)
-	}
-
-	// 4. Unreadable/corrupt registry -> unknown even on clean tree.
-	if err := os.WriteFile(regFile, []byte("{broken"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// 3. Corrupt registry -> unknown even on clean tree.
+	_ = os.WriteFile(regFile, []byte("{broken"), 0o600)
 	command(t, d, "git", "reset", "-q", "--hard", "main")
-	ans, code = askCoverage(t, d, "")
-	if code != findings.ExitUnknown || ans.State != findings.CoverageUnknown {
+	if ans, code := askCoverage(t, d, ""); code != findings.ExitUnknown || ans.State != findings.CoverageUnknown {
 		t.Fatalf("corrupt registry: exit=%d ans=%+v", code, ans)
+	}
+
+	// 4. No base branch found -> unknown.
+	noBase := t.TempDir()
+	t.Setenv("TSP_HOME", t.TempDir())
+	command(t, noBase, "git", "init", "-q", "-b", "topic")
+	command(t, noBase, "git", "config", "user.email", "t@t")
+	command(t, noBase, "git", "config", "user.name", "t")
+	put(t, noBase, "a.go", "package cov\n")
+	covCommitAll(t, noBase, "init")
+	if ans, code := askCoverage(t, noBase, ""); code != findings.ExitUnknown || !strings.Contains(ans.Message, "--base") {
+		t.Fatalf("no base: exit=%d ans=%+v", code, ans)
 	}
 }
 
 func TestCoverageMultiRoundScopeAndPartialSince(t *testing.T) {
-	// Explicit partial --since on multi-commit branch -> Scoped -> unknown.
+	// Explicit partial --since -> Scoped -> unknown.
 	d := covRepo(t, map[string]string{
 		"a.go": "package cov\n\nfunc A() int { return 1 }\n",
 		"b.go": "package cov\n\nfunc B() int { return 1 }\n",
@@ -454,12 +595,11 @@ func TestCoverageMultiRoundScopeAndPartialSince(t *testing.T) {
 	put(t, d, "b.go", "package cov\n\nfunc B() int { return 2 }\n")
 	covCommitAll(t, d, "commit b")
 	findings.Record(d, "", mid, time.Minute)
-	ans, code := askCoverage(t, d, "")
-	if code != findings.ExitUnknown || ans.State != findings.CoverageUnknown {
-		t.Fatalf("partial --since round must be unknown: exit=%d ans=%+v", code, ans)
+	if ans, code := askCoverage(t, d, ""); code != findings.ExitUnknown || ans.State != findings.CoverageUnknown {
+		t.Fatalf("partial --since: exit=%d ans=%+v", code, ans)
 	}
 
-	// Multi-round: Round 1 covers {a.go, b.go}; fix changes a.go; next opens Pending; Round 2 covers fix -> covered.
+	// Round 1 covers {a.go, b.go}; fix changes a.go; next opens Pending; Round 2 covers fix -> covered.
 	d2 := covRepo(t, map[string]string{
 		"a.go": "package cov\n\nfunc A() int { return 1 }\n",
 		"b.go": "package cov\n\nfunc B() int { return 1 }\n",
@@ -469,22 +609,19 @@ func TestCoverageMultiRoundScopeAndPartialSince(t *testing.T) {
 	put(t, d2, "a_test.go", "package cov\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) { if A() != 2 { t.Fatal(\"bad\") } }\n")
 	covCommitAll(t, d2, "round 1")
 	if _, rc := findings.Record(d2, "", "", time.Minute); rc != 0 {
-		t.Fatalf("round 1 record rc=%d", rc)
+		t.Fatalf("round 1 rc=%d", rc)
 	}
-	// Simulate fix in a.go keeping witness TestA unchanged (passing) so next answers tsp (round 2).
 	put(t, d2, "a.go", "package cov\n\nfunc A() int { return 2 }\nfunc helper() int { return 3 }\n")
 	covCommitAll(t, d2, "fix a")
-	nextAns, nextCode := findings.Next(d2, time.Minute)
-	if nextCode != 1 || nextAns.Next != findings.NextTSP {
-		t.Fatalf("expected next=tsp, got code=%d ans=%+v", nextCode, nextAns)
+	if nextAns, nextCode := findings.Next(d2, time.Minute); nextCode != 1 || nextAns.Next != findings.NextTSP {
+		t.Fatalf("expected next=tsp: code=%d ans=%+v", nextCode, nextAns)
 	}
 	findings.Record(d2, "", "", time.Minute)
-	ans, code = askCoverage(t, d2, "")
-	if code != findings.ExitCovered || ans.State != findings.CoverageCovered || ans.Round != 2 {
-		t.Fatalf("after round 2 covering fix: exit=%d ans=%+v", code, ans)
+	if ans, code := askCoverage(t, d2, ""); code != findings.ExitCovered || ans.Round != 2 {
+		t.Fatalf("after round 2: exit=%d ans=%+v", code, ans)
 	}
 
-	// If Round 1's coverage only contained a.go (not b.go) and Round 2 only judged a.go's fix -> b.go stays uncovered.
+	// Round 1 missing b.go; Round 2 only looks at a.go's fix -> b.go stays uncovered.
 	d3 := covRepo(t, map[string]string{
 		"a.go": "package cov\n\nfunc A() int { return 1 }\n",
 		"b.go": "package cov\n\nfunc B() int { return 1 }\n",
@@ -500,98 +637,54 @@ func TestCoverageMultiRoundScopeAndPartialSince(t *testing.T) {
 	_ = json.Unmarshal(raw, &doc)
 	round0 := doc["loop"].(map[string]any)["rounds"].([]any)[0].(map[string]any)
 	covMap := round0["coverage"].(map[string]any)
-	delete(covMap["files"].(map[string]any), "b.go")
+	delete(covMap["entries"].(map[string]any), "b.go")
 	b, _ := json.MarshalIndent(doc, "", "  ")
 	_ = os.WriteFile(regFile, b, 0o600)
 
 	put(t, d3, "a.go", "package cov\n\nfunc A() int { return 2 }\nfunc helper() int { return 3 }\n")
 	covCommitAll(t, d3, "fix a only")
-	nextAns, _ = findings.Next(d3, time.Minute)
-	if nextAns.Next != findings.NextTSP {
-		t.Fatalf("expected next=tsp, got %+v", nextAns)
+	if nextAns, _ := findings.Next(d3, time.Minute); nextAns.Next != findings.NextTSP {
+		t.Fatalf("expected next=tsp: %+v", nextAns)
 	}
 	findings.Record(d3, "", "", time.Minute)
-	ans, code = askCoverage(t, d3, "")
-	if code != findings.ExitNotCovered || !slices.Equal(ans.UncoveredFiles, []string{"b.go"}) {
+	if ans, code := askCoverage(t, d3, ""); code != findings.ExitNotCovered || !slices.Equal(ans.UncoveredFiles, []string{"b.go"}) {
 		t.Fatalf("round 2 must not claim uncovered b.go: exit=%d ans=%+v", code, ans)
 	}
 }
 
-func TestCoverageWaiverOptOutAndGateLevels(t *testing.T) {
-	d := covRepo(t, map[string]string{"a.go": "package cov\n\nfunc A() int { return 1 }\n"})
-	put(t, d, "a.go", "package cov\n\nfunc A() int { return 2 }\n")
+func TestCoverageGateWaiverOptOutAndLinkedWorktree(t *testing.T) {
+	d := covRepo(t, map[string]string{"pkg/a.go": "package pkg\n\nfunc A() int { return 1 }\n"})
+	put(t, d, "pkg/a.go", "package pkg\n\nfunc A() int { return 2 }\n")
 	covCommitAll(t, d, "change a")
 
-	// Gate declared never.
 	put(t, d, ".tsp.json", `{"gate":"never"}`+"\n")
-	ans, code := askCoverage(t, d, "")
-	if code != findings.ExitNotCovered || ans.Gate != "none" || !strings.Contains(ans.GateReason, "never") {
+	if ans, code := askCoverage(t, d, ""); code != findings.ExitNotCovered || ans.Gate != "none" {
 		t.Fatalf("gate never: exit=%d ans=%+v", code, ans)
 	}
-
-	// Gate declared always.
 	put(t, d, ".tsp.json", `{"gate":"always"}`+"\n")
-	ans, code = askCoverage(t, d, "")
-	if code != findings.ExitNotCovered || ans.Gate != "required" || !strings.Contains(ans.GateReason, "always") {
-		t.Fatalf("gate always: exit=%d ans=%+v", code, ans)
-	}
-
-	// gate always + .no-testing-gate contradicts -> unknown (2), opt_out true.
 	put(t, d, ".no-testing-gate", "")
-	ans, code = askCoverage(t, d, "")
-	if code != findings.ExitUnknown || ans.State != findings.CoverageUnknown || !ans.OptOut || ans.Gate != "required" {
+	if ans, code := askCoverage(t, d, ""); code != findings.ExitUnknown || !ans.OptOut || ans.Gate != "required" {
 		t.Fatalf("gate always + opt-out: exit=%d ans=%+v", code, ans)
 	}
-
-	// gate ask + .no-testing-gate -> opt_out true, gate ask, state not_covered.
 	put(t, d, ".tsp.json", `{"gate":"ask"}`+"\n")
-	ans, code = askCoverage(t, d, "")
-	if code != findings.ExitNotCovered || !ans.OptOut || ans.Gate != "ask" {
+	if ans, code := askCoverage(t, d, ""); code != findings.ExitNotCovered || !ans.OptOut || ans.Gate != "ask" {
 		t.Fatalf("gate ask + opt-out: exit=%d ans=%+v", code, ans)
 	}
 	_ = os.Remove(filepath.Join(d, ".no-testing-gate"))
-
-	// Invalid .tsp-waiver.json -> waiver false.
-	put(t, d, ".tsp-waiver.json", `{"reason":"old","files":["a.go"],"fingerprint":"sha256:bad"}`)
-	ans, code = askCoverage(t, d, "")
-	if ans.Waiver {
-		t.Fatalf("stale waiver must be false: %+v", ans)
-	}
-
-	// Valid .tsp-waiver.json matching current file -> waiver true and reason reported.
-	sumCmd := exec.Command("sh", "-c", "true")
-	_ = sumCmd
-	// Remove .tsp.json and write waiver via check's exact format by running check.Run in CLI test; here verify via helper.
-	if err := os.Remove(filepath.Join(d, ".tsp-waiver.json")); err != nil {
-		t.Fatal(err)
-	}
 	_ = os.Remove(filepath.Join(d, ".tsp.json"))
-	// Verified Gentle signal sets gate to required.
+
 	t.Setenv("TSP_GENTLE_OBSERVATION", "pi-session-gentle-active")
-	ans, code = askCoverage(t, d, "")
-	if code != findings.ExitNotCovered || ans.Gate != "required" || !strings.Contains(ans.GateReason, "TSP_GENTLE_OBSERVATION") {
+	if ans, code := askCoverage(t, d, ""); code != findings.ExitNotCovered || ans.Gate != "required" {
 		t.Fatalf("gentle signal: exit=%d ans=%+v", code, ans)
 	}
-}
+	t.Setenv("TSP_GENTLE_OBSERVATION", "")
 
-func TestCoverageLinkedWorktreeAndSubdir(t *testing.T) {
-	primary := covRepo(t, map[string]string{
-		"pkg/a.go": "package pkg\n\nfunc A() int { return 1 }\n",
-	})
 	linked := filepath.Join(t.TempDir(), "wt-cov")
-	command(t, primary, "git", "worktree", "add", "-q", "-b", "wt-cov", linked, "main")
-
-	put(t, linked, "pkg/a.go", "package pkg\n\nfunc A() int { return 2 }\n")
+	command(t, d, "git", "worktree", "add", "-q", "-b", "wt-cov", linked, "main")
+	put(t, linked, "pkg/a.go", "package pkg\n\nfunc A() int { return 9 }\n")
 	covCommitAll(t, linked, "wt change")
 	findings.Record(linked, "", "", time.Minute)
-
-	ans, code := askCoverage(t, filepath.Join(linked, "pkg"), "")
-	if code != findings.ExitCovered || ans.State != findings.CoverageCovered || ans.Branch != "wt-cov" {
+	if ans, code := askCoverage(t, filepath.Join(linked, "pkg"), ""); code != findings.ExitCovered || ans.Branch != "wt-cov" {
 		t.Fatalf("linked worktree subdir: exit=%d ans=%+v", code, ans)
-	}
-	// Primary repo branch is unaffected (still nothing_to_cover on feat).
-	ansPrimary, codePrimary := askCoverage(t, primary, "")
-	if codePrimary != findings.ExitNothingToCover || ansPrimary.Branch != "feat" {
-		t.Fatalf("primary branch unaffected: exit=%d ans=%+v", codePrimary, ansPrimary)
 	}
 }

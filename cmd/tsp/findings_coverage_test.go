@@ -106,6 +106,9 @@ func TestFindingsCoverageCLIAndWaiver(t *testing.T) {
 	if code != 1 || errOut != "" || doc["state"] != "not_covered" || int(doc["exit"].(float64)) != 1 {
 		t.Fatalf("not_covered: exit=%d stderr=%q doc=%v", code, errOut, doc)
 	}
+	if _, ok := doc["uncommitted_files"].([]any); !ok {
+		t.Fatalf("uncommitted_files must be a JSON array: %v", doc)
+	}
 	files := doc["uncovered_files"].([]any)
 	gotFiles := []string{}
 	for _, f := range files {

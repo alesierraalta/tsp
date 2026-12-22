@@ -75,15 +75,19 @@ func (e *NoRecordError) Error() string { return e.reason }
 func NoRecord(err error) bool { var n *NoRecordError; return errors.As(err, &n) }
 
 func load(dir string) (*registry, string, string, error) {
-	top, e := git(dir, "rev-parse", "--show-toplevel")
+	return loadWithGit(dir, git)
+}
+
+func loadWithGit(dir string, gitFn func(dir string, args ...string) (string, error)) (*registry, string, string, error) {
+	top, e := gitFn(dir, "rev-parse", "--show-toplevel")
 	if e != nil {
 		return nil, "", "", e
 	}
-	branch, e := git(top, "symbolic-ref", "--short", "HEAD")
+	branch, e := gitFn(top, "symbolic-ref", "--short", "HEAD")
 	if e != nil {
 		return nil, "", "", &NoRecordError{"detached HEAD: findings require a branch"}
 	}
-	common, e := git(top, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	common, e := gitFn(top, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if e != nil {
 		return nil, "", "", e
 	}

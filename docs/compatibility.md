@@ -111,7 +111,7 @@ on the codes the table names and treat any other non-zero as failure.
 | `check --json` | one object | `decision`, `debt`, `reason`, `exit`, and `open_findings`, `unjudgeable`, `detail` when they apply |
 | `redcheck --json` | one object | `test_files`, `red`, `pins_nothing`, `new_code`, `uncollected`, `exit`; `error` and `exit` on failure |
 | `findings next --json` | one object | `next`, `round`, `max_rounds`, `reason`, `review`, `items`, `scope`, `rounds`, `message`, `notes`, `tree`, `lines`, `classes` |
-| `findings coverage --json` | one object | `state`, `exit`, `gate`, `gate_reason`, `uncovered_files`, `waiver`, `opt_out`, `reason`, `message`, and `base`, `merge_base`, `branch`, `round`, `waiver_reason` when they apply |
+| `findings coverage --json` | one object | `state`, `exit`, `gate`, `gate_reason`, `uncovered_files`, `uncommitted_files`, `waiver`, `opt_out`, `reason`, `message`, and `base`, `merge_base`, `branch`, `round`, `waiver_reason` when they apply |
 | `plan count --json` | one object | `findings`, `evidence` |
 | `plan import-garak --json` | one object | `written`, `plan_path`, `report_path`, `report_sha256`, `hitlog_path`, `hitlog_sha256`, `garak_version`, `run_id`, `summary`, `evidence`, `coverage` |
 | `status --json` | one object | `stateRoot`, `stateExists`, `installedVersion`, `availableVersion`, `features` |
