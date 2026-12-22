@@ -6298,3 +6298,37 @@ exit "\${FAKE_TSP_EXIT:-0}"
   }
 });
 
+test("publish-guard: relative PATH entry or relative tspBin embeds an absolute path so push from another cwd still checks coverage", () => {
+  const base = makeTempDir("tsp-pg-rel-");
+  const prevCwd = process.cwd();
+  try {
+    const relDir = join(base, "relbin");
+    const otherDir = join(base, "other-cwd");
+    const fakeBin = join(base, "fake-bin");
+    mkdirSync(relDir, { recursive: true });
+    mkdirSync(otherDir, { recursive: true });
+    mkdirSync(fakeBin, { recursive: true });
+    writeExec(join(fakeBin, "git"), "#!/bin/sh\nexit 0\n");
+    const fakeTsp = join(relDir, "tsp");
+    writeExec(fakeTsp, "#!/bin/sh\nprintf 'tsp: blocked\\n' >&2\nexit 1\n");
+
+    process.chdir(base);
+    const envPath = { TSP_HOME: join(base, "home1"), PATH: `relbin:${fakeBin}:/usr/bin:/bin` };
+    const instPath = installGitWrapper({ env: envPath, platform: "linux" });
+    assert.equal(instPath.installed, true);
+    assert.ok(readFileSync(instPath.path, "utf8").includes(`tsp_bin=${posixQuote(fakeTsp)}`), "wrapper should embed absolute path for relative PATH entry");
+    const res1 = spawnSync(instPath.path, ["push", "origin", "feat"], { cwd: otherDir, env: envPath, encoding: "utf8" });
+    assert.equal(res1.status, 1, `expected block from other cwd, got ${res1.status} stderr=${res1.stderr}`);
+
+    const envRelBin = { TSP_HOME: join(base, "home2"), PATH: `${fakeBin}:/usr/bin:/bin` };
+    const instRelBin = installGitWrapper({ env: envRelBin, tspBin: "./relbin/tsp", platform: "linux" });
+    assert.equal(instRelBin.installed, true);
+    assert.ok(readFileSync(instRelBin.path, "utf8").includes(`tsp_bin=${posixQuote(fakeTsp)}`), "wrapper should embed absolute path for relative tspBin");
+    const res2 = spawnSync(instRelBin.path, ["push", "origin", "feat"], { cwd: otherDir, env: envRelBin, encoding: "utf8" });
+    assert.equal(res2.status, 1, `expected block from other cwd, got ${res2.status} stderr=${res2.stderr}`);
+  } finally {
+    process.chdir(prevCwd);
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+

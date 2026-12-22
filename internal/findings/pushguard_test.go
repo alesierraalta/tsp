@@ -564,4 +564,96 @@ func TestPushGuardDecisions(t *testing.T) {
 			t.Errorf("expected a.go in block message:\n%s", out)
 		}
 	})
+
+	t.Run("matching refspec colon and plus-colon are not skipped as deletions", func(t *testing.T) {
+		dir := covRepo(t, map[string]string{
+			".tsp.json": `{"gate":"always"}`,
+			"a.go":      "package cov\n\nfunc A() int { return 1 }\n",
+		})
+		bare := filepath.Join(t.TempDir(), "origin.git")
+		command(t, dir, "git", "init", "--bare", "-q", bare)
+		command(t, dir, "git", "remote", "add", "origin", bare)
+		command(t, dir, "git", "push", "-q", "origin", "main")
+		put(t, dir, "a.go", "package cov\n\nfunc A() int { return 2 }\n")
+		covCommitAll(t, dir, "uncovered feat")
+
+		for _, ref := range []string{":", "+:"} {
+			out, code := findings.PushGuard([]string{"-C", dir, "push", "origin", ref})
+			if code != findings.ExitPushBlock {
+				t.Errorf("matching refspec %q = (%q, %d), want block (%d)", ref, out, code, findings.ExitPushBlock)
+			}
+		}
+	})
+
+	t.Run("GIT_DIR and GIT_WORK_TREE env vars enforce required gate from outside repo", func(t *testing.T) {
+		dir := covRepo(t, map[string]string{
+			".tsp.json": `{"gate":"always"}`,
+			"a.go":      "package cov\n\nfunc A() int { return 1 }\n",
+		})
+		put(t, dir, "a.go", "package cov\n\nfunc A() int { return 2 }\n")
+		covCommitAll(t, dir, "uncovered feat")
+		outside := t.TempDir()
+		t.Setenv("GIT_DIR", filepath.Join(dir, ".git"))
+		t.Setenv("GIT_WORK_TREE", dir)
+
+		out, code := findings.PushGuard([]string{"-C", outside, "push", "origin", "feat"})
+		if code != findings.ExitPushBlock {
+			t.Fatalf("GIT_DIR/GIT_WORK_TREE push from outside = (%q, %d), want block (%d)", out, code, findings.ExitPushBlock)
+		}
+		if !strings.Contains(out, "a.go") {
+			t.Errorf("expected a.go in block message:\n%s", out)
+		}
+	})
+
+	t.Run("unknown coverage warns once and allows when gate is not required", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			cfg  string
+		}{
+			{name: "ask", cfg: ""},
+			{name: "never", cfg: `{"gate":"never"}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				files := map[string]string{
+					"a.go": "package cov\n\nfunc A() int { return 1 }\n",
+				}
+				if tc.cfg != "" {
+					files[".tsp.json"] = tc.cfg
+				}
+				dir := covRepo(t, files)
+				put(t, dir, "a.go", "package cov\n\nfunc A() int { return 2 }\n")
+				covCommitAll(t, dir, "change a")
+				command(t, dir, "git", "checkout", "-q", "--detach", "HEAD")
+
+				out, code := findings.PushGuard([]string{"-C", dir, "push", "origin", "HEAD"})
+				if code != findings.ExitPushAllow {
+					t.Fatalf("code = %d, want 0; out:\n%s", code, out)
+				}
+				lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+				if out == "" || len(lines) != 1 || !strings.Contains(strings.ToLower(lines[0]), "warning") || !strings.Contains(strings.ToLower(lines[0]), "detached head") {
+					t.Fatalf("want exactly 1 warning line naming detached HEAD, got %q", out)
+				}
+			})
+		}
+	})
+
+	t.Run("git push origin tag name is allowed in required repo while tag name plus branch still blocks", func(t *testing.T) {
+		dir := covRepo(t, map[string]string{
+			".tsp.json": `{"gate":"always"}`,
+			"a.go":      "package cov\n\nfunc A() int { return 1 }\n",
+		})
+		put(t, dir, "a.go", "package cov\n\nfunc A() int { return 2 }\n")
+		covCommitAll(t, dir, "change a")
+		command(t, dir, "git", "tag", "v1.0")
+
+		out, code := findings.PushGuard([]string{"-C", dir, "push", "origin", "tag", "v1.0"})
+		if code != findings.ExitPushAllow || out != "" {
+			t.Errorf("push origin tag v1.0 = (%q, %d), want (\"\", 0)", out, code)
+		}
+
+		out, code = findings.PushGuard([]string{"-C", dir, "push", "origin", "tag", "v1.0", "feat"})
+		if code != findings.ExitPushBlock {
+			t.Errorf("push origin tag v1.0 feat = (%q, %d), want block (%d)", out, code, findings.ExitPushBlock)
+		}
+	})
 }

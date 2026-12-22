@@ -1133,7 +1133,7 @@ export function readPublishGuardEnabled(
 
 /** Finds an executable regular file named `name` on POSIX PATH, skipping any tsp git wrapper when searching for git. */
 export function resolveBinaryOnPath(name: string, pathEnv: string | undefined): string | undefined {
-  if (name.includes("/")) return name;
+  if (name.includes("/")) return isAbsolute(name) ? name : resolve(name);
   if (pathEnv === undefined || pathEnv === "") return undefined;
   for (const rawDir of pathEnv.split(":")) {
     const dir = rawDir === "" ? "." : rawDir;
@@ -1152,7 +1152,7 @@ export function resolveBinaryOnPath(name: string, pathEnv: string | undefined): 
           closeSync(fd);
         }
       }
-      return candidate;
+      return isAbsolute(candidate) ? candidate : resolve(candidate);
     } catch {
       continue;
     }
@@ -1243,48 +1243,6 @@ warn_once() {
   fi
 }
 
-tsp_ok=0
-case "$tsp_bin" in
-  */*)
-    [ -f "$tsp_bin" ] && [ -x "$tsp_bin" ] && tsp_ok=1
-    ;;
-  *)
-    set -f
-    old_ifs=$IFS
-    tsp_path_in="$clean_path"
-    if [ -n "$tsp_path_in" ]; then
-      while :; do
-        case "$tsp_path_in" in
-          *:*)
-            d="\${tsp_path_in%%:*}"
-            tsp_path_in="\${tsp_path_in#*:}"
-            more=1
-            ;;
-          *)
-            d="$tsp_path_in"
-            more=0
-            ;;
-        esac
-        [ -n "$d" ] || d=.
-        if [ -f "$d/$tsp_bin" ] && [ -x "$d/$tsp_bin" ]; then
-          tsp_ok=1
-          break
-        fi
-        [ "$more" = 1 ] || break
-      done
-    fi
-    IFS=$old_ifs
-    set +f
-    ;;
-esac
-
-warn_dir="$embedded_dir"
-
-if [ "$tsp_ok" = 0 ]; then
-  warn_once "$warn_dir/.warned-missing-tsp" "tsp: warning — tsp binary not found ($tsp_bin); allowing push without coverage guard"
-  exec "$real_git" "$@"
-fi
-
 guard_err=$(PATH="$clean_path" "$tsp_bin" findings push-guard -- "$@" </dev/null 2>&1 >/dev/null)
 rc=$?
 
@@ -1298,13 +1256,13 @@ case "$rc" in
     exit 1
     ;;
   126|127)
-    warn_once "$warn_dir/.warned-missing-tsp" "tsp: warning — tsp binary could not be executed ($tsp_bin); allowing push without coverage guard"
+    warn_once "$embedded_dir/.warned-missing-tsp" "tsp: warning — tsp binary not found or could not be executed ($tsp_bin); allowing push without coverage guard"
     exec "$real_git" "$@"
     ;;
   2)
     case "$guard_err" in
       *"Usage of findings:"*|*"usage: tsp"*|*"unknown subcommand"*|*"unknown command"*)
-        warn_once "$warn_dir/.warned-old-tsp" "tsp: warning — installed tsp does not support findings push-guard; allowing push (run tsp update)"
+        warn_once "$embedded_dir/.warned-old-tsp" "tsp: warning — installed tsp does not support findings push-guard; allowing push (run tsp update)"
         exec "$real_git" "$@"
         ;;
       *)

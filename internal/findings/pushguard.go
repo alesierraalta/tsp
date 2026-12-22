@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/alesierraalta/tsp/internal/bench"
 	"github.com/alesierraalta/tsp/internal/check"
 	"github.com/alesierraalta/tsp/internal/feature"
 )
@@ -323,7 +322,10 @@ func gitPushExec(parsed ParsedGitPush, args ...string) (string, error) {
 	if parsed.WorkTree != "" {
 		prefix = append(prefix, "--work-tree", parsed.WorkTree)
 	}
-	env := envWithoutGitWrapper(bench.RepoFreeEnv(os.Environ()))
+	// Preserve repository env vars (e.g. GIT_DIR, GIT_WORK_TREE) so PushGuard inspects the same
+	// repository that git push itself will push. Sibling worktrees use Coverage() (gitCov), which
+	// strips repo env vars via RepoFreeEnv.
+	env := envWithoutGitWrapper(os.Environ())
 	cmd := exec.Command(realGitBin(envPath(env)), append(prefix, args...)...)
 	cmd.Env = env
 	var stderr bytes.Buffer
@@ -399,19 +401,23 @@ func resolvePushTargets(parsed ParsedGitPush, top string) ([]pushTarget, error) 
 		}
 	}
 
-	if parsed.All {
+	allBranches := func() ([]pushTarget, error) {
 		out, err := gitPushExec(parsed, "for-each-ref", "--format=%(refname:short)", "refs/heads")
 		if err != nil {
 			return nil, err
 		}
-		var targets []pushTarget
+		var outTargets []pushTarget
 		for _, line := range strings.Split(out, "\n") {
 			name := strings.TrimSpace(line)
 			if name != "" {
-				targets = append(targets, resolveBranch(name))
+				outTargets = append(outTargets, resolveBranch(name))
 			}
 		}
-		return targets, nil
+		return outTargets, nil
+	}
+
+	if parsed.All {
+		return allBranches()
 	}
 
 	if len(parsed.Refspecs) == 0 {
@@ -419,11 +425,26 @@ func resolvePushTargets(parsed ParsedGitPush, top string) ([]pushTarget, error) 
 	}
 
 	var targets []pushTarget
-	for _, raw := range parsed.Refspecs {
+	for i := 0; i < len(parsed.Refspecs); i++ {
+		raw := parsed.Refspecs[i]
+		// Git treats `push <remote> tag <name>` as refs/tags/<name>:refs/tags/<name>.
+		if raw == "tag" && i+1 < len(parsed.Refspecs) {
+			i++
+			continue
+		}
 		rs := strings.TrimPrefix(raw, "+")
 		src, dst, hasColon := strings.Cut(rs, ":")
 		if hasColon && src == "" {
-			// Deletion refspec (:dst).
+			if dst != "" {
+				// Deletion refspec (:dst).
+				continue
+			}
+			// Matching refspec (: or +:) pushes every matching local branch.
+			matched, err := allBranches()
+			if err != nil {
+				return nil, err
+			}
+			targets = append(targets, matched...)
 			continue
 		}
 		dstIsTagOnly := dst == "" || strings.HasPrefix(dst, "refs/tags/")
@@ -501,7 +522,10 @@ func PushGuard(args []string) (string, int) {
 
 	var warnFiles []string
 	warnSeen := map[string]bool{}
+	var warnUnknowns []string
+	warnUnknownSeen := map[string]bool{}
 	warnDir := top
+	usePushExec := parsed.GitDir != "" || parsed.WorkTree != "" || os.Getenv("GIT_DIR") != "" || os.Getenv("GIT_WORK_TREE") != ""
 
 	for _, t := range targets {
 		var ans CoverageAnswer
@@ -517,7 +541,7 @@ func PushGuard(args []string) (string, int) {
 			if gateErr != nil && ans.GateReason == "" {
 				ans.GateReason = gateErr.Error()
 			}
-		} else if (parsed.GitDir != "" || parsed.WorkTree != "") && t.dir == top {
+		} else if usePushExec && t.dir == top {
 			ans, _ = coverageWithGit(t.dir, "", func(_ string, args ...string) (string, error) {
 				return gitPushExec(parsed, args...)
 			})
@@ -556,12 +580,29 @@ func PushGuard(args []string) (string, int) {
 			if ans.Gate == check.DecisionRequired {
 				return formatBlockUnknown(ans, targetDir(t, top)), ExitPushBlock
 			}
+			warnDir = targetDir(t, top)
+			reason := strings.TrimSpace(ans.Reason)
+			if reason == "" {
+				reason = "coverage could not be determined"
+			}
+			if !warnUnknownSeen[reason] {
+				warnUnknownSeen[reason] = true
+				warnUnknowns = append(warnUnknowns, reason)
+			}
 		}
 	}
 
+	if len(warnFiles) > 0 && len(warnUnknowns) > 0 {
+		return fmt.Sprintf("tsp: warning — production files not covered by TSP (%s) and coverage could not be verified (%s); run `%s` after TSP\n",
+			quotePaths(warnFiles), strings.Join(warnUnknowns, "; "), recordCommand(warnDir)), ExitPushAllow
+	}
 	if len(warnFiles) > 0 {
 		return fmt.Sprintf("tsp: warning — production files not covered by TSP (%s); run `%s` after TSP\n",
 			quotePaths(warnFiles), recordCommand(warnDir)), ExitPushAllow
+	}
+	if len(warnUnknowns) > 0 {
+		return fmt.Sprintf("tsp: warning — TSP coverage could not be verified (%s); run `%s` after TSP\n",
+			strings.Join(warnUnknowns, "; "), recordCommand(warnDir)), ExitPushAllow
 	}
 	return "", ExitPushAllow
 }
