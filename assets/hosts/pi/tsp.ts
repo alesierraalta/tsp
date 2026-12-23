@@ -4000,18 +4000,27 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       if (isEditedRoot(root)) editedSiblings.push(root);
       else siblingEntries.push(root);
     }
-    for (const root of [...editedSiblings, ...orderByOldestRead(siblingEntries)]) {
-      const snapshot = of.opened.get(root);
-      if (snapshot === undefined) continue;
-      if (spent()) { recordSkip(root, "budget"); continue; }
+    const readWithinBudget = (root: string, beforeRead?: () => void): RepoSnapshot | undefined => {
+      if (spent()) {
+        recordSkip(root, "budget");
+        return undefined;
+      }
+      beforeRead?.();
       const budgetForRead = Math.min(WORKTREE_PROBE_TIMEOUT_MS, left());
       const readStart = Date.now();
       markRead(root);
       const now = readState(root, budgetForRead, true);
       if (now === undefined) {
         if (Date.now() - readStart >= budgetForRead && budgetForRead > 0) recordSkip(root, "budget");
-        continue;
+        return undefined;
       }
+      return now;
+    };
+    for (const root of [...editedSiblings, ...orderByOldestRead(siblingEntries)]) {
+      const snapshot = of.opened.get(root);
+      if (snapshot === undefined) continue;
+      const now = readWithinBudget(root);
+      if (now === undefined) continue;
       compareRoot(root, snapshot, now);
     }
     // A worktree created during the session/turn was not there to open, so everything it still holds is new.
@@ -4023,19 +4032,8 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         recordSkip(root, "cap");
         continue;
       }
-      if (spent()) {
-        recordSkip(root, "budget");
-        continue;
-      }
-      created += 1;
-      const budgetForRead = Math.min(WORKTREE_PROBE_TIMEOUT_MS, left());
-      const readStart = Date.now();
-      markRead(root);
-      const now = readState(root, budgetForRead, true);
-      if (now === undefined) {
-        if (Date.now() - readStart >= budgetForRead && budgetForRead > 0) recordSkip(root, "budget");
-        continue;
-      }
+      const now = readWithinBudget(root, () => { created += 1; });
+      if (now === undefined) continue;
       snaps.set(root, now);
       knownWorktrees.add(canonicalRoot(root));
       const cKey = now.head !== "" ? `head:${now.head}` : "";
