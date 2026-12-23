@@ -521,35 +521,40 @@ verify_own_history_cases() {
   printf '%s\n' "$ids"
 }
 
+report_partition_gap() {
+  local expected=$1 actual=$2 extra_heading=$3 missing extra duplicates
+  missing=$(comm -23 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true)
+  extra=$(comm -13 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true)
+  duplicates=$(printf '%s\n' "$actual" | uniq -d) || return 1
+  if [ -n "$missing" ]; then
+    echo "  in no cell:" >&2
+    printf '  %s\n' "$missing" >&2
+  fi
+  if [ -n "$duplicates" ]; then
+    echo "  in more than one cell:" >&2
+    printf '  %s\n' "$duplicates" >&2
+  fi
+  if [ -n "$extra" ] && [ -z "$duplicates" ]; then
+    echo "  $extra_heading:" >&2
+    printf '  %s\n' "$extra" >&2
+  fi
+}
+
 verify_bench_top_partition() {
-  local total=$1 expected=$2 assignment=$3 actual missing extra duplicates
+  local total=$1 expected=$2 assignment=$3 actual
   # Top-level partition. Every test is placed as a whole test once, and the parent is placed once in
   # total — as the case cells below, never as a whole test that would run beside them.
   actual=$(printf '%s\n' "$assignment" | awk -F'\t' '$2 == "test" { print $3 }') || return 1
   actual=$(printf '%s\n%s\n' "$actual" "$OWN_HISTORY_TEST" | LC_ALL=C sort) || return 1
   if [ "$actual" != "$expected" ]; then
     echo "ci-shard: the $total bench cells are not a partition of go test -list $BENCH:" >&2
-    missing=$(comm -23 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true)
-    extra=$(comm -13 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true)
-    duplicates=$(printf '%s\n' "$actual" | uniq -d) || return 1
-    if [ -n "$missing" ]; then
-      echo "  in no cell:" >&2
-      printf '  %s\n' "$missing" >&2
-    fi
-    if [ -n "$duplicates" ]; then
-      echo "  in more than one cell:" >&2
-      printf '  %s\n' "$duplicates" >&2
-    fi
-    if [ -n "$extra" ] && [ -z "$duplicates" ]; then
-      echo "  listed by go test -list but placed by no rule:" >&2
-      printf '  %s\n' "$extra" >&2
-    fi
+    report_partition_gap "$expected" "$actual" "listed by go test -list but placed by no rule" || return 1
     return 1
   fi
 }
 
 verify_bench_case_partition() {
-  local ids=$1 assignment=$2 i cell actual missing extra duplicates
+  local ids=$1 assignment=$2 i cell actual
   # Case partition. The parent's cells are compared to the cases the test itself globs, so a case the
   # script leaves out is named here instead of running in no cell at all.
   actual=""
@@ -564,21 +569,7 @@ verify_bench_case_partition() {
   actual=$(printf '%s' "$actual" | LC_ALL=C sort) || return 1
   if [ "$actual" != "$ids" ]; then
     echo "ci-shard: the $OWN_HISTORY_CELLS own-history cells are not a partition of $OWN_HISTORY_TEST's cases:" >&2
-    missing=$(comm -23 <(printf '%s\n' "$ids") <(printf '%s\n' "$actual") || true)
-    extra=$(comm -13 <(printf '%s\n' "$ids") <(printf '%s\n' "$actual") || true)
-    duplicates=$(printf '%s\n' "$actual" | uniq -d) || return 1
-    if [ -n "$missing" ]; then
-      echo "  in no cell:" >&2
-      printf '  %s\n' "$missing" >&2
-    fi
-    if [ -n "$duplicates" ]; then
-      echo "  in more than one cell:" >&2
-      printf '  %s\n' "$duplicates" >&2
-    fi
-    if [ -n "$extra" ] && [ -z "$duplicates" ]; then
-      echo "  in no $OWN_HISTORY_CASES directory:" >&2
-      printf '  %s\n' "$extra" >&2
-    fi
+    report_partition_gap "$ids" "$actual" "in no $OWN_HISTORY_CASES directory" || return 1
     return 1
   fi
 }
