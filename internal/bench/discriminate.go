@@ -295,6 +295,24 @@ func agentTestFiles(fixture, ws string) ([]string, error) {
 	return out, err
 }
 
+// staysOutOf reports whether the walk must stay out of a directory: ignored copies or scratch trees a
+// benchmark leaves, a nested repository that is another checkout, or a virtual environment.
+func staysOutOf(path, rel string) bool {
+	// Ignored and scratch trees hold copies of other tests, not the change's own.
+	if rel != "." && (ignoredPathRe.MatchString(filepath.ToSlash(rel)+"/") || scratchPathRe.MatchString(filepath.ToSlash(rel)+"/")) {
+		return true
+	}
+	// A nested repository is another checkout, never a package of this one.
+	if rel != "." {
+		if _, err := os.Lstat(filepath.Join(path, ".git")); err == nil {
+			return true
+		}
+	}
+	// A virtual environment carries pyvenv.cfg whatever it is called (`python -m venv env`).
+	_, err := os.Stat(filepath.Join(path, "pyvenv.cfg"))
+	return err == nil
+}
+
 // changedTest reports whether a walked path is a test file the change made, and whether the walk must stay out
 // of it. A benchmark run leaves ignored copies (results/, .agent-config/) that look like the repository's tests
 // and would be staged as the change's own, overflowing the suite's argument list. A nested repository is another
@@ -302,19 +320,7 @@ func agentTestFiles(fixture, ws string) ([]string, error) {
 func changedTest(path string, info os.FileInfo, fixture, ws string) (bool, bool, error) {
 	rel, _ := filepath.Rel(ws, path)
 	if info.IsDir() {
-		if rel != "." && (ignoredPathRe.MatchString(filepath.ToSlash(rel)+"/") || scratchPathRe.MatchString(filepath.ToSlash(rel)+"/")) {
-			return false, true, nil
-		}
-		if rel != "." {
-			if _, err := os.Lstat(filepath.Join(path, ".git")); err == nil {
-				return false, true, nil
-			}
-		}
-		// A virtual environment carries pyvenv.cfg whatever it is called (`python -m venv env`).
-		if _, err := os.Stat(filepath.Join(path, "pyvenv.cfg")); err == nil {
-			return false, true, nil
-		}
-		return false, false, nil
+		return false, staysOutOf(path, rel), nil
 	}
 	if !isTestFile(rel) {
 		return false, false, nil
