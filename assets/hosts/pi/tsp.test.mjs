@@ -327,7 +327,7 @@ const defaultHarnessTspHome = mkdtempSync(join(tmpdir(), "tsp-harness-home-"));
 process.once("exit", () => { try { rmSync(defaultHarnessTspHome, { recursive: true, force: true }); } catch {} });
 
 function offerHarness(opts = {}) {
-  const { hasUI = true, optedOut = false, env: rawEnv = {}, tools = [], findings = {}, head = () => "abc123", check = askVerdict("run m1: layers swept: 1 of 3"), redcheck, status, probe, entries = [], feedback, cwd = "/repo", sessionId, spawnPi, signal, childTimeoutMs, skillPath, child: delegatedChild = false, customUI = true, sgrTheme = false, memoryWatcher, onToolCall, onSend } = opts;
+  const { hasUI = true, optedOut = false, env: rawEnv = {}, tools = [], findings = {}, head = () => "abc123", check = askVerdict("run m1: layers swept: 1 of 3"), redcheck, status, probe, entries = [], feedback, cwd = "/repo", sessionId, spawnPi, signal, childTimeoutMs, skillPath, child: delegatedChild = false, customUI = true, sgrTheme = false, memoryWatcher, onToolCall, onSend, withEvents = true } = opts;
   const env = (rawEnv.TSP_HOME || rawEnv.TPP_HOME || rawEnv.RDD_PLUS_HOME) ? rawEnv : { ...rawEnv, TSP_HOME: defaultHarnessTspHome };
   const answer = "answer" in opts ? opts.answer : "Sí"; // undefined means the user dismissed the question
   // shown is what the status line read at the moment each dialog opened: the line exists to show the debt while
@@ -362,11 +362,23 @@ function offerHarness(opts = {}) {
     return { code: 0, timedOut: false, aborted: false };
   };
   const handlers = {};
+  const eventListeners = new Map();
+  let unsubscribeCalls = 0;
+  const events = withEvents ? {
+    on: (name, handler) => {
+      let set = eventListeners.get(name);
+      if (!set) { set = new Set(); eventListeners.set(name, set); }
+      set.add(handler);
+      return () => { if (set.delete(handler)) unsubscribeCalls += 1; };
+    },
+    emit: (name, data) => { for (const handler of [...(eventListeners.get(name) ?? [])]) handler(data); },
+  } : undefined;
   // The session branch: entries survive a reload, a resume and a fork when a harness shares the same array.
   const pi = {
     registerCommand: (name, options) => { commands.push({ name, options }); },
     getAllTools: () => tools,
     on: (event, handler) => { handlers[event] = handler; },
+    ...(events ? { events } : {}),
     sendUserMessage: (text) => { sent.push(text); return onSend?.(text); },
     appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
   };
@@ -430,7 +442,7 @@ function offerHarness(opts = {}) {
     await handlers.agent_settled({ type: "agent_settled", aborted }, ctx);
     return proposal;
   };
-  return { asked, sent, calls, checkEnvs, notes, statuses, shown, widgets, entries, envs, recorded, piSpawns, screens, pressEscape, run, start, shutdown, beforeSettle, boundedTimeouts, toolResults, handlers, ctx, commands };
+  return { asked, sent, calls, checkEnvs, notes, statuses, shown, widgets, entries, envs, recorded, piSpawns, screens, pressEscape, run, start, shutdown, beforeSettle, boundedTimeouts, toolResults, handlers, ctx, commands, events, getUnsubscribeCalls: () => unsubscribeCalls };
 }
 
 // The check's argv: one object of output, the turn's own base commit, and one --paths per path.
@@ -10398,6 +10410,7 @@ test("#801 review: trailing prose punctuation is stripped from path tokens; exac
 // --- Issue #803: quiet unjudged summaries, redcheck causes, per-cause stops, delegated work ---
 
 const CAUSE_PREFIX = "TSP summary: not verified: redcheck could not judge the tests: ";
+const TASK_EVENTS_CHANNEL = "gentle-pi:herdr-desktop:tasks";
 const causeFromSummary = (summary) => {
   const header = summary.split("\n")[0];
   return header.startsWith(CAUSE_PREFIX) ? header.slice(CAUSE_PREFIX.length) : undefined;
@@ -10610,38 +10623,143 @@ test("#803 (d3): the per-cause count survives restore and older saved state with
   assert.equal(legacySpawns, 2, "older state without the per-cause count loads and stops after two failures");
 });
 
-test("#803 (e): no automatic run starts while a delegation tool call has no result, and the next settle after it finishes starts it", async () => {
+test("#803 (d4): a branch stopped by cause still asks its ordinary question and says the stop once", async () => {
+  let spawns = 0;
   const h = offerHarness({
-    check: requiredVerdict("policy"),
+    answer: "No",
+    check: (_n, argv) => argv.some((p) => p.includes("src/c.ts")) ? askVerdict("debt c") : requiredVerdict("policy"),
+    spawnPi: async () => { spawns += 1; return { code: 0, timedOut: false, aborted: false }; },
     redcheck: { stdout: JSON.stringify({ error: "cannot judge", exit: 2 }), stderr: "", code: 2 },
   });
-  const input = { task: { prompt: "write the change in /repo" } };
-  await h.handlers.tool_call({ type: "tool_call", toolName: "invoke_subagent", toolCallId: "deleg-1", input }, h.ctx);
   await h.run("change a", [["edit", "src/a.ts"]]);
-  assert.equal(h.piSpawns.length, 0, "an automatic run does not start while the delegated work is still running");
-  await h.handlers.tool_result({ type: "tool_result", toolName: "invoke_subagent", toolCallId: "deleg-1", input, isError: false, content: [] }, h.ctx);
-  await h.run("work finished", []);
-  assert.equal(h.piSpawns.length, 1, "the deferred run starts on the first settle after the delegation finishes");
-
-  const returnedAtOnce = offerHarness({
-    check: requiredVerdict("policy"),
-    redcheck: { stdout: JSON.stringify({ error: "cannot judge", exit: 2 }), stderr: "", code: 2 },
-  });
-  await returnedAtOnce.handlers.tool_call({ type: "tool_call", toolName: "invoke_subagent", toolCallId: "deleg-2", input }, returnedAtOnce.ctx);
-  await returnedAtOnce.handlers.tool_result({ type: "tool_result", toolName: "invoke_subagent", toolCallId: "deleg-2", input, isError: false, content: [] }, returnedAtOnce.ctx);
-  await returnedAtOnce.run("change a", [["edit", "src/a.ts"]]);
-  assert.equal(returnedAtOnce.piSpawns.length, 1, "a delegation tool call that already returned does not block forever");
+  await h.run("change b", [["edit", "src/b.ts"]]);
+  await h.run("change c", [["edit", "src/c.ts"]]);
+  assert.equal(spawns, 2, "the branch auto-stopped after two failures");
+  assert.equal(h.asked.length, 1, "the ordinary question is still asked after the automatic run stopped");
+  assert.match(h.asked[0].title, /debt c/);
+  assert.equal(h.notes.filter((n) => /stopped after 2 attempts/i.test(n.message)).length, 1, "the stop notice is said once");
 });
 
-test("#803 (e headless): the headless automatic continuation waits for an observed delegation and runs on the next settle", async () => {
-  const h = offerHarness({ hasUI: false, check: requiredVerdict("policy") });
-  const input = { task: { prompt: "edit in /repo" } };
-  await h.handlers.tool_call({ type: "tool_call", toolName: "invoke_subagent", toolCallId: "deleg-h", input }, h.ctx);
-  const first = await h.run("change a", [["edit", "src/a.ts"]]);
-  assert.equal(first, undefined, "no headless automatic continuation while the delegation has no result");
-  await h.handlers.tool_result({ type: "tool_result", toolName: "invoke_subagent", toolCallId: "deleg-h", input, isError: false, content: [] }, h.ctx);
-  const second = await h.run("work finished", []);
-  assert.equal(second?.continue, true, "the deferred headless run starts on the first settle after the delegation finishes");
-  assert.ok(second.entries.some((e) => e.type === "custom_message" && e.customType === "tsp-required"));
+test("#803 (e UI): a running task holds the automatic run, and the settle after it ends starts it with the change still found", async () => {
+  const g = tempGitRepo("tsp-803-e-ui-");
+  try {
+    const h = offerHarness({
+      cwd: g.repo, env: g.env, sessionId: "sess-803-ui",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      check: requiredVerdict("policy"),
+      redcheck: { stdout: JSON.stringify({ error: "cannot judge", exit: 2 }), stderr: "", code: 2 },
+    });
+    await h.start("startup");
+    await h.run("warm up", [["bash", "git status"]]);
+    h.events.emit(TASK_EVENTS_CHANNEL, { sessionId: "sess-803-ui", tasks: [{ id: "t1", agent: "explore", status: "running" }] });
+    g.write(g.repo, "src/a.js", "export const a = 2;\n");
+    const entriesBefore = h.entries.length;
+    const notesBefore = h.notes.length;
+    await h.run("change a", []);
+    assert.equal(h.piSpawns.length, 0, "an automatic run does not start while a task of this session is running");
+    assert.equal(h.entries.length, entriesBefore, "the held settle records nothing");
+    assert.equal(h.notes.length, notesBefore, "the held settle says nothing");
+    h.events.emit(TASK_EVENTS_CHANNEL, { sessionId: "sess-803-ui", tasks: [] });
+    await h.run("task finished", []);
+    assert.equal(h.piSpawns.length, 1, "the next settle still finds the change and starts the run");
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#803 (e headless): a running task holds the headless continuation and the next settle after it ends starts it", async () => {
+  const g = tempGitRepo("tsp-803-e-headless-");
+  try {
+    const h = offerHarness({
+      hasUI: false, cwd: g.repo, env: g.env, sessionId: "sess-803-headless",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      check: requiredVerdict("policy"),
+    });
+    await h.start("startup");
+    await h.run("warm up", [["bash", "git status"]]);
+    h.events.emit(TASK_EVENTS_CHANNEL, { sessionId: "sess-803-headless", tasks: [{ id: "t1", agent: "explore", status: "running" }] });
+    g.write(g.repo, "src/a.js", "export const a = 2;\n");
+    const entriesBefore = h.entries.length;
+    const first = await h.run("change a", []);
+    assert.equal(first, undefined, "no headless automatic continuation while a task is running");
+    assert.equal(h.entries.length, entriesBefore, "the held headless settle records nothing");
+    h.events.emit(TASK_EVENTS_CHANNEL, { sessionId: "sess-803-headless", tasks: [] });
+    const second = await h.run("task finished", []);
+    assert.equal(second?.continue, true, "the headless continuation starts on the next settle");
+    assert.ok(second.entries.some((e) => e.type === "custom_message" && e.customType === "tsp-required"));
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#803 (e): a running task event from another session is ignored", async () => {
+  const h = offerHarness({
+    sessionId: "sess-803-mine",
+    check: requiredVerdict("policy"),
+    redcheck: { stdout: JSON.stringify({ error: "cannot judge", exit: 2 }), stderr: "", code: 2 },
+  });
+  await h.start("startup");
+  h.events.emit(TASK_EVENTS_CHANNEL, { sessionId: "sess-803-other", tasks: [{ id: "t1", agent: "explore", status: "running" }] });
+  await h.run("change a", [["edit", "src/a.ts"]]);
+  assert.equal(h.piSpawns.length, 1, "another session's running task does not hold this session");
+});
+
+test("#803 (e): without an events object automatic runs behave as before", async () => {
+  const h = offerHarness({
+    withEvents: false,
+    sessionId: "sess-803-noevents",
+    check: requiredVerdict("policy"),
+    redcheck: { stdout: JSON.stringify({ error: "cannot judge", exit: 2 }), stderr: "", code: 2 },
+  });
+  await h.start("startup");
+  await h.run("change a", [["edit", "src/a.ts"]]);
+  assert.equal(h.piSpawns.length, 1, "without pi.events the automatic run starts as before");
+});
+
+test("#803 (e): malformed task payloads are ignored and do not clear a running task", async () => {
+  const malformed = [
+    null, "bad", [], {}, { sessionId: "sess-803-malformed", tasks: "nope" },
+    { sessionId: "sess-803-malformed", tasks: [null] },
+    { sessionId: "sess-803-malformed", tasks: [{ status: "not-a-status" }] },
+    { sessionId: "", tasks: [] },
+  ];
+  const h = offerHarness({
+    sessionId: "sess-803-malformed",
+    check: requiredVerdict("policy"),
+    redcheck: { stdout: JSON.stringify({ error: "cannot judge", exit: 2 }), stderr: "", code: 2 },
+  });
+  await h.start("startup");
+  h.events.emit(TASK_EVENTS_CHANNEL, { sessionId: "sess-803-malformed", tasks: [{ id: "t1", status: "running" }] });
+  for (const payload of malformed) h.events.emit(TASK_EVENTS_CHANNEL, payload);
+  await h.run("change a", [["edit", "src/a.ts"]]);
+  assert.equal(h.piSpawns.length, 0, "a malformed payload never clears a known running task");
+});
+
+test("#803 (e): a running event older than 60 minutes is ignored", async (t) => {
+  const clock = { now: 1_000_000 };
+  t.mock.method(Date, "now", () => clock.now);
+  const h = offerHarness({
+    sessionId: "sess-803-stale",
+    check: requiredVerdict("policy"),
+    redcheck: { stdout: JSON.stringify({ error: "cannot judge", exit: 2 }), stderr: "", code: 2 },
+  });
+  await h.start("startup");
+  h.events.emit(TASK_EVENTS_CHANNEL, { sessionId: "sess-803-stale", tasks: [{ id: "t1", status: "running" }] });
+  clock.now += 60 * 60 * 1000 + 1;
+  await h.run("change a", [["edit", "src/a.ts"]]);
+  assert.equal(h.piSpawns.length, 1, "a stale running event no longer holds the automatic run");
+});
+
+test("#803 (e): /tsp run by hand is not held by a running task", async () => {
+  const h = offerHarness({
+    sessionId: "sess-803-manual",
+    check: requiredVerdict("policy"),
+    redcheck: { stdout: JSON.stringify({ error: "cannot judge", exit: 2 }), stderr: "", code: 2 },
+  });
+  await h.start("startup");
+  h.events.emit(TASK_EVENTS_CHANNEL, { sessionId: "sess-803-manual", tasks: [{ id: "t1", status: "running" }] });
+  const command = h.commands.find((c) => c.name === "tsp");
+  await command.options.handler("run", h.ctx);
+  assert.equal(h.piSpawns.length, 1, "a manual /tsp run is never held by a running task");
 });
 

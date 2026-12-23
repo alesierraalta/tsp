@@ -302,6 +302,26 @@ export function bashTimeoutCeilingFromEnv(env: Readonly<Record<string, string | 
 export const MAX_SUMMARY_CHARS = 2000;
 const MAX_SUMMARY_FIELD_CHARS = 400;
 export const MAX_AUTO_ATTEMPTS = 2;
+/** gentle-agents publishes this session's active subagent tasks on Pi's event bus. */
+const HERDR_DESKTOP_TASKS_CHANNEL = "gentle-pi:herdr-desktop:tasks";
+const RUNNING_TASK_STALE_MS = 60 * 60 * 1000;
+const ACTIVE_TASK_STATUSES = new Set(["queued", "running", "waiting"]);
+const KNOWN_TASK_STATUSES = new Set([...ACTIVE_TASK_STATUSES, "completed", "failed", "cancelled", "timed_out"]);
+
+/** The active-task snapshot for one session, reduced to whether any task is still running. */
+function parseTaskStatusEvent(data: unknown): { sessionId: string; running: boolean } | undefined {
+  if (data === null || typeof data !== "object" || Array.isArray(data)) return undefined;
+  const event = data as { sessionId?: unknown; tasks?: unknown };
+  if (typeof event.sessionId !== "string" || event.sessionId === "" || !Array.isArray(event.tasks)) return undefined;
+  let running = false;
+  for (const item of event.tasks) {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) return undefined;
+    const status = (item as { status?: unknown }).status;
+    if (typeof status !== "string" || !KNOWN_TASK_STATUSES.has(status)) return undefined;
+    if (ACTIVE_TASK_STATUSES.has(status)) running = true;
+  }
+  return { sessionId: event.sessionId, running };
+}
 /** Ceiling (seconds) on each bash command's timeout while a TSP run is active (#769): a model that passes 120000
  * thinking milliseconds gets 10 minutes, not 33 hours. One constant, one env var to change it. */
 export const BASH_TIMEOUT_CEILING_SECONDS = 10 * 60;
@@ -2805,11 +2825,6 @@ const READ_ONLY_TOOLS = new Set([
   "subagent_status", "subagent_result", "subagent_list", "job_list",
 ]);
 const READ_ONLY_TOOL_PREFIXES = ["mem_", "codegraph", "mcp__codegraph__", "ask_user_", "subagent_list_"];
-const DELEGATION_TOOLS = new Set(["invoke_subagent"]);
-
-function isDelegationTool(toolName: unknown): boolean {
-  return typeof toolName === "string" && DELEGATION_TOOLS.has(toolName.trim().toLowerCase());
-}
 
 /** Tools that only look things up: their input never claims a worktree and never unlocks the own checkout. */
 function isReadOnlyTool(toolName: string): boolean {
@@ -3643,6 +3658,9 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   };
   pi.on("session_shutdown", async () => {
     shutdownAbort.abort();
+    try { unsubscribeTaskEvents?.(); } catch { /* Shutdown never fails on a listener. */ }
+    unsubscribeTaskEvents = undefined;
+    taskEventSession = undefined; runningTaskReported = false; runningTaskSeenAt = 0;
     runGeneration += 1;
     memoryWatchRun = false;
     isolatedRuns = 0;
@@ -3797,9 +3815,22 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   let loop: LoopStatus | undefined; // the loop the branch is in, for the status line
   let pendingReturn: PendingReturn | undefined;
   let pendingClosing: string | undefined;
-  const activeDelegations = new Map<string, Set<string>>();
-  const deferredAutoRuns = new Map<string, { worktree: string; paths: string[]; since: string; keyInfo?: { branch: string; contentKey: string; committedKey: string }; why: string }>();
-  const deferredHeadless = new Map<string, { worktree: string; paths: string[]; since: string; keyInfo?: { branch: string; contentKey: string; committedKey: string }; why: string }>();
+  let taskEventSession: string | undefined;
+  let runningTaskReported = false;
+  let runningTaskSeenAt = 0;
+  let unsubscribeTaskEvents: (() => void) | undefined;
+  const tasksRunningNow = (): boolean => runningTaskReported && Date.now() - runningTaskSeenAt <= RUNNING_TASK_STALE_MS;
+  const onTaskStatusEvent = (data: unknown) => {
+    const event = parseTaskStatusEvent(data);
+    if (event === undefined || event.sessionId !== taskEventSession) return;
+    runningTaskReported = event.running;
+    runningTaskSeenAt = event.running ? Date.now() : 0;
+  };
+  try {
+    const events = (pi as unknown as { events?: { on?: (name: string, handler: (data: unknown) => void) => (() => void) | void } }).events;
+    const unsubscribe = events?.on?.(HERDR_DESKTOP_TASKS_CHANNEL, onTaskStatusEvent);
+    if (typeof unsubscribe === "function") unsubscribeTaskEvents = unsubscribe;
+  } catch { /* Without an event bus, automatic runs behave as before. */ }
   // A user's message that merely starts like one of the extension's own is the user's: it never runs the loop.
   let own: OwnMessage | undefined;
 
@@ -3884,13 +3915,17 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     ...(legacyRan ? { legacyRan: true } : {}),
     ...(legacyDeclined.size > 0 ? { legacyDeclined: [...legacyDeclined] } : {}),
   } satisfies OfferState);
-  const restore = (ctx: { sessionManager?: { getBranch?: () => readonly unknown[] } }) => {
+  const restore = (ctx: { sessionManager?: { getBranch?: () => readonly unknown[]; getSessionId?: () => string } }) => {
     worktrees.clear(); knownWorktrees.clear(); skippedPreexisting.clear(); skippedAtLimit.clear(); lastReadSeq.clear(); readSeq = 0; legacyDeclined.clear(); legacyRan = false; sessionBaselined = false;
     claimed.clear(); pendingClaims.length = 0; pendingClaimKeys.clear(); knownSiblingPaths.clear(); ownActive = false;
     lastFix = ""; pending = ""; recordNudged = false; own = undefined; loop = undefined; decision = undefined;
     continues = 0; loopCap = 0; commitPending = false; committedTests = []; pendingOffer = undefined; continued = false; pendingReturn = undefined; pendingClosing = undefined;
     pendingCommit = ""; delegated = [];
-    activeDelegations.clear(); deferredAutoRuns.clear(); deferredHeadless.clear();
+    taskEventSession = undefined; runningTaskReported = false; runningTaskSeenAt = 0;
+    try {
+      const session = ctx.sessionManager?.getSessionId?.();
+      if (typeof session === "string" && session !== "") taskEventSession = session;
+    } catch { /* A session without an id matches no task event. */ }
     try {
       let data: unknown;
       for (const entry of (ctx.sessionManager?.getBranch?.() ?? []) as { type?: unknown; customType?: unknown; data?: unknown }[]) {
@@ -4157,52 +4192,6 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       addPendingClaim(canonical);
     }
     for (const name of names) claimKnownSibling("name", name);
-  };
-  const delegationTargets = (input: unknown, cwd: string): Set<string> => {
-    const targets = new Set<string>();
-    const own = canonicalRoot(ownRoot(cwd));
-    if (own !== "") targets.add(own);
-    const addPath = (absolute: string) => {
-      const canon = canonicalSpelling(absolute);
-      if (own !== "" && (canon === own || canon.startsWith(`${own}/`))) { targets.add(own); return; }
-      const known = findKnownSibling("path", canon);
-      if (known !== undefined) {
-        const key = canonicalRoot(known);
-        if (key !== "") targets.add(key);
-        return;
-      }
-      for (const key of knownSiblingPaths.keys()) if (canon === key || canon.startsWith(`${key}/`)) { targets.add(key); return; }
-      const probed = probe.toplevel?.(dirname(canon));
-      if (probed !== undefined) {
-        const key = canonicalRoot(probed);
-        if (key !== "") targets.add(key);
-      }
-    };
-    for (const text of collectToolInputStrings(input)) {
-      const tokens = claimTokensFromText(text);
-      for (const token of tokens.tokens) addPath(token.absolute ? resolve(token.raw) : resolve(cwd, token.raw));
-      for (const name of tokens.names) {
-        const known = findKnownSibling("name", name);
-        if (known !== undefined) {
-          const key = canonicalRoot(known);
-          if (key !== "") targets.add(key);
-        }
-      }
-    }
-    return targets;
-  };
-  const beginDelegation = (toolCallId: unknown, input: unknown, cwd: string) => {
-    if (typeof toolCallId !== "string" || toolCallId === "") return;
-    activeDelegations.set(toolCallId, delegationTargets(input, cwd));
-  };
-  const endDelegation = (toolCallId: unknown) => {
-    if (typeof toolCallId === "string") activeDelegations.delete(toolCallId);
-  };
-  const worktreeHasActiveDelegation = (root: string): boolean => {
-    const key = canonicalRoot(root);
-    if (key === "") return false;
-    for (const targets of activeDelegations.values()) if (targets.has(key)) return true;
-    return false;
   };
   const readCommittedKey = (root: string, snapHead: string, mergeBase = ""): string => {
     if (snapHead === "") return "";
@@ -4846,7 +4835,6 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   pi.on("tool_call", (event, ctx) => {
     activeCtx = ctx;
     recordToolCallClaims(event.toolName, event.input, ctx.cwd);
-    if (isDelegationTool(event.toolName)) beginDelegation(event.toolCallId, event.input, ctx.cwd);
     if (event.toolName !== "bash") return;
     const input = event.input as { command?: unknown; timeout?: unknown };
     if (typeof input.command !== "string") return;
@@ -4861,7 +4849,6 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   });
   pi.on("tool_result", (event, ctx) => {
     activeCtx = ctx;
-    endDelegation(event.toolCallId);
     // #769: when a bash command this extension clamped to the ceiling did not finish in that time, tell the agent
     // what happened and what to do first. Other errors (non-zero exit, abort) are not repeated. Pi 1.11.0's bash
     // tool ends a timeout with the status "Command timed out after N seconds" and a non-zero exit with the
@@ -4935,29 +4922,12 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     // reaches the agent as one continuation: an aborted run never fires this boundary, a child has nobody to run
     // for, and this turn's continuation or an already-judged commit answers it.
     if (ctx.hasUI || child || continued || feedbackRun || fixRun || tspRun || optedOut(ctx.cwd)) return;
-    const continueRequired = () => {
-      const q = openQuestion(lastAssistantText(event, ctx));
-      if (q !== undefined) { pendingReturn = { question: q, resumed: false }; persist(); }
-      continued = true;
-      return {
-        entries: [...((event as { entries?: readonly unknown[] }).entries ?? []), { type: "custom_message", customType: "tsp-required", content: TSP_PROMPT, display: false }],
-        continue: true,
-      };
-    };
-    for (const [key, deferred] of [...deferredHeadless]) {
-      if (worktreeHasActiveDelegation(deferred.worktree)) continue;
-      deferredHeadless.delete(key);
-      if (!(await readFeatures(ctx.cwd, env, exec)).autoRun) continue;
-      const bs = getBranchState(deferred.worktree, deferred.keyInfo?.branch ?? "");
-      if (branchAutoStopped(bs)) continue;
-      return continueRequired();
-    }
     if (turn === undefined) return;
     const collected = collectByRoot(turn);
     const groups = rootChanges(collected.groups, isSourcePath);
     if (groups.length === 0) return;
     // After a run in a worktree, uncommitted-only edits do not re-trigger the headless continuation.
-    const candidateGroups = groups.filter((g) => {
+    const eligible = groups.filter((g) => {
       const info = collected.groups.get(g.root);
       const branch = info?.snap?.branch ?? worktrees.get(canonicalRoot(g.root))?.branch ?? "";
       const bs = worktrees.get(canonicalRoot(g.root))?.branches[branch];
@@ -4968,32 +4938,20 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       if (existing?.outcome === "judged" || existing?.outcome === "aborted" || existing?.outcome === "exhausted") return false;
       return true;
     });
-    if (candidateGroups.length === 0) return;
-    const verdictAll = await verdictForRoots(candidateGroups, checkEnv(), exec);
-    if (verdictAll === undefined || verdictAll === "stale" || verdictAll.decision !== DECISION_REQUIRED) return;
+    if (eligible.length === 0) return;
+    const verdict = await verdictForRoots(eligible, checkEnv(), exec);
+    if (verdict === undefined || verdict === "stale" || verdict.decision !== DECISION_REQUIRED) return;
     // The toggle decides who acts on the debt. Off there is nobody to ask in a session without a UI, so the required
     // run is not requested either: the debt stands and the human keeps deciding (#471).
     if (!(await readFeatures(ctx.cwd, env, exec)).autoRun) return;
-    const free = candidateGroups.filter((g) => !worktreeHasActiveDelegation(g.root));
-    if (free.length === 0) {
-      const chosen = candidateGroups.find((g) => g.root === verdictAll.root) ?? candidateGroups[0];
-      const info = collected.groups.get(chosen.root);
-      const branch = info?.snap?.branch ?? worktrees.get(canonicalRoot(chosen.root))?.branch ?? "";
-      const committedKey = info?.committedKey ?? "";
-      const contentKey = makeContentKey(committedKey, info?.uncommittedKey ?? "");
-      const why = verdictAll.reason === "" ? "the repository requires it" : verdictAll.reason;
-      deferredHeadless.set(canonicalRoot(chosen.root), {
-        worktree: chosen.root, paths: [...chosen.files], since: chosen.since,
-        keyInfo: { branch, contentKey, committedKey }, why,
-      });
-      return;
-    }
-    let verdict = verdictAll;
-    if (!free.some((g) => g.root === verdictAll.root)) {
-      verdict = await verdictForRoots(free, checkEnv(), exec);
-      if (verdict === undefined || verdict === "stale" || verdict.decision !== DECISION_REQUIRED) return;
-    }
-    return continueRequired();
+    if (tasksRunningNow()) return;
+    const q = openQuestion(lastAssistantText(event, ctx));
+    if (q !== undefined) { pendingReturn = { question: q, resumed: false }; persist(); }
+    continued = true;
+    return {
+      entries: [...((event as { entries?: readonly unknown[] }).entries ?? []), { type: "custom_message", customType: "tsp-required", content: TSP_PROMPT, display: false }],
+      continue: true,
+    };
   });
   const deliverSummary = (_ctx: ExtensionContext, summary: string, q: string | undefined, actionable = true) => {
     if (q !== undefined) {
@@ -5049,9 +5007,6 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     bs.lastJudged = contentKey;
     bs.lastJudgedCommitted = committedKey;
     delete bs.causeAttempts;
-    const deferredKey = canonicalRoot(worktree);
-    deferredAutoRuns.delete(deferredKey);
-    deferredHeadless.delete(deferredKey);
     clearStaleOwedEntries(bs, contentKey);
     bs.byContent[contentKey] = { outcome: "judged", attempts: 0, committedKey };
     if (snap !== undefined) {
@@ -5276,15 +5231,6 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       if (step.answer === undefined) return;
       pi.appendEntry(LOOP_TYPE, { next: step.answer, round: step.loop?.round ?? 0, maxRounds: step.loop?.maxRounds ?? 0, open: step.loop?.open ?? 0 });
     };
-    for (const [key, deferred] of [...deferredAutoRuns]) {
-      if (worktreeHasActiveDelegation(deferred.worktree)) continue;
-      deferredAutoRuns.delete(key);
-      decision = DECISION_REQUIRED;
-      persist();
-      ctx.ui.notify(notice(`TSP required: ${deferred.why}`), "info");
-      await runIsolatedTsp(ctx, deferred.worktree, deferred.paths, deferred.since, openQuestion(lastAssistantText(event, ctx)), false, deferred.keyInfo);
-      return;
-    }
     /** Ends the loop with its reason on the session, once, and clears what this branch was carrying. */
     let closingSent = false;
     const sendClosing = (outcome: string) => {
@@ -5671,14 +5617,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
           persist();
           return;
         }
-        if (worktreeHasActiveDelegation(worktree)) {
-          deferredAutoRuns.set(canonicalRoot(worktree), {
-            worktree, paths: [...worktreePaths], since: worktreeSince, why, keyInfo,
-          });
-          decision = "owed";
-          persist();
-          return;
-        }
+        if (tasksRunningNow()) return;
         decision = DECISION_REQUIRED;
         persist();
         ctx.ui.notify(notice(`TSP required: ${why}`), "info");
