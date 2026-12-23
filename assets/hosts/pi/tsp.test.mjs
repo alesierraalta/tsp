@@ -7531,7 +7531,7 @@ test("#757: a worktree skipped by the time limit is reported once and retried on
   const h = offerHarness({ cwd, probe, answer: "No" });
   turnNum = 1; await h.run("turn 1", []);
   turnNum = 2; await h.run("turn 2", []);
-  const skipNotes = h.notes.filter((n) => /skipped worktree/i.test(n.message) && n.message.includes(slow));
+  const skipNotes = h.notes.filter((n) => /skipped worktree/i.test(n.message) && /probe timeout/i.test(n.message));
   assert.equal(skipNotes.length, 1, "skipped worktree is reported once");
 
   // Turn 3: slow responds with initial baseline; turn 4: slow changes -> detected!
@@ -8370,3 +8370,134 @@ test("same-path same-commit replacement does not inherit a stale declined offer"
   }
 });
 
+
+test("#793: a cap skip produces one aggregate notice without paths", async () => {
+  const cwd = "/repo";
+  const siblings = Array.from({length: WORKTREE_PROBE_CAP + 5}, (_, i) => `/repo-worktrees/w${i}`);
+  const probe = {
+    state: () => snapshot({}),
+    committed: () => [],
+    worktrees: () => [cwd, ...siblings].map(path => ({path, prunable: false})),
+  };
+  const h = offerHarness({cwd, probe});
+  await h.start();
+  await h.run("look", []);
+  const warnings = h.notes.filter(n => /skipped worktree/i.test(n.message));
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0].message, /5.*cap/i);
+  assert.ok(!siblings.some(path => warnings[0].message.includes(path)));
+});
+
+test("#793: later siblings are read despite repeatedly exhausting the settle budget", async (t) => {
+  const cwd = "/repo";
+  const siblings = Array.from({length: WORKTREE_PROBE_CAP}, (_, i) => `/repo-worktrees/w${i}`);
+  const clock = {now: 0};
+  t.mock.method(Date, "now", () => clock.now);
+  let running = false;
+  const reads = [];
+  let turn = 0;
+  const probe = {
+    state: (dir, opts) => {
+      reads.push({dir, turn});
+      if (!running || dir === cwd) return snapshot({});
+      if (dir !== siblings.at(-1)) {
+        clock.now += Math.min(300, opts?.timeoutMs ?? 300);
+        return snapshot({});
+      }
+      return snapshot({"src/last.js": "new"});
+    },
+    committed: () => [],
+    worktrees: () => [cwd, ...siblings].map(path => ({path, prunable: false})),
+  };
+  const h = offerHarness({cwd, probe, answer:"No"});
+  await h.start();
+  running = true;
+  for (turn = 1; turn <= 3; turn++) await h.run("look", []);
+  assert.ok(reads.some(r => r.dir === siblings.at(-1) && r.turn > 0), "later sibling must be probed");
+  assert.ok(h.calls.some(c => c.argv[0] === "check" && c.cwd === siblings.at(-1)), "its change must be offered");
+  const warnings = h.notes.filter(n => /skipped worktree/i.test(n.message));
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0].message, /time budget/);
+});
+
+test("#793: capped new worktrees are discovered within the next turn", async () => {
+  const cwd = "/repo";
+  const siblings = Array.from({ length: WORKTREE_PROBE_CAP + 5 }, (_, i) => `/repo-worktrees/new${i}`);
+  let listed = false;
+  let calls = 0;
+  const reads = [];
+  const probe = {
+    state: (dir) => {
+      reads.push(dir);
+      return snapshot(dir === siblings.at(-1) ? { "src/last.js": "new" } : {});
+    },
+    committed: () => [],
+    worktrees: () => {
+      // The siblings appear after the opening list of the first turn.
+      listed ||= ++calls > 1;
+      return [cwd, ...(listed ? siblings : [])].map(path => ({ path, prunable: false }));
+    },
+  };
+  const h = offerHarness({ cwd, probe, answer: "No" });
+  await h.run("create siblings", []);
+  assert.equal(reads.filter(dir => dir !== cwd).length, WORKTREE_PROBE_CAP);
+  assert.ok(!reads.includes(siblings.at(-1)));
+  await h.run("look again", []);
+  assert.ok(reads.includes(siblings.at(-1)));
+  assert.ok(h.calls.some(c => c.argv[0] === "check" && c.cwd === siblings.at(-1)));
+});
+
+test("#793: a worktree removed between open and settle is not reread", async () => {
+  const cwd = "/repo", removed = "/repo-worktrees/removed";
+  let lists = 0;
+  const reads = [];
+  const probe = {
+    state: (dir) => { reads.push(dir); return snapshot({}); },
+    committed: () => [],
+    worktrees: () => [cwd, ...(lists++ === 0 ? [removed] : [])].map(path => ({path, prunable: false})),
+  };
+  const h = offerHarness({cwd, probe});
+  await h.run("remove sibling", []);
+  assert.equal(reads.filter(dir => dir === removed).length, 1);
+  assert.ok(!h.notes.some(n => /skipped worktree/i.test(n.message)));
+});
+
+
+test("#793: a failed settle listing does not discard a known sibling's change", async () => {
+  const cwd = "/repo", sibling = "/repo-worktrees/known";
+  let lists = 0, reads = 0;
+  const probe = {
+    state: (dir) => dir === sibling && ++reads > 1 ? snapshot({ "src/known.js": "new" }) : snapshot({}),
+    committed: () => [],
+    worktrees: () => lists++ === 0 ? [cwd, sibling].map(path => ({path, prunable: false})) : [],
+  };
+  const h = offerHarness({cwd, probe, answer: "No"});
+  await h.run("change known sibling", []);
+  assert.ok(h.calls.some(c => c.argv[0] === "check" && c.cwd === sibling));
+});
+
+
+test("#793: known worktrees obey the settle cap and later edits are offered in bounded turns", async () => {
+  const cwd = "/repo";
+  const siblings = Array.from({ length: WORKTREE_PROBE_CAP + 5 }, (_, i) => `/repo-worktrees/known${i}`);
+  let edited = false;
+  const reads = [];
+  const probe = {
+    state: (dir) => {
+      reads.push(dir);
+      return snapshot(edited && dir === siblings.at(-1) ? { "src/last.js": "new" } : {});
+    },
+    committed: () => [],
+    worktrees: () => [cwd, ...siblings].map(path => ({ path, prunable: false })),
+  };
+  const h = offerHarness({ cwd, probe, answer: "No" });
+  await h.start();
+  await h.run("finish baselines", []);
+  edited = true;
+  for (let n = 0; n < Math.ceil(siblings.length / WORKTREE_PROBE_CAP); n++) {
+    reads.length = 0;
+    await h.run("look", []);
+    assert.ok(reads.filter(dir => dir !== cwd).length <= WORKTREE_PROBE_CAP);
+  }
+  assert.ok(h.calls.some(c => c.argv[0] === "check" && c.cwd === siblings.at(-1)));
+});
