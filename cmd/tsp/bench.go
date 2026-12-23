@@ -262,7 +262,8 @@ func runBenchRescore(args []string) int {
 		Kind: bench.KindRescore, RunTS: agg.RunTS, SourceRun: results, SkillVersion: agg.SkillVersion,
 		Corpus: agg.Corpus, Families: agg.Families, LightActivated: agg.LightActivated,
 		MicroActivated: agg.MicroActivated, Runs: agg.Runs,
-		Rounds: max(1, agg.Provenance.Rounds), Sessions: max(1, agg.Provenance.Sessions),
+		UsageMetricsVersion: agg.Provenance.UsageMetricsVersion,
+		Rounds:              max(1, agg.Provenance.Rounds), Sessions: max(1, agg.Provenance.Sessions),
 		Index: bench.HistoryIndex(agg),
 	})
 	fmt.Print(bench.Summary(agg))

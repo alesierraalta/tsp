@@ -164,7 +164,8 @@ func TestHistoryAppendsAdjudicatedMetricsInDeclaredOrder(t *testing.T) {
 	entry := HistoryEntry{
 		TS: "t", Kind: KindRun, Out: "o", Model: "m", Cases: 1, Defects: 2, Found: 1, Recall: 0.5,
 		Caught: 1, RecallCaught: 0.5, SkillVersion: "s", Scorer: "q", Runs: 2, MetricsVersion: MetricsVersion,
-		AgentConfig: ConfigBench, Environment: "linux/amd64",
+		UsageMetricsVersion: UsageMetricsVersion,
+		AgentConfig:         ConfigBench, Environment: "linux/amd64",
 		UniqueDefects: 1, UniqueFound: 1, UniqueConfirmed: 0, UniqueCaught: 1, DefectRuns: 2, Controls: 1,
 		PendingAdjudication: 3, OutOfScope: 4, Inconclusive: 5, MicroActivated: 6,
 	}
@@ -198,13 +199,20 @@ func TestHistoryAppendsAdjudicatedMetricsInDeclaredOrder(t *testing.T) {
 	if len(h) != len(r) {
 		t.Fatalf("header columns = %d, row columns = %d:\nheader %s\nrow %s", len(h), len(r), header, row)
 	}
-	wantHeaders := []string{"metrics version", "unique defects", "unique found", "unique confirmed", "unique caught", "defect runs", "controls", "precision", "pending", "out of scope", "inconclusive", "unstable", "agent config", "environment", "micro", "rounds", "sessions", "index"}
-	wantValues := []string{"2", "1", "1", "0", "1", "2", "1", "-", "3", "4", "5", "-", "bench", "linux/amd64", "6", "1", "1", "-"}
+	wantHeaders := []string{"metrics version", "usage metrics version", "unique defects", "unique found", "unique confirmed", "unique caught", "defect runs", "controls", "precision", "pending", "out of scope", "inconclusive", "unstable", "agent config", "environment", "micro", "rounds", "sessions", "index"}
+	wantValues := []string{"2", "2", "1", "1", "0", "1", "2", "1", "-", "3", "4", "5", "-", "bench", "linux/amd64", "6", "1", "1", "-"}
 	start := len(h) - len(wantHeaders)
 	for i := range wantHeaders {
 		if h[start+i] != wantHeaders[i] || r[start+i] != wantValues[i] {
 			t.Fatalf("column %d = header %q, value %q; want header %q, value %q", start+i, h[start+i], r[start+i], wantHeaders[i], wantValues[i])
 		}
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "history.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"usage_metrics_version":2`) {
+		t.Fatalf("the jsonl row must carry the usage metrics version: %s", raw)
 	}
 }
 

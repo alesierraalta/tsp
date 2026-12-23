@@ -204,13 +204,15 @@ type Aggregate struct {
 	Blocked        int     `json:"blocked,omitempty"`
 	FalsePositives int     `json:"false_positives"`
 	CostUSD        float64 `json:"cost_usd"`
-	// Tokens sums every run's tokens and CacheHitRate is the share of their prompt served from cache; both are
-	// absent when the runner reported no usage.
-	Tokens       Tokens  `json:"tokens,omitzero"`
-	CacheHitRate float64 `json:"cache_hit_rate,omitzero"`
-	Invalid      int     `json:"invalid"`
-	Failed       int     `json:"failed"`    // agent did not run to completion; excluded from recall
-	Escalated    int     `json:"escalated"` // runs rerun with Options.EscalateModel because the first pinned nothing
+	// Tokens sums every run's tokens and CacheHitRate is the share of their prompt served from cache.
+	// Both are absent when no run recorded usage; TokensRecorded says how many did, so a partial sum
+	// is never read as a total, and a recorded zero rate is written, not omitted.
+	Tokens         Tokens   `json:"tokens,omitzero"`
+	TokensRecorded int      `json:"tokens_recorded"`
+	CacheHitRate   *float64 `json:"cache_hit_rate,omitempty"`
+	Invalid        int      `json:"invalid"`
+	Failed         int      `json:"failed"`    // agent did not run to completion; excluded from recall
+	Escalated      int      `json:"escalated"` // runs rerun with Options.EscalateModel because the first pinned nothing
 	// CaughtByRound and BrokenByRound sum, over valid runs, the defects caught and the tests red on the fully
 	// fixed code once round k ended; empty when the runs made one pass.
 	TurnsBySession     []int     `json:"turns_by_session,omitempty"`
@@ -678,10 +680,18 @@ func finalizeAggregate(agg *Aggregate) {
 	agg.Misses = countMisses(agg.Cases)
 	agg.MetricsVersion = MetricsVersion
 	agg.Tokens = Tokens{}
+	agg.TokensRecorded = 0
 	for _, c := range agg.Cases {
+		if c.Tokens.HasUsage() {
+			agg.TokensRecorded++
+		}
 		agg.Tokens.Add(c.Tokens)
 	}
-	agg.CacheHitRate = agg.Tokens.CacheHitRate()
+	agg.CacheHitRate = nil
+	if agg.TokensRecorded > 0 {
+		rate := agg.Tokens.CacheHitRate()
+		agg.CacheHitRate = &rate
+	}
 	agg.SkillReadsRecorded, agg.SkillReads = tallySkillReads(agg.Cases)
 	agg.Recall, agg.RecallCaught = 0, 0
 	if agg.Defects > 0 {
@@ -746,7 +756,7 @@ func historyEntry(agg Aggregate, caseDirs []string, opts Options) HistoryEntry {
 		Failed: agg.Failed, Invalid: agg.Invalid, NoPlan: agg.NoPlan, Kind: KindRun,
 		SkillVersion: SkillVersion(opts.SkillFile), Corpus: agg.Corpus, Families: agg.Families,
 		LightActivated: agg.LightActivated, MicroActivated: agg.MicroActivated, Runs: opts.Runs,
-		MetricsVersion: agg.MetricsVersion, UniqueDefects: agg.UniqueDefects, UniqueFound: agg.UniqueFound,
+		MetricsVersion: agg.MetricsVersion, UsageMetricsVersion: agg.Provenance.UsageMetricsVersion, UniqueDefects: agg.UniqueDefects, UniqueFound: agg.UniqueFound,
 		UniqueConfirmed: agg.UniqueConfirmed, UniqueCaught: agg.UniqueCaught, DefectRuns: agg.DefectRuns,
 		Controls: agg.Controls, Precision: agg.Precision, PendingAdjudication: agg.PendingAdjudication,
 		OutOfScope: agg.OutOfScope, Inconclusive: agg.Inconclusive, UnstableCases: agg.UnstableCases,
@@ -1295,7 +1305,7 @@ func writeJSON(path string, v any) error {
 // Summary renders the aggregate as the markdown table written to summary.md.
 func Summary(agg Aggregate) string {
 	if !hasPlans(agg) {
-		return withFixLoop(planlessSummary(agg), agg)
+		return withFixLoop(planlessSummary(agg), agg) + tokensSection(agg)
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Bench %s\n\nModel: %s · case-runs: %d · %s%s%s%s", agg.TS, agg.Model, len(agg.Cases), aggregateTotals(agg), roundsTotals(agg)+sessionsTotals(agg), familiesTotals(agg), fixLoopTotals(agg))
@@ -1327,6 +1337,7 @@ func Summary(agg Aggregate) string {
 	b.WriteString(missSection(agg))
 	b.WriteString(routerSection(agg))
 	b.WriteString(skillReadsSection(agg))
+	b.WriteString(tokensSection(agg))
 	return b.String()
 }
 
@@ -1352,6 +1363,21 @@ func aggregateTotals(agg Aggregate) string {
 		line += " · unstable cases: " + strings.Join(agg.UnstableCases, ", ")
 	}
 	return line
+}
+
+// tokensSection publishes the usage a reading recorded, the way skillReadsSection publishes skill
+// reads: how many runs reported it, and "not recorded" when none did — never a zero that could be
+// mistaken for a measurement, and never a partial sum presented as a total.
+func tokensSection(agg Aggregate) string {
+	if agg.TokensRecorded == 0 {
+		return "\n## Tokens\n\nnot recorded\n"
+	}
+	rate := ""
+	if agg.CacheHitRate != nil {
+		rate = fmt.Sprintf(" · cache hit rate: %.3f", *agg.CacheHitRate)
+	}
+	return fmt.Sprintf("\n## Tokens (recorded: %d/%d runs)\n\ninput %d · output %d · cache_read %d · cache_write %d%s\n",
+		agg.TokensRecorded, len(agg.Cases), agg.Tokens.Input, agg.Tokens.Output, agg.Tokens.CacheRead, agg.Tokens.CacheWrite, rate)
 }
 
 func precisionSummary(precision *float64, adjudicatedTrue, adjudicatedFalse, pending int) string {

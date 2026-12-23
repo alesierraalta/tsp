@@ -1,6 +1,9 @@
 package bench
 
 import (
+	"bytes"
+	"compress/gzip"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -206,8 +209,8 @@ func TestRescore(t *testing.T) {
 		t.Fatalf("aggregate: found %d caught %d defects %d cost %.2f", agg.Found, agg.Caught, agg.Defects, agg.CostUSD)
 	}
 	// A rescore re-reads the tests, not the agent: the tokens the runs spent carry over as they were recorded.
-	if agg.Tokens != (Tokens{Input: 60, CacheRead: 10}) || agg.CacheHitRate != 10.0/70 || agg.Cases[0].Tokens != (Tokens{Input: 40, CacheRead: 10}) {
-		t.Fatalf("rescored tokens = %+v (hit rate %v), case 0 = %+v", agg.Tokens, agg.CacheHitRate, agg.Cases[0].Tokens)
+	if agg.Tokens != (Tokens{Input: 60, CacheRead: 10}) || agg.CacheHitRate == nil || *agg.CacheHitRate != 10.0/70 || agg.Cases[0].Tokens != (Tokens{Input: 40, CacheRead: 10}) || agg.TokensRecorded != 2 {
+		t.Fatalf("rescored tokens = %+v (hit rate %v, recorded %d), case 0 = %+v", agg.Tokens, agg.CacheHitRate, agg.TokensRecorded, agg.Cases[0].Tokens)
 	}
 	if agg.Cases[0].Caught != 1 || !agg.Cases[0].Catch.Caught["D1"] || agg.Cases[0].Turns != 7 {
 		t.Fatalf("kept workspace case: %+v", agg.Cases[0])
@@ -427,5 +430,199 @@ func TestRescoreCreditsOnlyAddedRows(t *testing.T) {
 	}
 	if got := agg.Cases[0]; got.Detected != 1 || got.Found != 1 {
 		t.Fatalf("rescored added row = detected %d found %d, want 1 and 1", got.Detected, got.Found)
+	}
+}
+
+// Rescore recovers the usage a run's stream reported but its result never recorded, from the kept
+// transcripts: one gzip per attempt, summed the way the run summed its attempts. A run whose
+// transcripts are missing or unreadable keeps its usage not recorded, the source aggregate is never
+// rewritten, and recovery reaches a valid case through the merge that carries the run's bookkeeping.
+func TestRescoreRecoversTokensFromKeptTranscripts(t *testing.T) {
+	results := t.TempDir()
+	caseDir := t.TempDir()
+	keyJSON := `{"id":"c5","language":"node","suite":"sh true","defects":[{"id":"D1","file":"src.txt","line":1,"keywords":["x"]}]}`
+	if err := os.WriteFile(filepath.Join(caseDir, KeyFile), []byte(keyJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	usage := func(input, read, write int) string {
+		return fmt.Sprintf(`{"type":"result","subtype":"success","result":"done","num_turns":1,"usage":{"input_tokens":%d,"cache_read_input_tokens":%d,"cache_creation_input_tokens":%d,"output_tokens":5,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":%d}}}`, input, read, write, write)
+	}
+	writeTranscript := func(caseName string, attempt int, stream string) {
+		t.Helper()
+		dir := filepath.Join(results, caseName, "1")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Create(filepath.Join(dir, fmt.Sprintf("transcript-%d.jsonl.gz", attempt)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := gzip.NewWriter(f)
+		if _, err := zw.Write([]byte(stream)); err != nil {
+			t.Fatal(err)
+		}
+		_ = zw.Close()
+		_ = f.Close()
+	}
+	writeTranscript("c1", 1, usage(10, 100, 5))
+	writeTranscript("c2", 1, usage(10, 100, 5))
+	writeTranscript("c2", 2, usage(20, 200, 10)) // a retry: both attempts' usage counts
+	// c3 keeps no transcript; c4 keeps one that is not a gzip stream at all.
+	dir4 := filepath.Join(results, "c4", "1")
+	if err := os.MkdirAll(dir4, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir4, "transcript-1.jsonl.gz"), []byte("not a gzip stream"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// c5 is a valid case with a kept plan: recovery has to survive the merge that re-scores it.
+	dir5 := filepath.Join(results, "c5", "1")
+	if err := os.MkdirAll(dir5, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir5, "test-plan.md"), []byte(plan("| F1 | src.txt:1 x | M | yes | | open | me | - | - |\n", "")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeTranscript("c5", 1, usage(30, 300, 15))
+	original := Aggregate{TS: "t0", Model: "m", Provenance: Provenance{Runner: RunnerClaude}, Cases: []Result{
+		{Case: "c1", Run: 1, Invalid: true},
+		{Case: "c2", Run: 1, Invalid: true},
+		{Case: "c3", Run: 1, Invalid: true},
+		{Case: "c4", Run: 1, Invalid: true},
+		{Case: "c5", Run: 1, Total: 1, PlanFound: true},
+	}}
+	if err := writeJSON(filepath.Join(results, "aggregate.json"), original); err != nil {
+		t.Fatal(err)
+	}
+	lookup := func(name string) (string, error) {
+		if name != "c5" {
+			t.Fatalf("lookup called for %s: invalid cases need no case directory", name)
+		}
+		return caseDir, nil
+	}
+	got, err := Rescore(results, lookup, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (Tokens{Recorded: true, Input: 10, CacheRead: 100, CacheWrite: 5, CacheWrite1h: 5, Output: 5}); got.Cases[0].Tokens != want {
+		t.Fatalf("c1 tokens = %+v, want recovered %+v", got.Cases[0].Tokens, want)
+	}
+	if want := (Tokens{Recorded: true, Input: 30, CacheRead: 300, CacheWrite: 15, CacheWrite1h: 15, Output: 10}); got.Cases[1].Tokens != want {
+		t.Fatalf("c2 tokens = %+v, want both attempts summed %+v", got.Cases[1].Tokens, want)
+	}
+	for i, name := range []string{"c3", "c4"} {
+		if got.Cases[2+i].Tokens.HasUsage() {
+			t.Fatalf("%s tokens = %+v, want not recorded (no readable transcript)", name, got.Cases[2+i].Tokens)
+		}
+	}
+	if want := (Tokens{Recorded: true, Input: 30, CacheRead: 300, CacheWrite: 15, CacheWrite1h: 15, Output: 5}); got.Cases[4].Tokens != want {
+		t.Fatalf("c5 tokens = %+v, want recovery to survive the merge %+v", got.Cases[4].Tokens, want)
+	}
+	if got.TokensRecorded != 3 || got.Tokens != (Tokens{Recorded: true, Input: 70, CacheRead: 700, CacheWrite: 35, CacheWrite1h: 35, Output: 20}) {
+		t.Fatalf("aggregate tokens = %+v recorded %d", got.Tokens, got.TokensRecorded)
+	}
+	if got.CacheHitRate == nil || *got.CacheHitRate != 700.0/(70+700+35) {
+		t.Fatalf("hit rate = %v, want cache_read over the whole prompt", got.CacheHitRate)
+	}
+	// The source aggregate is never rewritten: its cases still carry no usage.
+	data, err := os.ReadFile(filepath.Join(results, "aggregate.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var src Aggregate
+	if err := json.Unmarshal(data, &src); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range src.Cases {
+		if c.Tokens.HasUsage() {
+			t.Fatalf("source case %s was rewritten with tokens %+v", c.Case, c.Tokens)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(results, "rescored", "aggregate.json")); err != nil {
+		t.Fatalf("rescored aggregate missing: %v", err)
+	}
+}
+
+// A run with several kept transcripts where one of them is unreadable stays not recorded:
+// recovery never invents a number, and a partial sum is never read as the run's usage
+// (bench/README.md: "a run whose transcript is missing or unreadable stays not recorded"). A bad
+// gzip header and a stream cut mid-block are both unreadable; a run whose transcripts all read
+// still records every attempt summed.
+func TestRescoreKeepsRunNotRecordedWhenATranscriptIsUnreadable(t *testing.T) {
+	results := t.TempDir()
+	usageLine := `{"type":"assistant","message":{"id":"m1","content":[],"usage":{"input_tokens":5,"cache_read_input_tokens":10,"output_tokens":1}}}` + "\n"
+	resultLine := `{"type":"result","subtype":"success","result":"done","num_turns":1,"usage":{"input_tokens":5,"cache_read_input_tokens":10,"cache_creation_input_tokens":2,"output_tokens":1}}` + "\n"
+	writeRaw := func(caseName string, attempt int, data []byte) {
+		t.Helper()
+		dir := filepath.Join(results, caseName, "1")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("transcript-%d.jsonl.gz", attempt)), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gzipOf := func(stream string) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		zw := gzip.NewWriter(&buf)
+		if _, err := zw.Write([]byte(stream)); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	// A gzip stream cut mid-block: a valid header and one stored (uncompressed, non-final) block,
+	// so the reader yields the block's bytes and then fails with an unexpected EOF.
+	n := len(usageLine)
+	nlen := ^uint16(n)
+	truncated := append([]byte{0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff},
+		append([]byte{0x00, byte(n), byte(n >> 8), byte(nlen), byte(nlen >> 8)}, usageLine...)...)
+	// c1: a valid first attempt and a second that is not a gzip stream at all.
+	writeRaw("c1", 1, gzipOf(usageLine+resultLine))
+	writeRaw("c1", 2, []byte("not a gzip stream"))
+	// c2: a valid first attempt and a second cut mid-block.
+	writeRaw("c2", 1, gzipOf(usageLine+resultLine))
+	writeRaw("c2", 2, truncated)
+	// c3: both attempts read: their usage is summed and recorded.
+	writeRaw("c3", 1, gzipOf(usageLine+resultLine))
+	writeRaw("c3", 2, gzipOf(usageLine+resultLine))
+	// c4: the result already carries usage and a transcript exists beside it: the recorded usage
+	// stands, recovery must not replace or double it.
+	writeRaw("c4", 1, gzipOf(usageLine+resultLine))
+	original := Aggregate{TS: "t0", Model: "m", Provenance: Provenance{Runner: RunnerClaude}, Cases: []Result{
+		{Case: "c1", Run: 1, Invalid: true},
+		{Case: "c2", Run: 1, Invalid: true},
+		{Case: "c3", Run: 1, Invalid: true},
+		{Case: "c4", Run: 1, Invalid: true, Tokens: Tokens{Recorded: true, Input: 99, CacheRead: 9}},
+	}}
+	if err := writeJSON(filepath.Join(results, "aggregate.json"), original); err != nil {
+		t.Fatal(err)
+	}
+	lookup := func(name string) (string, error) {
+		t.Fatalf("lookup called for %s: invalid cases need no case directory", name)
+		return "", nil
+	}
+	got, err := Rescore(results, lookup, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, name := range []string{"c1", "c2"} {
+		if got.Cases[i].Tokens.HasUsage() {
+			t.Errorf("%s tokens = %+v, want not recorded: one unreadable transcript must not yield a partial sum", name, got.Cases[i].Tokens)
+		}
+	}
+	if want := (Tokens{Recorded: true, Input: 10, CacheRead: 20, CacheWrite: 4, Output: 2}); got.Cases[2].Tokens != want {
+		t.Fatalf("c3 tokens = %+v, want both attempts summed %+v", got.Cases[2].Tokens, want)
+	}
+	c4 := got.Cases[3].Tokens
+	if !c4.HasUsage() || c4.Input != 99 || c4.CacheRead != 9 || c4.CacheWrite != 0 || c4.Output != 0 {
+		t.Fatalf("c4 tokens = %+v, want the result's own usage kept, not replaced or doubled", c4)
+	}
+	wantTotal := Tokens{Recorded: true, Input: 109, CacheRead: 29, CacheWrite: 4, Output: 2}
+	if got.TokensRecorded != 2 || got.Tokens != wantTotal {
+		t.Fatalf("aggregate tokens = %+v recorded %d, want c3 and c4 only: %+v recorded 2", got.Tokens, got.TokensRecorded, wantTotal)
 	}
 }

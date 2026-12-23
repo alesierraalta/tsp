@@ -99,7 +99,7 @@ type piEvent struct {
 	Message struct {
 		Role         string          `json:"role"`
 		Content      []piContentPart `json:"content"`
-		Usage        piUsage         `json:"usage"`
+		Usage        *piUsage        `json:"usage"`
 		StopReason   string          `json:"stopReason"`
 		ErrorMessage string          `json:"errorMessage"`
 	} `json:"message"`
@@ -172,8 +172,10 @@ func parsePiStream(r io.Reader, scope skillScope) AgentResult {
 				}
 			}
 			u := ev.Message.Usage
-			out.CostUSD += u.Cost.Total
-			out.Tokens.Add(Tokens{Input: u.Input, Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite, Reasoning: u.Reasoning})
+			if u != nil {
+				out.CostUSD += u.Cost.Total
+				out.Tokens.Add(Tokens{Recorded: true, Input: u.Input, Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite, Reasoning: u.Reasoning})
+			}
 			if ev.Message.StopReason == "error" || ev.Message.StopReason == "aborted" {
 				out.IsError = true
 				out.ErrorText = strings.TrimSpace(ev.Message.ErrorMessage)
