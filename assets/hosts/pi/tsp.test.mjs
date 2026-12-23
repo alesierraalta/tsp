@@ -101,6 +101,18 @@ const { default: tppExtension,
   BASH_TIMEOUT_CEILING_SECONDS,
   BASH_TIMEOUT_CEILING_ENV,
   bashTimeoutCeilingFromEnv,
+  MEMORY_CEILING_ENV,
+  MEMORY_CEILING_MAX_MB,
+  MEMORY_CHECK_INTERVAL_MS,
+  defaultMemoryCeilingMb,
+  memoryCeilingMbFromEnv,
+  parseProcStat,
+  parseAuxvPageSize,
+  descendantProcesses,
+  formatMemoryKillMessage,
+  readLinuxProcStat,
+  readLinuxProcs,
+  createMemoryWatcher,
   rememberDelegatedRun,
   recordDelegatedRun,
   childPiBrief,
@@ -115,6 +127,20 @@ const { default: tppExtension,
   installGitWrapper,
   readPublishGuardEnabled,
 } = await import("./tsp.ts");
+
+// Drop inherited tsp git-wrapper directories from PATH so fixtures pushing to temp bare repos are not blocked.
+if (process.env.PATH) {
+  const wrapperRoot = gitWrapperDir(process.env).replace(/\/+$/, "");
+  process.env.PATH = process.env.PATH
+    .split(":")
+    .filter((entry) => {
+      const norm = entry.replace(/\/+$/, "");
+      if (norm === "") return true;
+      if (wrapperRoot !== "" && (norm === wrapperRoot || norm.startsWith(`${wrapperRoot}/`))) return false;
+      return !/(?:^|\/)tsp\/git-wrapper(?:\/[0-9a-f]{12})?$/.test(norm);
+    })
+    .join(":");
+}
 
 // The literals internal/mode pins on the Go side: the shared protocol, spelled out on both shores.
 const protocolEnv = "TPP_GENTLE_OBSERVATION";
@@ -301,7 +327,7 @@ const defaultHarnessTspHome = mkdtempSync(join(tmpdir(), "tsp-harness-home-"));
 process.once("exit", () => { try { rmSync(defaultHarnessTspHome, { recursive: true, force: true }); } catch {} });
 
 function offerHarness(opts = {}) {
-  const { hasUI = true, optedOut = false, env: rawEnv = {}, tools = [], findings = {}, head = () => "abc123", check = askVerdict("run m1: layers swept: 1 of 3"), redcheck, status, probe, entries = [], feedback, cwd = "/repo", sessionId, spawnPi, signal, childTimeoutMs, skillPath, child: delegatedChild = false, customUI = true, sgrTheme = false } = opts;
+  const { hasUI = true, optedOut = false, env: rawEnv = {}, tools = [], findings = {}, head = () => "abc123", check = askVerdict("run m1: layers swept: 1 of 3"), redcheck, status, probe, entries = [], feedback, cwd = "/repo", sessionId, spawnPi, signal, childTimeoutMs, skillPath, child: delegatedChild = false, customUI = true, sgrTheme = false, memoryWatcher, onToolCall, onSend } = opts;
   const env = (rawEnv.TSP_HOME || rawEnv.TPP_HOME || rawEnv.RDD_PLUS_HOME) ? rawEnv : { ...rawEnv, TSP_HOME: defaultHarnessTspHome };
   const answer = "answer" in opts ? opts.answer : "Sí"; // undefined means the user dismissed the question
   // shown is what the status line read at the moment each dialog opened: the line exists to show the debt while
@@ -341,14 +367,14 @@ function offerHarness(opts = {}) {
     registerCommand: () => {},
     getAllTools: () => tools,
     on: (event, handler) => { handlers[event] = handler; },
-    sendUserMessage: (text) => sent.push(text),
+    sendUserMessage: (text) => { sent.push(text); return onSend?.(text); },
     appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
   };
   // The telemetry sink is faked beside every other collaborator: a harness never spawns a child on its own.
   const record = opts.record ?? ((event, o) => { recorded.push({ event, opts: o }); });
   // The installed test-strategy skill is faked unless a test needs the real resolution: the offer harness reads no files.
   const skill = skillPath ?? (() => "/pi/agent/skills/test-strategy/SKILL.md");
-  tppExtension(pi, { optedOut: () => optedOut, env: delegatedChild ? { ...env, [CHILD_ENV_GUARD]: "1" } : env, exec, head, probe, record, spawnPi: fakeSpawnPi, signal, childTimeoutMs, skillPath: skill });
+  tppExtension(pi, { optedOut: () => optedOut, env: delegatedChild ? { ...env, [CHILD_ENV_GUARD]: "1" } : env, exec, head, probe, record, spawnPi: fakeSpawnPi, signal, childTimeoutMs, skillPath: skill, memoryWatcher });
   // Wrap the tool handlers to record what the extension changed: the timeout it clamped and the content it appended.
   const origToolCall = handlers.tool_call;
   if (origToolCall) {
@@ -356,6 +382,7 @@ function offerHarness(opts = {}) {
       const before = event.input?.timeout;
       const result = await origToolCall(event, ctx);
       if (event.input?.timeout !== before) boundedTimeouts.push({ toolCallId: event.toolCallId, before, after: event.input.timeout });
+      if (onToolCall) await onToolCall(event, ctx);
       return result;
     };
   }
@@ -403,7 +430,7 @@ function offerHarness(opts = {}) {
     await handlers.agent_settled({ type: "agent_settled", aborted }, ctx);
     return proposal;
   };
-  return { asked, sent, calls, checkEnvs, notes, statuses, shown, widgets, entries, envs, recorded, piSpawns, screens, pressEscape, run, start, shutdown, beforeSettle, boundedTimeouts, toolResults };
+  return { asked, sent, calls, checkEnvs, notes, statuses, shown, widgets, entries, envs, recorded, piSpawns, screens, pressEscape, run, start, shutdown, beforeSettle, boundedTimeouts, toolResults, handlers, ctx };
 }
 
 // The check's argv: one object of output, the turn's own base commit, and one --paths per path.
@@ -700,6 +727,779 @@ test("bash timeout ceiling: a command that fails on its own with 'timed out' in 
   const text = result.content.map((c) => c.text ?? "").join("\n");
   assert.doesNotMatch(text, /ceiling/, "the command finished on its own; no ceiling message");
   assert.doesNotMatch(text, /test probably hangs/, "no hang advice for a command that finished");
+});
+
+// #787: while a TSP run is active, watch descendant processes' resident memory against a per-process ceiling
+// (min(8 GB, half of total RAM), overridable via TSP_MEMORY_CEILING_MB).
+function fakeTimerHost() {
+  let nextId = 1;
+  const timers = new Map();
+  let unrefCalls = 0;
+  let cleared = 0;
+  return {
+    timers,
+    get unrefCalls() { return unrefCalls; },
+    get cleared() { return cleared; },
+    setInterval(fn, ms) {
+      const id = nextId++;
+      const handle = { id, ms, fn, unref() { unrefCalls += 1; } };
+      timers.set(id, handle);
+      return handle;
+    },
+    clearInterval(handle) {
+      if (handle && timers.delete(handle.id)) cleared += 1;
+    },
+    tick() {
+      for (const handle of [...timers.values()]) handle.fn();
+    },
+  };
+}
+
+const procLine = (pid, name, ppid, startTime, rssMb) => {
+  const rssPages = Math.round((rssMb * 1024 * 1024) / 4096);
+  const fields = ["S", String(ppid), String(pid), String(pid), "0", String(pid), "0", "0", "0", "0", "0", "0", "0", "0", "0", "20", "0", "1", "0", String(startTime), "0", String(rssPages), "0"];
+  return `${pid} (${name}) ${fields.join(" ")}`;
+};
+
+test("memory ceiling: defaults to min(8 GB, half of total memory), one env var changes it", () => {
+  const gb = 1024 * 1024 * 1024;
+  assert.equal(MEMORY_CEILING_ENV, "TSP_MEMORY_CEILING_MB");
+  assert.equal(MEMORY_CEILING_MAX_MB, 8192);
+  assert.equal(MEMORY_CHECK_INTERVAL_MS, 250);
+  assert.equal(defaultMemoryCeilingMb(32 * gb), 8192);
+  assert.equal(defaultMemoryCeilingMb(16 * gb), 8192);
+  assert.equal(defaultMemoryCeilingMb(4 * gb), 2048);
+  assert.equal(defaultMemoryCeilingMb(0), 8192);
+  assert.equal(memoryCeilingMbFromEnv({}, 4 * gb), 2048);
+  assert.equal(memoryCeilingMbFromEnv({ TSP_MEMORY_CEILING_MB: "256" }, 4 * gb), 256);
+  assert.equal(memoryCeilingMbFromEnv({ TSP_MEMORY_CEILING_MB: " 512 " }, 4 * gb), 512);
+  assert.equal(memoryCeilingMbFromEnv({ TSP_MEMORY_CEILING_MB: "0" }, 4 * gb), 2048, "zero is unusable");
+  assert.equal(memoryCeilingMbFromEnv({ TSP_MEMORY_CEILING_MB: "-10" }, 4 * gb), 2048, "negative is unusable");
+  assert.equal(memoryCeilingMbFromEnv({ TSP_MEMORY_CEILING_MB: "abc" }, 4 * gb), 2048, "text is unusable");
+  assert.equal(memoryCeilingMbFromEnv({ TSP_MEMORY_CEILING_MB: "999999999999999999999" }, 4 * gb), 2048, "huge unsafe integer falls back");
+});
+
+test("memory ceiling: parses /proc/<pid>/stat including spaces and parentheses in process name", () => {
+  const simple = parseProcStat(procLine(42, "node", 10, "12345", 100));
+  assert.deepEqual(simple, { pid: 42, name: "node", ppid: 10, startTime: "12345", rssPages: 25600 });
+
+  const tricky = parseProcStat(procLine(99, "my proc (v2) worker", 42, "67890", 200));
+  assert.deepEqual(tricky, { pid: 99, name: "my proc (v2) worker", ppid: 42, startTime: "67890", rssPages: 51200 });
+
+  assert.equal(parseProcStat(""), undefined);
+  assert.equal(parseProcStat("not-a-pid (node) S 1"), undefined);
+  assert.equal(parseProcStat("42 (node) S 1 2 3"), undefined);
+});
+
+test("memory ceiling: finds descendants of descendants and spares unrelated processes", () => {
+  const procs = [
+    parseProcStat(procLine(100, "pi", 1, "10", 50)),
+    parseProcStat(procLine(101, "sh", 100, "20", 10)),
+    parseProcStat(procLine(102, "node", 101, "30", 200)),
+    parseProcStat(procLine(103, "worker", 102, "40", 300)),
+    parseProcStat(procLine(200, "other", 1, "50", 400)),
+    parseProcStat(procLine(201, "other-child", 200, "60", 500)),
+    parseProcStat(procLine(202, "self-loop", 202, "70", 500)),
+  ];
+  const found = descendantProcesses(100, procs).map((p) => p.pid).sort((a, b) => a - b);
+  assert.deepEqual(found, [101, 102, 103]);
+});
+
+test("memory ceiling: only the offending process is killed, siblings and session survive", () => {
+  const clock = fakeTimerHost();
+  const base = [parseProcStat(procLine(100, "pi", 1, "10", 400))];
+  const later = [
+    ...base,
+    parseProcStat(procLine(101, "small-sibling", 100, "20", 50)),
+    parseProcStat(procLine(102, "big-child", 100, "30", 220)),
+  ];
+  let procs = base;
+  const kills = [];
+  const notices = [];
+  const w = createMemoryWatcher({
+    rootPid: 100,
+    ceilingMb: 150,
+    readProcs: () => procs,
+    readProc: (pid) => procs.find((p) => p.pid === pid),
+    kill: (pid, sig) => kills.push({ pid, sig }),
+    onKill: (ev) => notices.push(ev),
+    setInterval: clock.setInterval,
+    clearInterval: clock.clearInterval,
+  });
+  w.start();
+  procs = later;
+  clock.tick();
+  w.stop();
+  assert.deepEqual(kills, [{ pid: 102, sig: "SIGKILL" }]);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].pid, 102);
+  assert.equal(notices[0].name, "big-child");
+  const msg = formatMemoryKillMessage(notices[0]);
+  assert.match(msg, /TSP stopped process 102 \(big-child\): it used 220 MB, above the 150 MB memory ceiling \(TSP_MEMORY_CEILING_MB\)\./);
+  assert.match(msg, /compare the length or a boolean first/);
+});
+
+test("memory ceiling: a process that existed at start is spared", () => {
+  const clock = fakeTimerHost();
+  const preExisting = parseProcStat(procLine(101, "user-bg", 100, "10", 300));
+  const afterStart = parseProcStat(procLine(102, "new-offender", 100, "20", 300));
+  let procs = [parseProcStat(procLine(100, "pi", 1, "1", 50)), preExisting];
+  const kills = [];
+  const w = createMemoryWatcher({
+    rootPid: 100,
+    ceilingMb: 150,
+    readProcs: () => procs,
+    readProc: (pid) => procs.find((p) => p.pid === pid),
+    kill: (pid, sig) => kills.push({ pid, sig }),
+    setInterval: clock.setInterval,
+    clearInterval: clock.clearInterval,
+  });
+  w.start();
+  procs = [...procs, afterStart];
+  clock.tick();
+  w.stop();
+  assert.deepEqual(kills, [{ pid: 102, sig: "SIGKILL" }]);
+});
+
+test("memory ceiling: pid reuse between scan and kill spares the replacement process", () => {
+  const clock = fakeTimerHost();
+  const root = parseProcStat(procLine(100, "pi", 1, "1", 50));
+  const offender = parseProcStat(procLine(102, "big", 100, "1000", 300));
+  const replacement = parseProcStat(procLine(102, "innocent", 100, "2000", 10));
+  let procs = [root];
+  const kills = [];
+  const notices = [];
+  const w = createMemoryWatcher({
+    rootPid: 100,
+    ceilingMb: 150,
+    readProcs: () => procs,
+    readProc: (pid) => (pid === 102 ? replacement : procs.find((p) => p.pid === pid)),
+    kill: (pid, sig) => kills.push({ pid, sig }),
+    onKill: (ev) => notices.push(ev),
+    setInterval: clock.setInterval,
+    clearInterval: clock.clearInterval,
+  });
+  w.start();
+  procs = [root, offender];
+  clock.tick();
+  w.stop();
+  assert.deepEqual(kills, []);
+  assert.deepEqual(notices, []);
+});
+
+test("memory ceiling: bash result carries the kill message exactly once and only for that command", async () => {
+  const clock = fakeTimerHost();
+  const root = parseProcStat(procLine(100, "pi", 1, "1", 50));
+  const offender = parseProcStat(procLine(102, "node", 100, "500", 240));
+  let procs = [root];
+  const kills = [];
+  const h = offerHarness({
+    env: { TSP_MEMORY_CEILING_MB: "150" },
+    memoryWatcher: {
+      rootPid: 100,
+      readProcs: () => procs,
+      readProc: (pid) => procs.find((p) => p.pid === pid),
+      kill: (pid, sig) => kills.push({ pid, sig }),
+      setInterval: clock.setInterval,
+      clearInterval: clock.clearInterval,
+    },
+    onToolCall: (event) => {
+      if (event.toolCallId === "call-0") {
+        procs = [root, offender];
+        clock.tick();
+        clock.tick(); // second tick sees same zombie offender: must not kill or report twice
+      }
+    },
+  });
+  await h.run("haz el TSP", [
+    ["bash", "node heavy.js"],
+    ["bash", "echo ok"],
+  ]);
+  assert.deepEqual(kills, [{ pid: 102, sig: "SIGKILL" }]);
+  const first = h.toolResults.find((r) => r.toolCallId === "call-0").content.map((c) => c.text ?? "").join("\n");
+  const second = h.toolResults.find((r) => r.toolCallId === "call-1").content.map((c) => c.text ?? "").join("\n");
+  const occurrences = first.match(/TSP stopped process 102 \(node\)/g) ?? [];
+  assert.equal(occurrences.length, 1, "first bash result carries the kill message exactly once");
+  assert.match(first, /above the 150 MB memory ceiling \(TSP_MEMORY_CEILING_MB\)/);
+  assert.doesNotMatch(second, /TSP stopped process/, "second bash result gets no kill message");
+  assert.equal(h.notes.filter((n) => /TSP stopped process/.test(n.message)).length, 0, "no warning toast for a bash-attributed kill");
+});
+
+test("memory ceiling: notifies once per kill when no bash command is running and passes env to isolated child", async () => {
+  const clock = fakeTimerHost();
+  const root = parseProcStat(procLine(100, "pi", 1, "1", 50));
+  const offender = parseProcStat(procLine(103, "node", 100, "700", 260));
+  let procs = [root];
+  const kills = [];
+  const h = offerHarness({
+    env: { TSP_MEMORY_CEILING_MB: "150" },
+    check: requiredVerdict("policy"),
+    memoryWatcher: {
+      rootPid: 100,
+      readProcs: () => procs,
+      readProc: (pid) => procs.find((p) => p.pid === pid),
+      kill: (pid, sig) => kills.push({ pid, sig }),
+      setInterval: clock.setInterval,
+      clearInterval: clock.clearInterval,
+    },
+    spawnPi: async () => {
+      procs = [root, offender];
+      clock.tick();
+      clock.tick();
+      return { code: 0, timedOut: false, aborted: false };
+    },
+  });
+  await h.run("change source", [["edit", "src/app.ts"]]);
+  assert.deepEqual(kills, [{ pid: 103, sig: "SIGKILL" }]);
+  const killNotes = h.notes.filter((n) => /TSP stopped process 103 \(node\)/.test(n.message));
+  assert.equal(killNotes.length, 1, "emits one warning notification per kill");
+  assert.equal(killNotes[0].type, "warning");
+  assert.equal(h.piSpawns[0].env.TSP_MEMORY_CEILING_MB, "150");
+  assert.match(childPiBrief(["src/app.ts"], "", "", "", 600, 150), /150 MB/);
+});
+
+test("memory ceiling: no timer before a run, unref is called, and timer stops after end, fail, cancel, or shutdown", async () => {
+  const makeHarness = (spawnPi) => {
+    const clock = fakeTimerHost();
+    const h = offerHarness({
+      env: { TSP_MEMORY_CEILING_MB: "150" },
+      check: requiredVerdict("policy"),
+      memoryWatcher: {
+        rootPid: 100,
+        readProcs: () => [parseProcStat(procLine(100, "pi", 1, "1", 50))],
+        readProc: () => undefined,
+        kill: () => {},
+        setInterval: clock.setInterval,
+        clearInterval: clock.clearInterval,
+      },
+      spawnPi,
+    });
+    return { clock, h };
+  };
+
+  // In-session run: no timer before, active + unref during, stopped after.
+  {
+    const { clock, h } = makeHarness();
+    assert.equal(clock.timers.size, 0, "no timer before run");
+    let during = 0;
+    const h2 = offerHarness({
+      env: { TSP_MEMORY_CEILING_MB: "150" },
+      memoryWatcher: {
+        rootPid: 100,
+        readProcs: () => [parseProcStat(procLine(100, "pi", 1, "1", 50))],
+        readProc: () => undefined,
+        kill: () => {},
+        setInterval: clock.setInterval,
+        clearInterval: clock.clearInterval,
+      },
+      onToolCall: () => { during = clock.timers.size; },
+    });
+    await h2.run("haz el TSP", [["bash", "true"]]);
+    assert.equal(during, 1, "timer active during TSP run");
+    assert.equal(clock.unrefCalls, 1, "timer is unref'd");
+    assert.equal(clock.timers.size, 0, "timer stopped after run ends");
+    assert.equal(h.piSpawns.length, 0);
+  }
+
+  // Isolated child fails (throws): timer stopped.
+  {
+    const { clock, h } = makeHarness(async () => {
+      assert.equal(clock.timers.size, 1, "timer active during isolated child");
+      throw new Error("boom");
+    });
+    await h.run("change source", [["edit", "src/a.ts"]]);
+    assert.equal(clock.timers.size, 0, "timer stopped after isolated child fails");
+  }
+
+  // Isolated child cancelled via Escape: timer stopped.
+  {
+    const { clock, h } = makeHarness((opts) => new Promise((resolve) => {
+      assert.equal(clock.timers.size, 1, "timer active while isolated child runs");
+      opts.signal.addEventListener("abort", () => resolve({ code: null, timedOut: false, aborted: true }));
+      setImmediate(() => h.pressEscape());
+    }));
+    await h.run("change source", [["edit", "src/b.ts"]]);
+    assert.equal(clock.timers.size, 0, "timer stopped after cancel");
+  }
+
+  // Session shutdown while isolated child is running: timer stopped.
+  {
+    const { clock, h } = makeHarness((opts) => new Promise((resolve) => {
+      opts.signal.addEventListener("abort", () => resolve({ code: null, timedOut: false, aborted: true }));
+    }));
+    const pending = h.run("change source", [["edit", "src/c.ts"]]);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(clock.timers.size, 1, "timer active before shutdown");
+    await h.shutdown();
+    assert.equal(clock.timers.size, 0, "timer stopped on session shutdown");
+    await pending;
+  }
+});
+
+test("memory ceiling: missing /proc does nothing", () => {
+  const clock = fakeTimerHost();
+  const w = createMemoryWatcher({
+    rootPid: 100,
+    ceilingMb: 150,
+    readProcs: () => undefined,
+    setInterval: clock.setInterval,
+    clearInterval: clock.clearInterval,
+  });
+  assert.doesNotThrow(() => w.start());
+  assert.equal(clock.timers.size, 0, "no timer started when /proc is missing");
+  assert.doesNotThrow(() => w.stop());
+  assert.equal(readLinuxProcs("/nonexistent-proc-dir-tsp-787"), undefined);
+  assert.equal(readLinuxProcStat(1, "/nonexistent-proc-dir-tsp-787"), undefined);
+});
+
+test("memory ceiling: throwing reader does nothing", () => {
+  const clock = fakeTimerHost();
+  const wStartFail = createMemoryWatcher({
+    rootPid: 100,
+    ceilingMb: 150,
+    readProcs: () => { throw new Error("EACCES"); },
+    setInterval: clock.setInterval,
+    clearInterval: clock.clearInterval,
+  });
+  assert.doesNotThrow(() => wStartFail.start());
+  assert.equal(clock.timers.size, 0, "no timer started when initial read throws");
+
+  let calls = 0;
+  const kills = [];
+  const root = parseProcStat(procLine(100, "pi", 1, "1", 50));
+  const big = parseProcStat(procLine(102, "big", 100, "5", 300));
+  const wTickFail = createMemoryWatcher({
+    rootPid: 100,
+    ceilingMb: 150,
+    readProcs: () => {
+      calls += 1;
+      if (calls === 1) return [root];
+      if (calls === 2) throw new Error("scan boom");
+      return [root, big];
+    },
+    readProc: () => { throw new Error("stat boom"); },
+    kill: (pid, sig) => kills.push({ pid, sig }),
+    setInterval: clock.setInterval,
+    clearInterval: clock.clearInterval,
+  });
+  wTickFail.start();
+  assert.doesNotThrow(() => clock.tick(), "throwing scan is caught");
+  assert.doesNotThrow(() => clock.tick(), "throwing readProc is caught");
+  assert.deepEqual(kills, [], "no kill when re-check throws");
+  wTickFail.stop();
+});
+
+test("memory ceiling: real child exceeding 150 MB is killed while small sibling survives", { skip: !existsSync("/proc") }, async (t) => {
+  const waitExit = (child) =>
+    child.exitCode !== null || child.signalCode !== null
+      ? Promise.resolve({ code: child.exitCode, signal: child.signalCode })
+      : new Promise((resolve) => child.once("exit", (code, signal) => resolve({ code, signal })));
+  const kills = [];
+  let w;
+  let sibling;
+  let offender;
+  let timeoutId;
+  let cleaned = false;
+  const cleanup = async () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (timeoutId !== undefined) clearTimeout(timeoutId);
+    timeoutId = undefined;
+    try { w?.stop(); } catch {}
+    for (const child of [offender, sibling]) {
+      if (child && child.exitCode === null && child.signalCode === null) {
+        try { child.kill("SIGKILL"); } catch {}
+      }
+    }
+    await Promise.allSettled([sibling, offender].filter(Boolean).map(waitExit));
+  };
+  t.after(cleanup);
+  try {
+    w = createMemoryWatcher({
+      rootPid: process.pid,
+      ceilingMb: 150,
+      intervalMs: 100,
+      onKill: (ev) => kills.push(ev),
+    });
+    sibling = spawn(process.execPath, ["-e", "setTimeout(() => process.exit(0), 15000); setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    w.start();
+    offender = spawn(process.execPath, ["-e", "setTimeout(() => process.exit(0), 15000); const b = Buffer.alloc(300 * 1024 * 1024, 1); setInterval(() => { if (b[0] === 0) process.exit(2); }, 1000);"], { stdio: "ignore" });
+    const result = await Promise.race([
+      waitExit(offender),
+      new Promise((_, reject) => {
+        timeoutId = setTimeout(() => reject(new Error("offender was not killed in time")), 8000);
+        timeoutId.unref?.();
+      }),
+    ]);
+    assert.equal(result.signal, "SIGKILL", "offending child was killed with SIGKILL");
+    assert.ok(kills.some((k) => k.pid === offender.pid), "watcher reported killing the offender");
+    assert.equal(sibling.exitCode, null, "small sibling is still alive");
+    assert.equal(sibling.signalCode, null, "small sibling received no signal");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("memory ceiling: overlapping before_agent_start during settle keeps watcher, timeout ceiling, and bash kill attribution alive", async () => {
+  const clock = fakeTimerHost();
+  const root = parseProcStat(procLine(100, "pi", 1, "1", 50));
+  const offender = parseProcStat(procLine(104, "node", 100, "900", 240));
+  let procs = [root];
+  const kills = [];
+  const findings = {
+    next: { stdout: JSON.stringify({ next: "tsp", review: "review line", reason: "round 2", message: "haz el TSP — round 2" }), stderr: "", code: 1 },
+  };
+  let overlapFired = false;
+  let h;
+  h = offerHarness({
+    env: { TSP_MEMORY_CEILING_MB: "150", TSP_BASH_TIMEOUT_CEILING_SECONDS: "30" },
+    findings,
+    memoryWatcher: {
+      rootPid: 100,
+      readProcs: () => procs,
+      readProc: (pid) => procs.find((p) => p.pid === pid),
+      kill: (pid, sig) => kills.push({ pid, sig }),
+      setInterval: clock.setInterval,
+      clearInterval: clock.clearInterval,
+    },
+    onSend: (text) => {
+      if (!overlapFired) {
+        overlapFired = true;
+        // Simulate the queued loop turn starting before the previous settle's finally completes.
+        h.handlers.before_agent_start({ type: "before_agent_start", messageType: "user", prompt: text }, h.ctx);
+      }
+    },
+  });
+  await h.run("haz el TSP", []);
+  assert.equal(overlapFired, true, "queued round prompt started during settle");
+  assert.equal(clock.timers.size, 1, "watcher timer must stay alive for the overlapping loop turn");
+
+  findings.next = { stdout: JSON.stringify({ next: "done", review: "clean", reason: "done", message: "" }), stderr: "", code: 0 };
+  const input = { command: "node heavy.js", timeout: 1200 };
+  await h.handlers.tool_call({ type: "tool_call", toolName: "bash", toolCallId: "round2-call", input }, h.ctx);
+  assert.equal(input.timeout, 30, "overlapping loop turn must keep the bash timeout ceiling");
+  procs = [root, offender];
+  clock.tick();
+  await h.handlers.tool_result({ type: "tool_result", toolName: "bash", toolCallId: "round2-call", input, isError: false, content: [] }, h.ctx);
+  const result = h.toolResults.find((r) => r.toolCallId === "round2-call");
+  const text = result.content.map((c) => c.text ?? "").join("\n");
+  assert.deepEqual(kills, [{ pid: 104, sig: "SIGKILL" }]);
+  assert.match(text, /TSP stopped process 104 \(node\)/, "kill message must attach to the overlapping turn's bash call");
+
+  await h.handlers.agent_settled({ type: "agent_settled", aborted: false }, h.ctx);
+  assert.equal(clock.timers.size, 0, "timer stops once the final turn settles with nothing queued");
+});
+
+test("memory ceiling: fix turn keeps watcher live and attaches kill message to its bash result", async () => {
+  const clock = fakeTimerHost();
+  const root = parseProcStat(procLine(100, "pi", 1, "1", 50));
+  const offender = parseProcStat(procLine(105, "node", 100, "950", 240));
+  let procs = [root];
+  const kills = [];
+  const findings = {
+    next: { stdout: JSON.stringify({ next: "fix", review: "review line", reason: "one open", message: "settle F1" }), stderr: "", code: 1 },
+  };
+  let timerDuringFix = 0;
+  const h = offerHarness({
+    env: { TSP_MEMORY_CEILING_MB: "150", TSP_BASH_TIMEOUT_CEILING_SECONDS: "30" },
+    findings,
+    memoryWatcher: {
+      rootPid: 100,
+      readProcs: () => procs,
+      readProc: (pid) => procs.find((p) => p.pid === pid),
+      kill: (pid, sig) => kills.push({ pid, sig }),
+      setInterval: clock.setInterval,
+      clearInterval: clock.clearInterval,
+    },
+    onToolCall: (event) => {
+      if (event.toolCallId === "call-0") {
+        timerDuringFix = clock.timers.size;
+        procs = [root, offender];
+        clock.tick();
+      }
+    },
+  });
+  await h.run("haz el TSP", []);
+  assert.equal(h.sent.length, 1, "first turn queued a fix message");
+  const fixPrompt = h.sent[0];
+  findings.next = { stdout: JSON.stringify({ next: "done", review: "clean", reason: "done", message: "" }), stderr: "", code: 0 };
+  h.toolResults.length = 0;
+  h.boundedTimeouts.length = 0;
+  await h.run(fixPrompt, [["bash", "node heavy.js", false, "", 1200]]);
+  assert.equal(timerDuringFix, 1, "watcher timer must be live during a fix turn");
+  assert.equal(h.boundedTimeouts.length, 0, "timeout ceiling condition stays unchanged on fix turns");
+  assert.deepEqual(kills, [{ pid: 105, sig: "SIGKILL" }]);
+  const text = h.toolResults[0].content.map((c) => c.text ?? "").join("\n");
+  assert.match(text, /TSP stopped process 105 \(node\)/, "fix turn bash result carries the kill message");
+  assert.equal(clock.timers.size, 0, "timer stops after fix turn settles");
+});
+
+test("memory ceiling: parseAuxvPageSize reads 4096, 16384, 65536 and falls back on truncated or missing AT_PAGESZ", () => {
+  const auxv = (pairs) => {
+    const buf = Buffer.alloc(pairs.length * 16);
+    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    pairs.forEach(([type, val], i) => {
+      view.setBigUint64(i * 16, BigInt(type), true);
+      view.setBigUint64(i * 16 + 8, BigInt(val), true);
+    });
+    return buf;
+  };
+  assert.equal(parseAuxvPageSize(auxv([[3, 123], [6, 4096], [0, 0]])), 4096);
+  assert.equal(parseAuxvPageSize(auxv([[6, 16384], [0, 0]])), 16384);
+  assert.equal(parseAuxvPageSize(auxv([[6, 65536], [0, 0]])), 65536);
+  assert.equal(parseAuxvPageSize(auxv([[6, 12288], [0, 0]])), 4096, "non-power-of-two falls back");
+  assert.equal(parseAuxvPageSize(auxv([[6, 2048], [0, 0]])), 4096, "below 4096 falls back");
+  assert.equal(parseAuxvPageSize(auxv([[6, 131072], [0, 0]])), 4096, "above 65536 falls back");
+  assert.equal(parseAuxvPageSize(auxv([[6, 16384]]).subarray(0, 12)), 4096, "truncated buffer falls back");
+  assert.equal(parseAuxvPageSize(auxv([[3, 123], [0, 0]])), 4096, "missing AT_PAGESZ falls back");
+});
+
+test("memory ceiling R1: concurrent bash calls deliver a kill on the first result that arrives and not the second", async () => {
+  const clock = fakeTimerHost();
+  const root = parseProcStat(procLine(100, "pi", 1, "1", 50));
+  const offender = parseProcStat(procLine(102, "node", 100, "500", 240));
+  let procs = [root];
+  const kills = [];
+  const h = offerHarness({
+    env: { TSP_MEMORY_CEILING_MB: "150" },
+    memoryWatcher: {
+      rootPid: 100,
+      readProcs: () => procs,
+      readProc: (pid) => procs.find((p) => p.pid === pid),
+      kill: (pid, sig) => kills.push({ pid, sig }),
+      setInterval: clock.setInterval,
+      clearInterval: clock.clearInterval,
+    },
+  });
+  await h.handlers.before_agent_start({ type: "before_agent_start", messageType: "user", prompt: "haz el TSP" }, h.ctx);
+  await h.handlers.tool_call({ type: "tool_call", toolName: "bash", toolCallId: "call-0", input: { command: "node heavy.js" } }, h.ctx);
+  await h.handlers.tool_call({ type: "tool_call", toolName: "bash", toolCallId: "call-1", input: { command: "echo ok" } }, h.ctx);
+  procs = [root, offender];
+  clock.tick();
+  await h.handlers.tool_result({ type: "tool_result", toolName: "bash", toolCallId: "call-0", input: { command: "node heavy.js" }, isError: false, content: [] }, h.ctx);
+  await h.handlers.tool_result({ type: "tool_result", toolName: "bash", toolCallId: "call-1", input: { command: "echo ok" }, isError: false, content: [] }, h.ctx);
+  await h.handlers.agent_settled({ type: "agent_settled", aborted: false }, h.ctx);
+  const first = h.toolResults.find((r) => r.toolCallId === "call-0").content.map((c) => c.text ?? "").join("\n");
+  const second = h.toolResults.find((r) => r.toolCallId === "call-1").content.map((c) => c.text ?? "").join("\n");
+  assert.deepEqual(kills, [{ pid: 102, sig: "SIGKILL" }]);
+  assert.match(first, /TSP stopped process 102 \(node\)/, "first arriving bash result carries the kill message");
+  assert.doesNotMatch(second, /TSP stopped process/, "second bash result gets no kill message");
+  assert.equal(h.notes.filter((n) => /TSP stopped process/.test(n.message)).length, 0);
+});
+
+test("memory ceiling R2: blocked bash call notifies pending kill at settle and subsequent settle kills at once", async () => {
+  const clock = fakeTimerHost();
+  const root = parseProcStat(procLine(100, "pi", 1, "1", 50));
+  const pendingOffender = parseProcStat(procLine(106, "blocked-node", 100, "700", 240));
+  const settleOffender = parseProcStat(procLine(107, "settle-node", 100, "710", 240));
+  let procs = [root];
+  const kills = [];
+  let notesBeforeSettleCmd = -1;
+  let notesAfterSettleKill = -1;
+  const findings = {};
+  Object.defineProperty(findings, "record", {
+    enumerable: true,
+    get() {
+      notesBeforeSettleCmd = h.notes.filter((n) => /TSP stopped process 106/.test(n.message)).length;
+      procs = [root, pendingOffender, settleOffender];
+      clock.tick();
+      notesAfterSettleKill = h.notes.filter((n) => /TSP stopped process 107/.test(n.message)).length;
+      return { stdout: "", stderr: "", code: 0 };
+    },
+  });
+  Object.defineProperty(findings, "next", {
+    enumerable: true,
+    value: { stdout: JSON.stringify({ next: "done", review: "clean", reason: "ok", message: "" }), stderr: "", code: 0 },
+  });
+  const h = offerHarness({
+    env: { TSP_MEMORY_CEILING_MB: "150" },
+    findings,
+    memoryWatcher: {
+      rootPid: 100,
+      readProcs: () => procs,
+      readProc: (pid) => procs.find((p) => p.pid === pid),
+      kill: (pid, sig) => kills.push({ pid, sig }),
+      setInterval: clock.setInterval,
+      clearInterval: clock.clearInterval,
+    },
+  });
+  await h.handlers.before_agent_start({ type: "before_agent_start", messageType: "user", prompt: "haz el TSP" }, h.ctx);
+  await h.handlers.tool_call({ type: "tool_call", toolName: "bash", toolCallId: "blocked-call", input: { command: "rm -rf /" } }, h.ctx);
+  procs = [root, pendingOffender];
+  clock.tick();
+  assert.equal(h.notes.filter((n) => /TSP stopped process/.test(n.message)).length, 0, "kill held while bash call is active");
+  await h.handlers.agent_settled({ type: "agent_settled", aborted: false }, h.ctx);
+  assert.deepEqual(kills, [{ pid: 106, sig: "SIGKILL" }, { pid: 107, sig: "SIGKILL" }]);
+  assert.equal(notesBeforeSettleCmd, 1, "pending kill notified once when settle begins");
+  assert.equal(notesAfterSettleKill, 1, "kill during settle notified immediately");
+  assert.equal(h.notes.filter((n) => /TSP stopped process 106/.test(n.message)).length, 1);
+  assert.equal(h.notes.filter((n) => /TSP stopped process 107/.test(n.message)).length, 1);
+  assert.equal(clock.timers.size, 0);
+});
+
+test("memory ceiling R3: injected process list spares new descendants of a pre-existing process", () => {
+  const clock = fakeTimerHost();
+  const root = parseProcStat(procLine(100, "pi", 1, "1", 50));
+  const bgParent = parseProcStat(procLine(701, "user-bg", 100, "10", 300));
+  const bgChild = parseProcStat(procLine(702, "user-bg-child", 701, "20", 300));
+  const bgGrandchild = parseProcStat(procLine(703, "user-bg-grandchild", 702, "30", 300));
+  let procs = [root, bgParent];
+  const kills = [];
+  const w = createMemoryWatcher({
+    rootPid: 100,
+    ceilingMb: 150,
+    readProcs: () => procs,
+    readProc: (pid) => procs.find((p) => p.pid === pid),
+    kill: (pid, sig) => kills.push({ pid, sig }),
+    setInterval: clock.setInterval,
+    clearInterval: clock.clearInterval,
+  });
+  w.start();
+  procs = [root, bgParent, bgChild, bgGrandchild];
+  clock.tick();
+  w.stop();
+  assert.deepEqual(kills, []);
+});
+
+test("memory ceiling R3: real pre-existing sh that forks a child during the run is spared", { skip: !existsSync("/proc") }, async (t) => {
+  const waitExit = (child) =>
+    child.exitCode !== null || child.signalCode !== null
+      ? Promise.resolve({ code: child.exitCode, signal: child.signalCode })
+      : new Promise((resolve) => child.once("exit", (code, signal) => resolve({ code, signal })));
+  let dir;
+  let sh;
+  let w;
+  let childPid = 0;
+  let childPidFile;
+  let cleaned = false;
+  const cleanup = async () => {
+    if (cleaned) return;
+    cleaned = true;
+    try { w?.stop(); } catch {}
+    if (childPid === 0 && childPidFile && existsSync(childPidFile)) {
+      try { childPid = Number(readFileSync(childPidFile, "utf8").trim()) || 0; } catch {}
+    }
+    if (childPid > 0) try { process.kill(childPid, "SIGKILL"); } catch {}
+    if (sh?.pid !== undefined) {
+      // Kill the whole process group (sh, sleep, and any forked node child) when detached.
+      try { process.kill(-sh.pid, "SIGKILL"); } catch {}
+      if (sh.exitCode === null && sh.signalCode === null) {
+        try { sh.kill("SIGKILL"); } catch {}
+      }
+      await waitExit(sh);
+    }
+    if (dir) try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  };
+  t.after(cleanup);
+  try {
+    dir = mkdtempSync(join(tmpdir(), "tsp-r3-sh-"));
+    const triggerFile = join(dir, "go");
+    childPidFile = join(dir, "child.pid");
+    sh = spawn("sh", [
+      "-c",
+      'i=0; while [ ! -f "$1" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i+1)); done; [ -f "$1" ] || exit 0; "$3" -e "setTimeout(() => process.exit(0), 15000); const b = Buffer.alloc(60 * 1024 * 1024, 1); setInterval(() => { if (b[0] === 0) process.exit(2); }, 500);" & echo $! > "$2"; wait',
+      "sh",
+      triggerFile,
+      childPidFile,
+      process.execPath,
+    ], { stdio: "ignore", detached: true });
+    const kills = [];
+    w = createMemoryWatcher({
+      rootPid: process.pid,
+      ceilingMb: 30,
+      intervalMs: 60,
+      onKill: (ev) => kills.push(ev),
+    });
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(sh.exitCode, null);
+    w.start();
+    writeFileSync(triggerFile, "go");
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      if (childPid === 0 && existsSync(childPidFile)) childPid = Number(readFileSync(childPidFile, "utf8").trim());
+      if (kills.length > 0) break;
+      if (childPid > 0) {
+        const st = readLinuxProcStat(childPid);
+        if (!st) break;
+        if ((st.rssPages * 4096) / (1024 * 1024) > 40) break;
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    await new Promise((r) => setTimeout(r, 300));
+    assert.ok(childPid > 0, "sh forked child during the run");
+    assert.deepEqual(kills, [], "neither pre-existing sh nor its new child may be killed");
+    assert.equal(sh.exitCode, null);
+    assert.equal(sh.signalCode, null);
+    assert.notEqual(readLinuxProcStat(childPid), undefined, "child spawned by pre-existing sh is still alive");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("memory ceiling R4: reparented descendant stays watched while reused pid, unrelated pid 1 child, and ended entry are spared", () => {
+  const clock = fakeTimerHost();
+  const root = parseProcStat(procLine(100, "pi", 1, "1", 50));
+  const seenChild = parseProcStat(procLine(200, "orphan", 100, "10", 50));
+  const seenChild2 = parseProcStat(procLine(202, "replaced", 100, "20", 50));
+  const reparented = parseProcStat(procLine(200, "orphan", 1, "10", 250));
+  const reusedPid = parseProcStat(procLine(202, "other-proc", 1, "99", 250));
+  const unrelated = parseProcStat(procLine(201, "unrelated", 1, "10", 250));
+  let procs = [root];
+  const kills = [];
+  const w = createMemoryWatcher({
+    rootPid: 100,
+    ceilingMb: 150,
+    readProcs: () => procs,
+    readProc: (pid) => procs.find((p) => p.pid === pid),
+    kill: (pid, sig) => kills.push({ pid, sig }),
+    setInterval: clock.setInterval,
+    clearInterval: clock.clearInterval,
+  });
+  w.start();
+  procs = [root, seenChild, seenChild2, unrelated];
+  clock.tick();
+  assert.deepEqual(kills, []);
+  procs = [root, reparented, reusedPid, unrelated];
+  clock.tick();
+  assert.deepEqual(kills, [{ pid: 200, sig: "SIGKILL" }]);
+  // Process 200 ends and its watched entry must be dropped.
+  procs = [root, reusedPid, unrelated];
+  clock.tick();
+  kills.length = 0;
+  procs = [root, reparented, reusedPid, unrelated];
+  clock.tick();
+  assert.deepEqual(kills, [], "ended process entry was dropped and no longer watched");
+  w.stop();
+});
+
+test("memory ceiling R5: stop called from onKill ends that scan without killing remaining offenders", () => {
+  const clock = fakeTimerHost();
+  const root = parseProcStat(procLine(100, "pi", 1, "1", 50));
+  const off1 = parseProcStat(procLine(301, "off1", 100, "10", 250));
+  const off2 = parseProcStat(procLine(302, "off2", 100, "11", 250));
+  let procs = [root];
+  const kills = [];
+  const notices = [];
+  const w = createMemoryWatcher({
+    rootPid: 100,
+    ceilingMb: 150,
+    readProcs: () => procs,
+    readProc: (pid) => procs.find((p) => p.pid === pid),
+    kill: (pid, sig) => kills.push({ pid, sig }),
+    onKill: (ev) => {
+      notices.push(ev);
+      if (ev.pid === 301) w.stop();
+    },
+    setInterval: clock.setInterval,
+    clearInterval: clock.clearInterval,
+  });
+  w.start();
+  procs = [root, off1, off2];
+  clock.tick();
+  assert.deepEqual(kills, [{ pid: 301, sig: "SIGKILL" }]);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].pid, 301);
+  assert.equal(clock.timers.size, 0);
 });
 
 // A repository the offer reads directly, so a change made by a shell command is seen as well as one made through
