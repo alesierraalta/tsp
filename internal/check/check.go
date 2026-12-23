@@ -122,6 +122,9 @@ type Result struct {
 	// A host that reports "open findings" reads them here instead of re-parsing the plan, and it stays empty
 	// whenever the plan was not what this verdict consulted.
 	OpenFindings []string
+	// Submodules names changed gitlinks: they owe nothing as source in this parent, but TSP must run inside
+	// each one. It is additive and stays empty when no submodule changed.
+	Submodules []string
 }
 
 // The closed reason categories a check event reports. They classify why the verdict is what it is;
@@ -238,12 +241,24 @@ func Run(cwd string, d Deps) (res Result) {
 	root := ""
 	// The plan document, when this verdict is the plan's: the open findings a host reports are its rows.
 	planBody := ""
+	var changedSubmodules []string
 	// The measurement rides the same deferred read as the gate: the verdict is final first, then its
 	// content-free shape is derived from what Run already computed. It never changes Exit or Text.
 	defer func() {
 		res = applyGate(res, decision)
 		res = measure(root, d, res)
 		res.OpenFindings = openFindingRows(planBody)
+		if len(changedSubmodules) > 0 {
+			res.Submodules = append([]string(nil), changedSubmodules...)
+			for _, sub := range changedSubmodules {
+				line := "submodule " + sub + " changed and is not covered in this repository: TSP must run inside it"
+				if strings.TrimSpace(res.Text) == "" {
+					res.Text = line
+				} else {
+					res.Text = strings.TrimRight(res.Text, "\n") + "\n" + line
+				}
+			}
+		}
 	}()
 	rootOut, err := d.Git(cwd, "rev-parse", "--show-toplevel")
 	root = strings.TrimSpace(rootOut)
@@ -292,10 +307,11 @@ func Run(cwd string, d Deps) (res Result) {
 	if d.Base != "" && (len(d.Paths) > 0 || d.PlanPath != "") {
 		return Result{Exit: 2, ReasonCode: ReasonError, Text: warn + "--base checks a commit range: --paths and a plan file answer for the working tree, so neither combines with it. --no-test-needed does, because a range can warrant no test too: it records the waiver the commit carries"}
 	}
-	statusOut, all, err := d.changedPaths(root)
+	changes, err := d.changedPaths(root)
 	if err != nil {
 		return Result{ReasonCode: ReasonError, Text: warn + err.Error()}
 	}
+	all, deleted, touchedSubmodules := changes.Paths, changes.Deleted, changes.Submodules
 	scope := ""
 	if d.Base != "" {
 		scope = "base " + d.Base + ": "
@@ -311,24 +327,39 @@ func Run(cwd string, d Deps) (res Result) {
 		if err != nil || sha == "" {
 			return Result{Exit: 2, ReasonCode: ReasonError, Text: warn + "--since " + d.Since + " is not a commit in this repository: name a ref that resolves"}
 		}
-		// The range is read with its statuses: a work unit that deletes a test did not bring one, and
-		// counting the path alone would answer "a test was added or changed" for the opposite change.
-		out, err := d.Git(root, "diff", "--name-status", "-z", sha, "--")
+		// The range is read raw with its modes: a deleted production file is changed, both sides of a
+		// rename count, and a changed gitlink is classified before ordinary production source.
+		out, err := d.Git(root, "diff", "--raw", "-z", "--no-renames", sha, "--")
 		if err != nil {
 			return Result{Exit: 2, ReasonCode: ReasonError, Text: warn + "--since " + d.Since + " could not be read: " + err.Error()}
 		}
-		fields := strings.Split(out, "\x00")
-		for i := 0; i+1 < len(fields); i += 2 {
-			status, path := fields[i], fields[i+1]
-			if path != "" && !strings.HasPrefix(status, "D") {
-				all = append(all, path)
-			}
+		sinceChanges := gate.ParseDiff(out)
+		all = append(all, sinceChanges.Paths...)
+		deleted = append(deleted, sinceChanges.Deleted...)
+		touchedSubmodules = append(touchedSubmodules, sinceChanges.Submodules...)
+	}
+	deletedSet := map[string]bool{}
+	for _, p := range deleted {
+		deletedSet[filepath.ToSlash(filepath.Clean(p))] = true
+	}
+	subSet := map[string]bool{}
+	for _, p := range touchedSubmodules {
+		if p != "" && !subSet[p] {
+			subSet[p] = true
+			changedSubmodules = append(changedSubmodules, p)
+		}
+	}
+	sort.Strings(changedSubmodules)
+	candidate := make([]string, 0, len(all))
+	for _, p := range all {
+		if !deletedSet[filepath.ToSlash(filepath.Clean(p))] {
+			candidate = append(candidate, p)
 		}
 	}
 	var files []string
 	seen := map[string]bool{}
 	for _, p := range all {
-		if gate.IsProductionSource(p) && !seen[p] {
+		if gate.IsProductionSource(p) && !subSet[p] && !seen[p] {
 			seen[p] = true
 			files = append(files, p)
 		}
@@ -340,7 +371,7 @@ func Run(cwd string, d Deps) (res Result) {
 		return Result{Exit: 2, Files: files, ReasonCode: ReasonError, Text: warn + "--no-test-needed applies only without a plan: " + planRelPath + " is this change's record"}
 	}
 	if len(d.Paths) > 0 {
-		res := scopedVerdict(cwd, root, files, all, deletedPaths(statusOut), d)
+		res := scopedVerdict(cwd, root, files, all, deleted, d)
 		res.Text = warn + res.Text
 		return res
 	}
@@ -377,7 +408,7 @@ func Run(cwd string, d Deps) (res Result) {
 			return res
 		}
 		if d.RedCheck == nil {
-			suite, runner, base, candidate := d.Suite, d.SuiteRunner, d.Base, all
+			suite, runner, base, candidate := d.Suite, d.SuiteRunner, d.Base, candidate
 			if base == "" {
 				// A work unit's own start commit is the tree its test must fail against: judging the test
 				// against HEAD would read the code and the test it already contains as never apart.
@@ -392,7 +423,7 @@ func Run(cwd string, d Deps) (res Result) {
 	}
 	if planErr != nil {
 		if d.RedCheck == nil {
-			suite, runner, base, candidate := d.Suite, d.SuiteRunner, d.Base, all
+			suite, runner, base, candidate := d.Suite, d.SuiteRunner, d.Base, candidate
 			if base == "" {
 				base = d.Since
 			}
@@ -472,20 +503,20 @@ func openFindingRows(doc string) []string {
 }
 
 // changedPaths reads the candidate: the commit range when Base names one, the working tree otherwise.
-// It returns the porcelain reading for the callers that need deletions, and the changed names.
-func (d Deps) changedPaths(root string) (statusOut string, names []string, err error) {
+// It returns every changed path, the deleted ones, and changed gitlinks, which are reported separately.
+func (d Deps) changedPaths(root string) (gate.ChangeSet, error) {
 	if d.Base != "" {
-		out, diffErr := d.Git(root, "diff", "--name-only", "-z", "--no-renames", d.Base+"...HEAD")
+		out, diffErr := d.Git(root, "diff", "--raw", "-z", "--no-renames", d.Base+"...HEAD")
 		if diffErr != nil {
-			return "", nil, errors.New("git diff failed for --base " + d.Base + ": nothing to check")
+			return gate.ChangeSet{}, errors.New("git diff failed for --base " + d.Base + ": nothing to check")
 		}
-		return "", splitNUL(out), nil
+		return gate.ParseDiff(out), nil
 	}
-	statusOut, statusErr := d.Git(root, "status", "--porcelain", "-z", "-uall")
+	statusOut, statusErr := d.Git(root, "status", "--porcelain=v2", "-z", "--untracked-files=all", "--no-renames")
 	if statusErr != nil {
-		return "", nil, errors.New("git status failed: nothing to check")
+		return gate.ChangeSet{}, errors.New("git status failed: nothing to check")
 	}
-	return statusOut, gate.ParsePorcelain(statusOut), nil
+	return gate.ParsePorcelainChanges(statusOut), nil
 }
 
 // splitNUL reads a -z listing: git separates the names with NUL bytes and never quotes them.
@@ -568,10 +599,14 @@ func scopedVerdict(cwd, root string, changed, all, deleted []string, d Deps) Res
 		return Result{Files: in, ReasonCode: ReasonWaived, Waiver: true, Text: line + "\nthis change needs no new test (waived: " + reason + ")"}
 	}
 	var tests []string
+	deletedSet := map[string]bool{}
+	for _, p := range deleted {
+		deletedSet[filepath.ToSlash(filepath.Clean(p))] = true
+	}
 	for _, p := range all {
 		// The rule is the bench's, not a copy: this file already depends on internal/bench for
 		// RedCheck, and a second definition would let the two answers drift apart.
-		if bench.IsTestFile(p) {
+		if bench.IsTestFile(p) && !deletedSet[filepath.ToSlash(filepath.Clean(p))] {
 			tests = append(tests, p)
 		}
 	}
@@ -667,29 +702,6 @@ func repositoryPrefix(cwd, root string) (string, bool) {
 		return "", false
 	}
 	return rel, true
-}
-
-// deletedPaths reads the names `git status --porcelain -z -uall` reports as gone from the tree,
-// which gate.ParsePorcelain drops: deletions, and the source of a rename or copy, which -z prints as
-// the field after its entry. Such a name has nothing on disk, but a --paths value that spells one
-// names part of this change, not a mistyped path.
-func deletedPaths(raw string) []string {
-	var out []string
-	fields := strings.Split(raw, "\x00")
-	for i := 0; i < len(fields); i++ {
-		entry := fields[i]
-		if len(entry) < 4 {
-			continue
-		}
-		if strings.ContainsRune(entry[:2], 'D') {
-			out = append(out, entry[3:])
-		}
-		if strings.ContainsAny(entry[:2], "RC") && i+1 < len(fields) {
-			i++
-			out = append(out, fields[i])
-		}
-	}
-	return out
 }
 
 // witnessVerdict is the reading without a plan: test-strategy 0.7 writes none, so the tests are what the

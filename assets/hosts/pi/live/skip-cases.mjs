@@ -7,11 +7,13 @@
 //     node assets/hosts/pi/live/skip-cases.mjs
 // SKIP scenarios (a-i): a production change must end with TSP offered, run, or visibly owed in the status line.
 //   "SKIPPED" means none of those happened by the end of the scenario. NOISE scenarios (j-p): TSP must not be asked
-//   or run; every offer, run or loop continuation beyond the scenario's own setup is a false question.
+//   or run; every offer, run or loop continuation beyond the scenario's own setup is a false question. #773 cases
+//   contain a deleted or renamed production file (q-s), a submodule edit reported once without an offer (t), and
+//   deleting only tests or documentation staying quiet (u-v).
 // One line per scenario with the observed effects (offers, isolated runs, in-session runs, loop continuations,
 // status line, check calls), then a total. Not part of `go test` or CI: it drives a real Pi.
 import { execFileSync } from "node:child_process";
-import { rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   sandbox, runRpc, runJson, offers, statuses, tspRuns, isolatedRuns, checks, readLines,
@@ -42,6 +44,7 @@ const effects = (r) => ({
   statuses: statuses(r).filter((s) => typeof s === "string"),
   lastStatus: statuses(r).filter((s) => typeof s === "string").pop(),
   checks: checks(r),
+  notices: r.ui.filter((u) => u.method === "notify").map((u) => String(u.message ?? u.title ?? "")),
   settled: r.settled,
   users: r.users.map((u) => u.slice(0, 48)),
 });
@@ -189,6 +192,52 @@ const SCENARIOS = [
       ...fillers,
     ],
     prompts: ["haz el TSP"] },
+
+  // --- #773: deleted/renamed source, submodule reporting, quiet test/doc deletions --------
+  { name: "q: an uncommitted production file deletion is offered like an edit (#773)",
+    kind: "skip",
+    script: [{ tool: "bash", args: { command: "rm src/add.js" } }, text()],
+    prompts: ["delete the source"], answer: () => "No",
+    notSkipped: (r) => offers(r).length > 0 || isolatedRuns(r) > 0 || owedVisible(r) },
+  { name: "r: a committed production file deletion is offered like an edit (#773)",
+    kind: "skip",
+    script: [{ tool: "bash", args: { command: "rm src/add.js && git add -A && git commit -qm delete" } }, text()],
+    prompts: ["delete and commit the source"], answer: () => "No",
+    notSkipped: (r) => offers(r).length > 0 || isolatedRuns(r) > 0 || owedVisible(r) },
+  { name: "s: a committed production rename is offered like an edit (#773)",
+    kind: "skip",
+    script: [{ tool: "bash", args: { command: "git mv src/add.js src/renamed.js && git commit -qm rename" } }, text()],
+    prompts: ["rename and commit the source"], answer: () => "No",
+    notSkipped: (r) => offers(r).length > 0 || isolatedRuns(r) > 0 || owedVisible(r) },
+  { name: "t: a submodule edit is reported once and never offered in the parent (#773)",
+    kind: "noise", allow: 0,
+    setup: ({ repo, dir }) => {
+      const git = (at, ...args) => execFileSync("git", ["-C", at, "-c", "user.email=live@example.test", "-c", "user.name=live", "-c", "protocol.file.allow=always", ...args], { stdio: "ignore" });
+      const lib = join(dir, "lib");
+      mkdirSync(lib, { recursive: true });
+      git(lib, "init", "-q", "-b", "main");
+      writeFileSync(join(lib, "lib.txt"), "v1\n");
+      git(lib, "add", "lib.txt");
+      git(lib, "commit", "-qm", "v1");
+      git(repo, "submodule", "add", lib, "vendor/lib");
+      git(repo, "commit", "-qm", "add submodule");
+    },
+    script: [
+      { tool: "bash", args: { command: "echo changed > vendor/lib/lib.txt" } }, text("edited the submodule"),
+      text("still the same submodule state"),
+    ],
+    prompts: ["edit inside the submodule", "anything else?"], answer: () => "No",
+    require: (r) => r.ui.filter((u) => u.method === "notify" && /vendor\/lib/.test(String(u.message ?? u.title ?? "")) && /TSP must run inside it/.test(String(u.message ?? u.title ?? ""))).length === 1 },
+  { name: "u: deleting only a test file stays quiet (#773)",
+    kind: "noise", allow: 0,
+    files: { "tests/only.test.js": "export const t = 1;\n" },
+    script: [{ tool: "bash", args: { command: "rm tests/only.test.js" } }, text()],
+    prompts: ["delete the test"] },
+  { name: "v: deleting only a documentation file stays quiet (#773)",
+    kind: "noise", allow: 0,
+    files: { "docs/guide.md": "# guide\n" },
+    script: [{ tool: "bash", args: { command: "rm docs/guide.md" } }, text()],
+    prompts: ["delete the doc"] },
 ];
 
 const filter = process.argv[2];
@@ -218,11 +267,13 @@ for (const c of SCENARIOS.filter((x) => !filter || x.name.includes(filter))) {
   } else {
     const activity = e.offers + e.isolated + e.inSession + e.continuations;
     const fq = Math.max(0, activity - (c.allow ?? 0));
-    verdict = fq === 0 ? "clean" : `FALSE QUESTIONS x${fq}`;
+    const required = c.require === undefined || c.require(r);
+    verdict = !required ? "REPORT MISSING" : fq === 0 ? "clean" : `FALSE QUESTIONS x${fq}`;
+    if (!required) falseQuestions += 1;
     falseQuestions += fq;
   }
   console.log(`${verdict.padEnd(20)} ${c.name}`);
-  console.log(`                     offers=${e.offers} isolated-runs=${e.isolated} in-session-runs=${e.inSession} loop-continuations=${e.continuations} statuses=${JSON.stringify(e.statuses)} last-status=${JSON.stringify(e.lastStatus)} check-calls=${e.checks} settled=${e.settled}`);
+  console.log(`                     offers=${e.offers} isolated-runs=${e.isolated} in-session-runs=${e.inSession} loop-continuations=${e.continuations} statuses=${JSON.stringify(e.statuses)} last-status=${JSON.stringify(e.lastStatus)} notices=${e.notices.length} check-calls=${e.checks} settled=${e.settled}`);
   console.log(`                     users=${JSON.stringify(e.users)}`);
   rmSync(sb.dir, { recursive: true, force: true });
 }

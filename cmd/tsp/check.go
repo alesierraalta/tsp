@@ -148,8 +148,9 @@ func printCheckVerdict(res check.Result) int {
 		// OpenFindings is the plan's own open rows, so a host that reports "open findings" reads them from here
 		// instead of re-parsing the plan; a verdict that consulted no plan carries no field at all.
 		OpenFindings []string `json:"open_findings,omitempty"`
+		Submodules   []string `json:"submodules,omitempty"`
 		Exit         int      `json:"exit"`
-	}{Decision: res.Gate, Reason: res.Reason, Exit: res.Exit, OpenFindings: res.OpenFindings, Unjudgeable: res.Unjudgeable}
+	}{Decision: res.Gate, Reason: res.Reason, Exit: res.Exit, OpenFindings: res.OpenFindings, Submodules: res.Submodules, Unjudgeable: res.Unjudgeable}
 	if res.Unjudgeable {
 		// The cause alone, never the verdict text around it: a host reads why the suite could not be judged.
 		verdict.Detail = strings.TrimSpace(res.Cause)

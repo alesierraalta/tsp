@@ -139,13 +139,13 @@ func TestParsePorcelain(t *testing.T) {
 		raw  string
 		want []string
 	}{
-		{"rename skips the old path and keeps the new name", porcelain("R  src/c.ts", "src/a.ts"), []string{"src/c.ts"}},
-		{"deletion is excluded", porcelain(" D src/b.ts", " M src/a.ts"), []string{"src/a.ts"}},
+		{"rename keeps both paths", porcelain("R  src/c.ts", "src/a.ts"), []string{"src/c.ts", "src/a.ts"}},
+		{"deletion is included", porcelain(" D src/b.ts", " M src/a.ts"), []string{"src/b.ts", "src/a.ts"}},
 		{"short fields are ignored", porcelain("??", " M src/a.ts", "x"), []string{"src/a.ts"}},
 		{"paths with spaces are raw, not quoted", porcelain("?? src/with space.ts"), []string{"src/with space.ts"}},
 		{"trailing NUL yields no phantom entry", porcelain(" M src/a.ts") + "\x00", []string{"src/a.ts"}},
 		{"empty status yields nothing", "", []string{}},
-		{"copy also skips its source field", porcelain("C  src/d.ts", "src/a.ts", "?? src/e.ts"), []string{"src/d.ts", "src/e.ts"}},
+		{"copy also keeps its source field", porcelain("C  src/d.ts", "src/a.ts", "?? src/e.ts"), []string{"src/d.ts", "src/a.ts", "src/e.ts"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

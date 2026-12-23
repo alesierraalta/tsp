@@ -70,6 +70,43 @@ func TestSinceDoesNotCountADeletedTestAsTheTestItBrought(t *testing.T) {
 	}
 }
 
+// A committed production deletion is part of the work unit and owes the same witness as an edit.
+func TestSinceCountsADeletedProductionFile(t *testing.T) {
+	f := &fakeRepo{
+		root:     "/repo",
+		status:   "",
+		diff:     ":100644 000000 1111111111111111111111111111111111111111 0000000000000000000000000000000000000000 D\x00internal/x.go\x00",
+		existing: []string{"internal/x.go"},
+	}
+	res := scopedRun(f, "BASE", "internal/x.go")
+	if res.Exit != 1 || !strings.Contains(res.Text, "internal/x.go") || !strings.Contains(res.Text, noWitnessDebt) {
+		t.Fatalf("a deleted production file owes one: exit=%d text=%q", res.Exit, res.Text)
+	}
+}
+
+// A rename in the range counts both names: git's rename record must not misalign the pair loop.
+func TestSinceCountsBothNamesOfARename(t *testing.T) {
+	f := &fakeRepo{
+		root:     "/repo",
+		status:   "",
+		diff:     "R100\x00internal/old.go\x00internal/new.go\x00",
+		existing: []string{"internal/new.go"},
+	}
+	res := scopedRun(f, "BASE", "internal/old.go", "internal/new.go")
+	if res.Exit != 1 {
+		t.Fatalf("a renamed source file owes one: exit=%d text=%q", res.Exit, res.Text)
+	}
+	for _, want := range []string{"internal/old.go", "internal/new.go"} {
+		if !strings.Contains(res.Text, want) {
+			t.Fatalf("text missing %q:\n%s", want, res.Text)
+		}
+	}
+	oldOnly := scopedRun(f, "BASE", "internal/old.go")
+	if oldOnly.Exit != 1 || !strings.Contains(oldOnly.Text, "internal/old.go") {
+		t.Fatalf("the old name of a rename is changed too: exit=%d text=%q", oldOnly.Exit, oldOnly.Text)
+	}
+}
+
 // Without --since a clean tree keeps its old answer exactly: this is what every standalone caller,
 // hook and CI run still gets, and no Gentle-only reading may leak into it.
 func TestWithoutSinceACleanTreeStillAnswersNothingChanged(t *testing.T) {

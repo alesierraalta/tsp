@@ -323,6 +323,131 @@ func TestCoverageF6ForeignGitEnvDoesNotAffectLoad(t *testing.T) {
 	}
 }
 
+func TestCoverageDeletionRenameAndSubmoduleReporting(t *testing.T) {
+	d := covRepo(t, map[string]string{"a.go": "package cov\n\nfunc A() int { return 1 }\n", "b.go": "package cov\n\nfunc B() int { return 1 }\n"})
+	put(t, d, "a.go", "package cov\n\nfunc A() int { return 2 }\n")
+	covCommitAll(t, d, "feat a")
+	findings.Record(d, "", "", time.Minute)
+
+	// A committed production deletion is uncovered like any other production change.
+	_ = os.Remove(filepath.Join(d, "b.go"))
+	covCommitAll(t, d, "delete b")
+	ans, code := askCoverage(t, d, "")
+	if code != findings.ExitNotCovered || !slices.Equal(ans.UncoveredFiles, []string{"b.go"}) {
+		t.Fatalf("committed deletion: exit=%d ans=%+v", code, ans)
+	}
+	if len(ans.Submodules) != 0 || strings.Contains(ans.Text(), "TSP must run inside it") {
+		t.Fatalf("delete without submodule must not report one: %+v", ans)
+	}
+
+	// A committed production rename counts both its names.
+	dRen := covRepo(t, map[string]string{"a.go": "package cov\n\nfunc A() int { return 1 }\n"})
+	put(t, dRen, "a.go", "package cov\n\nfunc A() int { return 2 }\n")
+	covCommitAll(t, dRen, "feat a")
+	findings.Record(dRen, "", "", time.Minute)
+	command(t, dRen, "git", "mv", "a.go", "b.go")
+	covCommitAll(t, dRen, "rename a to b")
+	ans, code = askCoverage(t, dRen, "")
+	if code != findings.ExitNotCovered || !slices.Equal(ans.UncoveredFiles, []string{"a.go", "b.go"}) {
+		t.Fatalf("committed rename: exit=%d ans=%+v", code, ans)
+	}
+
+	// Uncommitted deletion and rename are listed as uncommitted production changes.
+	dUn := covRepo(t, map[string]string{
+		"a.go": "package cov\n\nfunc A() int { return 1 }\n",
+		"b.go": "package cov\n\nfunc B() int { return 1 }\n",
+	})
+	put(t, dUn, "a.go", "package cov\n\nfunc A() int { return 2 }\n")
+	covCommitAll(t, dUn, "feat a")
+	findings.Record(dUn, "", "", time.Minute)
+	_ = os.Remove(filepath.Join(dUn, "b.go"))
+	ans, code = askCoverage(t, dUn, "")
+	if code != findings.ExitCovered || !slices.Equal(ans.UncommittedFiles, []string{"b.go"}) {
+		t.Fatalf("uncommitted deletion: exit=%d ans=%+v", code, ans)
+	}
+
+	// A committed submodule move is reported, never counted as production source.
+	sub := t.TempDir()
+	command(t, sub, "git", "init", "-q", "-b", "main")
+	command(t, sub, "git", "config", "user.email", "t@t")
+	command(t, sub, "git", "config", "user.name", "t")
+	put(t, sub, "f.txt", "v1\n")
+	s1 := covCommitAll(t, sub, "v1")
+	put(t, sub, "f.txt", "v2\n")
+	s2 := covCommitAll(t, sub, "v2")
+	dSub := covRepo(t, map[string]string{"z.go": "package cov\n\nfunc Z() int { return 1 }\n"})
+	command(t, dSub, "git", "update-index", "--add", "--cacheinfo", "160000,"+s1+",vendor/lib")
+	command(t, dSub, "git", "clone", "-q", sub, "vendor/lib")
+	command(t, dSub, "git", "-C", "vendor/lib", "checkout", "-q", s1)
+	command(t, dSub, "git", "commit", "-qm", "add submodule")
+	put(t, dSub, "z.go", "package cov\n\nfunc Z() int { return 2 }\n")
+	covCommitAll(t, dSub, "feat z")
+	findings.Record(dSub, "", "", time.Minute)
+	command(t, dSub, "git", "update-index", "--add", "--cacheinfo", "160000,"+s2+",vendor/lib")
+	command(t, dSub, "git", "commit", "-qm", "move submodule")
+	ans, code = askCoverage(t, dSub, "")
+	if code != findings.ExitCovered || !slices.Equal(ans.UncoveredFiles, []string{}) {
+		t.Fatalf("submodule move left production coverage unchanged: exit=%d ans=%+v", code, ans)
+	}
+	if !slices.Equal(ans.Submodules, []string{"vendor/lib"}) {
+		t.Fatalf("submodule move not reported: %+v", ans)
+	}
+	if !strings.Contains(ans.Text(), "vendor/lib") || !strings.Contains(ans.Text(), "TSP must run inside it") {
+		t.Fatalf("submodule line missing: %q", ans.Text())
+	}
+
+	// An uncommitted dirty submodule is reported but stays out of uncommitted production files.
+	dDirty := t.TempDir()
+	t.Setenv("TSP_HOME", t.TempDir())
+	command(t, dDirty, "git", "init", "-q", "-b", "main")
+	command(t, dDirty, "git", "config", "user.email", "t@t")
+	command(t, dDirty, "git", "config", "user.name", "t")
+	put(t, dDirty, "go.mod", "module example.com/cov\n\ngo 1.22\n")
+	put(t, dDirty, "a.go", "package cov\n\nfunc A() int { return 1 }\n")
+	command(t, dDirty, "git", "add", "go.mod", "a.go")
+	command(t, dDirty, "git", "update-index", "--add", "--cacheinfo", "160000,"+s1+",vendor/lib")
+	command(t, dDirty, "git", "clone", "-q", sub, "vendor/lib")
+	command(t, dDirty, "git", "-C", "vendor/lib", "checkout", "-q", s1)
+	command(t, dDirty, "git", "commit", "-qm", "base")
+	command(t, dDirty, "git", "switch", "-q", "-c", "feat")
+	put(t, dDirty, "a.go", "package cov\n\nfunc A() int { return 2 }\n")
+	covCommitAll(t, dDirty, "feat a")
+	findings.Record(dDirty, "", "", time.Minute)
+	command(t, dDirty, "git", "update-index", "--add", "--cacheinfo", "160000,"+s2+",vendor/lib")
+	ans, code = askCoverage(t, dDirty, "")
+	if code != findings.ExitCovered {
+		t.Fatalf("dirty submodule must not decide committed coverage: exit=%d ans=%+v", code, ans)
+	}
+	if !slices.Equal(ans.Submodules, []string{"vendor/lib"}) {
+		t.Fatalf("dirty submodule not reported: %+v", ans)
+	}
+	if slices.Contains(ans.UncommittedFiles, "vendor/lib") {
+		t.Fatalf("submodule path must not be counted as production source: %v", ans.UncommittedFiles)
+	}
+
+	// Untouched submodules stay silent.
+	dClean := t.TempDir()
+	t.Setenv("TSP_HOME", t.TempDir())
+	command(t, dClean, "git", "init", "-q", "-b", "main")
+	command(t, dClean, "git", "config", "user.email", "t@t")
+	command(t, dClean, "git", "config", "user.name", "t")
+	put(t, dClean, "go.mod", "module example.com/cov\n\ngo 1.22\n")
+	put(t, dClean, "z.go", "package cov\n\nfunc Z() int { return 1 }\n")
+	command(t, dClean, "git", "add", "go.mod", "z.go")
+	command(t, dClean, "git", "update-index", "--add", "--cacheinfo", "160000,"+s1+",vendor/lib")
+	command(t, dClean, "git", "clone", "-q", sub, "vendor/lib")
+	command(t, dClean, "git", "-C", "vendor/lib", "checkout", "-q", s1)
+	command(t, dClean, "git", "commit", "-qm", "base")
+	command(t, dClean, "git", "switch", "-q", "-c", "feat")
+	put(t, dClean, "z.go", "package cov\n\nfunc Z() int { return 2 }\n")
+	covCommitAll(t, dClean, "feat z")
+	findings.Record(dClean, "", "", time.Minute)
+	ans, code = askCoverage(t, dClean, "")
+	if code != findings.ExitCovered || len(ans.Submodules) != 0 || strings.Contains(ans.Text(), "TSP must run inside it") {
+		t.Fatalf("untouched submodule must stay silent: exit=%d ans=%+v", code, ans)
+	}
+}
+
 func TestCoverageF7SubmoduleIgnoredConfigDoesNotHideBump(t *testing.T) {
 	sub := t.TempDir()
 	command(t, sub, "git", "init", "-q", "-b", "main")
@@ -343,8 +468,14 @@ func TestCoverageF7SubmoduleIgnoredConfigDoesNotHideBump(t *testing.T) {
 	command(t, d, "git", "commit", "-qm", "bump submodule")
 
 	ans, code := askCoverage(t, d, "")
-	if code != findings.ExitNotCovered || !slices.Equal(ans.UncoveredFiles, []string{"sub.go"}) {
-		t.Fatalf("F7 submodule bump hidden by diff.ignoreSubmodules: exit=%d ans=%+v", code, ans)
+	if code != findings.ExitNothingToCover || ans.State != findings.CoverageNothingToCover || len(ans.UncoveredFiles) != 0 {
+		t.Fatalf("F7 a gitlink is not production source in the parent: exit=%d ans=%+v", code, ans)
+	}
+	if !slices.Equal(ans.Submodules, []string{"sub.go"}) {
+		t.Fatalf("F7 submodule bump must be reported even under diff.ignoreSubmodules: got %v", ans.Submodules)
+	}
+	if !strings.Contains(ans.Text(), "sub.go") || !strings.Contains(ans.Text(), "TSP must run inside it") {
+		t.Fatalf("F7 submodule line missing: %q", ans.Text())
 	}
 }
 
