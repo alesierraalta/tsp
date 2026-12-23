@@ -31,8 +31,9 @@ func piAgent(ctx context.Context, ws string, key Key, opts Options) (AgentResult
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	started := time.Now()
-	err := runBounded(cmd)
+	resources, err := runBoundedMeasured(cmd)
 	ar := parsePiStream(bytes.NewReader(out.Bytes()), runnerSkillScope(RunnerPi, ws, opts.ConfigDir))
+	ar.Resources = resources
 	// Pi's stream carries no duration; the run's own clock is the only measure of it.
 	ar.DurationMS = time.Since(started).Milliseconds()
 	ar.Raw = tail(out.String(), 64*1024) + "\n--- stderr ---\n" + tail(errb.String(), 4*1024)
@@ -92,6 +93,7 @@ type piEvent struct {
 	ID                    string          `json:"id"`
 	ToolName              string          `json:"toolName"`
 	Args                  json.RawMessage `json:"args"`
+	Result                json.RawMessage `json:"result"`
 	AssistantMessageEvent struct {
 		Type     string        `json:"type"`
 		ToolCall piContentPart `json:"toolCall"`
@@ -102,6 +104,7 @@ type piEvent struct {
 		Usage        *piUsage        `json:"usage"`
 		StopReason   string          `json:"stopReason"`
 		ErrorMessage string          `json:"errorMessage"`
+		DurationMS   *int64          `json:"durationMs"`
 	} `json:"message"`
 }
 
@@ -148,11 +151,28 @@ func parsePiStream(r io.Reader, scope skillScope) AgentResult {
 			if out.SessionID == "" {
 				out.SessionID = ev.ID
 			}
-		case "agent_start", "agent_end", "agent_settled", "turn_start", "message_start", "tool_execution_update", "tool_execution_end":
+		case "agent_start", "agent_end", "agent_settled", "turn_start", "message_start", "tool_execution_update":
 			reads.markRecognized()
 		case "tool_execution_start":
 			reads.markRecognized()
 			reads.addToolCall(ev.ToolName, ev.Args)
+			out.Profile.recordToolCall(ev.ToolName)
+		case "tool_execution_end":
+			reads.markRecognized()
+			var tr struct {
+				IsError *bool `json:"isError"`
+			}
+			if len(ev.Result) > 0 {
+				_ = json.Unmarshal(ev.Result, &tr)
+			}
+			out.Profile.toolResult(tr.IsError != nil, tr.IsError != nil && *tr.IsError)
+		case "compaction_end":
+			reads.markRecognized()
+			// A compaction_end carries a result only when the compaction succeeded; an aborted or
+			// failed one has no result, so only a result counts.
+			if len(ev.Result) > 0 && string(ev.Result) != "null" {
+				out.Profile.recordCompaction()
+			}
 		case "message_update":
 			reads.markRecognized()
 			if ev.AssistantMessageEvent.Type == "toolcall_end" {
@@ -166,6 +186,7 @@ func parsePiStream(r io.Reader, scope skillScope) AgentResult {
 			if ev.Message.Role != "assistant" {
 				continue
 			}
+			out.Profile.recordToolCalls()
 			for _, part := range ev.Message.Content {
 				if part.Type == "toolCall" {
 					reads.addToolCall(part.Name, part.Arguments)
@@ -175,6 +196,10 @@ func parsePiStream(r io.Reader, scope skillScope) AgentResult {
 			if u != nil {
 				out.CostUSD += u.Cost.Total
 				out.Tokens.Add(Tokens{Recorded: true, Input: u.Input, Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite, Reasoning: u.Reasoning})
+				out.Profile.recordPeak(u.Input + u.CacheRead + u.CacheWrite)
+			}
+			if ev.Message.DurationMS != nil {
+				out.Profile.addAPI(float64(*ev.Message.DurationMS) / 1000)
 			}
 			if ev.Message.StopReason == "error" || ev.Message.StopReason == "aborted" {
 				out.IsError = true
@@ -189,6 +214,10 @@ func parsePiStream(r io.Reader, scope skillScope) AgentResult {
 				out.Result = text
 			}
 		}
+	}
+	// A pi stream marks compactions with a compaction_end event; a parsed stream without one records zero.
+	if out.Profile.Compactions == nil {
+		out.Profile.Compactions = new(int)
 	}
 	out.SkillReads = reads.result(sc.Err())
 	return out

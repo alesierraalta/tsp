@@ -301,6 +301,52 @@ rescore` re-reads each run's `transcript-<n>.jsonl.gz` files and fills in the us
 recorded, writing only under `<results>/rescored/`; a run whose transcript is missing or unreadable
 stays not recorded.
 
+Each `result.json` also carries a `profile`, what the run's own stream reported about its model
+calls and tool use: `time_to_first_token_seconds` and `api_time_seconds` (the claude result event
+reports `ttft_ms` and `duration_api_ms`; pi sums the duration each assistant message reports and
+its stream has no first-token timestamp), `peak_context_tokens`, the largest prompt of one model
+call — input plus cache read plus cache write of a single assistant message, each message id counted
+once — `tool_calls` by tool name, `tool_errors`, how many tool results the stream marked as errors,
+and `compactions` (claude marks them with a system event of subtype `compact_boundary`; pi with a
+`compaction_end` that carries a result, not an aborted or failed one — a parsed stream of either
+runner without a marker records zero). codex records tool calls by item type only and agy by tool
+name only; a runner that does not expose a field leaves it out, never zero. Over retries, sessions
+and rounds the counts add up, peak context takes the maximum, time to first token keeps the first
+attempt that has one, and API time adds up. The aggregate's `profile` rolls the cases up —
+`tool_calls` totals by tool, median and maximum peak context, median time to first token, each
+with how many runs recorded it — and `summary.md` prints them in a Run profile section. `bench
+rescore` recovers the profile from kept transcripts the same way it recovers tokens.
+
+Each `result.json` also carries a `resources` reading of the agent's process tree, on Linux only:
+`peak_rss_bytes`, the highest sum of the live tree's resident set seen while the run was sampled
+(every 250 ms; shared pages count once per process, so the sum is an upper estimate), and
+`cpu_seconds`, user plus system of the finished command from its rusage, which folds in every
+descendant it waited for — a detached process the command never waited for is missed. The tree is
+identified by the run mark every process it started inherits, so the harness's own process and other
+concurrent runs are never counted. Every other platform, and a run whose `/proc` cannot be read,
+leaves both fields out, never zero. Over retries, sessions and rounds the peak takes the maximum and
+CPU seconds add up. The aggregate's `resources` rolls the cases up — median and maximum peak RSS,
+total and median CPU seconds, each with how many runs recorded it — and `summary.md` prints them in
+the Run profile section beside the `machine` the reading ran on: CPU count, total memory and the
+load average at its start, because a loaded machine makes seconds incomparable. `bench rescore`
+keeps what the original run recorded.
+
+Each `result.json` also carries a `phases` breakdown of where the case-run's time went:
+`queue_wait_seconds` (from scheduling to the unit's start), `scaffold_seconds` (including its suite
+run), `agent_seconds`, `retry_wait_seconds`, `catch_check_seconds`, `scoring_seconds`, and
+`total_seconds` (the unit's own time from start to finish, excluding queue wait). Each field is a
+pointer: a rescored or older result has no phases, so the field is absent, never zero. Over retries,
+sessions and rounds the phases add into the same fields. Whatever the total holds that no named
+phase covers is shown as `other`, so the named phases always add up to the total. The result also
+carries `retries`: how many attempts were retried and the cause of each (`timeout`, `exit status`,
+`error result`, `provider error`, `connection error`, or a bare `error`). The aggregate's `time`
+rolls the cases up — wall clock, effective parallelism (the sum of unit totals without queue wait,
+divided by the wall clock), concurrency used, median/p90/maximum of unit total and agent seconds
+(p90 is the nearest rank: the smallest value at least 90% of runs are less than or equal to), and
+seconds by phase summed — and `summary.md` prints them in a Time section with the five slowest
+case-runs. A rescore carries the phases the original result recorded; wall clock and effective
+parallelism are absent because re-scoring takes no wall clock.
+
 Each `result.json` also records `skill_reads`, the sorted unique paths (relative to the runner's
 installed skills directory, e.g. `test-strategy/SKILL.md`) opened by read tool calls or shell commands
 during the run. Paths are matched against the runner's configured skills directory (for Pi, including

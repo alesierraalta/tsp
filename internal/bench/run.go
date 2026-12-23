@@ -274,6 +274,17 @@ type Aggregate struct {
 	Misses             map[string]int `json:"misses,omitempty"`
 	SkillReadsRecorded int            `json:"skill_reads_recorded"`
 	SkillReads         map[string]int `json:"skill_reads"`
+	// Profile rolls up the per-run stream profiles: tool call totals by tool, median and maximum
+	// peak context, and median time to first token, each with how many runs recorded it.
+	Profile ProfileTotals `json:"profile,omitzero"`
+	// Time rolls up the per-run phases: wall clock, effective parallelism, concurrency, the
+	// median/p90/maximum of unit total and agent seconds, and seconds by phase summed.
+	Time TimeTotals `json:"time,omitzero"`
+	// Resources rolls up the per-run process-tree readings: median and maximum peak RSS, total and
+	// median CPU seconds, each with how many runs recorded it.
+	Resources ResourceTotals `json:"resources,omitzero"`
+	// Machine is the machine the reading ran on, recorded once at its start.
+	Machine *MachineInfo `json:"machine,omitempty"`
 }
 
 // CorpusCase is one case of a corpus: its name, the bounded request it is asked for, and the ids of
@@ -341,8 +352,10 @@ type unit struct {
 // Each case and each run of it is one unit. The pool runs them side by side and the tally stays in unit order, so
 // the report does not depend on which unit happened to finish first.
 func Run(opts Options) (Aggregate, int) {
+	wallStarted := phaseNow()
 	opts = normalizeOptions(opts)
 	agg := Aggregate{TS: time.Now().UTC().Format(time.RFC3339), Out: opts.Out, Model: opts.Model, DryRun: opts.DryRun, Runs: opts.Runs, Prior: opts.Prior}
+	agg.Machine = readMachineInfo()
 	caseDirs, found := resolveCaseDirs(opts)
 	if !found {
 		return agg, 1
@@ -359,8 +372,10 @@ func Run(opts Options) (Aggregate, int) {
 	}
 	units := buildUnits(caseDirs, opts.Runs)
 	results, skipped := runUnits(units, opts)
+	wallClock := phaseNow().Sub(wallStarted).Seconds()
 	agg, corpus, code := tallyUnits(agg, units, results, skipped, opts)
 	agg, code = finalizeRun(agg, corpus, code, opts)
+	agg.Time = tallyTime(agg.Cases, wallClock, workersFor(opts.Workers))
 	return writeArtifacts(agg, code, caseDirs, opts)
 }
 
@@ -516,7 +531,7 @@ func runUnits(units []unit, opts Options) ([]Result, []bool) {
 		defer logMu.Unlock()
 		fmt.Fprintf(opts.Log, format, args...)
 	}
-	results := schedule(units, opts.Workers, func(i int, u unit) Result {
+	results := schedule(units, opts.Workers, func(i int, u unit, queueWait float64) Result {
 		name := filepath.Base(u.caseDir)
 		if u.invalid {
 			logf("[%s] skipped: %v\n", name, u.reason)
@@ -526,7 +541,7 @@ func runUnits(units []unit, opts Options) ([]Result, []bool) {
 			skipped[i] = true
 			return Result{}
 		}
-		res := runOnce(u.caseDir, u.key, u.run, opts)
+		res := runOnce(u.caseDir, u.key, u.run, opts, queueWait)
 		if opts.Runner == RunnerReview {
 			logf("[%s #%d] reviewer detected %d/%d unmatched %d cost $%.3f turns %d%s\n",
 				name, u.run, res.Detected, res.Total, res.UnmatchedFindings, res.CostUSD, res.Turns, invalidTag(res))
@@ -693,6 +708,8 @@ func finalizeAggregate(agg *Aggregate) {
 		agg.CacheHitRate = &rate
 	}
 	agg.SkillReadsRecorded, agg.SkillReads = tallySkillReads(agg.Cases)
+	agg.Profile = tallyRunProfile(agg.Cases)
+	agg.Resources = tallyResources(agg.Cases)
 	agg.Recall, agg.RecallCaught = 0, 0
 	if agg.Defects > 0 {
 		agg.Recall = float64(agg.Found) / float64(agg.Defects)
@@ -779,7 +796,8 @@ func unwritten(agg Aggregate, opts Options, artifact string, err error) (Aggrega
 	return agg, ExitArtifact
 }
 
-func runOnce(caseDir string, key Key, run int, opts Options) Result {
+func runOnce(caseDir string, key Key, run int, opts Options, queueWait float64) (res Result) {
+	unitStarted := phaseNow()
 	name := filepath.Base(caseDir)
 	ws := filepath.Join(opts.Out, name, fmt.Sprint(run), "ws")
 	if opts.PinFrom != "" {
@@ -787,14 +805,20 @@ func runOnce(caseDir string, key Key, run int, opts Options) Result {
 		// with it, so the arm keeps it whether or not the run landed perfectly.
 		opts.Keep = true
 	}
-	res := Result{Case: name, Run: run, Family: key.Family, Total: len(key.Defects), Workspace: ws}
+	res = Result{Case: name, Run: run, Family: key.Family, Total: len(key.Defects), Workspace: ws}
+	// The unit's clock opens here: finish closes the total from it before writing result.json, and
+	// the queue wait the scheduler measured before the unit started is recorded beside it.
+	res.Phases.start = unitStarted
+	res.Phases.addQueueWait(queueWait)
 	scaffold := Scaffold
 	if opts.AsChange {
 		scaffold = func(caseDir, ws string, key Key, timeout time.Duration) (SuiteResult, error) {
 			return ScaffoldAsChangeFrom(caseDir, ws, key, timeout, opts.EmptyBase)
 		}
 	}
+	scaffoldStarted := phaseNow()
 	suite, err := scaffold(caseDir, ws, key, opts.SuiteTimeout)
+	res.Phases.addScaffold(phaseNow().Sub(scaffoldStarted).Seconds())
 	res.Suite = suite
 	if err != nil {
 		res.Invalid, res.InvalidReason = true, err.Error()
@@ -806,7 +830,9 @@ func runOnce(caseDir string, key Key, run int, opts Options) Result {
 	}
 	if opts.DryRun {
 		res.Notes = append(res.Notes, "dry-run: agent not spawned")
+		scoringStarted := phaseNow()
 		scored := ScoreWorkspace(ws, key)
+		res.Phases.addScoring(phaseNow().Sub(scoringStarted).Seconds())
 		res = merge(res, scored)
 		return finish(res, opts, false)
 	}
@@ -892,7 +918,10 @@ func runOnce(caseDir string, key Key, run int, opts Options) Result {
 	for round := 2; round <= opts.Rounds; round++ {
 		// The round that just ended is recorded before the next one starts, so the next one can be told what it
 		// left failing on the unmodified code and work in the same workspace on what those tests do not cover.
-		witnesses := recordRound(&res, ws, Discriminate(caseDir, ws, key, opts.SuiteTimeout), roundSeconds, opts.SuiteTimeout)
+		catchStarted := phaseNow()
+		roundCatch := Discriminate(caseDir, ws, key, opts.SuiteTimeout)
+		res.Phases.addCatchCheck(phaseNow().Sub(catchStarted).Seconds())
+		witnesses := recordRound(&res, ws, roundCatch, roundSeconds, opts.SuiteTimeout)
 		roundOpts := runOpts
 		roundOpts.Followup = roundFollowup(witnesses)
 		roundStarted := time.Now()
@@ -926,8 +955,12 @@ func runOnce(caseDir string, key Key, run int, opts Options) Result {
 		res.Misses = Diagnose(res, key)
 		return finish(res, opts, res.Detected < res.Total)
 	}
+	scoringStarted := phaseNow()
 	res = merge(res, ScoreWorkspace(ws, key))
+	res.Phases.addScoring(phaseNow().Sub(scoringStarted).Seconds())
+	catchStarted := phaseNow()
 	res.Catch = Discriminate(caseDir, ws, key, opts.SuiteTimeout)
+	res.Phases.addCatchCheck(phaseNow().Sub(catchStarted).Seconds())
 	res.Caught = res.Catch.Count()
 	if opts.PinFrom != "" {
 		// What the chain pinned is read from the plan it wrote, beside the detection above and never inside it
@@ -977,8 +1010,10 @@ func runAgentIn(logDir, ws string, key Key, runOpts, opts Options, res *Result, 
 			baseCtx = context.Background()
 		}
 		ctx, cancel := context.WithTimeout(baseCtx, opts.Timeout)
+		agentStarted := phaseNow()
 		ar, err = opts.Agent(ctx, ws, key, runOpts)
 		cancel()
+		res.Phases.addAgent(phaseNow().Sub(agentStarted).Seconds())
 		res.CostUSD += ar.CostUSD
 		res.Turns += ar.Turns
 		if len(ar.OutsideWorkspacePaths) > 0 {
@@ -990,6 +1025,8 @@ func runAgentIn(logDir, ws string, key Key, runOpts, opts Options, res *Result, 
 			res.OutsideWorkspace = true
 		}
 		res.Tokens.Add(ar.Tokens)
+		res.Profile.Merge(ar.Profile)
+		res.Resources.Merge(ar.Resources)
 		res.SkillReads = mergeSkillReads(res.SkillReads, ar.SkillReads)
 		writeAgentLog(logDir, attempt, ar, err)
 		if (opts.Runner == "" || opts.Runner == RunnerClaude) && len(ar.Transcript) > 0 {
@@ -1007,18 +1044,22 @@ func runAgentIn(logDir, ws string, key Key, runOpts, opts Options, res *Result, 
 		if !infra || attempt-first >= opts.Retries || (opts.Context != nil && opts.Context.Err() != nil) {
 			break
 		}
+		res.Retries.record(classifyRetryCause(ar, err))
 		res.Notes = append(res.Notes, fmt.Sprintf("attempt %d failed, retrying after %s", attempt+1, opts.RetryDelay))
+		waitStarted := phaseNow()
 		if opts.Context != nil {
 			select {
 			case <-time.After(opts.RetryDelay):
 			case <-opts.Context.Done():
 			}
 			if opts.Context.Err() != nil {
+				res.Phases.addRetryWait(phaseNow().Sub(waitStarted).Seconds())
 				break
 			}
 		} else {
 			time.Sleep(opts.RetryDelay)
 		}
+		res.Phases.addRetryWait(phaseNow().Sub(waitStarted).Seconds())
 	}
 	if !res.Invalid {
 		switch {
@@ -1134,6 +1175,10 @@ func merge(res, scored Result) Result {
 	scored.OutsideWorkspace, scored.OutsideWorkspacePaths = res.OutsideWorkspace, res.OutsideWorkspacePaths
 	scored.SkillReads = res.SkillReads
 	scored.Tokens = res.Tokens
+	scored.Profile = res.Profile
+	scored.Resources = res.Resources
+	scored.Phases = res.Phases
+	scored.Retries = res.Retries
 	scored.Rounds = res.Rounds
 	scored.Sessions = res.Sessions
 	// The loop is the run's own account of work the scorer never sees: a rescore re-reads the plan and the tests,
@@ -1184,6 +1229,13 @@ func finish(res Result, opts Options, keepWS bool) Result {
 				res.Notes = append(res.Notes, "the plan could not be kept beside the result: "+err.Error())
 			}
 		}
+	}
+	// The unit's total is closed here, before result.json is written, so the persisted result
+	// carries the same phases as the aggregate's case. The work finish does after the write
+	// (keeping or removing the workspace) stays outside the total.
+	if !res.Phases.start.IsZero() {
+		res.Phases.setTotal(phaseNow().Sub(res.Phases.start).Seconds())
+		res.Phases.start = time.Time{}
 	}
 	if err := writeJSON(filepath.Join(dir, "result.json"), res); err != nil {
 		// The case ran, and its record is its evidence: a case whose result cannot be written is reported as
@@ -1305,7 +1357,7 @@ func writeJSON(path string, v any) error {
 // Summary renders the aggregate as the markdown table written to summary.md.
 func Summary(agg Aggregate) string {
 	if !hasPlans(agg) {
-		return withFixLoop(planlessSummary(agg), agg) + tokensSection(agg)
+		return withFixLoop(planlessSummary(agg), agg) + tokensSection(agg) + runProfileSection(agg) + timeSection(agg)
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Bench %s\n\nModel: %s · case-runs: %d · %s%s%s%s", agg.TS, agg.Model, len(agg.Cases), aggregateTotals(agg), roundsTotals(agg)+sessionsTotals(agg), familiesTotals(agg), fixLoopTotals(agg))
@@ -1338,6 +1390,8 @@ func Summary(agg Aggregate) string {
 	b.WriteString(routerSection(agg))
 	b.WriteString(skillReadsSection(agg))
 	b.WriteString(tokensSection(agg))
+	b.WriteString(runProfileSection(agg))
+	b.WriteString(timeSection(agg))
 	return b.String()
 }
 
@@ -1442,8 +1496,9 @@ func claudeAgent(ctx context.Context, ws string, key Key, opts Options) (AgentRe
 	cmd.Stdin = strings.NewReader("")
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
-	err := runBounded(cmd)
+	resources, err := runBoundedMeasured(cmd)
 	ar := parseStream(bytes.NewReader(out.Bytes()), runnerSkillScope(RunnerClaude, ws, opts.ConfigDir))
+	ar.Resources = resources
 	ar.Raw = tail(out.String(), 64*1024) + "\n--- stderr ---\n" + tail(errb.String(), 4*1024)
 	ar.Transcript = out.Bytes()
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {

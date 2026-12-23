@@ -544,7 +544,7 @@ func TestRescoreRecoversTokensFromKeptTranscripts(t *testing.T) {
 }
 
 // A run with several kept transcripts where one of them is unreadable stays not recorded:
-// recovery never invents a number, and a partial sum is never read as the run's usage
+// recovery never invents a number or profile, and a partial sum is never read as the run's usage
 // (bench/README.md: "a run whose transcript is missing or unreadable stays not recorded"). A bad
 // gzip header and a stream cut mid-block are both unreadable; a run whose transcripts all read
 // still records every attempt summed.
@@ -613,9 +613,18 @@ func TestRescoreKeepsRunNotRecordedWhenATranscriptIsUnreadable(t *testing.T) {
 		if got.Cases[i].Tokens.HasUsage() {
 			t.Errorf("%s tokens = %+v, want not recorded: one unreadable transcript must not yield a partial sum", name, got.Cases[i].Tokens)
 		}
+		if got.Cases[i].Profile.Recorded() {
+			t.Errorf("%s profile = %+v, want not recorded: one unreadable transcript must not yield a partial profile", name, got.Cases[i].Profile)
+		}
 	}
 	if want := (Tokens{Recorded: true, Input: 10, CacheRead: 20, CacheWrite: 4, Output: 2}); got.Cases[2].Tokens != want {
 		t.Fatalf("c3 tokens = %+v, want both attempts summed %+v", got.Cases[2].Tokens, want)
+	}
+	// c3's attempts both read to the end, so its profile is recovered too, merged the way the run
+	// merged its attempts: tool calls recorded (none made), peak context the largest prompt.
+	p3 := got.Cases[2].Profile
+	if !p3.Recorded() || p3.ToolCalls == nil || len(p3.ToolCalls) != 0 || p3.PeakContext == nil || *p3.PeakContext != 15 {
+		t.Fatalf("c3 profile = %+v, want both attempts' profile recovered: tool calls recorded empty, peak context 15", p3)
 	}
 	c4 := got.Cases[3].Tokens
 	if !c4.HasUsage() || c4.Input != 99 || c4.CacheRead != 9 || c4.CacheWrite != 0 || c4.Output != 0 {

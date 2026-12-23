@@ -9,19 +9,21 @@ import (
 
 // AgentResult is what one agent run produced, as read from Claude Code's stream-json output.
 type AgentResult struct {
-	Result                string   `json:"result"`
-	CostUSD               float64  `json:"cost_usd"`
-	Turns                 int      `json:"turns"`
-	DurationMS            int64    `json:"duration_ms"`
-	SessionID             string   `json:"session_id"`
-	ExitCode              int      `json:"exit_code"`
-	TimedOut              bool     `json:"timed_out"`
-	IsError               bool     `json:"is_error"`
-	ErrorText             string   `json:"error_text,omitempty"`
-	Tokens                Tokens   `json:"tokens,omitzero"`
-	OutsideWorkspacePaths []string `json:"outside_workspace_paths,omitempty"`
-	SkillReads            []string `json:"skill_reads"`
-	Raw                   string   `json:"-"` // tail of the raw stream, written to agent.log for diagnosis
+	Result                string        `json:"result"`
+	CostUSD               float64       `json:"cost_usd"`
+	Turns                 int           `json:"turns"`
+	DurationMS            int64         `json:"duration_ms"`
+	SessionID             string        `json:"session_id"`
+	ExitCode              int           `json:"exit_code"`
+	TimedOut              bool          `json:"timed_out"`
+	IsError               bool          `json:"is_error"`
+	ErrorText             string        `json:"error_text,omitempty"`
+	Tokens                Tokens        `json:"tokens,omitzero"`
+	Profile               StreamProfile `json:"profile,omitzero"`
+	Resources             RunResources  `json:"resources,omitzero"`
+	OutsideWorkspacePaths []string      `json:"outside_workspace_paths,omitempty"`
+	SkillReads            []string      `json:"skill_reads"`
+	Raw                   string        `json:"-"` // tail of the raw stream, written to agent.log for diagnosis
 	// Transcript is the whole stream, kept compressed beside the result: the tail in agent.log loses the
 	// run's exploration, which is where a reading has to look to say what its turns were spent on.
 	Transcript []byte `json:"-"`
@@ -129,22 +131,25 @@ func parseStream(r io.Reader, scope skillScope) AgentResult {
 			continue
 		}
 		var ev struct {
-			Type       string       `json:"type"`
-			Result     string       `json:"result"`
-			CostUSD    float64      `json:"total_cost_usd"`
-			Turns      int          `json:"num_turns"`
-			DurationMS int64        `json:"duration_ms"`
-			SessionID  string       `json:"session_id"`
-			IsError    bool         `json:"is_error"`
-			Subtype    string       `json:"subtype"`
-			Usage      *claudeUsage `json:"usage"`
-			Message    struct {
+			Type          string       `json:"type"`
+			Result        string       `json:"result"`
+			CostUSD       float64      `json:"total_cost_usd"`
+			Turns         int          `json:"num_turns"`
+			DurationMS    int64        `json:"duration_ms"`
+			TTFTMS        *int64       `json:"ttft_ms"`
+			DurationAPIMS *int64       `json:"duration_api_ms"`
+			SessionID     string       `json:"session_id"`
+			IsError       bool         `json:"is_error"`
+			Subtype       string       `json:"subtype"`
+			Usage         *claudeUsage `json:"usage"`
+			Message       struct {
 				ID      string       `json:"id"`
 				Usage   *claudeUsage `json:"usage"`
 				Content []struct {
-					Type  string          `json:"type"`
-					Name  string          `json:"name"`
-					Input json.RawMessage `json:"input"`
+					Type    string          `json:"type"`
+					Name    string          `json:"name"`
+					Input   json.RawMessage `json:"input"`
+					IsError *bool           `json:"is_error"`
 				} `json:"content"`
 			} `json:"message"`
 		}
@@ -155,23 +160,45 @@ func parseStream(r io.Reader, scope skillScope) AgentResult {
 			out.SessionID = ev.SessionID
 		}
 		switch ev.Type {
-		case "system", "user":
+		case "system":
 			reads.markRecognized()
+			if ev.Subtype == "compact_boundary" {
+				out.Profile.recordCompaction()
+			}
+		case "user":
+			reads.markRecognized()
+			for _, c := range ev.Message.Content {
+				if c.Type == "tool_result" {
+					out.Profile.toolResult(c.IsError != nil, c.IsError != nil && *c.IsError)
+				}
+			}
 		case "assistant":
 			reads.markRecognized()
+			out.Profile.recordToolCalls()
 			for _, c := range ev.Message.Content {
 				if c.Type == "tool_use" {
 					reads.addToolCall(c.Name, c.Input)
+					out.Profile.recordToolCall(c.Name)
 				}
 			}
 			// The stream repeats one message id with the same usage; each distinct id counts once.
 			if ev.Message.Usage != nil && (ev.Message.ID == "" || !seenMessage[ev.Message.ID]) {
 				seenMessage[ev.Message.ID] = true
 				messageUsage = append(messageUsage, *ev.Message.Usage)
+				u := ev.Message.Usage
+				out.Profile.recordPeak(u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens)
 			}
 		case "result":
 			reads.markRecognized()
 			out.Result, out.CostUSD, out.Turns, out.DurationMS = ev.Result, ev.CostUSD, ev.Turns, ev.DurationMS
+			if ev.TTFTMS != nil {
+				v := float64(*ev.TTFTMS) / 1000
+				out.Profile.TimeToFirstToken = &v
+			}
+			if ev.DurationAPIMS != nil {
+				v := float64(*ev.DurationAPIMS) / 1000
+				out.Profile.APITime = &v
+			}
 			if ev.Usage != nil {
 				resultUsage = ev.Usage
 			}
@@ -194,6 +221,10 @@ func parseStream(r io.Reader, scope skillScope) AgentResult {
 		for _, u := range messageUsage {
 			out.Tokens.Add(u.tokens())
 		}
+	}
+	// A claude stream marks compactions with a system event; a parsed stream without one records zero.
+	if out.Profile.Compactions == nil {
+		out.Profile.Compactions = new(int)
 	}
 	out.SkillReads = reads.result(sc.Err())
 	return out

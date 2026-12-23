@@ -14,6 +14,9 @@ import (
 	"time"
 )
 
+// procRoot is where /proc lives; tests point it elsewhere to simulate an unreadable /proc.
+var procRoot = "/proc"
+
 // runMarkPrefix starts the variable that marks every process a bounded run starts. Each run gets a variable of
 // its own (TSP_RUN_<mark>=1), not a shared name with its mark as the value: a run started inside another run
 // inherits the outer mark, and with a shared name the inner one would replace it, so the outer run's kill would
@@ -59,12 +62,33 @@ func boundProcessTree(cmd *exec.Cmd) {
 // across a reading of a hundred runs those pile up just as a timed-out run's did.
 func runBounded(cmd *exec.Cmd) error {
 	err := cmd.Run()
+	killMarkedProcesses(cmd)
+	return commandOutcome(cmd, err)
+}
+
+// killMarkedProcesses kills every process still carrying the run's mark.
+func killMarkedProcesses(cmd *exec.Cmd) {
 	if mark := runMarkOf(cmd); mark != "" {
 		for _, pid := range markedProcesses(mark) {
 			_ = syscall.Kill(pid, syscall.SIGKILL)
 		}
 	}
-	return commandOutcome(cmd, err)
+}
+
+// runBoundedMeasured runs cmd like runBounded and also measures the run's process tree: on Linux the
+// sampler records the peak RSS of the marked tree while the run is in flight and the finished
+// command's rusage supplies the CPU seconds; where /proc cannot be read the reading stays not
+// recorded. Sampling ends with the run on every path — success, timeout, start failure — leaks no
+// goroutine, and never fails the run.
+func runBoundedMeasured(cmd *exec.Cmd) (RunResources, error) {
+	if err := cmd.Start(); err != nil {
+		return RunResources{}, commandOutcome(cmd, err)
+	}
+	sampler := startResourceSampler(cmd)
+	err := cmd.Wait()
+	sampler.stop()
+	killMarkedProcesses(cmd)
+	return sampler.resources(cmd), commandOutcome(cmd, err)
 }
 
 // runMarkOf reads the mark boundProcessTree gave the command: the last one, since a run started inside another
@@ -88,7 +112,7 @@ func newRunMark() string {
 // markedProcesses lists every process whose environment carries the run's mark, this process excluded. A
 // process may not be read (another user's, or gone): it was not started by this run and is skipped.
 func markedProcesses(mark string) []int {
-	entries, err := os.ReadDir("/proc")
+	entries, err := os.ReadDir(procRoot)
 	if err != nil {
 		return nil
 	}
@@ -100,7 +124,7 @@ func markedProcesses(mark string) []int {
 		if err != nil || pid == self {
 			continue
 		}
-		env, err := os.ReadFile("/proc/" + e.Name() + "/environ")
+		env, err := os.ReadFile(procRoot + "/" + e.Name() + "/environ")
 		if err != nil {
 			continue
 		}
@@ -118,7 +142,7 @@ func markedProcesses(mark string) []int {
 // while the tree is still linked: once the root dies its orphans are reparented and the link is gone. Where
 // /proc does not exist (darwin) it finds nothing and the group kill stands alone, as before.
 func descendants(root int) []int {
-	entries, err := os.ReadDir("/proc")
+	entries, err := os.ReadDir(procRoot)
 	if err != nil {
 		return nil
 	}
@@ -128,18 +152,11 @@ func descendants(root int) []int {
 		if err != nil {
 			continue
 		}
-		raw, err := os.ReadFile("/proc/" + e.Name() + "/stat")
+		raw, err := os.ReadFile(procRoot + "/" + e.Name() + "/stat")
 		if err != nil {
 			continue
 		}
-		// The command name may hold spaces and parentheses; the parent pid is the second field after the
-		// last closing parenthesis.
-		stat := string(raw)
-		end := strings.LastIndexByte(stat, ')')
-		if end < 0 {
-			continue
-		}
-		fields := strings.Fields(stat[end+1:])
+		fields := statFieldsAfterComm(string(raw))
 		if len(fields) < 2 {
 			continue
 		}
@@ -157,4 +174,15 @@ func descendants(root int) []int {
 		}
 	}
 	return below
+}
+
+// statFieldsAfterComm splits a /proc/<pid>/stat line into its fields after the command name: the
+// command may hold spaces and parentheses, so the fields start after the last closing parenthesis.
+// Field 3 (state) is index 0, so field N overall is index N-3.
+func statFieldsAfterComm(stat string) []string {
+	end := strings.LastIndexByte(stat, ')')
+	if end < 0 {
+		return nil
+	}
+	return strings.Fields(stat[end+1:])
 }
