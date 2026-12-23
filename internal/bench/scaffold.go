@@ -226,6 +226,17 @@ func verifyScaffoldGitDir(ws string) error {
 // copyTree copies files and directories, following the source's permissions. A symlink is copied as a
 // symlink only when its target stays inside src, so a fixture still cannot reach outside itself; any other
 // link is skipped.
+// cleanWorkspaceForRerun removes a leftover workspace from an earlier attempt of the same unit, so
+// the scaffold starts from an empty workspace. A workspace whose .git is a file is left untouched:
+// that pointer is the hazard refuseGitDirFile exists to refuse, and deleting it would hide the guard.
+func cleanWorkspaceForRerun(ws string) error {
+	gitPath := filepath.Join(ws, ".git")
+	if info, err := os.Lstat(gitPath); err == nil && !info.IsDir() {
+		return nil
+	}
+	return removeTree(ws)
+}
+
 // removeTree deletes path even when it holds read-only directories, as a Go module cache does: each
 // directory is made writable first, because RemoveAll cannot unlink entries from a directory without
 // write permission. A path that is already gone is not an error.

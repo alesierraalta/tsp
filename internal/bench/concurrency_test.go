@@ -1,10 +1,12 @@
 package bench
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // Running cases side by side must not change what the run reports: the aggregate is ordered by
@@ -60,6 +62,96 @@ func TestScheduleSurvivesACaseThatPanics(t *testing.T) {
 	if !strings.Contains(got[1].FailReason, "boom") {
 		t.Fatalf("the reason must say what happened: %q", got[1].FailReason)
 	}
+}
+
+// Workers take the items in list order: with one worker the start order is exact, and with several
+// the first wave is the first items in list order and each freed worker takes the next one. The
+// assertion is on the order the jobs start in, never on timing.
+func TestScheduleTakesItemsInListOrder(t *testing.T) {
+	items := []string{"a", "b", "c", "d", "e"}
+	for _, workers := range []int{1, 3} {
+		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
+			var mu sync.Mutex
+			var started []string
+			release := make(chan struct{})
+			done := make(chan []Result)
+			go func() {
+				done <- schedule(items, workers, func(i int, item string, queueWait float64) Result {
+					mu.Lock()
+					started = append(started, item)
+					mu.Unlock()
+					<-release
+					return Result{Case: item, Run: i}
+				})
+			}()
+			firstWave := min(workers, len(items))
+			waitForStarted(t, &mu, &started, firstWave)
+			mu.Lock()
+			wave := append([]string(nil), started...)
+			mu.Unlock()
+			if !sameStringSet(wave, items[:firstWave]) {
+				t.Fatalf("workers %d: first wave %v, want %v", workers, wave, items[:firstWave])
+			}
+			for k := firstWave; k < len(items); k++ {
+				release <- struct{}{}
+				waitForStarted(t, &mu, &started, k+1)
+				mu.Lock()
+				next := started[k]
+				mu.Unlock()
+				if next != items[k] {
+					t.Fatalf("workers %d: start %d = %s, want %s", workers, k, next, items[k])
+				}
+			}
+			for range firstWave {
+				release <- struct{}{}
+			}
+			got := <-done
+			for i, r := range got {
+				if r.Case != items[i] || r.Run != i {
+					t.Fatalf("workers %d: result %d = %+v, want input order", workers, i, r)
+				}
+			}
+		})
+	}
+}
+
+// waitForStarted blocks until n jobs have started, so a test can observe the start order without
+// asserting on timing.
+func waitForStarted(t *testing.T, mu *sync.Mutex, started *[]string, n int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		mu.Lock()
+		got := len(*started)
+		mu.Unlock()
+		if got >= n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %d starts, got %d", n, got)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// sameStringSet reports whether two slices hold the same strings with the same multiplicities.
+func sameStringSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	counts := map[string]int{}
+	for _, s := range a {
+		counts[s]++
+	}
+	for _, s := range b {
+		counts[s]--
+	}
+	for _, c := range counts {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func TestWorkersFor(t *testing.T) {

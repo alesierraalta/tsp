@@ -246,29 +246,29 @@ func runProfileSection(agg Aggregate) string {
 		b.WriteString("peak context tokens: not recorded\n")
 	} else {
 		fmt.Fprintf(&b, "peak context tokens (recorded: %d/%d runs): median %s · max %d\n",
-			p.PeakContextRecorded, total, formatProfileFloat(*p.PeakContextMedian), *p.PeakContextMax)
+			p.PeakContextRecorded, total, formatCount(*p.PeakContextMedian), *p.PeakContextMax)
 	}
 	if p.TTFTRecorded == 0 {
 		b.WriteString("time to first token: not recorded\n")
 	} else {
-		fmt.Fprintf(&b, "time to first token (recorded: %d/%d runs): median %s s\n",
-			p.TTFTRecorded, total, formatProfileFloat(*p.TTFTMedian))
+		fmt.Fprintf(&b, "time to first token (recorded: %d/%d runs): median %s\n",
+			p.TTFTRecorded, total, formatSeconds(*p.TTFTMedian))
 	}
 	if r.PeakRSSRecorded == 0 {
 		b.WriteString("peak RSS: not recorded\n")
 	} else {
-		fmt.Fprintf(&b, "peak RSS (recorded: %d/%d runs): median %s bytes · max %d bytes\n",
-			r.PeakRSSRecorded, total, formatProfileFloat(*r.PeakRSSMedian), *r.PeakRSSMax)
+		fmt.Fprintf(&b, "peak RSS (recorded: %d/%d runs): median %s · max %s\n",
+			r.PeakRSSRecorded, total, formatBytes(int64(*r.PeakRSSMedian)), formatBytes(*r.PeakRSSMax))
 	}
 	if r.CPURecorded == 0 {
 		b.WriteString("CPU seconds: not recorded\n")
 	} else {
-		fmt.Fprintf(&b, "CPU seconds (recorded: %d/%d runs): total %s s · median %s s\n",
-			r.CPURecorded, total, formatProfileFloat(*r.CPUTotal), formatProfileFloat(*r.CPUMedian))
+		fmt.Fprintf(&b, "CPU seconds (recorded: %d/%d runs): total %s · median %s\n",
+			r.CPURecorded, total, formatSeconds(*r.CPUTotal), formatSeconds(*r.CPUMedian))
 	}
 	if m := agg.Machine; m != nil {
-		fmt.Fprintf(&b, "machine at start: %d CPUs · %d bytes RAM · load average %s\n",
-			m.CPUs, m.MemoryBytes, formatProfileFloat(m.LoadAverage))
+		fmt.Fprintf(&b, "machine at start: %d CPUs · %s RAM · load average %s\n",
+			m.CPUs, formatBytes(m.MemoryBytes), formatProfileFloat(m.LoadAverage))
 	}
 	return b.String()
 }
@@ -276,4 +276,37 @@ func runProfileSection(agg Aggregate) string {
 // formatProfileFloat prints a profile number with the shortest representation that reads back.
 func formatProfileFloat(v float64) string {
 	return strconv.FormatFloat(v, 'g', -1, 64)
+}
+
+// formatBytes prints a byte count as MiB or GiB with one decimal. The JSON keeps full precision;
+// only the printed summary is readable.
+func formatBytes(b int64) string {
+	const (
+		kiB = 1024
+		miB = 1024 * kiB
+		giB = 1024 * miB
+	)
+	switch {
+	case b >= giB:
+		return fmt.Sprintf("%.1f GiB", float64(b)/float64(giB))
+	case b >= miB:
+		return fmt.Sprintf("%.1f MiB", float64(b)/float64(miB))
+	case b >= kiB:
+		return fmt.Sprintf("%.1f KiB", float64(b)/float64(kiB))
+	default:
+		return fmt.Sprintf("%d bytes", b)
+	}
+}
+
+// formatSeconds prints a duration with one decimal, three for values under one second.
+func formatSeconds(s float64) string {
+	if s > 0 && s < 1 {
+		return fmt.Sprintf("%.3f s", s)
+	}
+	return fmt.Sprintf("%.1f s", s)
+}
+
+// formatCount prints a count as an integer, never in scientific notation.
+func formatCount(v float64) string {
+	return fmt.Sprintf("%.0f", v)
 }

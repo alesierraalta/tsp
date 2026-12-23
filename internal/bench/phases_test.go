@@ -246,18 +246,18 @@ func TestTimeSectionPrintsNumbersAndSlowest(t *testing.T) {
 	}
 	got := timeSection(agg)
 	for _, want := range []string{
-		"wall clock: 35 s",
+		"wall clock: 35.0 s",
 		"concurrency: 2",
 		"effective parallelism: 2",
 		"phases recorded: 3/3 case-runs",
-		"| agent | 50 |",
-		"| total | 70 |",
-		"unit total: median 20 s · p90 40 s · max 40 s",
-		"agent seconds: median 15 s · p90 30 s · max 30 s",
+		"| agent | 50.0 s |",
+		"| total | 70.0 s |",
+		"unit total: median 20.0 s · p90 40.0 s · max 40.0 s",
+		"agent seconds: median 15.0 s · p90 30.0 s · max 30.0 s",
 		"five slowest case-runs:",
-		"| slow | 1 | 40 | 30 |",
-		"| mid | 1 | 20 | 15 |",
-		"| fast | 1 | 10 | 5 |",
+		"| slow | 1 | 40.0 s | 30.0 s |",
+		"| mid | 1 | 20.0 s | 15.0 s |",
+		"| fast | 1 | 10.0 s | 5.0 s |",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("Time section missing %q:\n%s", want, got)

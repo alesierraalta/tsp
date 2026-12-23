@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alesierraalta/tsp/internal/buildinfo"
@@ -172,6 +173,16 @@ type Options struct {
 	// instead of hunting for its own defects. It is scored in Result.PinChain, beside detection, never inside it
 	// (S1, S2, S4). Empty leaves every prompt byte for byte what it was.
 	PinFrom string
+	// Resume names a reading directory to resume in its own: valid finished runs are kept, missing,
+	// failed or half-written ones run again, and a changed provenance is refused before anything is
+	// written and before any agent starts. Empty runs a fresh reading.
+	Resume string
+	// Durations names an earlier reading whose per-run totals (else seconds) order the units
+	// longest-first when they start: the reading's result files or, when there are none, its
+	// aggregate.json provide them, and a case rebuilt under a new cache digest still matches its
+	// earlier duration by name. Cases with no known duration start first. Empty keeps the present
+	// order. A resumed reading orders by its own kept runs instead.
+	Durations string
 }
 
 // Agent runs the model once in a workspace; injected so tests never spawn claude. The case's key
@@ -250,14 +261,22 @@ type Aggregate struct {
 	// reconcile the counts without re-deriving them. A zero means the aggregate never recorded a run
 	// count — it was written before the field existed, or read from a file without one — so no reading can
 	// be compared on it. Rescore copies this field through rather than guessing a count.
-	Runs              int `json:"runs"`
-	UniqueDefects     int `json:"unique_defects"`
-	UniqueFound       int `json:"unique_found"`
-	UniqueConfirmed   int `json:"unique_confirmed"`
-	UniqueCaught      int `json:"unique_caught"`
-	DefectRuns        int `json:"defect_runs"`
-	Controls          int `json:"controls"`
-	ControlInventions int `json:"control_inventions,omitempty"`
+	Runs int `json:"runs"`
+	// KeptRuns and NewRuns say how many case-runs a resumed reading reused from its earlier sessions
+	// and how many it ran in this session; a fresh run kept none.
+	KeptRuns int `json:"kept_runs"`
+	NewRuns  int `json:"new_runs"`
+	// SupersededCostUSD is the cost of a failed or invalid run that a resume ran again. That cost was
+	// already paid in an earlier session and is recorded here, counted towards --max-cost-usd, but
+	// never added to the per-run cost metrics.
+	SupersededCostUSD float64 `json:"superseded_cost_usd,omitempty"`
+	UniqueDefects     int     `json:"unique_defects"`
+	UniqueFound       int     `json:"unique_found"`
+	UniqueConfirmed   int     `json:"unique_confirmed"`
+	UniqueCaught      int     `json:"unique_caught"`
+	DefectRuns        int     `json:"defect_runs"`
+	Controls          int     `json:"controls"`
+	ControlInventions int     `json:"control_inventions,omitempty"`
 	// False-alarm rates per run, each with its denominator. Both stay nil when the denominator is zero: a reading
 	// with no clean control run that wrote a plan cannot rate inventions on controls, and a reading whose defect
 	// runs wrote no plan measured no rows to rate. Planless runs measured nothing, so they stay out of both
@@ -316,6 +335,19 @@ type CorpusCase struct {
 // parts are length-prefixed: joined with a bare separator, a name or an id carrying that separator
 // would impersonate two parts, and two different corpora would hash to one value.
 func CorpusDigest(cases []CorpusCase, runs int) string {
+	sum := sha256.Sum256([]byte(part(fmt.Sprint(runs)) + "\n" + strings.Join(caseLines(cases), "\n")))
+	return "sha256:" + hex.EncodeToString(sum[:])[:16]
+}
+
+// SelectionDigest is CorpusDigest without the run count: it identifies which cases a reading
+// covers, so a resume may raise --runs without the case selection changing.
+func SelectionDigest(cases []CorpusCase) string {
+	sum := sha256.Sum256([]byte(strings.Join(caseLines(cases), "\n")))
+	return "sha256:" + hex.EncodeToString(sum[:])[:16]
+}
+
+// caseLines encodes the cases a digest covers, stable under case and defect-id reordering.
+func caseLines(cases []CorpusCase) []string {
 	lines := make([]string, 0, len(cases))
 	for _, c := range cases {
 		ids := append([]string(nil), c.Defects...)
@@ -323,8 +355,7 @@ func CorpusDigest(cases []CorpusCase, runs int) string {
 		lines = append(lines, part(c.Name)+part(c.Request)+part(strings.Join(ids, ",")))
 	}
 	sort.Strings(lines)
-	sum := sha256.Sum256([]byte(part(fmt.Sprint(runs)) + "\n" + strings.Join(lines, "\n")))
-	return "sha256:" + hex.EncodeToString(sum[:])[:16]
+	return lines
 }
 
 // part encodes one part of the digest so that no two different parts can produce the same text: the
@@ -369,6 +400,11 @@ type unit struct {
 func Run(opts Options) (Aggregate, int) {
 	wallStarted := phaseNow()
 	opts = normalizeOptions(opts)
+	if opts.Resume != "" {
+		// A resume runs in the reading's own directory: the runs it keeps and the ones it writes
+		// live side by side, and the manifest beside them is what a later resume reads.
+		opts.Out = opts.Resume
+	}
 	agg := Aggregate{TS: time.Now().UTC().Format(time.RFC3339), Out: opts.Out, Model: opts.Model, DryRun: opts.DryRun, Runs: opts.Runs, Prior: opts.Prior}
 	agg.Machine = readMachineInfo()
 	caseDirs, found := resolveCaseDirs(opts)
@@ -382,12 +418,43 @@ func Run(opts Options) (Aggregate, int) {
 	}
 	agg.Families = opts.Families
 	warnProvisionalScorer(opts)
+	units := buildUnits(caseDirs, opts.Runs)
+	selection := corpusOfUnits(units)
+	var kept map[int]Result
+	var supersededCost float64
+	if opts.Resume != "" {
+		// The refusal happens before anything is written and before any agent starts.
+		if err := checkResume(opts, selection); err != nil {
+			fmt.Fprintln(opts.Log, "resume refused:", err)
+			return agg, 1
+		}
+		kept, supersededCost = scanKept(opts.Out, units, opts.Log)
+		fmt.Fprintf(opts.Log, "resume: kept %d of %d case-runs from earlier sessions\n", len(kept), len(units))
+	}
+	agg.SupersededCostUSD = supersededCost
 	if !prepareOutput(opts) {
 		return agg, 1
 	}
-	units := buildUnits(caseDirs, opts.Runs)
-	results, skipped := runUnits(units, opts)
+	if !opts.DryRun {
+		// The manifest is what makes an interrupted reading resumable: an interrupted reading has
+		// no aggregate, only its results and this file.
+		if err := startManifest(opts, selection, opts.Resume != ""); err != nil {
+			fmt.Fprintln(opts.Log, "manifest:", err)
+		}
+	}
+	order := unitOrder(units, durationsFor(opts, kept, units))
+	results, skipped := runUnits(units, opts, kept, order, supersededCost)
 	wallClock := phaseNow().Sub(wallStarted).Seconds()
+	if !opts.DryRun {
+		if opts.Resume != "" {
+			// A resumed reading's wall clock is the sum of its sessions, when every session was
+			// recorded; otherwise it is not recorded at all.
+			wallClock = recordSession(opts.Out, wallClock)
+		} else {
+			recordSession(opts.Out, wallClock)
+		}
+	}
+	agg.KeptRuns, agg.NewRuns = keptRanCounts(units, kept, skipped)
 	agg, corpus, code := tallyUnits(agg, units, results, skipped, opts)
 	agg, code = finalizeRun(agg, corpus, code, opts)
 	agg.Time = tallyTime(agg.Cases, wallClock, workersFor(opts.Workers))
@@ -518,49 +585,105 @@ func buildUnits(caseDirs []string, runs int) []unit {
 	return units
 }
 
-// runUnits schedules every unit and returns the results in unit order, plus which units the cost ceiling kept from
-// starting.
+// unitHooks customizes how the shared scheduler names and options one unit. A plain run passes nil
+// hooks; a staged comparison names each unit by arm and gives it its own options, because each arm
+// writes to its own directory with its own agent configuration.
+type unitHooks struct {
+	// label names the unit in the log; nil uses the case name.
+	label func(i int, u unit) string
+	// opts gives the unit's own options; nil uses base.
+	opts func(i int, u unit) Options
+}
+
+// runUnits schedules every unit and returns the results in unit order, plus which units the cost
+// ceiling kept from starting.
+func runUnits(units []unit, opts Options, kept map[int]Result, order []int, supersededCost float64) ([]Result, []bool) {
+	results, skipped, _ := scheduleUnits(units, order, opts, kept, supersededCost, unitHooks{})
+	return results, skipped
+}
+
+// scheduleUnits is the one scheduler Run and StagedRun both use: it schedules every unit through
+// ONE worker pool in the given order and returns the results and skips in unit order, plus whether
+// the shared cost ceiling kept a unit from starting.
 //
 // The ceiling is checked before a unit starts, so it stops launching work once it has been crossed while the units
 // already in flight finish: a run can land just past it. A unit that never started leaves no hole, it is simply not
-// part of the run.
+// part of the run. The kept runs' cost counts against the ceiling from the start. A cancelled context skips units
+// without touching the ceiling flag: only the cost ceiling sets it.
 //
-// The log is progress: a unit says what it found the moment it finishes, in completion order. The pass after this
-// one is the opposite and stays in unit order, so the report cannot depend on who was first. The mutex keeps two
-// workers from interleaving halves of a line.
-func runUnits(units []unit, opts Options) ([]Result, []bool) {
+// The units start in the order the schedule gives — longest first when a duration source exists — and their
+// results land back at their own index, so the aggregate keeps the units' own order. The log is progress: a unit
+// says what it found the moment it finishes, in completion order. The pass after this one is the opposite and stays
+// in unit order, so the report cannot depend on who was first. The mutex keeps two workers from interleaving halves
+// of a line.
+func scheduleUnits(units []unit, order []int, base Options, kept map[int]Result, supersededCost float64, hooks unitHooks) (results []Result, skipped []bool, ceilingHit bool) {
+	label := func(i int, u unit) string { return filepath.Base(u.caseDir) }
+	if hooks.label != nil {
+		label = hooks.label
+	}
+	optsOf := func(i int, u unit) Options { return base }
+	if hooks.opts != nil {
+		optsOf = hooks.opts
+	}
 	var spentMu sync.Mutex
-	spent := 0.0
+	spent := supersededCost
+	for _, res := range kept {
+		spent += res.CostUSD
+	}
 	underCeiling := func() bool {
-		if opts.MaxCostUSD <= 0 {
+		if base.MaxCostUSD <= 0 {
 			return true
 		}
 		spentMu.Lock()
 		defer spentMu.Unlock()
-		return spent < opts.MaxCostUSD
+		return spent < base.MaxCostUSD
 	}
-	skipped := make([]bool, len(units))
+	skipped = make([]bool, len(units))
+	var ceiling atomic.Bool
 	var logMu sync.Mutex
 	logf := func(format string, args ...any) {
 		logMu.Lock()
 		defer logMu.Unlock()
-		fmt.Fprintf(opts.Log, format, args...)
+		fmt.Fprintf(base.Log, format, args...)
 	}
-	results := schedule(units, opts.Workers, func(i int, u unit, queueWait float64) Result {
-		name := filepath.Base(u.caseDir)
+	scheduled := make([]unit, len(order))
+	for k, i := range order {
+		scheduled[k] = units[i]
+	}
+	scheduledResults := schedule(scheduled, base.Workers, func(k int, u unit, queueWait float64) Result {
+		i := order[k]
+		name := label(i, u)
+		uOpts := optsOf(i, u)
+		if res, ok := kept[i]; ok {
+			logf("[%s #%d] kept from an earlier session\n", name, u.run)
+			return res
+		}
+		caseName := filepath.Base(u.caseDir)
 		if u.invalid {
 			logf("[%s] skipped: %v\n", name, u.reason)
-			return Result{Case: name, Invalid: true, InvalidReason: u.reason}
+			return Result{Case: caseName, Invalid: true, InvalidReason: u.reason}
 		}
-		if !underCeiling() || (opts.Context != nil && opts.Context.Err() != nil) {
+		if !underCeiling() {
+			ceiling.Store(true)
 			skipped[i] = true
 			return Result{}
 		}
-		res := runOnce(u.caseDir, u.key, u.run, opts, queueWait)
-		if opts.Runner == RunnerReview {
+		if base.Context != nil && base.Context.Err() != nil {
+			// A cancelled context is not a cost ceiling: the unit is skipped but the ceiling flag stays false.
+			skipped[i] = true
+			return Result{}
+		}
+		// A unit about to run again may have a leftover workspace from an earlier attempt.
+		// Clean it so the scaffold starts fresh; a .git file is left for the scaffold's guard.
+		ws := filepath.Join(uOpts.Out, caseName, fmt.Sprint(u.run), "ws")
+		if err := cleanWorkspaceForRerun(ws); err != nil {
+			return Result{Case: caseName, Run: u.run, Failed: true, FailReason: "workspace cleanup: " + err.Error()}
+		}
+		res := runOnce(u.caseDir, u.key, u.run, uOpts, queueWait)
+		if base.Runner == RunnerReview {
 			logf("[%s #%d] reviewer detected %d/%d unmatched %d cost $%.3f turns %d%s\n",
 				name, u.run, res.Detected, res.Total, res.UnmatchedFindings, res.CostUSD, res.Turns, invalidTag(res))
-		} else if opts.Runner == RunnerGentleReview {
+		} else if base.Runner == RunnerGentleReview {
 			logf("[%s #%d] review detected %d/%d unmatched %d cost $%.3f reviewers %d%s\n",
 				name, u.run, res.Detected, res.Total, res.UnmatchedFindings, res.CostUSD, res.Turns, invalidTag(res))
 		} else {
@@ -572,31 +695,81 @@ func runUnits(units []unit, opts Options) ([]Result, []bool) {
 		spentMu.Unlock()
 		return res
 	})
-	return results, skipped
+	results = make([]Result, len(units))
+	for k, i := range order {
+		results[i] = scheduledResults[k]
+	}
+	return results, skipped, ceiling.Load()
 }
 
 // tallyUnits folds the results into the aggregate and returns the corpus the run covered and the exit code the
 // ceiling earned. A case whose run later fails or is invalid is still part of the corpus.
 func tallyUnits(agg Aggregate, units []unit, results []Result, skipped []bool, opts Options) (Aggregate, []CorpusCase, int) {
 	code := 0
-	var corpus []CorpusCase
-	inCorpus := map[string]bool{}
+	var live []unit
 	for i, u := range units {
 		if skipped[i] {
 			continue
 		}
-		name := filepath.Base(u.caseDir)
-		if !inCorpus[name] {
-			inCorpus[name] = true
-			corpus = append(corpus, CorpusCase{Name: name, Request: u.key.RequestText(), Defects: defectIDs(u.key)})
-		}
+		live = append(live, u)
 		foldResult(&agg, u, results[i])
 		if opts.MaxCostUSD > 0 && agg.CostUSD >= opts.MaxCostUSD {
 			agg.CostCeilingHit = true
 			code = ExitCostCeiling
 		}
 	}
-	return agg, corpus, code
+	return agg, corpusOfUnits(live), code
+}
+
+// corpusOfUnits lists the corpus the units cover, in unit order, deduplicated by case name the way
+// the tally folds it.
+func corpusOfUnits(units []unit) []CorpusCase {
+	var corpus []CorpusCase
+	seen := map[string]bool{}
+	for _, u := range units {
+		name := filepath.Base(u.caseDir)
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		corpus = append(corpus, CorpusCase{Name: name, Request: u.key.RequestText(), Defects: defectIDs(u.key)})
+	}
+	return corpus
+}
+
+// keptRanCounts says how many case-runs the reading kept from earlier sessions and how many this
+// session ran.
+func keptRanCounts(units []unit, kept map[int]Result, skipped []bool) (int, int) {
+	keptCount, ran := 0, 0
+	for i := range units {
+		if _, ok := kept[i]; ok {
+			keptCount++
+			continue
+		}
+		if !skipped[i] {
+			ran++
+		}
+	}
+	return keptCount, ran
+}
+
+// durationsFor picks the source of the expected durations for the start order: a resumed reading
+// orders by its own kept runs; otherwise --durations names an earlier reading. With no source the
+// order stays as today.
+func durationsFor(opts Options, kept map[int]Result, units []unit) map[string]float64 {
+	if opts.Resume != "" {
+		return keptDurations(kept, units)
+	}
+	if opts.Durations == "" {
+		return nil
+	}
+	durations, err := durationsOf(opts.Durations)
+	if err != nil {
+		fmt.Fprintln(opts.Log, "durations:", err)
+		return nil
+	}
+	reportDurationCoverage(opts.Log, durations, units)
+	return durations
 }
 
 // foldResult adds one result to the aggregate: an invalid or failed case is counted as one, and a valid one
@@ -794,8 +967,10 @@ func finalizeRun(agg Aggregate, corpus []CorpusCase, code int, opts Options) (Ag
 		code = ExitPartial
 		fmt.Fprintf(opts.Log, "partial: %d failed, %d invalid; recall covers valid cases only\n", agg.Failed, agg.Invalid)
 	}
-	agg.Corpus = CorpusDigest(corpus, opts.Runs)
-	agg.Provenance = provenanceForRun(opts, agg.Corpus, len(corpus))
+	agg.Corpus = CorpusDigest(corpus, agg.Runs)
+	provOpts := opts
+	provOpts.Runs = agg.Runs
+	agg.Provenance = provenanceForRun(provOpts, agg.Corpus, len(corpus))
 	return agg, code
 }
 
@@ -827,7 +1002,7 @@ func historyEntry(agg Aggregate, caseDirs []string, opts Options) HistoryEntry {
 		FalsePositives: agg.FalsePositives, CostUSD: agg.CostUSD,
 		Failed: agg.Failed, Invalid: agg.Invalid, NoPlan: agg.NoPlan, Kind: KindRun,
 		SkillVersion: SkillVersion(opts.SkillFile), Corpus: agg.Corpus, Families: agg.Families,
-		LightActivated: agg.LightActivated, MicroActivated: agg.MicroActivated, Runs: opts.Runs,
+		LightActivated: agg.LightActivated, MicroActivated: agg.MicroActivated, Runs: agg.Runs,
 		MetricsVersion: agg.MetricsVersion, UsageMetricsVersion: agg.Provenance.UsageMetricsVersion, UniqueDefects: agg.UniqueDefects, UniqueFound: agg.UniqueFound,
 		UniqueConfirmed: agg.UniqueConfirmed, UniqueCaught: agg.UniqueCaught, DefectRuns: agg.DefectRuns,
 		Controls: agg.Controls, Precision: agg.Precision, PendingAdjudication: agg.PendingAdjudication,
@@ -1429,6 +1604,9 @@ func Summary(agg Aggregate) string {
 	if agg.CostCeilingHit {
 		b.WriteString(" · cost ceiling hit")
 	}
+	if agg.KeptRuns > 0 {
+		fmt.Fprintf(&b, " · resumed: %d kept, %d ran this session", agg.KeptRuns, agg.NewRuns)
+	}
 	b.WriteString("\n\n| case | reported | pinned | caught | light | micro | false positives | cost USD | turns | minutes | note | precision (pending) |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n")
 	for _, c := range agg.Cases {
 		note := noteText(c)
@@ -1474,6 +1652,9 @@ func aggregateTotals(agg Aggregate) string {
 		precisionSummary(agg.Precision, agg.PrecisionLower, agg.PrecisionUpper, agg.AdjudicatedTrue, agg.AdjudicatedFalse, agg.PendingAdjudication), agg.OutOfScope, agg.Inconclusive, controlRuns(agg),
 		controlInventions(agg), agg.FalsePositives, agg.SettledRows,
 		agg.Failed, agg.Invalid, agg.NoPlan, agg.LightActivated, agg.MicroActivated, agg.CostUSD)
+	if agg.SupersededCostUSD > 0 {
+		line += fmt.Sprintf(" · superseded cost (USD): $%.3f", agg.SupersededCostUSD)
+	}
 	if len(agg.UnstableCases) > 0 {
 		line += " · unstable cases: " + strings.Join(agg.UnstableCases, ", ")
 	}

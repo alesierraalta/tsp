@@ -80,6 +80,40 @@ func TestBenchRunFlags(t *testing.T) {
 	}
 }
 
+func TestBenchRunResumeFlagRefusals(t *testing.T) {
+	bin := buildCLI(t)
+	reading := t.TempDir()
+	cases := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{
+			name:    "resume with a different out",
+			args:    []string{"bench", "run", "--resume", reading, "--out", t.TempDir()},
+			wantErr: "bench run: --resume names the reading directory; --out must be empty or the same directory",
+		},
+		{
+			name:    "resume with durations",
+			args:    []string{"bench", "run", "--resume", reading, "--durations", reading},
+			wantErr: "bench run: --durations cannot be combined with --resume",
+		},
+		{
+			name:    "resume on a missing directory",
+			args:    []string{"bench", "run", "--resume", filepath.Join(t.TempDir(), "missing")},
+			wantErr: "bench run: --resume: no reading directory",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, code := runCLI(t, bin, tc.args...)
+			if code != 2 || !strings.Contains(out, tc.wantErr) {
+				t.Fatalf("args %v: got exit %d output %q, want exit 2 containing %q", tc.args, code, out, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestBenchRunRejectsNonEmptyOut(t *testing.T) {
 	bin := buildCLI(t)
 	out := t.TempDir()

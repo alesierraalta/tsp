@@ -704,7 +704,7 @@ func formatMetricValue(v float64, unit string) string {
 		return formatUSD(v)
 	}
 	if unit == "bytes" {
-		return fmt.Sprintf("%.0f", v)
+		return formatBytes(int64(v))
 	}
 	if v == float64(int64(v)) {
 		return fmt.Sprintf("%d", int64(v))
@@ -733,6 +733,12 @@ func formatMetricSigned(v float64, unit string) string {
 			return "-" + formatUSD(-v)
 		}
 		return "+" + formatUSD(v)
+	}
+	if unit == "bytes" {
+		if v < 0 {
+			return "-" + formatBytes(int64(-v))
+		}
+		return "+" + formatBytes(int64(v))
 	}
 	if v == float64(int64(v)) {
 		return fmt.Sprintf("%+d", int64(v))

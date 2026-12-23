@@ -89,8 +89,8 @@ func TestResourceTotalsAndSummary(t *testing.T) {
 	section := got[i:]
 	for _, want := range []string{
 		"peak RSS (recorded: 2/3 runs): median 200 bytes · max 300 bytes",
-		"CPU seconds (recorded: 2/3 runs): total 4 s · median 2 s",
-		"machine at start: 8 CPUs · 17179869184 bytes RAM · load average 0.5",
+		"CPU seconds (recorded: 2/3 runs): total 4.0 s · median 2.0 s",
+		"machine at start: 8 CPUs · 16.0 GiB RAM · load average 0.5",
 	} {
 		if !strings.Contains(section, want) {
 			t.Fatalf("Run profile section missing %q:\n%s", want, section)

@@ -305,7 +305,7 @@ func TestStreamProfileAggregateAndSummary(t *testing.T) {
 		"| Bash | 3 |",
 		"| Read | 4 |",
 		"peak context tokens (recorded: 2/3 runs): median 200 · max 300",
-		"time to first token (recorded: 2/3 runs): median 2 s",
+		"time to first token (recorded: 2/3 runs): median 2.0 s",
 	} {
 		if !strings.Contains(section, want) {
 			t.Fatalf("Run profile section missing %q:\n%s", want, section)
