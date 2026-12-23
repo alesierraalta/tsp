@@ -7325,6 +7325,449 @@ exit 0
   }
 });
 
+// ---- Publish guard (#792): wrapper behind a recording git shim on PATH ----
+
+function makeShimFixture(prefix = "tsp-pg-shim-", opts = {}) {
+  const base = makeTempDir(prefix);
+  const tspHome = join(base, "tsp-home");
+  const shimDir = join(base, "shim-bin");
+  const realBin = join(base, "real-bin");
+  const tspDir = join(base, "tsp-bin");
+  const logDir = join(base, "logs");
+  for (const d of [shimDir, realBin, tspDir, logDir]) mkdirSync(d, { recursive: true });
+
+  const shimLog = join(logDir, "shim.log");
+  const shimCount = join(logDir, "shim.count");
+  const realGitLog = join(logDir, "real-git.log");
+  const tspLog = join(logDir, "tsp.log");
+
+  const realGit = join(realBin, "git");
+  writeExec(realGit, `#!/bin/sh
+printf 'CALL\\n' >> ${posixQuote(realGitLog)}
+for a in "$@"; do
+  printf 'ARG:[%s]\\n' "$a" >> ${posixQuote(realGitLog)}
+done
+exit "\${FAKE_GIT_EXIT:-0}"
+`);
+
+  const fakeTsp = join(tspDir, "tsp");
+  writeExec(fakeTsp, `#!/bin/sh
+printf 'TSP_CALL\\n' >> ${posixQuote(tspLog)}
+printf 'TSP_PATH=%s\\n' "$PATH" >> ${posixQuote(tspLog)}
+for a in "$@"; do
+  printf 'TAR:[%s]\\n' "$a" >> ${posixQuote(tspLog)}
+done
+if [ -n "\${FAKE_TSP_RUN_GIT:-}" ]; then
+  git rev-parse --git-dir >/dev/null 2>&1 || exit 98
+fi
+if [ -n "\${FAKE_TSP_STDERR:-}" ]; then
+  printf '%s\\n' "$FAKE_TSP_STDERR" >&2
+fi
+exit "\${FAKE_TSP_EXIT:-0}"
+`);
+
+  const installEnv = { TSP_HOME: tspHome, PATH: `${realBin}:/usr/bin:/bin` };
+  const inst = installGitWrapper({
+    env: installEnv,
+    tspBin: fakeTsp,
+    gentleObserved: opts.gentleObserved === true,
+    platform: "linux",
+  });
+  assert.equal(inst.installed, true);
+
+  const shimGit = join(shimDir, "git");
+  writeExec(shimGit, `#!/bin/sh
+count=0
+if [ -f ${posixQuote(shimCount)} ]; then
+  IFS= read -r count < ${posixQuote(shimCount)} || count=0
+fi
+count=$((count + 1))
+printf '%s\\n' "$count" > ${posixQuote(shimCount)}
+printf 'SHIM\\n' >> ${posixQuote(shimLog)}
+for a in "$@"; do
+  printf 'SARG:[%s]\\n' "$a" >> ${posixQuote(shimLog)}
+done
+if [ "$count" -ge 20 ]; then
+  printf 'shim: recursion limit reached (%s)\\n' "$count" >&2
+  exit 99
+fi
+exec "\${SHIM_TARGET:-${inst.path}}" "$@"
+`);
+
+  const resetLogs = () => {
+    for (const f of [shimLog, shimCount, realGitLog, tspLog]) rmSync(f, { force: true });
+  };
+  const readLog = (f) => (existsSync(f) ? readFileSync(f, "utf8") : "");
+  const countMatches = (text, re) => (text.match(re) ?? []).length;
+
+  return {
+    base,
+    tspHome,
+    shimDir,
+    realBin,
+    tspDir,
+    fakeTsp,
+    inst,
+    shimGit,
+    shimLog,
+    realGitLog,
+    tspLog,
+    resetLogs,
+    readLog,
+    countMatches,
+    cleanup: () => rmSync(base, { recursive: true, force: true }),
+  };
+}
+
+test("publish-guard (#792): shim before wrapper runs plain command once each, keeps spaced args and exit code", () => {
+  const fx = makeShimFixture();
+  try {
+    const res = spawnSync("/bin/sh", ["-c", 'exec git "$@"', "_", "commit", "-m", "hello world with spaces"], {
+      env: {
+        PATH: `${fx.shimDir}:${fx.inst.dir}:${fx.realBin}:/usr/bin:/bin`,
+        FAKE_GIT_EXIT: "37",
+      },
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.equal(res.signal, null, `unexpected signal: ${res.signal} stderr=${res.stderr}`);
+    assert.equal(res.status, 37, `expected real git exit 37, got ${res.status} stderr=${res.stderr}`);
+    const shimOut = fx.readLog(fx.shimLog);
+    const realOut = fx.readLog(fx.realGitLog);
+    assert.equal(fx.countMatches(shimOut, /^SHIM$/gm), 1, `shim must run once:\n${shimOut}`);
+    assert.equal(fx.countMatches(realOut, /^CALL$/gm), 1, `real git must run once:\n${realOut}`);
+    assert.ok(realOut.includes("ARG:[hello world with spaces]\n"), `spaced argument lost:\n${realOut}`);
+    assert.equal(fx.readLog(fx.tspLog), "", "plain built-in must not invoke tsp");
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("publish-guard (#792): shim before wrapper on push calls guard once, guard git reaches real git, refusal blocks and allow runs real git once", () => {
+  for (const gentleObserved of [false, true]) {
+    const fx = makeShimFixture("tsp-pg-shim-push-", { gentleObserved });
+    try {
+      const pathWithShim = `${fx.shimDir}:${fx.inst.dir}:${fx.realBin}:/usr/bin:/bin`;
+
+      // Refusal blocks push; guard's own git reaches real git, never the shim.
+      fx.resetLogs();
+      const blocked = spawnSync("/bin/sh", ["-c", 'exec git "$@"', "_", "push", "origin", "feat branch"], {
+        env: {
+          PATH: pathWithShim,
+          FAKE_TSP_RUN_GIT: "1",
+          FAKE_TSP_EXIT: "1",
+          FAKE_TSP_STDERR: "tsp: push blocked",
+        },
+        encoding: "utf8",
+        timeout: 5000,
+      });
+      assert.equal(blocked.signal, null, `gentleObserved=${gentleObserved} timed out: ${blocked.stderr}`);
+      assert.equal(blocked.status, 1, `gentleObserved=${gentleObserved} expected block exit 1, got ${blocked.status} stderr=${blocked.stderr}`);
+      assert.match(blocked.stderr, /tsp: push blocked/);
+      assert.equal(fx.countMatches(fx.readLog(fx.shimLog), /^SHIM$/gm), 1, `gentleObserved=${gentleObserved} shim must run once`);
+      const tspBlocked = fx.readLog(fx.tspLog);
+      assert.equal(fx.countMatches(tspBlocked, /^TSP_CALL$/gm), 1, `gentleObserved=${gentleObserved} guard must run once`);
+      assert.ok(
+        tspBlocked.includes("TAR:[findings]\nTAR:[push-guard]\nTAR:[--]\nTAR:[push]\nTAR:[origin]\nTAR:[feat branch]\n"),
+        `guard arguments wrong:\n${tspBlocked}`,
+      );
+      const realBlocked = fx.readLog(fx.realGitLog);
+      assert.equal(fx.countMatches(realBlocked, /^CALL$/gm), 1, `only guard's own git call should reach real git:\n${realBlocked}`);
+      assert.ok(realBlocked.includes("ARG:[rev-parse]\nARG:[--git-dir]\n"), `guard git call missing:\n${realBlocked}`);
+      assert.ok(!realBlocked.includes("ARG:[push]\n"), `blocked push must not reach real git:\n${realBlocked}`);
+
+      // Allow reaches real git once for push (plus guard's own git call), shim once, guard once.
+      fx.resetLogs();
+      const allowed = spawnSync("/bin/sh", ["-c", 'exec git "$@"', "_", "push", "origin", "feat branch"], {
+        env: {
+          PATH: pathWithShim,
+          FAKE_TSP_RUN_GIT: "1",
+          FAKE_TSP_EXIT: "0",
+        },
+        encoding: "utf8",
+        timeout: 5000,
+      });
+      assert.equal(allowed.signal, null, `gentleObserved=${gentleObserved} timed out: ${allowed.stderr}`);
+      assert.equal(allowed.status, 0, `gentleObserved=${gentleObserved} expected allow exit 0, got ${allowed.status} stderr=${allowed.stderr}`);
+      assert.equal(fx.countMatches(fx.readLog(fx.shimLog), /^SHIM$/gm), 1, `gentleObserved=${gentleObserved} shim must run once`);
+      assert.equal(fx.countMatches(fx.readLog(fx.tspLog), /^TSP_CALL$/gm), 1, `gentleObserved=${gentleObserved} guard must run once`);
+      const realAllowed = fx.readLog(fx.realGitLog);
+      assert.equal(fx.countMatches(realAllowed, /^CALL$/gm), 2, `real git must run once for guard and once for push:\n${realAllowed}`);
+      assert.equal(fx.countMatches(realAllowed, /^ARG:\[push\]$/gm), 1, `real git must receive push once:\n${realAllowed}`);
+      assert.ok(realAllowed.includes("ARG:[feat branch]\n"), `spaced push arg lost:\n${realAllowed}`);
+    } finally {
+      fx.cleanup();
+    }
+  }
+});
+
+test("publish-guard (#792): two wrapper directories on PATH with a shim before them", () => {
+  const fx = makeShimFixture("tsp-pg-shim-two-");
+  try {
+    const secondWrapDir = join(fx.base, "second-wrapper");
+    mkdirSync(secondWrapDir, { recursive: true });
+    writeExec(join(secondWrapDir, "git"), buildGitWrapper({ wrapperDir: secondWrapDir, tspPath: fx.fakeTsp }));
+
+    const res = spawnSync("/bin/sh", ["-c", 'exec git "$@"', "_", "push", "origin", "main"], {
+      env: {
+        PATH: `${fx.shimDir}:${fx.inst.dir}:${secondWrapDir}:${fx.realBin}:/usr/bin:/bin`,
+        FAKE_TSP_RUN_GIT: "1",
+        FAKE_TSP_EXIT: "0",
+      },
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.equal(res.signal, null, `unexpected signal: ${res.signal} stderr=${res.stderr}`);
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status} stderr=${res.stderr}`);
+    assert.equal(fx.countMatches(fx.readLog(fx.shimLog), /^SHIM$/gm), 1, "shim must run once");
+    assert.equal(fx.countMatches(fx.readLog(fx.tspLog), /^TSP_CALL$/gm), 1, "guard must run once");
+    assert.equal(fx.countMatches(fx.readLog(fx.realGitLog), /^CALL$/gm), 2, "real git must run for guard and push");
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("publish-guard (#792): baseline cases without shim, real git only before wrapper, wrapper absent from PATH, and no git at all", () => {
+  const fx = makeShimFixture("tsp-pg-shim-base-");
+  try {
+    // 1. No shim: wrapper then real git works unchanged for plain command and push.
+    fx.resetLogs();
+    const noShim = spawnSync("/bin/sh", ["-c", 'exec git "$@"', "_", "push", "origin", "main"], {
+      env: {
+        PATH: `${fx.inst.dir}:${fx.realBin}:/usr/bin:/bin`,
+        FAKE_TSP_RUN_GIT: "1",
+        FAKE_TSP_EXIT: "0",
+      },
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.equal(noShim.status, 0, noShim.stderr);
+    assert.equal(fx.countMatches(fx.readLog(fx.tspLog), /^TSP_CALL$/gm), 1);
+    assert.equal(fx.countMatches(fx.readLog(fx.realGitLog), /^CALL$/gm), 2);
+
+    // 2. Real git only before the wrapper (no git after the wrapper): still used via fallback.
+    fx.resetLogs();
+    const beforeOnly = spawnSync(fx.inst.path, ["status"], {
+      env: { PATH: `${fx.realBin}:${fx.inst.dir}` },
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.equal(beforeOnly.status, 0, beforeOnly.stderr);
+    assert.equal(fx.countMatches(fx.readLog(fx.realGitLog), /^CALL$/gm), 1);
+
+    // 3. Wrapper called by absolute path while absent from PATH: still works.
+    fx.resetLogs();
+    const absAbsent = spawnSync(fx.inst.path, ["push", "origin", "feat"], {
+      env: {
+        PATH: `${fx.realBin}:/usr/bin:/bin`,
+        FAKE_TSP_RUN_GIT: "1",
+        FAKE_TSP_EXIT: "0",
+      },
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.equal(absAbsent.status, 0, absAbsent.stderr);
+    assert.equal(fx.countMatches(fx.readLog(fx.tspLog), /^TSP_CALL$/gm), 1);
+    assert.equal(fx.countMatches(fx.readLog(fx.realGitLog), /^CALL$/gm), 2);
+
+    // 4. No git at all on PATH: exit 127 and exact message.
+    fx.resetLogs();
+    const emptyDir = join(fx.base, "empty-bin");
+    mkdirSync(emptyDir, { recursive: true });
+    const noGit = spawnSync(fx.inst.path, ["status"], {
+      env: { PATH: `${fx.inst.dir}:${emptyDir}` },
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.equal(noGit.status, 127);
+    assert.equal(noGit.stderr, "tsp: real git not found on PATH\n");
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("publish-guard (#792 attack): empty PATH entries, relative PATH entries, spaces/glob chars, symlinked wrapper dir, and trailing slashes", () => {
+  const fx = makeShimFixture("tsp-pg-attack-");
+  try {
+    // 1. Empty PATH entries: leading, middle (cwd=wrapper), trailing (cwd=real), and empty PATH.
+    fx.resetLogs();
+    const leadingEmpty = spawnSync("/bin/sh", ["-c", 'exec git "$@"', "_", "push", "origin", "main"], {
+      cwd: fx.base,
+      env: { PATH: `:${fx.shimDir}:${fx.inst.dir}:${fx.realBin}:/usr/bin:/bin`, FAKE_TSP_RUN_GIT: "1" },
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.equal(leadingEmpty.status, 0, `leading empty PATH entry failed: ${leadingEmpty.stderr}`);
+    assert.equal(fx.countMatches(fx.readLog(fx.shimLog), /^SHIM$/gm), 1);
+    assert.equal(fx.countMatches(fx.readLog(fx.realGitLog), /^CALL$/gm), 2);
+
+    fx.resetLogs();
+    const middleEmptyIsWrap = spawnSync("/bin/sh", ["-c", 'exec git "$@"', "_", "status"], {
+      cwd: fx.inst.dir,
+      env: { PATH: `${fx.shimDir}::${fx.realBin}:/usr/bin:/bin` },
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.equal(middleEmptyIsWrap.status, 0, `middle empty PATH entry (cwd=wrapper) failed: ${middleEmptyIsWrap.stderr}`);
+    assert.equal(fx.countMatches(fx.readLog(fx.shimLog), /^SHIM$/gm), 1);
+    assert.equal(fx.countMatches(fx.readLog(fx.realGitLog), /^CALL$/gm), 1);
+
+    fx.resetLogs();
+    const trailingEmptyIsReal = spawnSync("/bin/sh", ["-c", 'exec git "$@"', "_", "push", "origin", "main"], {
+      cwd: fx.realBin,
+      env: { PATH: `${fx.shimDir}:${fx.inst.dir}:`, FAKE_TSP_RUN_GIT: "1" },
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.equal(trailingEmptyIsReal.status, 0, `trailing empty PATH entry (cwd=real) failed: ${trailingEmptyIsReal.stderr}`);
+    assert.equal(fx.countMatches(fx.readLog(fx.shimLog), /^SHIM$/gm), 1);
+    assert.equal(fx.countMatches(fx.readLog(fx.realGitLog), /^CALL$/gm), 2);
+
+    fx.resetLogs();
+    const emptyPath = spawnSync(fx.inst.path, ["status"], {
+      env: { PATH: "" },
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.equal(emptyPath.status, 127);
+    assert.equal(emptyPath.stderr, "tsp: real git not found on PATH\n");
+
+    // 2. Relative PATH entries (even when push-guard changes cwd before invoking git).
+    const relShim = join(fx.base, "rel-shim");
+    const relWrap = join(fx.base, "rel-wrap");
+    const relReal = join(fx.base, "rel-real");
+    const chdirTspDir = join(fx.base, "chdir-tsp");
+    for (const d of [relShim, relWrap, relReal, chdirTspDir]) mkdirSync(d, { recursive: true });
+    const chdirTsp = join(chdirTspDir, "tsp");
+    writeExec(chdirTsp, `#!/bin/sh
+cd / || exit 97
+git rev-parse --git-dir >/dev/null 2>&1 || exit 98
+exit 0
+`);
+    const relWrapGit = join(relWrap, "git");
+    writeExec(relWrapGit, buildGitWrapper({ wrapperDir: relWrap, tspPath: chdirTsp }));
+    writeExec(join(relReal, "git"), readFileSync(join(fx.realBin, "git"), "utf8"));
+    writeExec(join(relShim, "git"), readFileSync(fx.shimGit, "utf8"));
+    fx.resetLogs();
+    const relRes = spawnSync("/bin/sh", ["-c", 'exec git "$@"', "_", "push", "origin", "main"], {
+      cwd: fx.base,
+      env: { PATH: "rel-shim:rel-wrap:rel-real:/usr/bin:/bin", SHIM_TARGET: relWrapGit },
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.equal(relRes.status, 0, `relative PATH entry failed: ${relRes.stderr}`);
+    assert.equal(fx.countMatches(fx.readLog(fx.shimLog), /^SHIM$/gm), 1);
+    assert.equal(fx.countMatches(fx.readLog(fx.realGitLog), /^CALL$/gm), 2);
+
+    // 3. Directories with spaces and glob metacharacters (* ? [a]), with matching decoys in cwd.
+    const globBase = join(fx.base, "glob work");
+    const gShim = join(globBase, "shim [a] * ? dir");
+    const gWrap = join(globBase, "wrap [b] * ? dir");
+    const gReal = join(globBase, "real [c] * ? dir");
+    for (const d of [gShim, gWrap, gReal]) mkdirSync(d, { recursive: true });
+    writeFileSync(join(globBase, "shim a x y dir"), "decoy");
+    writeFileSync(join(globBase, "real c x y dir"), "decoy");
+    const gWrapGit = join(gWrap, "git");
+    writeExec(gWrapGit, buildGitWrapper({ wrapperDir: gWrap, tspPath: fx.fakeTsp }));
+    writeExec(join(gReal, "git"), readFileSync(join(fx.realBin, "git"), "utf8"));
+    writeExec(join(gShim, "git"), readFileSync(fx.shimGit, "utf8"));
+    fx.resetLogs();
+    const globRes = spawnSync("/bin/sh", ["-c", 'exec git "$@"', "_", "push", "origin", "space branch"], {
+      cwd: globBase,
+      env: {
+        PATH: `${gShim}:${gWrap}:${gReal}:/usr/bin:/bin`,
+        SHIM_TARGET: gWrapGit,
+        FAKE_TSP_RUN_GIT: "1",
+      },
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.equal(globRes.status, 0, `spaces/glob dirs failed: ${globRes.stderr}`);
+    assert.equal(fx.countMatches(fx.readLog(fx.shimLog), /^SHIM$/gm), 1);
+    assert.equal(fx.countMatches(fx.readLog(fx.realGitLog), /^CALL$/gm), 2);
+
+    // 4. Symlinked wrapper directory (invoked both through real path and symlink path).
+    const symWrap = join(fx.base, "sym-wrap");
+    symlinkSync(fx.inst.dir, symWrap);
+    for (const target of [fx.inst.path, join(symWrap, "git")]) {
+      fx.resetLogs();
+      const symRes = spawnSync("/bin/sh", ["-c", 'exec git "$@"', "_", "push", "origin", "main"], {
+        env: {
+          PATH: `${fx.shimDir}:${symWrap}:${fx.realBin}:/usr/bin:/bin`,
+          SHIM_TARGET: target,
+          FAKE_TSP_RUN_GIT: "1",
+        },
+        encoding: "utf8",
+        timeout: 5000,
+      });
+      assert.equal(symRes.status, 0, `symlinked wrapper dir (${target}) failed: ${symRes.stderr}`);
+      assert.equal(fx.countMatches(fx.readLog(fx.shimLog), /^SHIM$/gm), 1);
+      assert.equal(fx.countMatches(fx.readLog(fx.realGitLog), /^CALL$/gm), 2);
+    }
+
+    // 5. Trailing slash form (single and multiple trailing slashes on shim, wrapper, and real).
+    for (const pathVal of [
+      `${fx.shimDir}/:${fx.inst.dir}/:${fx.realBin}/:/usr/bin:/bin`,
+      `${fx.shimDir}//:${fx.inst.dir}///:${fx.realBin}//:/usr/bin:/bin`,
+    ]) {
+      fx.resetLogs();
+      const slashRes = spawnSync("/bin/sh", ["-c", 'exec git "$@"', "_", "push", "origin", "main"], {
+        env: { PATH: pathVal, FAKE_TSP_RUN_GIT: "1" },
+        encoding: "utf8",
+        timeout: 5000,
+      });
+      assert.equal(slashRes.status, 0, `trailing slash PATH (${pathVal}) failed: ${slashRes.stderr}`);
+      assert.equal(fx.countMatches(fx.readLog(fx.shimLog), /^SHIM$/gm), 1);
+      assert.equal(fx.countMatches(fx.readLog(fx.realGitLog), /^CALL$/gm), 2);
+    }
+
+    // 6. Wrapper directory twice: adjacent (shim:wrap:wrap:real) and bracketing real (shim:wrap:real:wrap).
+    for (const pathVal of [
+      `${fx.shimDir}:${fx.inst.dir}:${fx.inst.dir}:${fx.realBin}:/usr/bin:/bin`,
+      `${fx.shimDir}:${fx.inst.dir}:${fx.realBin}:${fx.inst.dir}:/usr/bin:/bin`,
+    ]) {
+      fx.resetLogs();
+      const dupRes = spawnSync("/bin/sh", ["-c", 'exec git "$@"', "_", "push", "origin", "main"], {
+        env: { PATH: pathVal, FAKE_TSP_RUN_GIT: "1" },
+        encoding: "utf8",
+        timeout: 5000,
+      });
+      assert.equal(dupRes.status, 0, `duplicate wrapper PATH (${pathVal}) failed: ${dupRes.stderr}`);
+      assert.equal(fx.countMatches(fx.readLog(fx.shimLog), /^SHIM$/gm), 1);
+      assert.equal(fx.countMatches(fx.readLog(fx.realGitLog), /^CALL$/gm), 2);
+    }
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("publish-guard (#792 attack): another wrapper before a shim does not cause this wrapper to pick that shim", () => {
+  const fx = makeShimFixture("tsp-pg-attack-other-wrap-");
+  try {
+    // Another tsp wrapper directory sits ahead of the shim, and the shim sits ahead of this wrapper.
+    // This wrapper must look for real git after its own directory, not after the earlier unrelated wrapper.
+    const earlierWrap = join(fx.base, "earlier-wrap");
+    mkdirSync(earlierWrap, { recursive: true });
+    writeExec(join(earlierWrap, "git"), buildGitWrapper({ wrapperDir: earlierWrap, tspPath: fx.fakeTsp }));
+
+    const res = spawnSync(fx.shimGit, ["push", "origin", "main"], {
+      env: {
+        PATH: `${earlierWrap}:${fx.shimDir}:${fx.inst.dir}:${fx.realBin}:/usr/bin:/bin`,
+        FAKE_TSP_RUN_GIT: "1",
+      },
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.equal(res.signal, null, `timed out: ${res.stderr}`);
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status} stderr=${res.stderr}`);
+    assert.equal(fx.countMatches(fx.readLog(fx.shimLog), /^SHIM$/gm), 1, "shim must run once");
+    assert.equal(fx.countMatches(fx.readLog(fx.tspLog), /^TSP_CALL$/gm), 1, "guard must run once");
+    assert.equal(fx.countMatches(fx.readLog(fx.realGitLog), /^CALL$/gm), 2, "real git must run for guard and push");
+  } finally {
+    fx.cleanup();
+  }
+});
+
 // --- Issues #756, #757, #759: per-worktree owed state keyed by production content ---
 
 function tempGitRepo(prefix = "tsp-owed-") {

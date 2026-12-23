@@ -1534,12 +1534,31 @@ case "$0" in
   *) self_dir=. ;;
 esac
 [ -n "$self_dir" ] || self_dir=/
+while [ "$self_dir" != / ]; do
+  case "$self_dir" in
+    */) self_dir="\${self_dir%/}" ;;
+    *) break ;;
+  esac
+done
+while [ -n "$embedded_dir" ] && [ "$embedded_dir" != / ]; do
+  case "$embedded_dir" in
+    */) embedded_dir="\${embedded_dir%/}" ;;
+    *) break ;;
+  esac
+done
 
 is_tsp_wrapper() {
   { IFS= read -r _l1 && [ "$_l1" = "#!/bin/sh" ] && IFS= read -r _l2 && [ "$_l2" = ${posixQuote(GIT_WRAPPER_MARKER)} ]; } < "$1" 2>/dev/null
 }
 
 real_git=''
+real_git_dir=''
+after_any_git=''
+after_any_git_dir=''
+fallback_git=''
+fallback_git_dir=''
+seen_self=0
+seen_any=0
 clean_path=''
 old_ifs=$IFS
 path_in="\${PATH:-}"
@@ -1557,17 +1576,40 @@ if [ -n "$path_in" ]; then
         ;;
     esac
     [ -n "$d" ] || d=.
-    if [ "$d" != "$self_dir" ] && [ "$d" != "$embedded_dir" ]; then
-      if [ -f "$d/git" ] && [ -x "$d/git" ] && is_tsp_wrapper "$d/git"; then
-        :
+    while [ "$d" != / ]; do
+      case "$d" in
+        */) d="\${d%/}" ;;
+        *) break ;;
+      esac
+    done
+    if [ "$d" = / ]; then
+      cand=/git
+    else
+      cand="$d/git"
+    fi
+    if [ "$d" = "$self_dir" ] || [ "$d" = "$embedded_dir" ]; then
+      seen_self=1
+      seen_any=1
+    elif [ -f "$cand" ] && [ -x "$cand" ] && is_tsp_wrapper "$cand"; then
+      seen_any=1
+    else
+      if [ -z "$clean_path" ]; then
+        clean_path="$d"
       else
-        if [ -z "$clean_path" ]; then
-          clean_path="$d"
-        else
-          clean_path="$clean_path:$d"
+        clean_path="$clean_path:$d"
+      fi
+      if [ -f "$cand" ] && [ -x "$cand" ]; then
+        if [ -z "$fallback_git" ]; then
+          fallback_git="$cand"
+          fallback_git_dir="$d"
         fi
-        if [ -z "$real_git" ] && [ -f "$d/git" ] && [ -x "$d/git" ]; then
-          real_git="$d/git"
+        if [ "$seen_any" = 1 ] && [ -z "$after_any_git" ]; then
+          after_any_git="$cand"
+          after_any_git_dir="$d"
+        fi
+        if [ "$seen_self" = 1 ] && [ -z "$real_git" ]; then
+          real_git="$cand"
+          real_git_dir="$d"
         fi
       fi
     fi
@@ -1578,8 +1620,36 @@ IFS=$old_ifs
 set +f
 
 if [ -z "$real_git" ]; then
+  if [ -n "$after_any_git" ]; then
+    real_git="$after_any_git"
+    real_git_dir="$after_any_git_dir"
+  else
+    real_git="$fallback_git"
+    real_git_dir="$fallback_git_dir"
+  fi
+fi
+
+if [ -z "$real_git" ]; then
   printf 'tsp: real git not found on PATH\\n' >&2
   exit 127
+fi
+
+guard_git_dir="$real_git_dir"
+case "$guard_git_dir" in
+  /*) ;;
+  *) guard_git_dir=$(CDPATH= cd -- "./$guard_git_dir" >/dev/null 2>&1 && pwd) || guard_git_dir="$real_git_dir" ;;
+esac
+if [ -z "$clean_path" ]; then
+  guard_path="$guard_git_dir"
+elif [ "$clean_path" = "$guard_git_dir" ]; then
+  guard_path="$clean_path"
+else
+  first_clean="\${clean_path%%:*}"
+  if [ "$first_clean" = "$guard_git_dir" ]; then
+    guard_path="$clean_path"
+  else
+    guard_path="$guard_git_dir:$clean_path"
+  fi
 fi
 
 # Extract git's subcommand without altering "$@". Returns empty for info/no subcommand.
@@ -1651,7 +1721,9 @@ warn_once() {
 }
 
 guard_err=$( (
-  ${gentleBlock}PATH="$clean_path" exec "$tsp_bin" findings push-guard -- "$@"
+  ${gentleBlock}PATH="$guard_path"
+  export PATH
+  exec "$tsp_bin" findings push-guard -- "$@"
 ) </dev/null 2>&1 >/dev/null )
 rc=$?
 
