@@ -142,6 +142,8 @@ func TestCheckAndCoverageReportSubmoduleChangesAtCLI(t *testing.T) {
 	submoduleGit(t, dir, "add", "README.md")
 	submoduleGit(t, dir, "commit", "-qm", "base")
 	submoduleGit(t, dir, "submodule", "add", lib, "vendor/lib")
+	submoduleGit(t, filepath.Join(dir, "vendor/lib"), "checkout", "-q", c1)
+	submoduleGit(t, dir, "add", "vendor/lib")
 	submoduleGit(t, dir, "commit", "-qm", "add submodule")
 	submoduleGit(t, dir, "switch", "-q", "-c", "feat")
 
@@ -167,19 +169,22 @@ func TestCheckAndCoverageReportSubmoduleChangesAtCLI(t *testing.T) {
 	}
 
 	// Move the submodule to a committed commit: both check and findings coverage report it.
-	submoduleGit(t, filepath.Join(dir, "vendor/lib"), "checkout", "-q", c2)
+	submoduleGit(t, filepath.Join(dir, "vendor/lib"), "checkout", "-q", "-f", c2)
 	submoduleGit(t, dir, "add", "vendor/lib")
 	submoduleGit(t, dir, "commit", "-qm", "bump submodule")
-	_ = c1
 	code, out, errOut = runCheckCapturing(t, "--cwd", dir, "--base", "main", "--json")
 	if code != 0 {
 		t.Fatalf("committed submodule owes nothing in parent: code=%d stdout=%q stderr=%q", code, out, errOut)
 	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &checkDoc); err != nil {
+	var checkBaseDoc struct {
+		Decision   string   `json:"decision"`
+		Submodules []string `json:"submodules"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &checkBaseDoc); err != nil {
 		t.Fatalf("check base json: %v in %q", err, out)
 	}
-	if checkDoc.Decision != "none" || len(checkDoc.Submodules) != 1 || checkDoc.Submodules[0] != "vendor/lib" {
-		t.Fatalf("check base summary = %+v", checkDoc)
+	if checkBaseDoc.Decision != "none" || len(checkBaseDoc.Submodules) != 1 || checkBaseDoc.Submodules[0] != "vendor/lib" {
+		t.Fatalf("check base summary = %+v", checkBaseDoc)
 	}
 
 	code, out, errOut = captureFindings(t, "coverage", "--cwd", dir, "--base", "main", "--json")
