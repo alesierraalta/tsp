@@ -98,8 +98,8 @@ const { default: tppExtension,
   CHILD_ENV_GUARD,
   PARENT_SESSION_ENV,
   MAX_DELEGATED_RUNS,
-  BASH_TIMEOUT_CEILING_SECONDS,
-  BASH_TIMEOUT_CEILING_ENV,
+  BASH_TIMEOUT_CEILING_SECONDS: _BASH_TIMEOUT_CEILING_SECONDS,
+  BASH_TIMEOUT_CEILING_ENV: _BASH_TIMEOUT_CEILING_ENV,
   bashTimeoutCeilingFromEnv,
   MEMORY_CEILING_ENV,
   MEMORY_CEILING_MAX_MB,
@@ -327,12 +327,12 @@ const defaultHarnessTspHome = mkdtempSync(join(tmpdir(), "tsp-harness-home-"));
 process.once("exit", () => { try { rmSync(defaultHarnessTspHome, { recursive: true, force: true }); } catch {} });
 
 function offerHarness(opts = {}) {
-  const { hasUI = true, optedOut = false, env: rawEnv = {}, tools = [], findings = {}, head = () => "abc123", check = askVerdict("run m1: layers swept: 1 of 3"), redcheck, status, probe, entries = [], feedback, cwd = "/repo", sessionId, spawnPi, signal, childTimeoutMs, skillPath, child: delegatedChild = false, customUI = true, sgrTheme = false, memoryWatcher, onToolCall, onSend } = opts;
+  const { hasUI = true, optedOut = false, env: rawEnv = {}, tools = [], findings = {}, head = () => "abc123", check = askVerdict("run m1: layers swept: 1 of 3"), redcheck, status, probe, entries = [], feedback, cwd = "/repo", sessionId, spawnPi, signal, childTimeoutMs, skillPath, child: delegatedChild = false, customUI = true, sgrTheme = false, memoryWatcher, onToolCall, onSend, withEvents = true } = opts;
   const env = (rawEnv.TSP_HOME || rawEnv.TPP_HOME || rawEnv.RDD_PLUS_HOME) ? rawEnv : { ...rawEnv, TSP_HOME: defaultHarnessTspHome };
   const answer = "answer" in opts ? opts.answer : "Sí"; // undefined means the user dismissed the question
   // shown is what the status line read at the moment each dialog opened: the line exists to show the debt while
   // the question is open, and every later paint happens after the answer has already settled it.
-  const asked = [], sent = [], calls = [], notes = [], statuses = [], widgets = [], checkEnvs = [], shown = [], envs = [], recorded = [], piSpawns = [];
+  const asked = [], sent = [], calls = [], notes = [], statuses = [], widgets = [], checkEnvs = [], shown = [], envs = [], recorded = [], piSpawns = [], commands = [];
   const boundedTimeouts = [], toolResults = [];
   // findings maps a findings subcommand to the child it answers with; a missing one answers exit 0, no output.
   // check is the pre-offer `tsp check --json` the offer derives its verdict from; the default names one run to plan.
@@ -362,11 +362,23 @@ function offerHarness(opts = {}) {
     return { code: 0, timedOut: false, aborted: false };
   };
   const handlers = {};
+  const eventListeners = new Map();
+  let unsubscribeCalls = 0;
+  const events = withEvents ? {
+    on: (name, handler) => {
+      let set = eventListeners.get(name);
+      if (!set) { set = new Set(); eventListeners.set(name, set); }
+      set.add(handler);
+      return () => { if (set.delete(handler)) unsubscribeCalls += 1; };
+    },
+    emit: (name, data) => { for (const handler of [...(eventListeners.get(name) ?? [])]) handler(data); },
+  } : undefined;
   // The session branch: entries survive a reload, a resume and a fork when a harness shares the same array.
   const pi = {
-    registerCommand: () => {},
+    registerCommand: (name, options) => { commands.push({ name, options }); },
     getAllTools: () => tools,
     on: (event, handler) => { handlers[event] = handler; },
+    ...(events ? { events } : {}),
     sendUserMessage: (text) => { sent.push(text); return onSend?.(text); },
     appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
   };
@@ -423,14 +435,14 @@ function offerHarness(opts = {}) {
       const content = output === "" ? [] : [{ type: "text", text: output }];
       const toolCallId = `call-${i}`;
       await handlers.tool_call?.({ type: "tool_call", toolName, toolCallId, input }, ctx);
-      const result = await handlers.tool_result({ type: "tool_result", toolName, toolCallId, input, isError, content }, ctx);
+      await handlers.tool_result({ type: "tool_result", toolName, toolCallId, input, isError, content }, ctx);
     }
     // An aborted run skips the actionable boundary, as Pi does.
     const proposal = aborted ? undefined : await beforeSettle();
     await handlers.agent_settled({ type: "agent_settled", aborted }, ctx);
     return proposal;
   };
-  return { asked, sent, calls, checkEnvs, notes, statuses, shown, widgets, entries, envs, recorded, piSpawns, screens, pressEscape, run, start, shutdown, beforeSettle, boundedTimeouts, toolResults, handlers, ctx };
+  return { asked, sent, calls, checkEnvs, notes, statuses, shown, widgets, entries, envs, recorded, piSpawns, screens, pressEscape, run, start, shutdown, beforeSettle, boundedTimeouts, toolResults, handlers, ctx, commands, events, getUnsubscribeCalls: () => unsubscribeCalls };
 }
 
 // The check's argv: one object of output, the turn's own base commit, and one --paths per path.
@@ -4301,17 +4313,19 @@ test("isolated TSP spawns no child without the test-strategy skill, and runs as 
   const h = offerHarness({ check: requiredVerdict("policy"), skillPath: () => installed });
   await h.run("change a", [["edit", "src/a.ts"]]);
   assert.deepEqual(h.piSpawns, [], "no child is spawned without the skill it must read");
-  assert.equal(h.sent.length, 1);
-  assert.match(h.sent[0], /not verified/i);
-  assert.match(h.sent[0], /test-strategy skill not installed/);
+  assert.equal(h.sent.length, 0, "a not-verified summary with nothing to act on is shown as a notice only");
+  const skillNotices = h.notes.filter((n) => /not verified/i.test(n.message));
+  assert.equal(skillNotices.length, 1);
+  assert.match(skillNotices[0].message, /test-strategy skill not installed/);
   assert.ok(!h.calls.some((c) => c.argv[0] === "redcheck"), "a run that never happened collects no facts");
   await h.run("change b", [["edit", "src/b.ts"]]);
   assert.deepEqual(h.piSpawns, [], "still nothing to run with");
-  assert.equal(h.sent.length, 1, "the missing skill is named once, not on every turn");
+  assert.equal(h.sent.length, 0, "the missing skill is named once, not on every turn");
   assert.equal(h.notes.filter((n) => /not installed/.test(n.message)).length, 1, "one sentence per session");
   installed = "/pi/agent/skills/test-strategy/SKILL.md"; // the user ran `tsp sync --hosts pi`
   await h.run("change c", [["edit", "src/c.ts"]]);
   assert.equal(h.piSpawns.length, 1, "the run happens on the first turn the skill is there");
+  assert.equal(h.sent.length, 1);
   assert.match(h.sent.at(-1), /verified/i);
 });
 
@@ -4601,17 +4615,22 @@ test("the child timeout is configurable by TSP_CHILD_TIMEOUT_MS and the summary 
   });
   await h.run("change a", [["edit", "src/a.go"]]);
   assert.equal(h.piSpawns[0].timeoutMs, 4321, "the env value reaches the child spawn");
-  assert.match(h.sent[0], /not verified: timeout after 4321ms/);
+  assert.equal(h.sent.length, 0, "a timeout that left nothing unverified is a notice only");
+  const firstNotice = h.notes.filter((n) => /not verified: timeout after/.test(n.message)).at(-1)?.message ?? "";
+  assert.match(firstNotice, /not verified: timeout after 4321ms/);
 
   for (const bad of ["", "abc", "0", "-5", "1.5", "12ms"]) {
     const d = offerHarness({ env: { TSP_CHILD_TIMEOUT_MS: bad }, probe: probeTimeoutRun().probe, spawnPi: async () => ({ code: null, timedOut: true, aborted: false }) });
     await d.run("change a", [["edit", "src/a.go"]]);
     assert.equal(d.piSpawns[0].timeoutMs, 600000, `an unusable value (${JSON.stringify(bad)}) falls back to the 600000ms default`);
-    assert.match(d.sent[0], /timeout after 600000ms/);
+    const notice = d.notes.filter((n) => /not verified: timeout after/.test(n.message)).at(-1)?.message ?? "";
+    assert.match(notice, /timeout after 600000ms/);
   }
   const unset = offerHarness({ probe: probeTimeoutRun().probe, spawnPi: async () => ({ code: null, timedOut: true, aborted: false }) });
   await unset.run("change a", [["edit", "src/a.go"]]);
   assert.equal(unset.piSpawns[0].timeoutMs, 600000);
+  const unsetNotice = unset.notes.filter((n) => /not verified: timeout after/.test(n.message)).at(-1)?.message ?? "";
+  assert.match(unsetNotice, /timeout after 600000ms/);
 });
 
 test("a timeout restores only the test files the child changed and says so; pre-existing edits stay untouched (#701 S2-S4)", async () => {
@@ -4977,8 +4996,10 @@ test("defect D5a: concurrent write between state read and capture uses sha1(buf)
       spawnPi: async () => ({ code: null, timedOut: true, aborted: false }),
     });
     await h.run("change a", [["edit", "src/a.go"]]);
-    assert.ok(!/race_test\.go/.test(h.sent[0]), `untouched file should not be reported changed: ${h.sent[0]}`);
-    assert.equal(extractBackupPath(h.sent[0]), undefined, "no backup should be created");
+    assert.equal(h.sent.length, 0, "nothing left to act on is a notice only");
+    const summary = h.notes.filter((n) => /not verified: timeout after/.test(n.message)).at(-1)?.message ?? "";
+    assert.doesNotMatch(summary, /race_test\.go/, `untouched file should not be reported changed: ${summary}`);
+    assert.equal(extractBackupPath(summary), undefined, "no backup should be created");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -6040,9 +6061,10 @@ test("a UI session cancels the isolated run with Escape, and the run says not ve
   h.pressEscape();
   await running;
   assert.equal(h.screens[0].finished(), true, "the screen closes when the run ends");
-  assert.equal(h.sent.length, 1);
-  assert.match(h.sent[0], /not verified/i);
-  assert.match(h.sent[0], /aborted/i);
+  assert.equal(h.sent.length, 0, "an empty not-verified summary is a notice, not a user message");
+  const cancelled = h.notes.filter((n) => /not verified/i.test(n.message));
+  assert.equal(cancelled.length, 1);
+  assert.match(cancelled[0].message, /aborted/i);
 });
 
 test("a host with no custom UI runs the child and reports it without a cancel screen (S5, S6)", async () => {
@@ -6199,12 +6221,14 @@ test("an unavailable pi is named once and never retried by the automatic path (S
   });
   await h.run("change a", [["edit", "src/a.ts"]]);
   assert.equal(h.piSpawns.length, 1);
-  assert.equal(h.sent.length, 1);
-  assert.match(h.sent[0], /not verified: pi unavailable/);
+  assert.equal(h.sent.length, 0);
+  const unavailable = h.notes.filter((n) => /not verified: pi unavailable/.test(n.message));
+  assert.equal(unavailable.length, 1);
+  assert.equal(unavailable[0].type, "warning");
   const said = h.notes.length;
   await h.run("change b", [["edit", "src/a.ts"]]);
   assert.equal(h.piSpawns.length, 1, "a session that cannot spawn pi does not try again on the next turn");
-  assert.equal(h.sent.length, 1, "and says nothing more");
+  assert.equal(h.sent.length, 0, "and says nothing more");
   assert.equal(h.notes.length, said, "one sentence per session, not one per turn");
 });
 
@@ -6218,10 +6242,13 @@ test("a run that was not verified retries at most twice for the same code; Sí s
   });
   await h.run("change a", [["edit", "src/a.ts"]]);
   assert.equal(h.piSpawns.length, 1);
-  assert.match(h.sent[0], /not verified: child exited 1/);
+  assert.equal(h.sent.length, 0, "an empty not-verified summary is a notice only");
+  const childNotices = () => h.notes.filter((n) => /not verified: child exited 1/.test(n.message));
+  assert.equal(childNotices().length, 1);
   assert.equal(h.statuses.at(-1), "tsp: owed");
   await h.run("change a retry", [["edit", "src/a.ts"]]);
   assert.equal(h.piSpawns.length, 2, "retries once automatically for the same code (attempt 2 of 2)");
+  assert.equal(childNotices().length, 2);
   const said = h.notes.length;
   await h.run("change a third", [["edit", "src/a.ts"]]);
   assert.equal(h.piSpawns.length, 2, "does not auto-retry past two attempts for the same code");
@@ -6231,7 +6258,8 @@ test("a run that was not verified retries at most twice for the same code; Sí s
   await h.run("change d", [["edit", "src/d.ts"]]);
   assert.equal(h.asked.length, 1, "the ask verdict still shows the question");
   assert.equal(h.piSpawns.length, 3, "an explicit Sí runs the isolated child again");
-  assert.match(h.sent[2], /not verified: child exited 1/);
+  assert.equal(childNotices().length, 3);
+  assert.equal(h.sent.length, 0);
 });
 
 test("isolated TSP honors abort signal and names half-written test file from git status (S6)", async () => {
@@ -6337,8 +6365,10 @@ test("session_shutdown aborts the run and waits for the in-flight child to be go
   await shutdown;
   assert.equal(shutdownDone, true);
   await running;
-  assert.equal(h.sent.length, 1, "the run reports itself as not verified");
-  assert.match(h.sent[0], /not verified/i);
+  assert.equal(h.sent.length, 0, "an empty aborted summary is a notice only");
+  const abortedNotices = h.notes.filter((n) => /not verified/i.test(n.message));
+  assert.equal(abortedNotices.length, 1);
+  assert.match(abortedNotices[0].message, /not verified/i);
 });
 
 test("spawnPiChild counts the child's own turns, tokens and cost from its --mode json stream (S8)", async () => {
@@ -6456,8 +6486,9 @@ test("missing pi reports 'not verified: pi unavailable' and never falls back to 
     spawnPi: async () => ({ code: null, timedOut: false, aborted: false, unavailable: true, error: "spawn pi ENOENT" }),
   });
   await h.run("change a", [["edit", "src/a.ts"]]);
-  assert.equal(h.sent.length, 1);
-  assert.match(h.sent[0], /not verified: pi unavailable/);
+  assert.equal(h.sent.length, 0, "an empty pi-unavailable summary is a notice only");
+  const missing = h.notes.filter((n) => /not verified: pi unavailable/.test(n.message));
+  assert.equal(missing.length, 1);
   assert.ok(!h.sent.includes("haz el TSP"), "must not fall back to the in-chat run");
 });
 
@@ -9008,9 +9039,9 @@ test("#759: unjudgeable redcheck leaves change owed, survives resume, and stops 
   await resumed.run("third turn same code", [["edit", "src/a.js"]]);
   assert.equal(spawns, 2, "must not auto-retry past two attempts for the same code");
 
-  // Different code resets attempts and tries again!
+  // The same redcheck failure kind in this worktree and branch has stopped automatic runs (#803).
   await resumed.run("new code", [["edit", "src/b.js"]]);
-  assert.equal(spawns, 3, "new code gets fresh attempts");
+  assert.equal(spawns, 2, "new code does not reset the per-kind automatic-run stop");
 });
 
 test("#759: a user-cancelled run is not retried automatically", async () => {
@@ -9644,7 +9675,7 @@ test("same-path same-commit replacement does not let stale hasRun suppress an un
 
     // Phase 2: resume into the recreated worktree; an uncommitted edit must be offered, not silenced by
     // the old incarnation's hasRun=true.
-    const second = make((_n, argv) => askVerdict("debt src/two.js"));
+    const second = make((_n, _argv) => askVerdict("debt src/two.js"));
     await second.start("resume");
     await second.run("warm up", [["bash", "git status"]]);
     g.write(g.repo, "src/two.js", "export const two = 2;\n");
@@ -10374,5 +10405,361 @@ test("#801 review: trailing prose punctuation is stripped from path tokens; exac
   } finally {
     period.cleanup();
   }
+});
+
+// --- Issue #803: quiet unjudged summaries, redcheck causes, per-cause stops, delegated work ---
+
+const CAUSE_PREFIX = "TSP summary: not verified: redcheck could not judge the tests: ";
+const TASK_EVENTS_CHANNEL = "gentle-pi:herdr-desktop:tasks";
+const causeFromSummary = (summary) => {
+  const header = summary.split("\n")[0];
+  return header.startsWith(CAUSE_PREFIX) ? header.slice(CAUSE_PREFIX.length) : undefined;
+};
+
+test("#803 (a): an unjudged redcheck with nothing to act on is only a notice, keeps the debt owed, and wakes no model turn", async () => {
+  const h = offerHarness({
+    check: requiredVerdict("policy"),
+    redcheck: { stdout: JSON.stringify({ error: "not inside a git repository", exit: 2 }), stderr: "", code: 2 },
+  });
+  await h.run("change a", [["edit", "src/a.ts"]]);
+  assert.equal(h.piSpawns.length, 1, "the automatic isolated run still happened");
+  assert.equal(h.sent.length, 0, "nothing to act on never becomes a user message or wakes the model");
+  const notices = h.notes.filter((n) => /not verified/i.test(n.message));
+  assert.equal(notices.length, 1, "the unjudged summary is shown once through ui.notify");
+  assert.equal(notices[0].type, "warning");
+  assert.match(notices[0].message, /redcheck could not judge the tests/);
+  assert.match(notices[0].message, /test files left unverified: none/);
+  const saved = h.entries.filter((e) => e.type === "custom" && e.customType === "tsp-state").at(-1);
+  assert.equal(saved.data.decision, "owed", "the debt stays recorded as owed");
+  const branches = Object.values(Object.values(saved.data.worktrees ?? {})[0]?.branches ?? {});
+  assert.ok(Object.values(branches[0]?.byContent ?? {}).some((e) => e.outcome === "owed"), "no unjudged run is recorded as verified");
+});
+
+test("#803 (b): an unverified file, a not-restored file, and a pending question are all still delivered", async () => {
+  const withFile = probeRunWritesTest();
+  const unverified = offerHarness({
+    probe: withFile.probe,
+    check: requiredVerdict("policy"),
+    spawnPi: async () => { withFile.childWrites(); return { code: 0, timedOut: false, aborted: false }; },
+    redcheck: { stdout: JSON.stringify({ error: "cannot judge", exit: 2 }), stderr: "", code: 2 },
+  });
+  await unverified.run("change a", [["edit", "src/a.go"]]);
+  assert.equal(unverified.sent.length, 1, "a test file left unverified is actionable");
+  assert.match(unverified.sent[0], /src\/a_test\.go/);
+
+  const run = probeTimeoutRun();
+  const notRestored = offerHarness({
+    cwd: run.cwd,
+    probe: run.probe,
+    check: requiredVerdict("policy"),
+    spawnPi: async () => { run.childWrites(); return { code: null, timedOut: true, aborted: false }; },
+  });
+  try {
+    await notRestored.run("change a", [["edit", "src/a.go"]]);
+    assert.equal(notRestored.sent.length, 1, "a file left not restored is actionable");
+    assert.match(notRestored.sent[0], /not restored/);
+  } finally {
+    run.cleanup();
+  }
+
+  const question = offerHarness({
+    check: requiredVerdict("policy"),
+    entries: [{ type: "message", message: { role: "assistant", content: "Done. \u00bfA o B?" } }],
+    redcheck: { stdout: JSON.stringify({ error: "cannot judge", exit: 2 }), stderr: "", code: 2 },
+  });
+  await question.run("change a", [["edit", "src/a.ts"]]);
+  assert.equal(question.sent.length, 1, "a pending question is still delivered");
+  assert.match(question.sent[0], /\u00bfA o B\?/);
+  assert.match(question.sent[0], /The TSP run is finished\. Re-ask your pending question:/);
+});
+
+test("#803 (c): the cause line comes from redcheck's error, or its exit code and stderr, bounded and one line", async () => {
+  const run = async (redcheck) => {
+    const written = probeRunWritesTest();
+    const h = offerHarness({
+      probe: written.probe,
+      check: requiredVerdict("policy"),
+      spawnPi: async () => { written.childWrites(); return { code: 0, timedOut: false, aborted: false }; },
+      redcheck,
+    });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    assert.equal(h.sent.length, 1);
+    return h.sent[0];
+  };
+
+  const fromError = await run({ stdout: JSON.stringify({ error: "not inside a git repository", exit: 2 }), stderr: "", code: 2 });
+  assert.equal(causeFromSummary(fromError), "not inside a git repository");
+
+  const fromStderr = await run({ stdout: "", stderr: "fatal: bad revision 'HEAD'\nsecond line\n", code: 2 });
+  assert.match(causeFromSummary(fromStderr) ?? "", /exited 2/);
+  assert.match(causeFromSummary(fromStderr) ?? "", /fatal: bad revision 'HEAD'/);
+  assert.doesNotMatch(causeFromSummary(fromStderr) ?? "", /second line/, "only the first useful stderr line is named");
+
+  const unreadable = await run({ stdout: "not json at all", stderr: "", code: 0 });
+  assert.match(causeFromSummary(unreadable) ?? "", /exited 0/);
+  assert.match(unreadable, /redcheck could not judge the tests/);
+
+  const huge = `\u001b[31mboom\u0007\n${"x".repeat(5000)}`;
+  const noisy = await run({ stdout: JSON.stringify({ error: huge, exit: 2 }), stderr: "", code: 2 });
+  const cause = causeFromSummary(noisy) ?? "";
+  assert.ok(cause.length <= 200, `cause capped at 200 characters, got ${cause.length}`);
+  assert.doesNotMatch(cause, /[\u0000-\u001f\u007f-\u009f]/, "control characters never reach the cause line");
+  assert.match(cause, /boom/);
+  assert.doesNotMatch(cause, /\n/, "the cause is one line");
+});
+
+test("#803 (d1): two failed runs of the same kind stop automatic runs in that worktree and branch only", async () => {
+  let spawns = 0;
+  const h = offerHarness({
+    cwd: "/repo",
+    probe: cloneProbe({ cwd: "/repo", wt: "/repo-worktrees/wt" }).probe,
+    check: requiredVerdict("policy"),
+    spawnPi: async () => { spawns += 1; return { code: 0, timedOut: false, aborted: false }; },
+    redcheck: { stdout: JSON.stringify({ error: "cannot judge", exit: 2 }), stderr: "", code: 2 },
+  });
+  await h.run("change a", [["edit", "/repo/src/a.js"]]);
+  await h.run("change b", [["edit", "/repo/src/b.js"]]);
+  assert.equal(spawns, 2, "two unjudged runs of the same kind used up MAX_AUTO_ATTEMPTS");
+  const stops = () => h.notes.filter((n) => /stopped after 2 attempts/i.test(n.message));
+  assert.equal(stops().length, 1, "one stop notice, naming the cause and /tsp run");
+  assert.match(stops()[0].message, /cannot judge/);
+  assert.match(stops()[0].message, /\/tsp run/);
+  const saved = h.entries.filter((e) => e.type === "custom" && e.customType === "tsp-state").at(-1);
+  const repoState = Object.entries(saved.data.worktrees).find(([root]) => root === "/repo")?.[1];
+  const causeText = Object.values(Object.values(repoState?.branches ?? {})[0]?.byContent ?? {}).map((e) => e.cause).find((c) => c?.includes("cannot judge"));
+  assert.ok(causeText?.includes("redcheck could not judge the tests: cannot judge"), `the recorded cause is the same one: ${causeText}`);
+  assert.match(stops()[0].message, new RegExp(causeText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+
+  await h.run("change c", [["edit", "/repo/src/c.js"]]);
+  assert.equal(spawns, 2, "later edits start no third automatic run in the stopped branch");
+  assert.equal(stops().length, 1, "the stop notice is said once, not on every later edit");
+  assert.equal(h.statuses.at(-1), "tsp: owed", "the debt remains owed after the stop");
+
+  await h.run("change sibling", [["edit", "/repo-worktrees/wt/src/d.js"]]);
+  assert.equal(spawns, 3, "a different worktree is not blocked");
+  assert.equal(h.piSpawns.at(-1).cwd, "/repo-worktrees/wt");
+
+  const command = h.commands.find((c) => c.name === "tsp");
+  await command.options.handler("run", h.ctx);
+  assert.equal(spawns, 4, "/tsp run by hand is never blocked");
+  assert.equal(h.piSpawns.at(-1).cwd, "/repo");
+});
+
+test("#803 (d2): a judged run clears the per-cause count", async () => {
+  const g = tempGitRepo("tsp-803-d2-");
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    const mergeBase = g.git(g.repo, "rev-parse", "main");
+    let spawns = 0;
+    let redcheckCalls = 0;
+    let uncovered = "src/f1.js";
+    const bad = { stdout: JSON.stringify({ error: "cannot judge", exit: 2 }), stderr: "", code: 2 };
+    const good = { stdout: JSON.stringify({ test_files: ["src/a_test.go"], red: ["TestA"], pins_nothing: [] }), stderr: "", code: 0 };
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      check: requiredVerdict("policy"),
+      spawnPi: async () => { spawns += 1; return { code: 0, timedOut: false, aborted: false }; },
+      redcheck: () => { redcheckCalls += 1; return redcheckCalls === 2 ? good : bad; },
+      findings: {
+        get coverage() { return covReply("not_covered", { uncovered_files: [uncovered], merge_base: mergeBase }); },
+        record: { stdout: "recorded", stderr: "", code: 0 },
+      },
+    });
+    await h.start("startup");
+    await h.run("warm up", [["bash", "git status"]]);
+    const commitChange = async (name, body) => {
+      uncovered = `src/${name}.js`;
+      g.write(g.repo, uncovered, body);
+      g.commit(g.repo, name);
+      await h.run(name, []);
+    };
+    await commitChange("f1", "export const f1 = 1;\n");
+    await commitChange("f2", "export const f2 = 1;\n");
+    assert.equal(spawns, 2, "the judged run still ran after one failure");
+    assert.equal(h.notes.filter((n) => /stopped after 2 attempts/i.test(n.message)).length, 0, "no stop yet");
+    await commitChange("f3", "export const f3 = 1;\n");
+    await commitChange("f4", "export const f4 = 1;\n");
+    assert.equal(spawns, 4, "after the judged run the count started over, so two more automatic runs were allowed");
+    assert.equal(h.notes.filter((n) => /stopped after 2 attempts/i.test(n.message)).length, 1);
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#803 (d3): the per-cause count survives restore and older saved state without it still loads", async () => {
+  const entries = [];
+  let spawns = 0;
+  const make = () => offerHarness({
+    entries,
+    check: requiredVerdict("policy"),
+    spawnPi: async () => { spawns += 1; return { code: 0, timedOut: false, aborted: false }; },
+    redcheck: { stdout: JSON.stringify({ error: "cannot judge", exit: 2 }), stderr: "", code: 2 },
+  });
+  const first = make();
+  await first.run("one", [["edit", "src/a.ts"]]);
+  assert.equal(spawns, 1);
+  const resumed = make();
+  await resumed.start("resume");
+  await resumed.run("two", [["edit", "src/b.ts"]]);
+  assert.equal(spawns, 2, "the count restored and the second automatic run happened");
+  await resumed.run("three", [["edit", "src/c.ts"]]);
+  assert.equal(spawns, 2, "the restored count blocks the third edit");
+  assert.equal(resumed.notes.filter((n) => /stopped after 2 attempts/i.test(n.message)).length, 1);
+
+  const legacy = [{ type: "custom", customType: "tsp-state", data: { worktrees: { "/repo": { branches: { "": { byContent: {} } } } } } }];
+  let legacySpawns = 0;
+  const old = offerHarness({
+    entries: legacy,
+    check: requiredVerdict("policy"),
+    spawnPi: async () => { legacySpawns += 1; return { code: 0, timedOut: false, aborted: false }; },
+    redcheck: { stdout: JSON.stringify({ error: "cannot judge", exit: 2 }), stderr: "", code: 2 },
+  });
+  await old.start("resume");
+  await old.run("one", [["edit", "src/a.ts"]]);
+  await old.run("two", [["edit", "src/b.ts"]]);
+  await old.run("three", [["edit", "src/c.ts"]]);
+  assert.equal(legacySpawns, 2, "older state without the per-cause count loads and stops after two failures");
+});
+
+test("#803 (d4): a branch stopped by cause still asks its ordinary question and says the stop once", async () => {
+  let spawns = 0;
+  const h = offerHarness({
+    answer: "No",
+    check: (_n, argv) => argv.some((p) => p.includes("src/c.ts")) ? askVerdict("debt c") : requiredVerdict("policy"),
+    spawnPi: async () => { spawns += 1; return { code: 0, timedOut: false, aborted: false }; },
+    redcheck: { stdout: JSON.stringify({ error: "cannot judge", exit: 2 }), stderr: "", code: 2 },
+  });
+  await h.run("change a", [["edit", "src/a.ts"]]);
+  await h.run("change b", [["edit", "src/b.ts"]]);
+  await h.run("change c", [["edit", "src/c.ts"]]);
+  assert.equal(spawns, 2, "the branch auto-stopped after two failures");
+  assert.equal(h.asked.length, 1, "the ordinary question is still asked after the automatic run stopped");
+  assert.match(h.asked[0].title, /debt c/);
+  assert.equal(h.notes.filter((n) => /stopped after 2 attempts/i.test(n.message)).length, 1, "the stop notice is said once");
+});
+
+test("#803 (e UI): a running task holds the automatic run, and the settle after it ends starts it with the change still found", async () => {
+  const g = tempGitRepo("tsp-803-e-ui-");
+  try {
+    const h = offerHarness({
+      cwd: g.repo, env: g.env, sessionId: "sess-803-ui",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      check: requiredVerdict("policy"),
+      redcheck: { stdout: JSON.stringify({ error: "cannot judge", exit: 2 }), stderr: "", code: 2 },
+    });
+    await h.start("startup");
+    await h.run("warm up", [["bash", "git status"]]);
+    h.events.emit(TASK_EVENTS_CHANNEL, { sessionId: "sess-803-ui", tasks: [{ id: "t1", agent: "explore", status: "running" }] });
+    g.write(g.repo, "src/a.js", "export const a = 2;\n");
+    const entriesBefore = h.entries.length;
+    const notesBefore = h.notes.length;
+    await h.run("change a", []);
+    assert.equal(h.piSpawns.length, 0, "an automatic run does not start while a task of this session is running");
+    assert.equal(h.entries.length, entriesBefore, "the held settle records nothing");
+    assert.equal(h.notes.length, notesBefore, "the held settle says nothing");
+    h.events.emit(TASK_EVENTS_CHANNEL, { sessionId: "sess-803-ui", tasks: [] });
+    await h.run("task finished", []);
+    assert.equal(h.piSpawns.length, 1, "the next settle still finds the change and starts the run");
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#803 (e headless): a running task holds the headless continuation and the next settle after it ends starts it", async () => {
+  const g = tempGitRepo("tsp-803-e-headless-");
+  try {
+    const h = offerHarness({
+      hasUI: false, cwd: g.repo, env: g.env, sessionId: "sess-803-headless",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      check: requiredVerdict("policy"),
+    });
+    await h.start("startup");
+    await h.run("warm up", [["bash", "git status"]]);
+    h.events.emit(TASK_EVENTS_CHANNEL, { sessionId: "sess-803-headless", tasks: [{ id: "t1", agent: "explore", status: "running" }] });
+    g.write(g.repo, "src/a.js", "export const a = 2;\n");
+    const entriesBefore = h.entries.length;
+    const first = await h.run("change a", []);
+    assert.equal(first, undefined, "no headless automatic continuation while a task is running");
+    assert.equal(h.entries.length, entriesBefore, "the held headless settle records nothing");
+    h.events.emit(TASK_EVENTS_CHANNEL, { sessionId: "sess-803-headless", tasks: [] });
+    const second = await h.run("task finished", []);
+    assert.equal(second?.continue, true, "the headless continuation starts on the next settle");
+    assert.ok(second.entries.some((e) => e.type === "custom_message" && e.customType === "tsp-required"));
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#803 (e): a running task event from another session is ignored", async () => {
+  const h = offerHarness({
+    sessionId: "sess-803-mine",
+    check: requiredVerdict("policy"),
+    redcheck: { stdout: JSON.stringify({ error: "cannot judge", exit: 2 }), stderr: "", code: 2 },
+  });
+  await h.start("startup");
+  h.events.emit(TASK_EVENTS_CHANNEL, { sessionId: "sess-803-other", tasks: [{ id: "t1", agent: "explore", status: "running" }] });
+  await h.run("change a", [["edit", "src/a.ts"]]);
+  assert.equal(h.piSpawns.length, 1, "another session's running task does not hold this session");
+});
+
+test("#803 (e): without an events object automatic runs behave as before", async () => {
+  const h = offerHarness({
+    withEvents: false,
+    sessionId: "sess-803-noevents",
+    check: requiredVerdict("policy"),
+    redcheck: { stdout: JSON.stringify({ error: "cannot judge", exit: 2 }), stderr: "", code: 2 },
+  });
+  await h.start("startup");
+  await h.run("change a", [["edit", "src/a.ts"]]);
+  assert.equal(h.piSpawns.length, 1, "without pi.events the automatic run starts as before");
+});
+
+test("#803 (e): malformed task payloads are ignored and do not clear a running task", async () => {
+  const malformed = [
+    null, "bad", [], {}, { sessionId: "sess-803-malformed", tasks: "nope" },
+    { sessionId: "sess-803-malformed", tasks: [null] },
+    { sessionId: "sess-803-malformed", tasks: [{ status: "not-a-status" }] },
+    { sessionId: "", tasks: [] },
+  ];
+  const h = offerHarness({
+    sessionId: "sess-803-malformed",
+    check: requiredVerdict("policy"),
+    redcheck: { stdout: JSON.stringify({ error: "cannot judge", exit: 2 }), stderr: "", code: 2 },
+  });
+  await h.start("startup");
+  h.events.emit(TASK_EVENTS_CHANNEL, { sessionId: "sess-803-malformed", tasks: [{ id: "t1", status: "running" }] });
+  for (const payload of malformed) h.events.emit(TASK_EVENTS_CHANNEL, payload);
+  await h.run("change a", [["edit", "src/a.ts"]]);
+  assert.equal(h.piSpawns.length, 0, "a malformed payload never clears a known running task");
+});
+
+test("#803 (e): a running event older than 60 minutes is ignored", async (t) => {
+  const clock = { now: 1_000_000 };
+  t.mock.method(Date, "now", () => clock.now);
+  const h = offerHarness({
+    sessionId: "sess-803-stale",
+    check: requiredVerdict("policy"),
+    redcheck: { stdout: JSON.stringify({ error: "cannot judge", exit: 2 }), stderr: "", code: 2 },
+  });
+  await h.start("startup");
+  h.events.emit(TASK_EVENTS_CHANNEL, { sessionId: "sess-803-stale", tasks: [{ id: "t1", status: "running" }] });
+  clock.now += 60 * 60 * 1000 + 1;
+  await h.run("change a", [["edit", "src/a.ts"]]);
+  assert.equal(h.piSpawns.length, 1, "a stale running event no longer holds the automatic run");
+});
+
+test("#803 (e): /tsp run by hand is not held by a running task", async () => {
+  const h = offerHarness({
+    sessionId: "sess-803-manual",
+    check: requiredVerdict("policy"),
+    redcheck: { stdout: JSON.stringify({ error: "cannot judge", exit: 2 }), stderr: "", code: 2 },
+  });
+  await h.start("startup");
+  h.events.emit(TASK_EVENTS_CHANNEL, { sessionId: "sess-803-manual", tasks: [{ id: "t1", status: "running" }] });
+  const command = h.commands.find((c) => c.name === "tsp");
+  await command.options.handler("run", h.ctx);
+  assert.equal(h.piSpawns.length, 1, "a manual /tsp run is never held by a running task");
 });
 
