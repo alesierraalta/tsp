@@ -23,23 +23,23 @@ for _ in $(seq 1 20); do
   fi
 done
 if [ "$fails" -ne 0 ]; then
-  echo "ci-shard-test: has_line missed first-line match in ${#big}-byte list ($fails/20 failures)" >&2
+  echo "ci-shard.test: has_line missed first-line match in ${#big}-byte list ($fails/20 failures)" >&2
   exit 1
 fi
 
 if has_line "$big" "TestMissingName"; then
-  echo "ci-shard-test: has_line matched absent name" >&2
+  echo "ci-shard.test: has_line matched absent name" >&2
   exit 1
 fi
 
 if ! has_line $'-flag\nother' "-flag"; then
-  echo "ci-shard-test: has_line failed on leading-dash name" >&2
+  echo "ci-shard.test: has_line failed on leading-dash name" >&2
   exit 1
 fi
 
 if has_line "$big" "TestTarget"; then
-  echo "ci-shard-test: has_line matched partial line" >&2
+  echo "ci-shard.test: has_line matched partial line" >&2
   exit 1
 fi
 
-echo "ci-shard-test: ok (${#big} bytes, 20/20 first-line hits, missing/dash/partial checks passed)"
+echo "ci-shard.test: ok (${#big} bytes, 20/20 first-line hits, missing/dash/partial checks passed)"
