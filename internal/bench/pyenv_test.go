@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -212,6 +213,33 @@ func pythonLiteral(t *testing.T, path string) string {
 	return "'" + strings.ReplaceAll(path, "'", "\\'") + "'"
 }
 
+// killRecordedProcess kills the process whose pid is in pidFile, and only while its command line still carries
+// marker: a pid that has since been reused is another process and is left alone.
+func killRecordedProcess(pidFile, marker string) {
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		return
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 1 {
+		return
+	}
+	cmdline, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline")
+	if err != nil {
+		out, psErr := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "command=").Output()
+		if psErr != nil {
+			return
+		}
+		cmdline = out
+	}
+	if !strings.Contains(string(cmdline), marker) {
+		return
+	}
+	if proc, err := os.FindProcess(pid); err == nil {
+		_ = proc.Kill()
+	}
+}
+
 // A process the probe starts can hold its output open past the cap: the probe must answer at the cap instead of
 // waiting for the process that outlived it (#690 review). Skipped where there are no process groups to kill.
 func TestTheProbeAnswersAtItsCap(t *testing.T) {
@@ -223,7 +251,13 @@ func TestTheProbeAnswersAtItsCap(t *testing.T) {
 	}
 	tree, hooks := t.TempDir(), t.TempDir()
 	pyWrite(t, tree, "src/pkg/__init__.py", "def f():\n    return 1\n")
-	pyWrite(t, hooks, "sitecustomize.py", "import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', 'import time;time.sleep(75)'])\n")
+	pidFile := filepath.Join(hooks, "child.pid")
+	// -I keeps the child from reading PYTHONPATH, so it never loads this hook again; stdout and stderr stay
+	// inherited, so it still holds the probe's output open past the cap, which is what this test is about (#808).
+	pyWrite(t, hooks, "sitecustomize.py", "import subprocess, sys\n"+
+		"p = subprocess.Popen([sys.executable, '-I', '-c', 'import time;time.sleep(75)', "+pythonLiteral(t, pidFile)+"])\n"+
+		"open("+pythonLiteral(t, pidFile)+", 'w').write(str(p.pid))\n")
+	t.Cleanup(func() { killRecordedProcess(pidFile, pidFile) })
 	t.Setenv("PYTHONPATH", hooks)
 
 	start := time.Now()
