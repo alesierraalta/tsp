@@ -478,6 +478,20 @@ func nodeCallAt(source string, spans []surface.JSSpan, pos int) (word string, ca
 		return "", 0, "", next, false
 	}
 	j := skipNodeSpace(source, i)
+	// A modifier belongs to the call, not to a different word: test.only, it.skip and describe.todo are the
+	// calls the TAP report names, so the literal after the modifier is the test's name.
+	if j < len(source) && source[j] == '.' {
+		k := j + 1
+		for k < len(source) && isNodeIdentPart(source[k]) {
+			k++
+		}
+		switch source[j+1 : k] {
+		case "only", "skip", "todo":
+			j = skipNodeSpace(source, k)
+		default:
+			return "", 0, "", next, false
+		}
+	}
 	if j >= len(source) || source[j] != '(' {
 		return "", 0, "", next, false
 	}

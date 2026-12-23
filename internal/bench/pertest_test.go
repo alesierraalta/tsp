@@ -76,6 +76,77 @@ func TestParseTAP(t *testing.T) {
 	}
 }
 
+// TestDecodeTAPName reverses the escaping node's TAP reporter applies to a test name (#778). Every row is a
+// real `node --test --test-reporter=tap` line of node v26.13.0: its tapEscape writes \b \f \t \n \r \v as a
+// backslash and a letter, then doubles every backslash (so a control character prints as two backslashes and a
+// letter), doubles a lone backslash, and writes # as \#. A directive (# SKIP, # TODO, # time=) is an unescaped #
+// and is stripped by the line pattern before decoding, never part of the name.
+func TestDecodeTAPName(t *testing.T) {
+	for _, tc := range []struct{ escaped, want string }{
+		{"\\#12: a \\\\ b", "#12: a \\ b"},                   // test('#12: a \\ b')        -> not ok 1 - \#12: a \\ b
+		{"tab\\\\there", "tab\there"},                        // test('tab\there')          -> not ok 3 - tab\\there (a real tab)
+		{"line\\\\nbreak", "line\nbreak"},                    // test('line\nbreak')        -> not ok 4 - line\\nbreak (a real line break)
+		{"back\\\\slash", "back\\slash"},                     // test('back\\slash')        -> not ok 4 - back\\slash
+		{"hash \\# inside", "hash # inside"},                 // test('hash # inside')      -> ok 5 - hash \# inside
+		{"literal \\\\\\# escape", "literal \\# escape"},     // test('literal \\# escape') -> not ok 5 - literal \\\# escape
+		{"skipped \\# SKIP reason", "skipped # SKIP reason"}, // ok 7 - skipped \# SKIP reason # SKIP not today
+		{"parent \\# suite", "parent # suite"},
+		{"child \\\\ nested", "child \\ nested"},
+		{"\\\\", "\\"},                   // a name of one backslash     -> ok 6 - \\
+		{"a\\\\", "a\\"},                 // a trailing backslash        -> ok - a\\
+		{"a\\\\xb", "a\\xb"},             // backslash before another letter stays
+		{"a\\\\tb", "a\tb"},              // a tab and a backslash+t both print as \\t: the control character wins
+		{"plain name", "plain name"},     // untouched
+		{"odd \\t tail", "odd \\t tail"}, // a lone backslash is kept, never guessed at
+	} {
+		if got := DecodeTAPName(tc.escaped); got != tc.want {
+			t.Errorf("DecodeTAPName(%q) = %q, want %q", tc.escaped, got, tc.want)
+		}
+	}
+}
+
+// TestParseTAPDecodesEscapedNames reads a real node v26.13.0 TAP report whose test names carry #, a backslash,
+// a tab, a line break, a literal \# and a nested suite (#778): the outcomes are keyed by the decoded names the
+// source holds, and the # SKIP directive of a real skipped test is still read as a directive, not as the name.
+func TestParseTAPDecodesEscapedNames(t *testing.T) {
+	out := `TAP version 13
+# Subtest: \#12: a \\ b
+not ok 1 - \#12: a \\ b
+  ---
+  duration_ms: 1.757301
+  ...
+# Subtest: skipped \# SKIP inside
+ok 2 - skipped \# SKIP inside # SKIP not today
+  ---
+  ...
+# Subtest: tab\\there
+not ok 3 - tab\\there
+# Subtest: line\\nbreak
+not ok 4 - line\\nbreak
+# Subtest: literal \\\# escape
+not ok 5 - literal \\\# escape
+# Subtest: parent \# suite
+    # Subtest: child \\ nested
+    not ok 1 - child \\ nested
+    1..1
+not ok 6 - parent \# suite
+1..6
+`
+	got := parseTAP(out)
+	want := map[string]bool{
+		"#12: a \\ b":                    false,
+		"skipped # SKIP inside":          true,
+		"tab\there":                      false,
+		"line\nbreak":                    false,
+		"literal \\# escape":             false,
+		"parent # suite/child \\ nested": false,
+		"parent # suite":                 false,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+}
+
 func TestParseGoJSON(t *testing.T) {
 	out := `{"Action":"run","Package":"p","Test":"TestA"}
 {"Action":"pass","Package":"p","Test":"TestA","Elapsed":0}
@@ -1074,5 +1145,233 @@ func TestPerTestReportsASuiteThatCannotStart(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "could not start") || !strings.Contains(err.Error(), "definitely-not-a-real-command-653") {
 		t.Fatalf("err = %v, want the start failure and the command it names", err)
+	}
+}
+
+// TestParseTAPDropsASuiteThatFailedOnlyByItsChildren reads a real node v26.13.0 TAP report of two nested
+// describes whose deep test fails (#779): node prints every suite around the failure as `not ok` with
+// type 'suite' and failureType 'subtestsFailed', and those suites are not witnesses — the deep test is, under
+// the full path the report names it (children are printed before their parent, so the path is completed as
+// each parent line arrives).
+func TestParseTAPDropsASuiteThatFailedOnlyByItsChildren(t *testing.T) {
+	out := `TAP version 13
+# Subtest: outer suite
+    # Subtest: inner suite
+        # Subtest: deep case
+        not ok 1 - deep case
+          ---
+          duration_ms: 1.107585
+          type: 'test'
+          failureType: 'testCodeFailure'
+          ...
+        1..1
+    not ok 1 - inner suite
+      ---
+      duration_ms: 1.873389
+      type: 'suite'
+      failureType: 'subtestsFailed'
+      error: '1 subtest failed'
+      ...
+    # Subtest: shallow case
+    ok 2 - shallow case
+      ---
+      duration_ms: 4.070214
+      type: 'test'
+      ...
+    1..2
+not ok 1 - outer suite
+  ---
+  duration_ms: 6.621383
+  type: 'suite'
+  failureType: 'subtestsFailed'
+  error: '1 subtest failed'
+  ...
+1..1
+`
+	got := parseTAP(out)
+	want := map[string]bool{
+		"outer suite/inner suite/deep case": false,
+		"outer suite/shallow case":          true,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+}
+
+// TestParseTAPKeepsASuiteThatFailedByItself reads a real node v26.13.0 TAP report of a describe whose before
+// hook throws (#779): the suite failed by itself, so its line is kept as an outcome (failureType 'hookFailed',
+// not 'subtestsFailed'), and its cancelled child is still folded under it. A passing suite beside it is
+// unchanged.
+func TestParseTAPKeepsASuiteThatFailedByItself(t *testing.T) {
+	out := `TAP version 13
+# Subtest: hook suite
+    # Subtest: never runs
+    not ok 1 - never runs
+      ---
+      duration_ms: 0
+      type: 'test'
+      failureType: 'cancelledByParent'
+      ...
+    1..1
+not ok 1 - hook suite
+  ---
+  duration_ms: 1.098677
+  type: 'suite'
+  failureType: 'hookFailed'
+  error: 'boom in before'
+  ...
+# Subtest: ok suite
+    # Subtest: passes here
+    ok 1 - passes here
+      ---
+      duration_ms: 0.481586
+      type: 'test'
+      ...
+    1..1
+ok 2 - ok suite
+  ---
+  duration_ms: 7.717185
+  type: 'suite'
+  ...
+1..2
+`
+	got := parseTAP(out)
+	want := map[string]bool{
+		"hook suite/never runs": false,
+		"hook suite":            false,
+		"ok suite/passes here":  true,
+		"ok suite":              true,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+}
+
+// TestParseTAPKeepsATestThatFailedByItsSubtests reads a real node v26.13.0 TAP report of a test whose t.test
+// subtest fails (#779): the parent is type 'test', not 'suite', so it keeps its own line even with
+// failureType 'subtestsFailed' — it is a witness in its own right, and the subtests fold under it.
+func TestParseTAPKeepsATestThatFailedByItsSubtests(t *testing.T) {
+	out := `TAP version 13
+# Subtest: outer test
+    # Subtest: inner subtest
+    not ok 1 - inner subtest
+      ---
+      duration_ms: 2.042031
+      type: 'test'
+      failureType: 'testCodeFailure'
+      ...
+    # Subtest: inner passing
+    ok 2 - inner passing
+      ---
+      duration_ms: 0.329547
+      type: 'test'
+      ...
+    1..2
+not ok 1 - outer test
+  ---
+  duration_ms: 4.262992
+  type: 'test'
+  failureType: 'subtestsFailed'
+  error: '1 subtest failed'
+  ...
+# Subtest: sibling test
+ok 2 - sibling test
+  ---
+  duration_ms: 0.24438
+  type: 'test'
+  ...
+1..2
+`
+	got := parseTAP(out)
+	want := map[string]bool{
+		"outer test/inner subtest": false,
+		"outer test/inner passing": true,
+		"outer test":               false,
+		"sibling test":             true,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+}
+
+// TestParseTAPKeepsTheNameWhitespace reads real node v26.13.0 lines of tests whose names carry a trailing or
+// a leading space (#779 probe): the name is everything the reporter printed after "- ", so the whitespace is
+// part of the name and must reach the map untrimmed for locate to find the literal in the source.
+func TestParseTAPKeepsTheNameWhitespace(t *testing.T) {
+	out := "TAP version 13\nnot ok 1 - trailing \n  ---\n  type: 'test'\n  ...\nok 2 -  leading\n  ---\n  type: 'test'\n  ...\n1..2\n"
+	got := parseTAP(out)
+	want := map[string]bool{"trailing ": false, " leading": true}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+}
+
+// TestParseTAPIgnoresOutcomeLookingErrorText reads a real node v26.13.0 report of a test whose subtest failed
+// and whose own error message is multi-line (#779 probe): node prints the message as a YAML block scalar, and
+// the scalar's lines can look like outcome fields. They are indented deeper than the block's fields and must
+// not rewrite the outcome: the parent is type 'test', keeps its line, and the subtest folds under it. Reading
+// the scalar's lines as fields would drop the parent's line from the map — a failing test lost in silence.
+func TestParseTAPIgnoresOutcomeLookingErrorText(t *testing.T) {
+	out := `TAP version 13
+# Subtest: outer test
+    # Subtest: inner subtest
+    not ok 1 - inner subtest
+      ---
+      duration_ms: 2.042031
+      type: 'test'
+      failureType: 'testCodeFailure'
+      ...
+    1..1
+not ok 1 - outer test
+  ---
+  duration_ms: 4.262992
+  type: 'test'
+  location: '/var/tmp/x.test.js:2:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    boom
+    type: 'suite'
+    failureType: 'subtestsFailed'
+  code: 'ERR_TEST_FAILURE'
+  stack: |-
+    TestContext.<anonymous> (/var/tmp/x.test.js:2:39)
+  ...
+1..1
+`
+	got := parseTAP(out)
+	want := map[string]bool{
+		"outer test":               false,
+		"outer test/inner subtest": false,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+}
+
+// TestParseTAPKeepsAnUnrelatedSamePrefixName reads real node v26.13.0 lines of a top-level test whose name
+// carries a slash ('a/b') beside a nested test whose name is its prefix ('a' inside the suite 's') (#779
+// probe): when the nested test's frame folds under its parent, only the keys that test's own line filed move,
+// so the unrelated top-level test keeps its own name instead of being swallowed under the suite.
+func TestParseTAPKeepsAnUnrelatedSamePrefixName(t *testing.T) {
+	out := `TAP version 13
+ok 1 - a/b
+  ---
+  type: 'test'
+  ...
+# Subtest: s
+    ok 1 - a
+      ---
+      type: 'test'
+      ...
+ok 2 - s
+  ---
+  type: 'suite'
+  ...
+1..2
+`
+	got := parseTAP(out)
+	want := map[string]bool{"a/b": true, "s": true, "s/a": true}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v want %v", got, want)
 	}
 }

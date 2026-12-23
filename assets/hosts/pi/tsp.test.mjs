@@ -6,7 +6,7 @@ import { mock, test } from "node:test";
 import childProcess from "node:child_process";
 const { execFileSync, spawn, spawnSync } = childProcess;
 import { registerHooks, syncBuiltinESMExports } from "node:module";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -98,6 +98,9 @@ const { default: tppExtension,
   CHILD_ENV_GUARD,
   PARENT_SESSION_ENV,
   MAX_DELEGATED_RUNS,
+  BASH_TIMEOUT_CEILING_SECONDS,
+  BASH_TIMEOUT_CEILING_ENV,
+  bashTimeoutCeilingFromEnv,
   rememberDelegatedRun,
   recordDelegatedRun,
   childPiBrief,
@@ -304,6 +307,7 @@ function offerHarness(opts = {}) {
   // shown is what the status line read at the moment each dialog opened: the line exists to show the debt while
   // the question is open, and every later paint happens after the answer has already settled it.
   const asked = [], sent = [], calls = [], notes = [], statuses = [], widgets = [], checkEnvs = [], shown = [], envs = [], recorded = [], piSpawns = [];
+  const boundedTimeouts = [], toolResults = [];
   // findings maps a findings subcommand to the child it answers with; a missing one answers exit 0, no output.
   // check is the pre-offer `tsp check --json` the offer derives its verdict from; the default names one run to plan.
   const exec = async (argv, o) => {
@@ -345,6 +349,25 @@ function offerHarness(opts = {}) {
   // The installed test-strategy skill is faked unless a test needs the real resolution: the offer harness reads no files.
   const skill = skillPath ?? (() => "/pi/agent/skills/test-strategy/SKILL.md");
   tppExtension(pi, { optedOut: () => optedOut, env: delegatedChild ? { ...env, [CHILD_ENV_GUARD]: "1" } : env, exec, head, probe, record, spawnPi: fakeSpawnPi, signal, childTimeoutMs, skillPath: skill });
+  // Wrap the tool handlers to record what the extension changed: the timeout it clamped and the content it appended.
+  const origToolCall = handlers.tool_call;
+  if (origToolCall) {
+    handlers.tool_call = async (event, ctx) => {
+      const before = event.input?.timeout;
+      const result = await origToolCall(event, ctx);
+      if (event.input?.timeout !== before) boundedTimeouts.push({ toolCallId: event.toolCallId, before, after: event.input.timeout });
+      return result;
+    };
+  }
+  const origToolResult = handlers.tool_result;
+  if (origToolResult) {
+    handlers.tool_result = async (event, ctx) => {
+      const result = await origToolResult(event, ctx);
+      const content = result?.content ?? event.content;
+      toolResults.push({ toolCallId: event.toolCallId, content: Array.isArray(content) ? content : [{ type: "text", text: String(content ?? "") }] });
+      return result;
+    };
+  }
   // The cancellable loader the run shows while the child works: the harness presses Escape when a test asks it to.
   const screens = [];
   const pressEscape = () => { for (const screen of screens) if (!screen.finished()) screen.component.handleInput?.("escape"); };
@@ -368,17 +391,19 @@ function offerHarness(opts = {}) {
     await handlers.before_agent_start?.({ type: "before_agent_start", messageType: "user", prompt }, ctx);
     for (const message of usage) await handlers.message_end?.({ type: "message_end", message }, ctx);
     for (let i = 0; i < compactions; i++) await handlers.session_compact?.({ type: "session_compact", reason: "threshold" }, ctx);
-    for (const [toolName, path, isError = false, output = ""] of edits) {
-      const input = toolName === "bash" ? { command: path } : { path };
+    for (const [i, [toolName, path, isError = false, output = "", timeout]] of edits.entries()) {
+      const input = toolName === "bash" ? { command: path, ...(timeout !== undefined ? { timeout } : {}) } : { path };
       const content = output === "" ? [] : [{ type: "text", text: output }];
-      await handlers.tool_result({ type: "tool_result", toolName, input, isError, content }, ctx);
+      const toolCallId = `call-${i}`;
+      await handlers.tool_call?.({ type: "tool_call", toolName, toolCallId, input }, ctx);
+      const result = await handlers.tool_result({ type: "tool_result", toolName, toolCallId, input, isError, content }, ctx);
     }
     // An aborted run skips the actionable boundary, as Pi does.
     const proposal = aborted ? undefined : await beforeSettle();
     await handlers.agent_settled({ type: "agent_settled", aborted }, ctx);
     return proposal;
   };
-  return { asked, sent, calls, checkEnvs, notes, statuses, shown, widgets, entries, envs, recorded, piSpawns, screens, pressEscape, run, start, shutdown, beforeSettle };
+  return { asked, sent, calls, checkEnvs, notes, statuses, shown, widgets, entries, envs, recorded, piSpawns, screens, pressEscape, run, start, shutdown, beforeSettle, boundedTimeouts, toolResults };
 }
 
 // The check's argv: one object of output, the turn's own base commit, and one --paths per path.
@@ -599,6 +624,82 @@ test("no question when the run touched no source: tests, docs, config, failed ed
   await h.run("tests and docs", [["edit", "a_test.go"], ["write", "src/a.test.ts"], ["edit", "tests/x.py"], ["edit", "README.md"], ["write", "config.json"], ["edit", "a.go", true]]);
   await h.run("just reading", []);
   assert.deepEqual(h.asked, []);
+});
+
+// #769: while a TSP run is active, the extension bounds each bash command's timeout to a ceiling (default 10
+// minutes). Pi's bash tool reads the timeout in SECONDS; a model passing 120000 thinking milliseconds gets ~33
+// hours and a hanging test holds the run forever. The ceiling applies when the timeout is missing or larger;
+// a smaller value is kept. Outside a TSP run nothing changes.
+test("bash timeout ceiling: defaults to 10 minutes, one env var changes it", () => {
+  assert.equal(bashTimeoutCeilingFromEnv({}), 600);
+  assert.equal(bashTimeoutCeilingFromEnv({ TSP_BASH_TIMEOUT_CEILING_SECONDS: "30" }), 30);
+  assert.equal(bashTimeoutCeilingFromEnv({ TSP_BASH_TIMEOUT_CEILING_SECONDS: "0" }), 600, "zero is unusable");
+  assert.equal(bashTimeoutCeilingFromEnv({ TSP_BASH_TIMEOUT_CEILING_SECONDS: "abc" }), 600, "non-numeric is unusable");
+  assert.equal(bashTimeoutCeilingFromEnv({ TSP_BASH_TIMEOUT_CEILING_SECONDS: "-5" }), 600, "negative is unusable");
+});
+
+test("bash timeout ceiling: bounds a missing or oversized timeout during a TSP run, keeps a smaller one", async () => {
+  // A TSP run is active: the prompt is "haz el TSP".
+  const h = offerHarness({ env: { TSP_BASH_TIMEOUT_CEILING_SECONDS: "30" } });
+  await h.run("haz el TSP", [["bash", "sleep 120", false, "", 120]]);
+  // The tool_call handler clamped the timeout from 120 to 30 before execution.
+  // The tool_result sees the clamped input.
+  assert.equal(h.boundedTimeouts.length, 1, "one bash call was bounded");
+  assert.equal(h.boundedTimeouts[0].before, 120);
+  assert.equal(h.boundedTimeouts[0].after, 30);
+});
+
+test("bash timeout ceiling: a smaller timeout is kept, a missing one is set", async () => {
+  const h = offerHarness({ env: { TSP_BASH_TIMEOUT_CEILING_SECONDS: "30" } });
+  await h.run("haz el TSP", [
+    ["bash", "sleep 5", false, "", 5],    // smaller than ceiling: kept
+    ["bash", "sleep 120"],                 // missing timeout: set to ceiling
+  ]);
+  assert.equal(h.boundedTimeouts.length, 1, "only the missing timeout was bounded");
+  assert.equal(h.boundedTimeouts[0].before, undefined);
+  assert.equal(h.boundedTimeouts[0].after, 30);
+});
+
+test("bash timeout ceiling: outside a TSP run nothing changes", async () => {
+  const h = offerHarness({ env: { TSP_BASH_TIMEOUT_CEILING_SECONDS: "30" } });
+  await h.run("just a normal turn", [["bash", "sleep 120", false, "", 120]]);
+  assert.equal(h.boundedTimeouts.length, 0, "no bounding outside a TSP run");
+});
+
+test("bash timeout ceiling: when the ceiling is reached the agent is told a test probably hangs", async () => {
+  const h = offerHarness({ env: { TSP_BASH_TIMEOUT_CEILING_SECONDS: "30" } });
+  // Simulate: tool_call bounds the timeout, then tool_result reports a timeout error.
+  await h.run("haz el TSP", [["bash", "sleep 120", true, "Command timed out after 30 seconds"]]);
+  // The tool_result handler should have appended the ceiling message to the content.
+  const result = h.toolResults.find((r) => r.toolCallId === "call-0");
+  assert.ok(result, "tool_result was recorded");
+  const text = result.content.map((c) => c.text ?? "").join("\n");
+  assert.match(text, /did not finish within the 30s ceiling/, "the agent is told the command did not finish in the ceiling time");
+  assert.match(text, /test probably hangs/, "the agent is told a test probably hangs");
+  assert.match(text, /fix that test first/, "the agent is told to fix that test first");
+});
+
+test("bash timeout ceiling: other errors are not repeated", async () => {
+  const h = offerHarness({ env: { TSP_BASH_TIMEOUT_CEILING_SECONDS: "30" } });
+  await h.run("haz el TSP", [["bash", "false", true, "Command failed with exit code 1"]]);
+  const result = h.toolResults.find((r) => r.toolCallId === "call-0");
+  const text = result.content.map((c) => c.text ?? "").join("\n");
+  assert.doesNotMatch(text, /ceiling/, "no ceiling message for a non-timeout error");
+  assert.doesNotMatch(text, /test probably hangs/, "no ceiling message for a non-timeout error");
+});
+
+// Pi 1.11.0's bash tool reports a non-zero exit as the command's own output plus "Command exited with code N"
+// (isError), and a timeout as the output plus "Command timed out after N seconds". A command that fails on its
+// own, before the ceiling could have killed it, whose output merely mentions a timeout (a test framework's own
+// "test timed out after 5m0s") must not be told it hit the ceiling: it finished, at 300s, inside the 600s one.
+test("bash timeout ceiling: a command that fails on its own with 'timed out' in its output gets no ceiling message", async () => {
+  const h = offerHarness();
+  await h.run("haz el TSP", [["bash", "go test -timeout 5m ./...", true, "--- FAIL: TestHang\n    panic: test timed out after 5m0s\nCommand exited with code 1"]]);
+  assert.equal(h.boundedTimeouts.length, 1, "the missing timeout was clamped to the 600s ceiling");
+  const result = h.toolResults.find((r) => r.toolCallId === "call-0");
+  const text = result.content.map((c) => c.text ?? "").join("\n");
+  assert.doesNotMatch(text, /ceiling/, "the command finished on its own; no ceiling message");
+  assert.doesNotMatch(text, /test probably hangs/, "no hang advice for a command that finished");
 });
 
 // A repository the offer reads directly, so a change made by a shell command is seen as well as one made through
@@ -826,7 +927,7 @@ test("a delegated run asks for feedback and nothing else: no findings step, no l
   assert.deepEqual(owner.sent.length, 1, "one message, the feedback request");
   assert.ok(owner.sent[0].startsWith(FEEDBACK_LEAD), owner.sent[0]);
   const state = owner.entries.filter((e) => e.customType === "tsp-state").at(-1).data;
-  assert.equal(state.ran, false, "the parent did not run TSP, so the branch is not marked as having run one");
+  assert.equal(Object.values(state.worktrees ?? {}).some((wt) => Object.values(wt.branches ?? {}).some((bs) => bs.hasRun === true)), false, "the parent did not run TSP, so the branch is not marked as having run one");
   assert.equal(state.loop, undefined, "and no loop state is invented for work it did not do");
   assert.equal(state.pending, "", "nothing is held back behind the feedback turn");
   // The feedback run itself is the last thing this session is sent: no closing line follows it.
@@ -1728,10 +1829,12 @@ test("a TSP run on the branch stops the offer from asking again for the same unc
   const done = { stdout: JSON.stringify({ next: "done", review: "review 1" }), stderr: "", code: 0 };
   const h = offerHarness({ entries, findings: { next: done } });
   await h.run("haz el TSP", []);
-  assert.equal(tspState(entries).ran, true, "the branch records that its TSP run happened");
+  const saved = tspState(entries);
+  assert.equal(Object.values(saved.worktrees ?? {}).some((wt) => Object.values(wt.branches ?? {}).some((bs) => bs.hasRun === true)), true, "the branch records that its TSP run happened");
   await h.run("change a", [["edit", "internal/a.go"]]);
-  assert.deepEqual(h.asked, [], "the check still answers ask, and the offer does not repeat the run");
+  assert.deepEqual(h.asked, [], "after a run, an uncommitted edit shows owed in status only and does not repeat the run");
   assert.deepEqual(h.calls.filter((c) => c.argv[0] === "check"), [], "the offer does not even ask the check again");
+  assert.equal(h.statuses.at(-1), "tsp: owed", "the uncommitted edit stays visible as owed in the status line");
 });
 
 test("a fork starts from the state of its parent branch, and a new session starts empty", async () => {
@@ -3138,7 +3241,7 @@ test("S4: the run, its cleared decision and its pending question survive reload,
   await h.run("normal turn", [["edit", "src/a.go"]]);
   const saved = h.entries.filter((e) => e.type === "custom" && e.customType === "tsp-state").at(-1);
   assert.ok(saved, "tsp-state entry was persisted");
-  assert.equal(saved.data.ran, true, "the branch's run happened in this turn");
+  assert.equal(Object.values(saved.data.worktrees ?? {}).some((wt) => Object.values(wt.branches ?? {}).some((bs) => bs.hasRun === true)), true, "the branch's run happened in this turn");
   assert.equal(saved.data.decision, undefined, "a run that happened leaves nothing owed on the line");
   assert.equal(saved.data.pendingReturn?.question, "¿A o B?", "the trailing question is what is held, whole");
   assert.equal(saved.data.pendingReturn?.resumed, true, "the question went out with the summary");
@@ -3153,11 +3256,11 @@ test("S4: the run, its cleared decision and its pending question survive reload,
     });
     await again.start(reason);
     const rebuilt = again.entries.filter((e) => e.type === "custom" && e.customType === "tsp-state").at(-1);
-    assert.equal(rebuilt.data.ran, true, `${reason}: the branch's run is rebuilt`);
+    assert.equal(Object.values(rebuilt.data.worktrees ?? {}).some((wt) => Object.values(wt.branches ?? {}).some((bs) => bs.hasRun === true)), true, `${reason}: the branch's run is rebuilt`);
     assert.equal(rebuilt.data.decision, undefined, `${reason}: and so is the decision it cleared`);
     assert.deepEqual(again.statuses, [undefined], `${reason}: the line owes nothing`);
     await again.run("another turn", [["edit", "src/a.go"]]);
-    assert.deepEqual(again.piSpawns, [], `${reason}: the branch is not run a second time`);
+    assert.deepEqual(again.piSpawns, [], `${reason}: uncommitted edit after a run does not spawn a second time`);
     assert.deepEqual(again.sent, [], `${reason}: and nothing is said`);
   }
 });
@@ -5146,7 +5249,7 @@ test("a verified isolated run clears the decision and books the branch's round (
   assert.equal(h.sent.length, 1);
   assert.match(h.sent[0], /verified/i);
   const saved = h.entries.filter((e) => e.type === "custom" && e.customType === "tsp-state").at(-1);
-  assert.equal(saved.data.ran, true, "the branch had its run");
+  assert.equal(Object.values(saved.data.worktrees ?? {}).some((wt) => Object.values(wt.branches ?? {}).some((bs) => bs.hasRun === true)), true, "the branch had its run");
   assert.equal(saved.data.decision, undefined, "a run that happened leaves nothing owed on the status line");
   const line = h.statuses.at(-1);
   assert.ok(line === undefined, `the status line is cleared, not stuck on a debt that was paid: ${line}`);
@@ -5269,30 +5372,30 @@ test("an unavailable pi is named once and never retried by the automatic path (S
   assert.equal(h.notes.length, said, "one sentence per session, not one per turn");
 });
 
-// A run that ended not verified — a timeout, a non-zero exit, a check that could not be read — must not
-// come back on its own every turn (#87): only the refusal of `pi` itself was guarded. The debt still stands,
-// the human is told once, and the explicit answers ("Sí", /tsp run) still run it.
-test("a run that was not verified is never auto-run again on this branch; Sí still runs it", async () => {
-  let checks = 0; // every check in this scenario is a pre-offer one: the child always exits non-zero first
+// A run that ended not verified — a timeout, a non-zero exit, a check that could not be read — stays owed
+// and retries automatically up to two times for the same code (#759), then stops with cause, unjudged files,
+// and /tsp run. Explicit answers ("Sí", /tsp run) still run it.
+test("a run that was not verified retries at most twice for the same code; Sí still runs it", async () => {
   const h = offerHarness({
-    check: () => (++checks <= 3 ? requiredVerdict("no test") : askVerdict("no test")),
+    check: (_n, argv) => (argv.includes("src/d.ts") ? askVerdict("no test") : requiredVerdict("no test")),
     spawnPi: async () => ({ code: 1, timedOut: false, aborted: false }),
   });
   await h.run("change a", [["edit", "src/a.ts"]]);
   assert.equal(h.piSpawns.length, 1);
   assert.match(h.sent[0], /not verified: child exited 1/);
-  await h.run("change b", [["edit", "src/b.ts"]]);
-  assert.equal(h.piSpawns.length, 1, "a branch whose isolated run was not verified does not auto-run it again");
+  assert.equal(h.statuses.at(-1), "tsp: owed");
+  await h.run("change a retry", [["edit", "src/a.ts"]]);
+  assert.equal(h.piSpawns.length, 2, "retries once automatically for the same code (attempt 2 of 2)");
   const said = h.notes.length;
-  await h.run("change c", [["edit", "src/c.ts"]]);
-  assert.equal(h.piSpawns.length, 1, "not on the third turn either");
-  assert.equal(h.notes.length, said, "the refusal to repeat the run is said once, not once per turn");
-  assert.equal(h.statuses.at(-1), "tsp: required", "the debt still stands on the status line");
+  await h.run("change a third", [["edit", "src/a.ts"]]);
+  assert.equal(h.piSpawns.length, 2, "does not auto-retry past two attempts for the same code");
+  assert.equal(h.notes.length, said, "the exhausted notice is said once, not once per turn");
+  assert.equal(h.statuses.at(-1), "tsp: owed", "the debt still stands on the status line");
   // The question is still asked when the repository leaves it to the human, and "Sí" runs the child again.
   await h.run("change d", [["edit", "src/d.ts"]]);
   assert.equal(h.asked.length, 1, "the ask verdict still shows the question");
-  assert.equal(h.piSpawns.length, 2, "an explicit Sí runs the isolated child again");
-  assert.match(h.sent[1], /not verified: child exited 1/);
+  assert.equal(h.piSpawns.length, 3, "an explicit Sí runs the isolated child again");
+  assert.match(h.sent[2], /not verified: child exited 1/);
 });
 
 test("isolated TSP honors abort signal and names half-written test file from git status (S6)", async () => {
@@ -6419,6 +6522,1851 @@ exit 0
     assert.equal(lateEnv.PATH.split(":").filter((p) => p === lateRoot || dirname(p) === lateRoot).length, 1, "PATH must hold exactly one wrapper dir");
   } finally {
     rmSync(base, { recursive: true, force: true });
+  }
+});
+
+// --- Issues #756, #757, #759: per-worktree owed state keyed by production content ---
+
+function tempGitRepo(prefix = "tsp-owed-") {
+  const base = mkdtempSync(join(tmpdir(), prefix));
+  const repo = join(base, "repo");
+  const tspHome = join(base, "tsp-home");
+  mkdirSync(join(repo, "src"), { recursive: true });
+  mkdirSync(tspHome, { recursive: true });
+  const git = (at, ...args) => execFileSync("git", ["-C", at, ...args], { encoding: "utf8" }).trim();
+  const write = (at, rel, body) => {
+    const full = join(at, rel);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, body);
+  };
+  const commit = (at, msg, files = ["-A"]) => {
+    git(at, "add", ...files);
+    git(at, "commit", "-qm", msg);
+    return git(at, "rev-parse", "HEAD");
+  };
+  git(repo, "init", "-q", "-b", "main");
+  git(repo, "config", "user.email", "test@example.test");
+  git(repo, "config", "user.name", "Test");
+  write(repo, "src/a.js", "export const a = 1;\n");
+  commit(repo, "init");
+  const env = { TSP_HOME: tspHome, PATH: process.env.PATH };
+  const cleanup = () => rmSync(base, { recursive: true, force: true });
+  return { base, repo, tspHome, env, git, write, commit, cleanup };
+}
+
+function covReply(state, extra = {}) {
+  const exit = state === "covered" ? 0 : state === "not_covered" ? 1 : state === "nothing_to_cover" ? 3 : 2;
+  return {
+    stdout: JSON.stringify({
+      state,
+      exit,
+      gate: extra.gate ?? "ask",
+      gate_reason: extra.gate_reason ?? "default",
+      base: extra.base ?? "main",
+      merge_base: extra.merge_base ?? "",
+      branch: extra.branch ?? "feat",
+      round: extra.round ?? (state === "covered" ? 1 : 0),
+      uncovered_files: extra.uncovered_files ?? [],
+      uncommitted_files: extra.uncommitted_files ?? [],
+      waiver: extra.waiver ?? false,
+      waiver_reason: extra.waiver_reason ?? "",
+      opt_out: extra.opt_out ?? false,
+      reason: extra.reason ?? state,
+      message: extra.message ?? state,
+    }),
+    stderr: "",
+    code: exit,
+  };
+}
+
+// #756: second committed change after a run offers/runs again
+test("#756: a second committed change after a run offers again, and unchanged code stays quiet", async () => {
+  const g = tempGitRepo("tsp-756-second-");
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    let cov = covReply("nothing_to_cover");
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        get coverage() { return cov; },
+        record: { stdout: "recorded", stderr: "", code: 0 },
+      },
+      check: (n, argv) => askVerdict(`debt ${argv.filter((x) => x.endsWith(".js")).join(",")}`),
+      redcheck: { stdout: JSON.stringify({ test_files: [], red: [], pins_nothing: [] }), stderr: "", code: 0 },
+    });
+    await h.start("startup");
+
+    // First change (committed) offers and runs.
+    g.write(g.repo, "src/first.js", "export const f = 1;\n");
+    g.commit(g.repo, "first");
+    cov = covReply("not_covered", { uncovered_files: ["src/first.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
+    await h.run("add first", []);
+    assert.equal(h.asked.length, 1, "first committed change offers");
+    assert.equal(h.piSpawns.length, 1, "first accepted offer spawns isolated TSP");
+
+    // Unchanged code after the run must NOT offer again (#342).
+    cov = covReply("covered", { round: 1, merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
+    await h.run("just chatting", []);
+    assert.equal(h.asked.length, 1, "unchanged covered code after a run must not ask again");
+
+    // Uncommitted new production edit after the run shows owed in status line ONLY.
+    g.write(g.repo, "src/second.js", "export const s = 1;\n");
+    await h.run("edit second uncommitted", []);
+    assert.equal(h.asked.length, 1, "uncommitted edit after a run must not offer");
+    assert.equal(h.piSpawns.length, 1, "uncommitted edit after a run must not spawn");
+    assert.equal(h.statuses.at(-1), "tsp: owed", "uncommitted edit after a run shows tsp: owed in status line");
+
+    // Committing second.js when coverage says not_covered offers and runs again!
+    g.commit(g.repo, "second");
+    cov = covReply("not_covered", { uncovered_files: ["src/second.js"], round: 1, merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
+    await h.run("committed second", []);
+    assert.equal(h.asked.length, 2, "second committed uncovered change must offer again");
+    assert.equal(h.piSpawns.length, 2, "second accepted offer spawns isolated TSP");
+    assert.equal(h.statuses.at(-1), undefined, "after second run succeeds and records, status clears");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// #756: second worktree offers independently after worktree 1 already ran
+test("#756: a run in one worktree never silences a change in a second worktree", async () => {
+  const g = tempGitRepo("tsp-756-wt2-");
+  const wt = join(g.base, "wt2");
+  try {
+    g.git(g.repo, "worktree", "add", "-q", wt, "-b", "wt2");
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/w1.js", "src/w2.js"] }),
+        record: { stdout: "recorded", stderr: "", code: 0 },
+      },
+      redcheck: { stdout: JSON.stringify({ test_files: [], red: [], pins_nothing: [] }), stderr: "", code: 0 },
+    });
+    await h.start("startup");
+
+    // Change and run in primary worktree.
+    g.write(g.repo, "src/w1.js", "export const w1 = 1;\n");
+    await h.run("edit w1", []);
+    assert.equal(h.asked.length, 1, "wt1 offers");
+    assert.equal(h.piSpawns.length, 1, "wt1 runs");
+
+    // Change in second worktree must STILL offer and run in wt2.
+    g.write(wt, "src/w2.js", "export const w2 = 1;\n");
+    await h.run("edit w2", []);
+    assert.equal(h.asked.length, 2, "wt2 must offer independently of wt1's run");
+    assert.equal(h.piSpawns.length, 2, "wt2 spawns in wt2");
+    assert.equal(h.piSpawns[1].cwd, wt);
+  } finally {
+    g.cleanup();
+  }
+});
+
+// #756 probe: two worktrees changed in the SAME turn. One select dialog can ask once per settle, so the first
+// group is asked and the second waits for the next turn - but the second must not be LOST: with no new edit in
+// between, the next turn must still offer it.
+test("#756: two worktrees changed in the same turn - the second is offered on the next turn, not lost", async () => {
+  const g = tempGitRepo("tsp-756-same-turn-");
+  const wt = join(g.base, "wt2");
+  try {
+    g.git(g.repo, "worktree", "add", "-q", wt, "-b", "wt2");
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/w1.js", "src/w2.js"] }),
+        record: { stdout: "recorded", stderr: "", code: 0 },
+      },
+      redcheck: { stdout: JSON.stringify({ test_files: [], red: [], pins_nothing: [] }), stderr: "", code: 0 },
+    });
+    await h.start("startup");
+
+    // Both worktrees changed in the same turn, by another process.
+    g.write(g.repo, "src/w1.js", "export const w1 = 1;\n");
+    g.write(wt, "src/w2.js", "export const w2 = 1;\n");
+    await h.run("edit both", []);
+    assert.equal(h.asked.length, 1, "one question per settle: the first worktree is asked");
+    assert.equal(h.piSpawns.length, 1, "the asked worktree runs");
+
+    // No new edit: the second worktree's change must still be detected and offered.
+    await h.run("idle turn", []);
+    assert.equal(h.asked.length, 2, "the second worktree is offered on the next turn, not lost");
+    assert.equal(h.piSpawns.length, 2, "the second worktree runs in its own root");
+    assert.equal(h.piSpawns[1].cwd, wt);
+  } finally {
+    g.cleanup();
+  }
+});
+
+// #756: reading SKILL.md in a linked worktree never counts as a run; reading installed SKILL.md never marks judged
+test("#756: reading assets/skills/test-strategy/SKILL.md in a linked worktree never counts as a run", async () => {
+  const g = tempGitRepo("tsp-756-skill-");
+  const wt = join(g.base, "wt-skill");
+  try {
+    g.git(g.repo, "worktree", "add", "-q", wt, "-b", "skill-wt");
+    g.write(wt, "assets/skills/test-strategy/SKILL.md", "# test-strategy\n");
+    const wtSkill = join(wt, "assets/skills/test-strategy/SKILL.md");
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: { record: { stdout: "recorded", stderr: "", code: 0 } },
+    });
+    await h.start("startup");
+    await h.run("inspect skill in linked worktree", [["read", wtSkill]]);
+    assert.equal(h.calls.filter((c) => c.argv[0] === "findings" && c.argv[1] === "record").length, 0, "linked worktree SKILL.md read must not trigger findings record");
+    assert.equal(h.sent.length, 0, "linked worktree SKILL.md read must not send feedback/loop messages");
+
+    // Subsequent edit must still offer!
+    g.write(g.repo, "src/after.js", "export const after = 1;\n");
+    await h.run("edit after skill read", []);
+    assert.equal(h.asked.length, 1, "reading linked worktree SKILL.md must not silence later offers");
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#756: reading the installed SKILL.md without requesting TSP never marks the worktree judged", async () => {
+  const g = tempGitRepo("tsp-756-installed-skill-");
+  try {
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: { record: { stdout: "recorded", stderr: "", code: 0 } },
+    });
+    await h.start("startup");
+    // Reading installed SKILL.md on a regular prompt does NOT mark the worktree as judged/hasRun.
+    await h.run("let me inspect the skill", [["read", INSTALLED_SKILL]]);
+    g.write(g.repo, "src/after.js", "export const after = 1;\n");
+    await h.run("edit after reading installed skill", []);
+    assert.equal(h.asked.length, 1, "uncommitted change after reading installed SKILL.md must still offer as first change");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// #756: resume preserves per-worktree judged state
+test("#756: resume keeps per-worktree judged state quiet for same code and offers for new commit", async () => {
+  const g = tempGitRepo("tsp-756-resume-");
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    const entries = [];
+    let cov = covReply("not_covered", { uncovered_files: ["src/one.js"] });
+    const make = () => offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      entries,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        get coverage() { return cov; },
+        record: { stdout: "recorded", stderr: "", code: 0 },
+      },
+      redcheck: { stdout: JSON.stringify({ test_files: [], red: [], pins_nothing: [] }), stderr: "", code: 0 },
+    });
+    const first = make();
+    await first.start("startup");
+    g.write(g.repo, "src/one.js", "export const one = 1;\n");
+    g.commit(g.repo, "one");
+    cov = covReply("not_covered", { uncovered_files: ["src/one.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
+    await first.run("commit one", []);
+    assert.equal(first.piSpawns.length, 1);
+
+    const resumed = make();
+    await resumed.start("resume");
+    cov = covReply("covered", { round: 1, merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
+    await resumed.run("idle after resume", []);
+    assert.equal(resumed.asked.length, 0, "unchanged judged code stays quiet after resume");
+
+    g.write(g.repo, "src/two.js", "export const two = 2;\n");
+    g.commit(g.repo, "two");
+    cov = covReply("not_covered", { uncovered_files: ["src/two.js"], round: 1, merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
+    await resumed.run("commit two after resume", []);
+    assert.equal(resumed.asked.length, 1, "new committed code after resume offers again");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// Resume with old state (ran: true, no worktrees)
+test("#756: resume with legacy ran: true stays quiet on unchanged code and still offers new code", async () => {
+  const g = tempGitRepo("tsp-756-legacy-");
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    g.write(g.repo, "src/old.js", "export const old = 1;\n");
+    g.commit(g.repo, "old already judged");
+    const entries = [{ type: "custom", customType: "tsp-state", data: { declined: [], lastFix: "", pending: "", ran: true } }];
+    let cov = covReply("covered", { round: 1, merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      entries,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        get coverage() { return cov; },
+        record: { stdout: "recorded", stderr: "", code: 0 },
+      },
+      redcheck: { stdout: JSON.stringify({ test_files: [], red: [], pins_nothing: [] }), stderr: "", code: 0 },
+    });
+    await h.start("resume");
+    await h.run("idle after upgrade", []);
+    assert.equal(h.asked.length, 0, "old ran: true must not trigger on already-existing code");
+    assert.equal(h.piSpawns.length, 0);
+
+    // New commit after upgrade MUST offer!
+    g.write(g.repo, "src/new.js", "export const n = 2;\n");
+    g.commit(g.repo, "new after upgrade");
+    cov = covReply("not_covered", { uncovered_files: ["src/new.js"], round: 1, merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
+    await h.run("new commit after upgrade", []);
+    assert.equal(h.asked.length, 1, "old ran: true must not silence new code after upgrade");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// "No" then new commit
+test("#756: answering No suppresses the same uncommitted file but a new commit offers again", async () => {
+  const g = tempGitRepo("tsp-756-no-commit-");
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/a.js"] }),
+      },
+    });
+    await h.start("startup");
+    g.write(g.repo, "src/a.js", "export const a = 2;\n");
+    await h.run("edit a", []);
+    assert.equal(h.asked.length, 1, "first edit offers");
+
+    g.write(g.repo, "src/a.js", "export const a = 3;\n");
+    await h.run("edit a again", []);
+    assert.equal(h.asked.length, 1, "same uncommitted file stays declined");
+
+    g.commit(g.repo, "commit a");
+    await h.run("committed a", []);
+    assert.equal(h.asked.length, 2, "new commit after No offers again");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// #757: edit between turns, edit and commit between turns, commit inside turn, worktree created during session, changes older than session
+test("#757: detects edit between turns and edit+commit between turns", async () => {
+  const g = tempGitRepo("tsp-757-between-");
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    let cov = covReply("nothing_to_cover");
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: { get coverage() { return cov; } },
+    });
+    await h.start("startup");
+    await h.run("baseline turn", []);
+    assert.equal(h.asked.length, 0);
+
+    // Background agent edits between turn 1 and turn 2.
+    g.write(g.repo, "src/bg.js", "export const bg = 1;\n");
+    await h.run("next turn after bg edit", []);
+    assert.equal(h.asked.length, 1, "edit finished between turns must be detected");
+
+    // Background agent edits and commits between turn 2 and turn 3.
+    g.write(g.repo, "src/bg2.js", "export const bg2 = 2;\n");
+    g.commit(g.repo, "bg commit");
+    cov = covReply("not_covered", { uncovered_files: ["src/bg2.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
+    await h.run("next turn after bg commit", []);
+    assert.equal(h.asked.length, 2, "edit and commit between turns must be detected");
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#757: detects commit inside turn and worktree created during the session, ignores changes older than session", async () => {
+  const g = tempGitRepo("tsp-757-older-");
+  const createdWt = join(g.base, "wt-created");
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    // Pre-existing dirty file & old commit BEFORE session starts.
+    g.write(g.repo, "src/old_committed.js", "export const o = 1;\n");
+    g.commit(g.repo, "old commit before session");
+    g.write(g.repo, "src/old_dirty.js", "export const d = 1;\n");
+
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/in_turn.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") }),
+      },
+    });
+    await h.start("startup");
+    await h.run("just looking", []);
+    assert.equal(h.asked.length, 0, "changes older than the session must not be attributed to it");
+
+    // Commit inside the turn: simulate via git during a turn by running before_agent_start -> commit -> settle.
+    g.write(g.repo, "src/in_turn.js", "export const i = 1;\n");
+    g.commit(g.repo, "commit inside turn");
+    await h.run("committed inside turn", []);
+    assert.equal(h.asked.length, 1, "commit inside turn is detected");
+
+    // Worktree created during the session with uncommitted source.
+    g.git(g.repo, "worktree", "add", "-q", createdWt, "-b", "created-wt");
+    g.write(createdWt, "src/wt_new.js", "export const w = 1;\n");
+    await h.run("after creating worktree", []);
+    assert.equal(h.asked.length, 2, "worktree created during the session is detected");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// Branch switch must not attribute target branch's old commits to the session
+test("#757: switching to an existing branch does not attribute its old commits to the session", async () => {
+  const g = tempGitRepo("tsp-757-branch-switch-");
+  try {
+    g.git(g.repo, "checkout", "-qb", "old-branch");
+    g.write(g.repo, "src/ancient.js", "export const ancient = 1;\n");
+    g.commit(g.repo, "ancient commit");
+    g.git(g.repo, "checkout", "-q", "main");
+
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/ancient.js"], merge_base: g.git(g.repo, "merge-base", "main", "old-branch") }),
+      },
+    });
+    await h.start("startup");
+    await h.run("on main", []);
+    assert.equal(h.asked.length, 0);
+
+    // Switch to existing branch with old commits.
+    g.git(g.repo, "checkout", "-q", "old-branch");
+    await h.run("switched to old-branch", []);
+    assert.equal(h.asked.length, 0, "branch switch must not attribute old-branch commits to this session");
+
+    // Editing a file AFTER switching to old-branch IS detected.
+    g.write(g.repo, "src/new_on_old.js", "export const n = 1;\n");
+    await h.run("new edit on old-branch", []);
+    assert.equal(h.asked.length, 1, "new edit after switching branches is detected");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// #757: checkout of a different existing commit + a fresh dirty edit in the SAME observation window
+// must offer the edit, while old branch commits and previously-present dirty content stay quiet.
+test("#757: checkout of a different commit plus fresh dirty edit in one turn offers the edit, not old commits", async () => {
+  const g = tempGitRepo("tsp-757-checkout-dirty-");
+  try {
+    // Create an old branch with commits the session has never seen.
+    g.git(g.repo, "checkout", "-qb", "old-branch");
+    g.write(g.repo, "src/ancient.js", "export const ancient = 1;\n");
+    g.commit(g.repo, "ancient commit");
+    g.git(g.repo, "checkout", "-q", "main");
+
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/fresh.js"], merge_base: g.git(g.repo, "merge-base", "main", "old-branch") }),
+      },
+    });
+    await h.start("startup");
+    await h.run("on main", []);
+    assert.equal(h.asked.length, 0);
+
+    // ONE observation window: checkout the old commit (detached) AND make a fresh dirty edit.
+    g.git(g.repo, "checkout", "-q", "--detach", "old-branch");
+    g.write(g.repo, "src/fresh.js", "export const fresh = 1;\n");
+    await h.run("checkout old commit + fresh edit same turn", []);
+    assert.equal(h.asked.length, 1, "a fresh dirty edit in the same turn as a checkout to a different commit must be offered");
+    const check = h.calls.find((c) => c.argv[0] === "check");
+    assert.ok(check !== undefined && check.argv.includes("src/fresh.js"), "the check names the freshly edited file, not the old branch's commits");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// #757: declined A (uncommitted), then commit different B and restore dirty A in the SAME
+// observation window. Checking the worktree instead of committed bytes would suppress B
+// because the restored dirty A matches the declined digest. B must be offered.
+test("#757: declined A, commit different B, restore dirty A in one turn — B must be offered", async () => {
+  const g = tempGitRepo("tsp-757-decline-commit-restore-");
+  try {
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/a.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") }),
+      },
+    });
+    await h.start("startup");
+    await h.run("idle", []);
+    assert.equal(h.asked.length, 0);
+
+    // Dirty edit A -> offer -> decline (answer is "No").
+    g.write(g.repo, "src/a.js", "export const a = 2;\n");
+    await h.run("edit a", []);
+    assert.equal(h.asked.length, 1, "the uncommitted edit A offers and is declined");
+
+    // ONE observation window: commit different content B, then restore dirty A.
+    g.write(g.repo, "src/a.js", "export const a = 999;\n");
+    g.commit(g.repo, "commit B");
+    g.write(g.repo, "src/a.js", "export const a = 2;\n");
+    await h.run("commit B + restore dirty A same turn", []);
+    assert.equal(h.asked.length, 2, "commit B must be offered, not suppressed by the restored dirty A matching the declined digest");
+    const check = h.calls.find((c) => c.argv[0] === "check" && c.argv.includes("src/a.js"));
+    assert.ok(check !== undefined, "the check names src/a.js from the committed change B");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// #757: a commit in fromHead..toHead is FOREIGN only when BOTH (a) it is reachable from a
+// remote-tracking ref and (b) it is not the case that its committer email is the repository's
+// user.email AND its committer date is at or after the start of this session. Every other commit
+// is the session's own. The owed paths are the files touched by the non-foreign commits; for a
+// merge commit, only the files that differ from all its parents (`git log -c --name-only`).
+
+// 1. Fast-forward pull of foreign commits: 0 offers.
+test("#757: fast-forward pull of foreign commits offers nothing", async () => {
+  const g = tempGitRepo("tsp-757-ff-");
+  const remote = join(g.base, "remote");
+  try {
+    g.git(g.base, "init", "-q", "--bare", "-b", "main", remote);
+    g.git(g.repo, "remote", "add", "origin", remote);
+    g.git(g.repo, "push", "-q", "origin", "main");
+
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/foreign.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") }),
+      },
+    });
+    await h.start("startup");
+    await h.run("baseline", []);
+    assert.equal(h.asked.length, 0);
+
+    // Someone else pushes a commit with a different email.
+    const clone2 = join(g.base, "clone2");
+    g.git(g.base, "clone", "-q", remote, clone2);
+    g.git(clone2, "config", "user.email", "other@example.test");
+    g.git(clone2, "config", "user.name", "Other");
+    g.write(clone2, "src/foreign.js", "export const foreign = 1;\n");
+    g.git(clone2, "add", "-A");
+    g.git(clone2, "commit", "-qm", "foreign commit");
+    g.git(clone2, "push", "-q", "origin", "main");
+
+    // Fast-forward pull brings the foreign commit.
+    g.git(g.repo, "pull", "-q", "origin", "main");
+    await h.run("after ff pull", []);
+    assert.equal(h.asked.length, 0, "fast-forward pull of foreign commits must not offer anything");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// 2. True merge of a foreign, fetched branch: 0 offers.
+test("#757: true merge of a foreign fetched branch offers nothing", async () => {
+  const g = tempGitRepo("tsp-757-merge-");
+  const remote = join(g.base, "remote");
+  try {
+    g.git(g.base, "init", "-q", "--bare", "-b", "main", remote);
+    g.git(g.repo, "remote", "add", "origin", remote);
+    g.git(g.repo, "push", "-q", "origin", "main");
+
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/foreign.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") }),
+      },
+    });
+    await h.start("startup");
+    await h.run("baseline", []);
+    assert.equal(h.asked.length, 0);
+
+    // Someone else creates a feature branch with a foreign commit and pushes it.
+    const clone2 = join(g.base, "clone2");
+    g.git(g.base, "clone", "-q", remote, clone2);
+    g.git(clone2, "config", "user.email", "other@example.test");
+    g.git(clone2, "config", "user.name", "Other");
+    g.git(clone2, "checkout", "-qb", "feature");
+    g.write(clone2, "src/foreign.js", "export const foreign = 1;\n");
+    g.git(clone2, "add", "-A");
+    g.git(clone2, "commit", "-qm", "foreign feature commit");
+    g.git(clone2, "push", "-q", "origin", "feature");
+
+    // Fetch and true-merge the foreign branch.
+    g.git(g.repo, "fetch", "-q", "origin");
+    g.git(g.repo, "merge", "-q", "--no-ff", "origin/feature", "-m", "merge foreign feature");
+    await h.run("after merge", []);
+    assert.equal(h.asked.length, 0, "true merge of a foreign fetched branch must not offer anything");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// 3. Rebase onto an updated base with only previously judged own code: no foreign file is offered.
+test("#757: rebase onto updated base does not offer foreign base commits", async () => {
+  const g = tempGitRepo("tsp-757-rebase-");
+  const remote = join(g.base, "remote");
+  try {
+    g.git(g.base, "init", "-q", "--bare", "-b", "main", remote);
+    g.git(g.repo, "remote", "add", "origin", remote);
+    g.git(g.repo, "push", "-q", "origin", "main");
+
+    // User works on a feature branch with their own commit, already baselined.
+    g.git(g.repo, "checkout", "-qb", "feat");
+    g.write(g.repo, "src/mine.js", "export const mine = 1;\n");
+    g.commit(g.repo, "my own commit");
+
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/foreign.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") }),
+      },
+    });
+    await h.start("startup");
+    await h.run("baseline on feat", []);
+    assert.equal(h.asked.length, 0);
+
+    // Someone else pushes a foreign commit to remote main.
+    const clone2 = join(g.base, "clone2");
+    g.git(g.base, "clone", "-q", remote, clone2);
+    g.git(clone2, "config", "user.email", "other@example.test");
+    g.git(clone2, "config", "user.name", "Other");
+    g.write(clone2, "src/foreign.js", "export const foreign = 1;\n");
+    g.git(clone2, "add", "-A");
+    g.git(clone2, "commit", "-qm", "foreign commit on main");
+    g.git(clone2, "push", "-q", "origin", "main");
+
+    // Rebase the user's branch onto the updated base.
+    g.git(g.repo, "fetch", "-q", "origin");
+    g.git(g.repo, "rebase", "-q", "origin/main");
+    await h.run("after rebase", []);
+    const foreignOffered = h.calls.some((c) => c.argv[0] === "check" && c.argv.includes("src/foreign.js"));
+    assert.equal(foreignOffered, false, "rebase must not offer the foreign base commit's file");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// 4. `commit mine && git pull --rebase` in one turn: 1 offer, names mine.js and not the foreign file.
+test("#757: commit mine then pull --rebase in one turn offers only mine.js", async () => {
+  const g = tempGitRepo("tsp-757-rebase-own-");
+  const remote = join(g.base, "remote");
+  try {
+    g.git(g.base, "init", "-q", "--bare", "-b", "main", remote);
+    g.git(g.repo, "remote", "add", "origin", remote);
+    g.git(g.repo, "push", "-q", "origin", "main");
+
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/mine.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") }),
+      },
+    });
+    await h.start("startup");
+    await h.run("baseline", []);
+    assert.equal(h.asked.length, 0);
+
+    // Someone else pushes a foreign commit to remote main.
+    const clone2 = join(g.base, "clone2");
+    g.git(g.base, "clone", "-q", remote, clone2);
+    g.git(clone2, "config", "user.email", "other@example.test");
+    g.git(clone2, "config", "user.name", "Other");
+    g.write(clone2, "src/foreign.js", "export const foreign = 1;\n");
+    g.git(clone2, "add", "-A");
+    g.git(clone2, "commit", "-qm", "foreign commit");
+    g.git(clone2, "push", "-q", "origin", "main");
+
+    // ONE turn: commit mine, then pull --rebase (brings foreign commit, rebases mine on top).
+    g.write(g.repo, "src/mine.js", "export const mine = 1;\n");
+    g.commit(g.repo, "my own commit");
+    g.git(g.repo, "pull", "-q", "--rebase", "origin", "main");
+    await h.run("commit + pull --rebase", []);
+    assert.equal(h.asked.length, 1, "the user's own commit must be offered");
+    const check = h.calls.find((c) => c.argv[0] === "check" && c.argv.includes("src/mine.js"));
+    assert.ok(check !== undefined, "the check names mine.js");
+    const foreignCheck = h.calls.find((c) => c.argv[0] === "check" && c.argv.includes("src/foreign.js"));
+    assert.equal(foreignCheck, undefined, "the check must not name the foreign file");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// 5. commit, then pull that creates a merge, in one turn: 1 offer, naming only mine.js.
+test("#757: commit then pull that creates a merge in one turn offers only mine.js", async () => {
+  const g = tempGitRepo("tsp-757-merge-own-");
+  const remote = join(g.base, "remote");
+  try {
+    g.git(g.base, "init", "-q", "--bare", "-b", "main", remote);
+    g.git(g.repo, "remote", "add", "origin", remote);
+    g.git(g.repo, "push", "-q", "origin", "main");
+
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/mine.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") }),
+      },
+    });
+    await h.start("startup");
+    await h.run("baseline", []);
+    assert.equal(h.asked.length, 0);
+
+    // Someone else pushes a foreign commit to remote main.
+    const clone2 = join(g.base, "clone2");
+    g.git(g.base, "clone", "-q", remote, clone2);
+    g.git(clone2, "config", "user.email", "other@example.test");
+    g.git(clone2, "config", "user.name", "Other");
+    g.write(clone2, "src/foreign.js", "export const foreign = 1;\n");
+    g.git(clone2, "add", "-A");
+    g.git(clone2, "commit", "-qm", "foreign commit");
+    g.git(clone2, "push", "-q", "origin", "main");
+
+    // ONE turn: commit mine, then pull (creates a merge since histories diverged).
+    g.write(g.repo, "src/mine.js", "export const mine = 1;\n");
+    g.commit(g.repo, "my own commit");
+    g.git(g.repo, "pull", "-q", "--no-rebase", "origin", "main");
+    await h.run("commit + pull (merge)", []);
+    assert.equal(h.asked.length, 1, "the user's own commit must be offered");
+    const check = h.calls.find((c) => c.argv[0] === "check" && c.argv.includes("src/mine.js"));
+    assert.ok(check !== undefined, "the check names mine.js");
+    const foreignCheck = h.calls.find((c) => c.argv[0] === "check" && c.argv.includes("src/foreign.js"));
+    assert.equal(foreignCheck, undefined, "the check must not name the foreign file");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// 6. Merge of a local, unpublished branch written during the session: 1 offer.
+test("#757: merge of a local unpublished branch written during the session offers its files", async () => {
+  const g = tempGitRepo("tsp-757-local-branch-");
+  try {
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/feature.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") }),
+      },
+    });
+    await h.start("startup");
+    await h.run("baseline", []);
+    assert.equal(h.asked.length, 0);
+
+    // A local, unpublished branch written during the session.
+    g.git(g.repo, "checkout", "-qb", "feature");
+    g.write(g.repo, "src/feature.js", "export const feature = 1;\n");
+    g.commit(g.repo, "feature work");
+    g.git(g.repo, "checkout", "-q", "main");
+    g.git(g.repo, "merge", "-q", "--no-ff", "feature", "-m", "merge feature");
+    await h.run("after merge", []);
+    assert.equal(h.asked.length, 1, "the local branch's files must be offered");
+    const check = h.calls.find((c) => c.argv[0] === "check" && c.argv.includes("src/feature.js"));
+    assert.ok(check !== undefined, "the check names src/feature.js");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// 7. Commit and push to the tracked base in one turn (remote ref already contains it): 1 offer.
+test("#757: commit and push to tracked base in one turn still offers the commit", async () => {
+  const g = tempGitRepo("tsp-757-push-");
+  const remote = join(g.base, "remote");
+  try {
+    g.git(g.base, "init", "-q", "--bare", "-b", "main", remote);
+    g.git(g.repo, "remote", "add", "origin", remote);
+    g.git(g.repo, "push", "-q", "origin", "main");
+
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/mine.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") }),
+      },
+    });
+    await h.start("startup");
+    await h.run("baseline", []);
+    assert.equal(h.asked.length, 0);
+
+    // ONE turn: commit mine, then push to the tracked base (remote ref now contains it).
+    g.write(g.repo, "src/mine.js", "export const mine = 1;\n");
+    g.commit(g.repo, "my own commit");
+    g.git(g.repo, "push", "-q", "origin", "main");
+    await h.run("commit + push", []);
+    assert.equal(h.asked.length, 1, "a commit pushed to the tracked base is still the session's own");
+    const check = h.calls.find((c) => c.argv[0] === "check" && c.argv.includes("src/mine.js"));
+    assert.ok(check !== undefined, "the check names mine.js");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// 8. Conflict resolved with content that matches neither side: 1 offer.
+test("#757: conflict resolved with content matching neither side is offered", async () => {
+  const g = tempGitRepo("tsp-757-conflict-");
+  const remote = join(g.base, "remote");
+  try {
+    g.git(g.base, "init", "-q", "--bare", "-b", "main", remote);
+    g.git(g.repo, "remote", "add", "origin", remote);
+    g.git(g.repo, "push", "-q", "origin", "main");
+
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/a.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") }),
+      },
+    });
+    await h.start("startup");
+    await h.run("baseline", []);
+    assert.equal(h.asked.length, 0);
+
+    // Someone else changes src/a.js on a branch and pushes it.
+    const clone2 = join(g.base, "clone2");
+    g.git(g.base, "clone", "-q", remote, clone2);
+    g.git(clone2, "config", "user.email", "other@example.test");
+    g.git(clone2, "config", "user.name", "Other");
+    g.git(clone2, "checkout", "-qb", "side");
+    g.write(clone2, "src/a.js", "export const a = 100;\n");
+    g.git(clone2, "add", "-A");
+    g.git(clone2, "commit", "-qm", "side change");
+    g.git(clone2, "push", "-q", "origin", "side");
+
+    // User changes src/a.js differently on main and commits.
+    g.write(g.repo, "src/a.js", "export const a = 200;\n");
+    g.commit(g.repo, "main change");
+
+    // Pull creates a merge with a conflict on src/a.js.
+    g.git(g.repo, "fetch", "-q", "origin");
+    try { g.git(g.repo, "merge", "-q", "origin/side", "-m", "merge side"); } catch { /* conflict expected */ }
+    // Resolve with content matching neither side.
+    g.write(g.repo, "src/a.js", "export const a = 999;\n");
+    g.git(g.repo, "add", "src/a.js");
+    g.git(g.repo, "commit", "-qm", "resolve with unique content");
+    await h.run("after conflict resolution", []);
+    assert.equal(h.asked.length, 1, "a conflict resolved with content matching neither side must be offered");
+    const check = h.calls.find((c) => c.argv[0] === "check" && c.argv.includes("src/a.js"));
+    assert.ok(check !== undefined, "the check names src/a.js");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// 9. Repository without remotes: behaves as before this change (all committed paths offered).
+test("#757: repository without remotes behaves as before", async () => {
+  const g = tempGitRepo("tsp-757-no-remote-");
+  try {
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/mine.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") }),
+      },
+    });
+    await h.start("startup");
+    await h.run("baseline", []);
+    assert.equal(h.asked.length, 0);
+
+    // A plain commit in a repository with no remotes: offered as before.
+    g.write(g.repo, "src/mine.js", "export const mine = 1;\n");
+    g.commit(g.repo, "my own commit");
+    await h.run("after commit", []);
+    assert.equal(h.asked.length, 1, "a plain commit with no remotes must be offered");
+    const check = h.calls.find((c) => c.argv[0] === "check" && c.argv.includes("src/mine.js"));
+    assert.ok(check !== undefined, "the check names mine.js");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// Amend and rebase without content change must not ask again
+test("#756: amend and rebase without production content change do not ask again", async () => {
+  const g = tempGitRepo("tsp-756-amend-rebase-");
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    g.write(g.repo, "src/feat.js", "export const f = 1;\n");
+    g.commit(g.repo, "feat commit");
+    let cov = covReply("not_covered", { uncovered_files: ["src/feat.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        get coverage() { return cov; },
+        record: { stdout: "recorded", stderr: "", code: 0 },
+      },
+      redcheck: { stdout: JSON.stringify({ test_files: [], red: [], pins_nothing: [] }), stderr: "", code: 0 },
+    });
+    await h.start("startup");
+    await h.run("baseline", []);
+    // Wait: feat.js was pre-existing before session! Now add a new committed file and run TSP on it.
+    g.write(g.repo, "src/feat2.js", "export const f2 = 1;\n");
+    g.commit(g.repo, "feat2 commit");
+    cov = covReply("not_covered", { uncovered_files: ["src/feat2.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
+    await h.run("commit feat2", []);
+    assert.equal(h.asked.length, 1);
+    assert.equal(h.piSpawns.length, 1);
+
+    // Amend message only (no content change).
+    g.git(g.repo, "commit", "--amend", "-qm", "feat2 commit better message");
+    cov = covReply("covered", { round: 1, merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
+    await h.run("after amend", []);
+    assert.equal(h.asked.length, 1, "amend without content change must not ask again");
+
+    // Advance main with an unrelated docs file and rebase feat onto main.
+    g.git(g.repo, "checkout", "-q", "main");
+    g.write(g.repo, "README.md", "# docs update\n");
+    g.commit(g.repo, "docs on main");
+    g.git(g.repo, "checkout", "-q", "feat");
+    g.git(g.repo, "rebase", "-q", "main");
+    cov = covReply("covered", { round: 1, merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
+    await h.run("after rebase", []);
+    assert.equal(h.asked.length, 1, "rebase without content change must not ask again");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// Two worktrees with interleaved work
+test("#756: two worktrees with interleaved work keep independent state", async () => {
+  const g = tempGitRepo("tsp-756-interleaved-");
+  const wt2 = join(g.base, "wt2");
+  try {
+    g.git(g.repo, "worktree", "add", "-q", wt2, "-b", "wt2");
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/a.js", "src/b.js"] }),
+      },
+    });
+    await h.start("startup");
+
+    // Edit in wt1 -> No.
+    g.write(g.repo, "src/one.js", "export const one = 1;\n");
+    await h.run("wt1 edit", []);
+    assert.equal(h.asked.length, 1);
+
+    // Edit in wt2 -> still asks!
+    g.write(wt2, "src/two.js", "export const two = 1;\n");
+    await h.run("wt2 edit", []);
+    assert.equal(h.asked.length, 2, "wt2 decline/state is separate from wt1");
+
+    // Same uncommitted edit in both -> stays declined.
+    g.write(g.repo, "src/one.js", "export const one = 2;\n");
+    g.write(wt2, "src/two.js", "export const two = 2;\n");
+    await h.run("both same files", []);
+    assert.equal(h.asked.length, 2, "both remain declined independently");
+
+    // Commit in wt1 only -> asks for wt1 only, wt2 remains declined!
+    g.commit(g.repo, "commit wt1");
+    await h.run("commit in wt1", []);
+    assert.equal(h.asked.length, 3, "commit in wt1 offers again");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// #757: worktree skipped by time limit is reported once and checked again next turn
+test("#757: a worktree skipped by the time limit is reported once and retried on the next turn", async (t) => {
+  const cwd = "/repo", healthy = "/repo-worktrees/ok", slow = "/repo-worktrees/slow";
+  const clock = { now: 0 };
+  t.mock.method(Date, "now", () => clock.now);
+  let turnNum = 0;
+  const reads = [];
+  const probe = {
+    state: (dir, opts) => {
+      reads.push({ turnNum, dir, timeoutMs: opts?.timeoutMs });
+      if (dir === cwd) return snapshot({});
+      if (dir === healthy) return snapshot({});
+      if (dir === slow) {
+        if (turnNum <= 2) { clock.now += opts?.timeoutMs ?? 0; return undefined; }
+        return snapshot({ "src/slow.js": turnNum === 3 ? "v1" : "v2" });
+      }
+      return undefined;
+    },
+    committed: () => [],
+    worktrees: () => [
+      { path: cwd, prunable: false },
+      { path: healthy, prunable: false },
+      { path: slow, prunable: false },
+    ],
+  };
+  const h = offerHarness({ cwd, probe, answer: "No" });
+  turnNum = 1; await h.run("turn 1", []);
+  turnNum = 2; await h.run("turn 2", []);
+  const skipNotes = h.notes.filter((n) => /skipped worktree/i.test(n.message) && n.message.includes(slow));
+  assert.equal(skipNotes.length, 1, "skipped worktree is reported once");
+
+  // Turn 3: slow responds with initial baseline; turn 4: slow changes -> detected!
+  turnNum = 3; await h.run("turn 3", []);
+  assert.ok(reads.some((r) => r.turnNum === 3 && r.dir === slow), "skipped worktree is checked again on the next turn");
+  turnNum = 4; await h.run("turn 4", []);
+  assert.equal(h.asked.length, 1, "change in previously skipped worktree is detected once readable");
+});
+
+// #759: timeout, unjudgeable redcheck, resume after failure, success on retry, limit of retries reached, user cancel
+test("#759: timeout leaves change owed in status, retries on next turn, and succeeds on retry", async () => {
+  let attempt = 0;
+  const h = offerHarness({
+    check: () => (attempt < 2 ? requiredVerdict("policy") : { stdout: JSON.stringify({ decision: "none", debt: "", reason: "ok", exit: 0 }), stderr: "", code: 0 }),
+    spawnPi: async () => {
+      attempt += 1;
+      if (attempt === 1) return { code: null, timedOut: true, aborted: false };
+      return { code: 0, timedOut: false, aborted: false };
+    },
+    findings: { record: { stdout: "recorded", stderr: "", code: 0 } },
+    redcheck: { stdout: JSON.stringify({ test_files: ["src/a.test.js"], red: ["TestA"], pins_nothing: [] }), stderr: "", code: 0 },
+  });
+  await h.run("edit a", [["edit", "src/a.js"]]);
+  assert.equal(attempt, 1);
+  assert.equal(h.statuses.at(-1), "tsp: owed", "timeout leaves tsp: owed in status line");
+
+  // Next turn retries automatically and succeeds.
+  await h.run("next turn", [["edit", "src/a.js"]]);
+  assert.equal(attempt, 2, "next turn retries the owed run");
+  assert.equal(h.statuses.at(-1), undefined, "success on retry clears tsp: owed");
+});
+
+test("#759: unjudgeable redcheck leaves change owed, survives resume, and stops after two automatic attempts", async () => {
+  const entries = [];
+  let spawns = 0;
+  const badRedcheck = { stdout: JSON.stringify({ error: "cannot judge", exit: 2 }), stderr: "", code: 2 };
+  const make = () => offerHarness({
+    entries,
+    check: requiredVerdict("policy"),
+    spawnPi: async () => { spawns += 1; return { code: 0, timedOut: false, aborted: false }; },
+    redcheck: badRedcheck,
+  });
+
+  // Attempt 1 fails with unjudgeable redcheck.
+  const first = make();
+  await first.run("edit a", [["edit", "src/a.js"]]);
+  assert.equal(spawns, 1);
+  assert.equal(first.statuses.at(-1), "tsp: owed", "unjudgeable redcheck leaves tsp: owed");
+
+  // Resume preserves owed status line.
+  const resumed = make();
+  await resumed.start("resume");
+  assert.equal(resumed.statuses.at(-1), "tsp: owed", "tsp: owed survives resume");
+
+  // Attempt 2 on next turn after resume also fails -> limit reached, message names cause, files, and /tsp run.
+  await resumed.run("retry after resume", [["edit", "src/a.js"]]);
+  assert.equal(spawns, 2, "second automatic attempt fires after resume");
+  assert.equal(resumed.statuses.at(-1), "tsp: owed", "remains owed after limit reached");
+  const exhausted = [...resumed.notes.map((n) => n.message), ...resumed.sent].find((m) => /2 attempts/i.test(m));
+  assert.ok(exhausted, "must emit a message when retry limit is reached");
+  assert.match(exhausted, /redcheck could not judge the tests/i, "names the cause");
+  assert.match(exhausted, /src\/a\.js/, "names the file left unjudged");
+  assert.match(exhausted, /\/tsp run/, "names the manual command");
+
+  // Turn 3 on the same code does NOT retry automatically!
+  await resumed.run("third turn same code", [["edit", "src/a.js"]]);
+  assert.equal(spawns, 2, "must not auto-retry past two attempts for the same code");
+
+  // Different code resets attempts and tries again!
+  await resumed.run("new code", [["edit", "src/b.js"]]);
+  assert.equal(spawns, 3, "new code gets fresh attempts");
+});
+
+test("#759: a user-cancelled run is not retried automatically", async () => {
+  let spawns = 0;
+  const h = offerHarness({
+    check: requiredVerdict("policy"),
+    spawnPi: async () => { spawns += 1; return { code: null, timedOut: false, aborted: true }; },
+  });
+  await h.run("edit a", [["edit", "src/a.js"]]);
+  assert.equal(spawns, 1);
+  assert.equal(h.statuses.at(-1), "tsp: owed", "aborted run remains owed");
+  await h.run("next turn same code", [["edit", "src/a.js"]]);
+  assert.equal(spawns, 1, "user-cancelled run must not be retried automatically");
+});
+
+// The loop's own commits must not cause an endless chain
+test("#756: the loop's own fix and commit turns do not cause an endless offer chain", async () => {
+  const g = tempGitRepo("tsp-756-loop-");
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    const nextAnswers = [
+      { stdout: JSON.stringify({ next: "fix", round: 1, max_rounds: 3, tree: "t1", items: [{ id: "F1" }], reason: "1 open", review: "r1", message: "fix F1" }), stderr: "", code: 1 },
+      { stdout: JSON.stringify({ next: "done", round: 1, max_rounds: 3, items: [], reason: "done", review: "r1", message: "all settled" }), stderr: "", code: 0 },
+    ];
+    let cov = covReply("covered", { round: 1, merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        get coverage() { return cov; },
+        record: { stdout: "recorded", stderr: "", code: 0 },
+        get next() { return nextAnswers.shift() ?? nextAnswers[0]; },
+      },
+    });
+    await h.start("startup");
+    await h.run("haz el TSP", []);
+    assert.equal(h.asked.length, 0, "TSP loop never raises offer during fix");
+    assert.ok(h.sent[0].startsWith(FIX_LEAD), "sends fix request");
+
+    // Fix turn edits and commits a source fix (loop's own commit).
+    g.write(g.repo, "src/a.js", "export const a = 2;\n");
+    g.commit(g.repo, "fix F1");
+    await h.run(h.sent[0], []);
+    assert.equal(h.asked.length, 0, "fix turn never raises offer");
+
+    // Next normal idle turn after loop finished must NOT raise offer on the loop's own commit!
+    await h.run("thanks", []);
+    assert.equal(h.asked.length, 0, "loop's own commit must not cause an endless chain");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// Mutation M4a: updateBaselineToSnap must actually update the baseline after a fix run. The loop
+// answers "fix" (round continues) — NOT "done"/"stop" — so markWorktreeJudged is not called on that
+// path and only updateBaselineToSnap can pin the loop's own commit as the new baseline. The test reads
+// the persisted tsp-state entry written by persist() right after updateBaselineToSnap: baselineHead
+// must equal the post-fix HEAD.
+test("updateBaselineToSnap pins baselineHead to the post-fix HEAD after a fix round answered 'fix'", async () => {
+  const g = tempGitRepo("tsp-mut-baseline-");
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    const nextAnswers = [
+      { stdout: JSON.stringify({ next: "fix", round: 1, max_rounds: 3, tree: "t1", items: [{ id: "F1" }], reason: "1 open", review: "r1", message: "fix F1" }), stderr: "", code: 1 },
+      { stdout: JSON.stringify({ next: "fix", round: 2, max_rounds: 3, tree: "t2", items: [{ id: "F2" }], reason: "1 open", review: "r2", message: "fix F2" }), stderr: "", code: 1 },
+    ];
+    const entries = [];
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      entries,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("covered", { round: 1, merge_base: g.git(g.repo, "merge-base", "main", "HEAD") }),
+        record: { stdout: "recorded", stderr: "", code: 0 },
+        get next() { return nextAnswers.shift() ?? nextAnswers[0]; },
+      },
+    });
+    await h.start("startup");
+    await h.run("haz el TSP", []);
+    assert.ok(h.sent[0].startsWith(FIX_LEAD), "sends fix request");
+
+    // Fix turn: the loop edits and commits, then answers "fix" (round continues, NOT done/stop).
+    // updateBaselineToSnap is called; markWorktreeJudged is NOT (answer is "fix", not "done"/"stop").
+    g.write(g.repo, "src/a.js", "export const a = 2;\n");
+    g.commit(g.repo, "fix F1");
+    const fixHead = g.git(g.repo, "rev-parse", "HEAD");
+    await h.run(h.sent[0], []);
+
+    // Read the last persisted tsp-state entry from this fix turn. persist() ran after
+    // updateBaselineToSnap, so baselineHead must equal the post-fix HEAD.
+    const stateEntries = entries.filter((e) => e.customType === "tsp-state");
+    assert.ok(stateEntries.length > 0, "state was persisted");
+    const lastState = stateEntries[stateEntries.length - 1].data;
+    const wtKeys = Object.keys(lastState.worktrees ?? {});
+    assert.ok(wtKeys.length > 0, "worktrees were persisted");
+    const wt = lastState.worktrees[wtKeys[0]];
+    const branchNames = Object.keys(wt.branches ?? {});
+    assert.ok(branchNames.length > 0, "branches were persisted");
+    const bs = wt.branches[branchNames[0]];
+    assert.equal(bs.baselineHead, fixHead, "baselineHead must be pinned to the post-fix HEAD by updateBaselineToSnap (markWorktreeJudged did not run for answer 'fix')");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// Coverage command failing / missing / too old falls back with one notice
+test("#756: coverage command missing or too old falls back to turn-based checks with one notice", async () => {
+  const g = tempGitRepo("tsp-756-cov-old-");
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        record: { stdout: "recorded", stderr: "", code: 0 },
+        coverage: { stdout: "", stderr: "Usage of findings:\n  tsp findings record [--cwd <dir>]\n", code: 2 },
+      },
+    });
+    await h.start("startup");
+    // Run TSP once so subsequent committed changes ask `tsp findings coverage --json`.
+    await h.run("haz el TSP", []);
+    g.write(g.repo, "src/one.js", "export const one = 1;\n");
+    g.commit(g.repo, "one");
+    await h.run("first commit", []);
+    assert.equal(h.asked.length, 1, "falls back to offering on commit");
+
+    g.write(g.repo, "src/two.js", "export const two = 2;\n");
+    g.commit(g.repo, "two");
+    await h.run("second commit", []);
+    const notices = h.notes.filter((n) => /coverage/i.test(n.message) && /older|update/i.test(n.message));
+    assert.equal(notices.length, 1, "missing/old coverage command emits exactly one notice");
+    assert.equal(h.asked.length, 2, "fallback still offers new committed changes");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// #757: a dirty production file that was already in a linked worktree when the session started is not the session's
+test("#757: a pre-existing dirty production file in a linked worktree is not attributed to the session", async () => {
+  const g = tempGitRepo("tsp-757-sib-dirty-");
+  const wt2 = join(g.base, "wt2");
+  try {
+    g.git(g.repo, "worktree", "add", "-q", wt2, "-b", "wt2");
+    // Dirty production file in the sibling BEFORE the session starts: it is part of the baseline.
+    g.write(wt2, "src/pre.js", "export const pre = 1;\n");
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: { coverage: covReply("nothing_to_cover") },
+    });
+    await h.start("startup");
+    await h.run("idle turn", []);
+    assert.equal(h.asked.length, 0, "a pre-existing dirty file in a linked worktree must not be attributed to the session");
+    assert.equal(h.piSpawns.length, 0);
+
+    // A new edit in that sibling afterwards IS detected.
+    g.write(wt2, "src/new.js", "export const n = 1;\n");
+    await h.run("new edit in sibling", []);
+    assert.equal(h.asked.length, 1, "a new edit in the sibling worktree is detected");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// #757: a commit that changes no production source moves the baseline, so idle turns after it re-read nothing
+test("#757: a docs-only commit becomes the baseline and later turns read --since past it", async () => {
+  const g = tempGitRepo("tsp-757-docs-");
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: { coverage: covReply("nothing_to_cover") },
+    });
+    await h.start("startup");
+    await h.run("idle", []);
+    assert.equal(h.asked.length, 0);
+
+    g.write(g.repo, "README.md", "# docs\n");
+    const docsHead = g.commit(g.repo, "docs only");
+    await h.run("after docs commit", []);
+    assert.equal(h.asked.length, 0, "a commit without production source owes nothing");
+
+    g.write(g.repo, "src/x.js", "export const x = 1;\n");
+    await h.run("edit x after docs commit", []);
+    assert.equal(h.asked.length, 1, "the production edit after the docs commit is detected");
+    const check = h.calls.find((c) => c.argv[0] === "check");
+    assert.ok(check !== undefined, "the offer ran tsp check");
+    const sinceIdx = check.argv.indexOf("--since");
+    assert.equal(check.argv[sinceIdx + 1], docsHead, "the check reads --since the docs commit, not the older baseline head");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// #757: a committed change made in a linked worktree between turns is caught
+test("#757: a commit in a linked worktree between turns is detected", async () => {
+  const g = tempGitRepo("tsp-757-sib-commit-");
+  const wt2 = join(g.base, "wt2");
+  try {
+    g.git(g.repo, "worktree", "add", "-q", wt2, "-b", "wt2");
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: { coverage: covReply("nothing_to_cover") },
+    });
+    await h.start("startup");
+    await h.run("idle", []);
+    assert.equal(h.asked.length, 0);
+
+    g.write(wt2, "src/c.js", "export const c = 1;\n");
+    g.commit(wt2, "commit in sibling");
+    await h.run("after sibling commit", []);
+    assert.equal(h.asked.length, 1, "a commit made in a linked worktree between turns is detected");
+    const check = h.calls.find((c) => c.argv[0] === "check");
+    assert.ok(check !== undefined && check.cwd === wt2, "the check runs at the sibling worktree's root");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// #756: coverage answering "unknown" (cannot confirm) is not judged: the turn's own check decides
+test("#756: coverage unknown after a run falls back to the turn check for the new committed code", async () => {
+  const g = tempGitRepo("tsp-756-cov-unknown-");
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    let cov = covReply("nothing_to_cover");
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        get coverage() { return cov; },
+        record: { stdout: "recorded", stderr: "", code: 0 },
+      },
+      check: (n, argv) => askVerdict(`debt ${argv.filter((x) => x.endsWith(".js")).join(",")}`),
+      redcheck: { stdout: JSON.stringify({ test_files: [], red: [], pins_nothing: [] }), stderr: "", code: 0 },
+    });
+    await h.start("startup");
+    g.write(g.repo, "src/first.js", "export const f = 1;\n");
+    g.commit(g.repo, "first");
+    cov = covReply("not_covered", { uncovered_files: ["src/first.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
+    await h.run("add first", []);
+    assert.equal(h.asked.length, 1);
+    assert.equal(h.piSpawns.length, 1);
+
+    // Second committed change, coverage cannot confirm -> not judged -> the turn check offers again.
+    g.write(g.repo, "src/second.js", "export const s = 1;\n");
+    g.commit(g.repo, "second");
+    cov = covReply("unknown", { merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
+    await h.run("committed second, coverage unknown", []);
+    assert.equal(h.asked.length, 2, "coverage unknown is not judged: the second committed change offers again");
+    const secondCheck = h.calls.filter((c) => c.argv[0] === "check" && c.argv.includes("--paths")).at(-1);
+    assert.ok(secondCheck !== undefined && secondCheck.argv.includes("src/second.js"), "the fallback check names the new file");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// --- Bounded corrective slice: a same-turn branch switch must not swallow the edit (S1), a committed
+// non-ASCII source path must not be adopted as docs-only (S2), and bytes declined as uncommitted must not
+// be re-asked once committed (P1). Each turn's git below happens between turns; the extension observes the
+// same pre-turn snapshot vs post-turn state at settle that a mid-turn bash command would produce. ---
+
+test("#756: a production edit in the same turn as `git checkout -b` is offered, not silently adopted", async () => {
+  const g = tempGitRepo("tsp-756-branchcreate-");
+  try {
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+    });
+    await h.start("startup");
+    await h.run("idle", []);
+    assert.equal(h.asked.length, 0);
+
+    g.git(g.repo, "checkout", "-qb", "feat");
+    g.write(g.repo, "src/add.js", "export const add = 1;\n");
+    await h.run("branch and edit in one turn", []);
+    assert.equal(h.asked.length, 1, "an edit made in the same turn as `git checkout -b` must be offered");
+    const check = h.calls.find((c) => c.argv[0] === "check");
+    assert.ok(check !== undefined && check.argv.includes("src/add.js"), "the check names the edited file");
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#756: a production edit in the same turn as a detached checkout of the current commit is offered", async () => {
+  const g = tempGitRepo("tsp-756-detach-");
+  try {
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+    });
+    await h.start("startup");
+    await h.run("idle", []);
+
+    g.git(g.repo, "checkout", "-q", "--detach", "HEAD");
+    g.write(g.repo, "src/add.js", "export const add = 1;\n");
+    await h.run("detach and edit in one turn", []);
+    assert.equal(h.asked.length, 1, "an edit made in the same turn as a detached checkout must be offered");
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#756: creating a branch without touching production stays quiet, and a later edit is still detected", async () => {
+  const g = tempGitRepo("tsp-756-branchonly-");
+  try {
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+    });
+    await h.start("startup");
+    await h.run("idle", []);
+
+    g.git(g.repo, "checkout", "-qb", "feat");
+    await h.run("branch only", []);
+    assert.equal(h.asked.length, 0, "creating a branch alone owes nothing");
+    g.write(g.repo, "src/add.js", "export const add = 1;\n");
+    await h.run("edit after branch creation", []);
+    assert.equal(h.asked.length, 1, "an edit after the branch creation is still detected");
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#756: a committed change to a non-ASCII-named source file is offered, not adopted as docs-only", async () => {
+  const g = tempGitRepo("tsp-756-nonascii-");
+  try {
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+    });
+    await h.start("startup");
+    await h.run("idle", []);
+
+    g.write(g.repo, "src/ñ.js", "export const n = 1;\n");
+    g.commit(g.repo, "non-ascii source");
+    await h.run("committed non-ascii source", []);
+    assert.equal(h.asked.length, 1, "a committed non-ASCII source path must be offered, not silently adopted");
+    const check = h.calls.find((c) => c.argv[0] === "check");
+    assert.ok(check !== undefined && check.argv.includes("src/ñ.js"), "the check names the raw path, not git's quoted form");
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#757: a committed change to a non-ASCII-named docs file stays quiet", async () => {
+  const g = tempGitRepo("tsp-757-nonascii-docs-");
+  try {
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+    });
+    await h.start("startup");
+    await h.run("idle", []);
+
+    g.write(g.repo, "docs/ñ.md", "# docs\n");
+    g.commit(g.repo, "non-ascii docs");
+    await h.run("committed non-ascii docs", []);
+    assert.equal(h.asked.length, 0, "docs are not production source, quoted or not");
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#756: committing the exact bytes declined as uncommitted does not ask again", async () => {
+  const g = tempGitRepo("tsp-756-decline-commit-");
+  const entries = [];
+  try {
+    const first = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      entries,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+    });
+    await first.start("startup");
+
+    g.write(g.repo, "src/add.js", "export const add = 1;\n");
+    await first.run("edit add", []);
+    assert.equal(first.asked.length, 1, "the uncommitted edit offers and is declined");
+
+    // A reload must keep the declined bytes' identity: the resume restores the decline from the session entries.
+    const resumed = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      entries,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+    });
+    await resumed.start("resume");
+
+    g.commit(g.repo, "add");
+    await resumed.run("committed the declined bytes", []);
+    assert.equal(resumed.asked.length, 0, "after a reload, committing the identical bytes must not re-ask");
+    assert.equal(first.asked.length + resumed.asked.length, 1, "the identical bytes are asked exactly once across the reload");
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#756: a declined uncommitted edit stays quiet when a branch is created afterwards without new edits", async () => {
+  const g = tempGitRepo("tsp-756-decline-branch-");
+  try {
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+    });
+    await h.start("startup");
+
+    g.write(g.repo, "src/add.js", "export const add = 1;\n");
+    await h.run("edit add", []);
+    assert.equal(h.asked.length, 1, "the uncommitted edit offers and is declined");
+
+    g.git(g.repo, "checkout", "-qb", "feat");
+    await h.run("branch only", []);
+    assert.equal(h.asked.length, 1, "creating a branch must not re-ask the declined bytes");
+    await h.run("idle again", []);
+    assert.equal(h.asked.length, 1, "and later idle turns stay quiet");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// Stale persisted state: the session state is keyed by canonical worktree path only, so a moved repository,
+// a foreign or corrupt key, or a replacement repository at the same path must not silence the session.
+
+// A restored state whose worktree keys never baselined the session's own root (moved repo, foreign or corrupt
+// key) must not leave that root baseless: an edit made between turns is still detected and offered.
+test("resume with restored state that never baselined the own root still detects an edit made between turns", async () => {
+  for (const keyShape of ["gone", "foreign"]) {
+    const g = tempGitRepo(`tsp-stale-key-${keyShape}-`);
+    try {
+      g.git(g.repo, "checkout", "-qb", "feat");
+      const head = g.git(g.repo, "rev-parse", "HEAD");
+      const key = keyShape === "gone" ? join(g.base, "gone-repo") : g.base;
+      const entries = [{ type: "custom", customType: "tsp-state", data: {
+        worktrees: { [key]: { branch: "feat", branches: { feat: { byContent: {}, baselineHead: head, baselineFiles: {} } } } },
+        lastFix: "", pending: "", recordNudged: false,
+      } }];
+      const h = offerHarness({
+        cwd: g.repo, env: g.env, entries, answer: "No",
+        head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      });
+      await h.start("resume");
+      await h.run("quiet turn", []);
+      assert.equal(h.asked.length, 0, `a quiet turn offers nothing (${keyShape} key)`);
+      g.write(g.repo, "src/between.js", "export const b = 1;\n");
+      await h.run("next turn", []);
+      const checks = h.calls.filter((c) => c.argv[0] === "check").length;
+      assert.equal(h.asked.length, 1, `an edit made between turns must be offered (${keyShape} key): offers=${h.asked.length} checks=${checks}`);
+      assert.equal(checks, 1, `the between-turn edit is checked exactly once (${keyShape} key)`);
+    } finally {
+      g.cleanup();
+    }
+  }
+});
+
+// A replacement repository at the same path has a different HEAD: the restored baselineHead is not a commit
+// in this repository and must be dropped, never leaked as `tsp check --since <foreign>`.
+test("resume into a different repository at the same path drops the foreign baseline instead of checking --since a commit this repository does not have", async () => {
+  const g = tempGitRepo("tsp-stale-foreign-");
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    const head = g.git(g.repo, "rev-parse", "HEAD");
+    const foreign = "0123456789abcdef0123456789abcdef01234567";
+    const key = realpathSync(g.repo).replace(/\\/g, "/");
+    const entries = [{ type: "custom", customType: "tsp-state", data: {
+      worktrees: { [key]: { branch: "feat", branches: { feat: { byContent: {}, baselineHead: foreign, baselineFiles: {} } } } },
+      lastFix: "", pending: "", recordNudged: false,
+    } }];
+    const h = offerHarness({
+      cwd: g.repo, env: g.env, entries, answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      check: (_n, argv) => {
+        const i = argv.indexOf("--since");
+        const since = i >= 0 ? argv[i + 1] : "";
+        return since === head
+          ? askVerdict("debt src/new.js")
+          : errorVerdict(`--since ${since} is not a commit in this repository: name a ref that resolves`);
+      },
+    });
+    await h.start("resume");
+    g.write(g.repo, "src/new.js", "export const n = 1;\n");
+    await h.run("edit new", [["edit", "src/new.js"]]);
+    const checks = h.calls.filter((c) => c.argv[0] === "check").map((c) => c.argv);
+    assert.equal(h.asked.length, 1, `the turn's edit is offered, not silenced by a foreign --since: offers=${h.asked.length} checks=${checks.length}`);
+    assert.equal(checks.length, 1, "the check ran exactly once");
+    for (const argv of checks) {
+      const i = argv.indexOf("--since");
+      assert.equal(i >= 0 ? argv[i + 1] : "", head, "the check never reads --since from the foreign repository's commit");
+    }
+  } finally {
+    g.cleanup();
+  }
+});
+
+// The same foreign state carries a judged entry and hasRun from the previous repository: a repository whose
+// gate requires TSP must still be evaluated and run, not silenced by the stale record.
+test("a required gate is still evaluated when the restored state belongs to a different commit at the same path", async () => {
+  const g = tempGitRepo("tsp-stale-required-");
+  const entries = [];
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    let cov = covReply("nothing_to_cover");
+    const make = (check) => offerHarness({
+      cwd: g.repo, env: g.env, entries,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: { get coverage() { return cov; }, record: { stdout: "recorded", stderr: "", code: 0 } },
+      redcheck: { stdout: JSON.stringify({ test_files: [], red: [], pins_nothing: [] }), stderr: "", code: 0 },
+      check,
+    });
+    // Phase 1: a real run on this repository leaves a judged entry and hasRun in the persisted state.
+    const first = make(askVerdict("debt src/one.js"));
+    await first.start("startup");
+    g.write(g.repo, "src/one.js", "export const one = 1;\n");
+    g.commit(g.repo, "one");
+    cov = covReply("not_covered", { uncovered_files: ["src/one.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
+    await first.run("commit one", []);
+    assert.equal(first.piSpawns.length, 1, "the first change ran TSP");
+
+    // A different repository now occupies the same path: the restored baselineHead is not a commit here.
+    const state = tspState(entries);
+    const key = Object.keys(state.worktrees)[0];
+    const wt = state.worktrees[key];
+    const branch = wt.branch ?? Object.keys(wt.branches)[0];
+    wt.branches[branch].baselineHead = "0123456789abcdef0123456789abcdef01234567";
+    const head = g.git(g.repo, "rev-parse", "HEAD");
+
+    // Phase 2: resume into that repository; the required gate must still run TSP for the new commit.
+    const second = make((_n, argv) => {
+      const i = argv.indexOf("--since");
+      const since = i >= 0 ? argv[i + 1] : "";
+      return since === head
+        ? requiredVerdict("debt src/two.js")
+        : errorVerdict(`--since ${since} is not a commit in this repository`);
+    });
+    await second.start("resume");
+    g.write(g.repo, "src/two.js", "export const two = 2;\n");
+    g.commit(g.repo, "two");
+    await second.run("commit two", []);
+    const checkArgv = second.calls.filter((c) => c.argv[0] === "check").map((c) => c.argv);
+    assert.equal(second.piSpawns.length, 1, `the required gate runs TSP instead of being silenced by the foreign state: runs=${second.piSpawns.length} checks=${checkArgv.length}`);
+    assert.ok(checkArgv.length >= 1, "the gate was evaluated");
+    for (const argv of checkArgv) {
+      const i = argv.indexOf("--since");
+      assert.notEqual(i >= 0 ? argv[i + 1] : "", "0123456789abcdef0123456789abcdef01234567", "no check reads --since from the foreign repository's commit");
+    }
+  } finally {
+    g.cleanup();
+  }
+});
+
+// #756 corrective slice: a worktree replaced at the same path with the SAME commit is a different filesystem
+// incarnation (new directory inode), but the restored state is keyed by path only. The previous fix
+// (dropForeignRestoredRoot) only drops state whose baselineHead commit does not exist in this repository;
+// when the same commit exists, the stale hasRun/judged/declined entries from the old incarnation suppress
+// new offers. A required gate must still be evaluated.
+test("same-path same-commit replacement does not let stale hasRun suppress an uncommitted edit offer", async () => {
+  const g = tempGitRepo("tsp-stale-samecommit-");
+  const entries = [];
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    let cov = covReply("nothing_to_cover");
+    const make = (check) => offerHarness({
+      cwd: g.repo, env: g.env, entries,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: { get coverage() { return cov; }, record: { stdout: "recorded", stderr: "", code: 0 } },
+      redcheck: { stdout: JSON.stringify({ test_files: [], red: [], pins_nothing: [] }), stderr: "", code: 0 },
+      check,
+    });
+
+    // Phase 1: a real run on this repository leaves hasRun=true and a judged entry in the persisted state.
+    const first = make(askVerdict("debt src/one.js"));
+    await first.start("startup");
+    g.write(g.repo, "src/one.js", "export const one = 1;\n");
+    g.commit(g.repo, "one");
+    cov = covReply("not_covered", { uncovered_files: ["src/one.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
+    await first.run("commit one", []);
+    assert.equal(first.piSpawns.length, 1, "the first change ran TSP");
+
+    // Capture the state: it carries hasRun=true and a judged content entry keyed by the worktree path.
+    const state = tspState(entries);
+    const key = Object.keys(state.worktrees)[0];
+    const wt = state.worktrees[key];
+    const branch = wt.branch ?? Object.keys(wt.branches)[0];
+    const bs = wt.branches[branch];
+    assert.equal(bs.hasRun, true, "the first run set hasRun=true");
+    assert.ok(Object.keys(bs.byContent).length > 0, "the first run recorded a content entry");
+
+    // Replace the worktree directory at the same path: same commit (the .git directory is copied), but a
+    // new filesystem incarnation (new inode). dropForeignRestoredRoot does NOT trigger because the
+    // baselineHead commit still exists in this repository.
+    // renameSync moves the original (same inode); cpSync recreates it at the original path with a NEW inode.
+    const backup = join(g.base, "backup-repo");
+    renameSync(g.repo, backup);
+    cpSync(backup, g.repo, { recursive: true });
+    const head = g.git(g.repo, "rev-parse", "HEAD");
+    assert.equal(head, g.git(backup, "rev-parse", "HEAD"), "the replacement has the same commit");
+
+    // Phase 2: resume into the recreated worktree; an uncommitted edit must be offered, not silenced by
+    // the old incarnation's hasRun=true.
+    const second = make((_n, argv) => askVerdict("debt src/two.js"));
+    await second.start("resume");
+    g.write(g.repo, "src/two.js", "export const two = 2;\n");
+    await second.run("edit two uncommitted", [["edit", "src/two.js"]]);
+    const checkCalls = second.calls.filter((c) => c.argv[0] === "check").length;
+    assert.ok(checkCalls >= 1, `the gate was evaluated (checkCalls=${checkCalls})`);
+    assert.equal(second.asked.length, 1, `the uncommitted edit is offered, not silenced by stale hasRun: offers=${second.asked.length} checks=${checkCalls}`);
+  } finally {
+    g.cleanup();
+  }
+});
+
+// #756 corrective slice: a worktree replaced at the same path with the SAME commit is a different filesystem
+// incarnation (new inode). A REQUIRED gate (decision: "required") must still trigger exactly one isolated run
+// with zero dialogs after replacement — the stale hasRun=true from the old incarnation must not suppress it.
+// Same-directory resume (no replacement) keeps the valid state and does NOT re-run.
+test("same-path same-commit replacement does not let stale hasRun suppress a required gate", async () => {
+  const g = tempGitRepo("tsp-stale-required-");
+  const entries = [];
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    let cov = covReply("nothing_to_cover");
+    const make = (check) => offerHarness({
+      cwd: g.repo, env: g.env, entries,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: { get coverage() { return cov; }, record: { stdout: "recorded", stderr: "", code: 0 } },
+      redcheck: { stdout: JSON.stringify({ test_files: [], red: [], pins_nothing: [] }), stderr: "", code: 0 },
+      check,
+    });
+
+    // Phase 1: a required gate triggers one automatic isolated run (no dialog), leaving hasRun=true.
+    const first = make(requiredVerdict("debt src/one.js"));
+    await first.start("startup");
+    g.write(g.repo, "src/one.js", "export const one = 1;\n");
+    g.commit(g.repo, "one");
+    cov = covReply("not_covered", { uncovered_files: ["src/one.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
+    await first.run("commit one", []);
+    assert.equal(first.piSpawns.length, 1, "the required gate ran TSP automatically");
+    assert.equal(first.asked.length, 0, "required gate with UI runs automatically, no dialog");
+
+    // Capture the state: it carries hasRun=true from the run.
+    const state = tspState(entries);
+    const key = Object.keys(state.worktrees)[0];
+    const wt = state.worktrees[key];
+    const branch = wt.branch ?? Object.keys(wt.branches)[0];
+    const bs = wt.branches[branch];
+    assert.equal(bs.hasRun, true, "the first run set hasRun=true");
+
+    // Replace the worktree directory at the same path: same commit, new inode.
+    const backup = join(g.base, "backup-repo");
+    renameSync(g.repo, backup);
+    cpSync(backup, g.repo, { recursive: true });
+    assert.equal(g.git(g.repo, "rev-parse", "HEAD"), g.git(backup, "rev-parse", "HEAD"), "same commit");
+
+    // Phase 2a: resume into the recreated worktree. The required gate must STILL trigger exactly one
+    // automatic run for an UNCOMMITTED edit — the stale hasRun=true from the old incarnation must not
+    // suppress it (hasRun suppresses uncommitted-only changes at the group-collection stage).
+    const second = make(requiredVerdict("debt src/two.js"));
+    await second.start("resume");
+    g.write(g.repo, "src/two.js", "export const two = 2;\n");
+    await second.run("edit two uncommitted after replacement", [["edit", "src/two.js"]]);
+    assert.equal(second.piSpawns.length, 1, `required gate ran exactly one isolated run after replacement: spawns=${second.piSpawns.length}`);
+    assert.equal(second.asked.length, 0, `zero dialogs after replacement: asked=${second.asked.length}`);
+
+    // Phase 2b (control): same-directory resume WITHOUT replacement. The valid hasRun=true state
+    // suppresses the required gate for an uncommitted-only change.
+    const control = make(requiredVerdict("debt src/one.js"));
+    await control.start("resume");
+    g.write(g.repo, "src/three.js", "export const three = 3;\n");
+    await control.run("edit three same directory", [["edit", "src/three.js"]]);
+    assert.equal(control.piSpawns.length, 0, "same-directory resume does not re-run: valid hasRun suppresses uncommitted edit");
+    assert.equal(control.asked.length, 0, "no dialog on same-directory resume");
+  } finally {
+    g.cleanup();
+  }
+});
+
+// #756 corrective slice: a worktree replaced at the same path with the SAME commit is a different filesystem
+// incarnation (new inode). A DECLINED offer (answer "No") from the old incarnation must NOT be inherited by
+// the replacement — the same code is offered again. Same-directory resume keeps the decline valid.
+test("same-path same-commit replacement does not inherit a stale declined offer", async () => {
+  const g = tempGitRepo("tsp-stale-declined-");
+  const entries = [];
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    const make = (answer) => offerHarness({
+      cwd: g.repo, env: g.env, entries, answer,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: {
+        coverage: covReply("not_covered", { uncovered_files: ["src/one.js"] }),
+        record: { stdout: "recorded", stderr: "", code: 0 },
+      },
+    });
+
+    // Phase 1: uncommitted edit offers, the user declines ("No"), leaving a declined entry.
+    const first = make("No");
+    await first.start("startup");
+    g.write(g.repo, "src/one.js", "export const one = 1;\n");
+    await first.run("edit one uncommitted", []);
+    assert.equal(first.asked.length, 1, "the uncommitted edit offers");
+    assert.equal(first.piSpawns.length, 0, "zero child runs after decline");
+
+    // Verify the decline is recorded in the persisted state.
+    const state = tspState(entries);
+    const key = Object.keys(state.worktrees)[0];
+    const wt = state.worktrees[key];
+    const branch = wt.branch ?? Object.keys(wt.branches)[0];
+    const bs = wt.branches[branch];
+    const declined = Object.values(bs.byContent).filter((e) => e.outcome === "declined");
+    assert.ok(declined.length > 0, "the decline recorded a declined entry");
+
+    // Phase 2b (control): same-directory resume WITHOUT replacement. The valid decline suppresses
+    // the same uncommitted file (different content triggers change detection; same path matches the decline).
+    const control = make("No");
+    await control.start("resume");
+    g.write(g.repo, "src/one.js", "export const one = 2;\n");
+    await control.run("edit one same directory", []);
+    assert.equal(control.asked.length, 0, "same-directory resume keeps the decline valid: no re-offer");
+    assert.equal(control.piSpawns.length, 0, "zero child runs on same-directory resume");
+
+    // Clean the dirty file before replacement so it is not copied as a preexisting change.
+    rmSync(join(g.repo, "src/one.js"));
+
+    // Replace the worktree directory at the same path: same commit, new inode.
+    const backup = join(g.base, "backup-repo");
+    renameSync(g.repo, backup);
+    cpSync(backup, g.repo, { recursive: true });
+    assert.equal(g.git(g.repo, "rev-parse", "HEAD"), g.git(backup, "rev-parse", "HEAD"), "same commit");
+
+    // Phase 2a: resume into the recreated worktree. The stale decline must NOT be inherited —
+    // the same uncommitted edit is offered again.
+    const second = make("No");
+    await second.start("resume");
+    g.write(g.repo, "src/one.js", "export const one = 1;\n");
+    await second.run("edit one after replacement", []);
+    assert.equal(second.asked.length, 1, `the same edit is offered again after replacement: offers=${second.asked.length}`);
+    assert.equal(second.piSpawns.length, 0, "zero child runs after decline in replacement");
+  } finally {
+    g.cleanup();
   }
 });
 
