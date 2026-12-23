@@ -1110,6 +1110,8 @@ export const ROUND_LEAD = `${TSP_PROMPT} — `;
 export const DIRTY_TREE_REFUSAL = /the working tree has uncommitted changes: (commit them, then record, so the loop judges a commit|commit the fix, then run `tsp findings next`)/;
 const HEADLESS_CAP_FACTOR = 2; // two continuations per round of the loop's own bound
 const HEADLESS_FALLBACK_CAP = 10; // used until an answer carries the loop's own bound
+// tsp emits max_rounds 5 (internal/findings/loop.go MaxRounds, not configurable): 2×5 = 10. 20 leaves room for a 10-round bound.
+const HEADLESS_CAP_MAX = 20;
 export const COMMIT_LEAD = "The TSP loop cannot judge an uncommitted working tree.";
 /** How a question the run interrupted is handed back: the run is over, and the model's own question stands. */
 export const REASK_LEAD = "The TSP run is finished. Re-ask your pending question:";
@@ -3627,6 +3629,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   let commitRun = false; // a commit request the extension sent: a loop turn that records and asks next again
   let continues = 0; // headless loop continuations sent on this branch: fix, round, record and commit requests
   let loopCap = 0; // the headless bound, sized from the loop's own max_rounds once an answer carries it
+  const effectiveCap = (): number => (loopCap > 0 ? loopCap : HEADLESS_FALLBACK_CAP);
   let commitPending = false; // a commit request is outstanding: the agent has not committed since it was sent
   let capped = false; // the bound already ended this loop, so its entry is written once
   let pending = "";
@@ -3814,7 +3817,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       pendingReturn = pr !== null && typeof pr === "object" && typeof pr.question === "string" && pr.question !== "" && typeof pr.resumed === "boolean" ? { question: pr.question, resumed: pr.resumed } : undefined;
       if (s.recordNudged === true) recordNudged = true;
       if (typeof s.continues === "number" && Number.isFinite(s.continues) && s.continues >= 0) continues = s.continues;
-      if (typeof s.cap === "number" && Number.isFinite(s.cap) && s.cap >= 0) loopCap = s.cap;
+      if (typeof s.cap === "number" && Number.isFinite(s.cap) && s.cap >= 0) loopCap = Math.min(s.cap, HEADLESS_CAP_MAX);
       if (s.commitPending === true) commitPending = true;
       if (Array.isArray(s.committedTests)) committedTests = s.committedTests.filter((p): p is string => typeof p === "string");
       if (Array.isArray(s.delegated)) delegated = s.delegated.filter((p): p is string => typeof p === "string").slice(-MAX_DELEGATED_RUNS);
@@ -4878,7 +4881,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     const sendClosing = (outcome: string) => {
       if (closingSent) return;
       if (!ctx.hasUI) {
-        if (continues >= (loopCap > 0 ? loopCap : HEADLESS_FALLBACK_CAP)) return;
+        if (continues >= effectiveCap()) return;
         continues += 1;
       }
       closingSent = true;
@@ -4908,7 +4911,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     /** Sends one loop continuation; a session without a UI stops at its bound instead of sending past it. */
     const continueLoop = (prompt: string, kind: OwnMessage["kind"]): boolean => {
       if (!ctx.hasUI) {
-        if (continues >= (loopCap > 0 ? loopCap : HEADLESS_FALLBACK_CAP)) {
+        if (continues >= effectiveCap()) {
           endLoop("headless-bound", `the headless loop sent ${continues} continuations (fix, round, record and commit requests): its bound stopped it, and it needs a human`);
           return false;
         }
@@ -4997,7 +5000,11 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       if (step.refused === undefined) logLoop?.(step); // a refusal is the commit request, not the loop's answer
       loop = step.loop;
       // The loop's own round bound decides how many continuations this session may send: two per round.
-      if (!ctx.hasUI && loopCap === 0 && loop !== undefined && loop.maxRounds > 0) loopCap = loop.maxRounds * HEADLESS_CAP_FACTOR;
+      if (!ctx.hasUI && loop !== undefined && loop.maxRounds > 0) {
+        // The first answer sizes the cap; after that an answer can only lower it, and none may exceed HEADLESS_CAP_MAX.
+        const sized = Math.min(loop.maxRounds * HEADLESS_CAP_FACTOR, HEADLESS_CAP_MAX);
+        loopCap = loopCap === 0 && continues === 0 ? sized : Math.min(effectiveCap(), sized);
+      }
       if (step.refused === undefined) {
         const postLoopSnap = readState(loopCwd, undefined, true);
         const postBranch = postLoopSnap?.branch ?? worktrees.get(canonicalRoot(loopCwd))?.branch ?? "";
