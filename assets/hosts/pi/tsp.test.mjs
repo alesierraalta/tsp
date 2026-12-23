@@ -11012,6 +11012,8 @@ test("a committed gitlink move is notified, and baseline submodules persist acro
     g.git(lib, "add", "lib.txt");
     g.git(lib, "commit", "-qm", "v1");
     g.git(g.repo, "-c", "protocol.file.allow=always", "submodule", "add", lib, "vendor/lib");
+    g.git(join(g.repo, "vendor/lib"), "config", "user.email", "t@t");
+    g.git(join(g.repo, "vendor/lib"), "config", "user.name", "t");
     g.commit(g.repo, "add submodule");
     const make = (answer) => offerHarness({
       cwd: g.repo,
