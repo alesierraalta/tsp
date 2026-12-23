@@ -3233,11 +3233,11 @@ test("only a headless loop keeps its answer: a UI has the status line, and a ref
 // (internal/findings/loop.go decide). Interactive, a human reads that; headless, the extension is the only brake, so
 // it counts every continuation it sends (fix, round, record and commit requests) and stops at twice the loop's own
 // round bound — ten when no answer carries one.
-const alternating = () => {
+const alternating = (maxRoundsAt = () => 5) => {
   let i = 0;
   return () => {
     i += 1;
-    const body = { round: i, max_rounds: 5, tree: `tree-${i}`, review: "", lines: [], notes: [] };
+    const body = { round: i, max_rounds: maxRoundsAt(i), tree: `tree-${i}`, review: "", lines: [], notes: [] };
     if (i % 2 === 1) return { stdout: JSON.stringify({ ...body, next: "fix", items: [{ id: `F${i}`, status: "open", file: "a.go", test: "TestA" }], reason: `round ${i} of 5 left 1 item unsettled`, message: `F${i} open a_test.go Test${i}` }), stderr: "", code: 1 };
     return { stdout: JSON.stringify({ ...body, next: "tsp", items: [], reason: `round ${i} of 5 — the last fix changed 1 source file`, message: `round ${i} of 5 of the TSP loop: the last fix changed a.go` }), stderr: "", code: 1 };
   };
@@ -3279,6 +3279,42 @@ test("headless: a same-tree fix whose message jitters stops at the bound too", a
   await drive(h);
   assert.equal(h.sent.length, 10, "a jittering message defeats the same-fix guard, so the bound is what stops it");
   assert.ok(loopErrors(h).some((e) => e.data.command === "headless-bound"));
+});
+
+// #774: the headless cap is the loop's own bound times two, but an answer that arrives mid-run may only lower it,
+// and no answer or restored state may exceed the absolute limit (HEADLESS_CAP_MAX = 20).
+test("headless: a max_rounds that arrives mid-run cannot raise the cap", async () => {
+  const h = offerHarness({ hasUI: false, findings: { record: { stdout: "F1 recorded a_test.go TestA\n", stderr: "", code: 0 }, get next() { return next(); } } });
+  const next = alternating((i) => (i === 1 ? 0 : 500)); // the first answer carries no bound; the second asks for 500
+  await h.run("haz el TSP", []);
+  await drive(h);
+  assert.equal(h.sent.length, 10, `the fallback cap of ten holds: sends ${h.sent.length}`);
+});
+
+test("headless: a max_rounds of 500 on the first answer is held at the absolute limit", async () => {
+  const next = alternating(() => 500);
+  const h = offerHarness({ hasUI: false, findings: { record: { stdout: "F1 recorded a_test.go TestA\n", stderr: "", code: 0 }, get next() { return next(); } } });
+  await h.run("haz el TSP", []);
+  await drive(h);
+  assert.equal(h.sent.length, 20, `the absolute limit stops the loop: sends ${h.sent.length}`);
+});
+
+test("headless: a lower max_rounds mid-run lowers the cap", async () => {
+  const next = alternating((i) => (i === 1 ? 5 : 1));
+  const h = offerHarness({ hasUI: false, findings: { record: { stdout: "F1 recorded a_test.go TestA\n", stderr: "", code: 0 }, get next() { return next(); } } });
+  await h.run("haz el TSP", []);
+  await drive(h);
+  assert.equal(h.sent.length, 2, `a bound of one round is two continuations: sends ${h.sent.length}`);
+});
+
+test("headless: a restored oversized cap is bounded by the absolute limit", async () => {
+  const entries = [{ type: "custom", customType: "tsp-state", data: { cap: 500, continues: 0, lastFix: "", pending: "", recordNudged: false } }];
+  const next = alternating(() => 0);
+  const h = offerHarness({ hasUI: false, entries, findings: { record: { stdout: "F1 recorded a_test.go TestA\n", stderr: "", code: 0 }, get next() { return next(); } } });
+  await h.start("resume");
+  await h.run("haz el TSP", []);
+  await drive(h);
+  assert.equal(h.sent.length, 20, `a restored cap of 500 is bounded: sends ${h.sent.length}`);
 });
 
 // D2: a commit request is allowed once per settle, and only a second consecutive one the agent did not answer ends
