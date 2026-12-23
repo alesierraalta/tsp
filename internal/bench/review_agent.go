@@ -70,8 +70,9 @@ func reviewAgent(ctx context.Context, ws string, key Key, opts Options) (AgentRe
 	cmd.Stdin = strings.NewReader("")
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
-	err := runBounded(cmd)
+	resources, err := runBoundedMeasured(cmd)
 	ar := parsePiAnswer(out.Bytes())
+	ar.Resources = resources
 	ar.SkillReads = parsePiStream(bytes.NewReader(out.Bytes()), runnerSkillScope(RunnerReview, ws, opts.ConfigDir)).SkillReads
 	ar.Raw = tail(out.String(), 32*1024) + "\n--- stderr ---\n" + tail(errb.String(), 4*1024)
 	ar.Transcript = out.Bytes()

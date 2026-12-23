@@ -34,8 +34,9 @@ func agyAgent(ctx context.Context, ws string, key Key, opts Options) (AgentResul
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	started := time.Now()
-	err := runBounded(cmd)
+	resources, err := runBoundedMeasured(cmd)
 	ar := parseAgyStream(bytes.NewReader(out.Bytes()), runnerSkillScope(RunnerAgy, ws, opts.ConfigDir))
+	ar.Resources = resources
 	ar.OutsideWorkspacePaths = outsideWorkspacePaths(ws, ar.OutsideWorkspacePaths, agyOwnedRoots(opts, tmp)...)
 	if ar.DurationMS == 0 {
 		ar.DurationMS = time.Since(started).Milliseconds()
@@ -106,9 +107,11 @@ func parseAgyStream(r io.Reader, scope skillScope) AgentResult {
 			reads.markRecognized()
 		case "step_update":
 			reads.markRecognized()
+			out.Profile.recordToolCalls()
 			if ev.Step.Type == "tool" && ev.Step.State == "DONE" {
 				out.Turns++
 				reads.addToolCall(ev.Step.ToolName, ev.Step.Args)
+				out.Profile.recordToolCall(ev.Step.ToolName)
 				for _, p := range extractPathCandidates(ev.Step.Args) {
 					if !slices.Contains(out.OutsideWorkspacePaths, p) {
 						out.OutsideWorkspacePaths = append(out.OutsideWorkspacePaths, p)

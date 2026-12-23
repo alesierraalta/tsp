@@ -326,7 +326,11 @@ func nextReviewStep(status []byte) (reviewStep, error) {
 // gentleReviewAgent drives one native review of the candidate commit against its base, headless: consent is
 // granted for the exact frozen candidate, every lens is captured through Claude Code, and the run ends once the
 // reviewer results are in (or the review is approved). The answer is the reviewers' JSON, one entry per lens.
-func gentleReviewAgent(ctx context.Context, ws string, _ Key, opts Options) (AgentResult, error) {
+func gentleReviewAgent(ctx context.Context, ws string, _ Key, opts Options) (ar AgentResult, err error) {
+	// Every gentle-ai command the review runs is a bounded run of its own; their trees are measured
+	// and merged here so every return path carries the session's resources.
+	var resources RunResources
+	defer func() { ar.Resources = resources }()
 	started := time.Now()
 	base, err := gitRun(ws, "rev-parse", "HEAD~1")
 	if err != nil {
@@ -367,7 +371,8 @@ func gentleReviewAgent(ctx context.Context, ws string, _ Key, opts Options) (Age
 		boundProcessTree(cmd)
 		var out, errb bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &out, &errb
-		err := runBounded(cmd)
+		measured, err := runBoundedMeasured(cmd)
+		resources.Merge(measured)
 		if err != nil {
 			return out.Bytes(), fmt.Errorf("gentle-ai %s: %v: %s", strings.Join(args[:2], " "), err, tail(errb.String()+out.String(), 400))
 		}
