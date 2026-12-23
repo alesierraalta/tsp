@@ -544,6 +544,84 @@ func TestRedcheckSinceJudgesTheCommitRange(t *testing.T) {
 	}
 }
 
+// Ignored local-only tests and files git knows stay reportable in the plain and --since forms, while
+// nested repositories (ignored, unignored and linked worktrees) are not the change's tests.
+func TestRedcheckIgnoredLocalOnlyAndNestedRepositoriesInBothForms(t *testing.T) {
+	testutil.CeilingGitAt(t, os.TempDir())
+	if testing.Short() {
+		t.Skip("builds the CLI and runs go test")
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go not installed")
+	}
+	bin := buildCLI(t)
+	dir := redcheckRepo(t, "")
+	write := func(rel, body string) {
+		t.Helper()
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	write(".gitignore", ".runs/\nnested-repo/\nmylocal/\ngenerated/\n*_local_test.go\n")
+	write("generated/keep_test.go", "package rc\n\n// old\n")
+	write("mylocal/keep.go", "package rc\n\nfunc helper() {}\n")
+	git("add", ".gitignore")
+	git("add", "-f", "generated/keep_test.go", "mylocal/keep.go")
+	git("commit", "-qm", "ignore rules")
+
+	write(".runs/old/ws/.git/HEAD", "ref: refs/heads/main\n")
+	write(".runs/old/ws/array_test.go", "package zap\n")
+	write("nested-repo/.git/HEAD", "ref: refs/heads/main\n")
+	write("nested-repo/old_test.go", "package nested\n")
+	write("unignored-nested/.git/HEAD", "ref: refs/heads/main\n")
+	write("unignored-nested/other_test.go", "package nested\n")
+	write("linked/.git", "gitdir: ../.git/worktrees/linked\n")
+	write("linked/linked_test.go", "package linked\n")
+	write("a_local_test.go", "package rc\n\nimport \"testing\"\n\nfunc TestLocalFile(t *testing.T) { t.Fatal(\"red local file\") }\n")
+	write("mylocal/m_test.go", "package rc\n\nimport \"testing\"\n\nfunc TestMyLocal(t *testing.T) { t.Fatal(\"red local folder\") }\n")
+	write("generated/keep_test.go", "package rc\n\n// new\n")
+	write("agent_test.go", "package rc\n\nimport \"testing\"\n\nfunc TestOrderIsSorted(t *testing.T) {\n\tif Order() != \"abc\" {\n\t\tt.Fatal(Order())\n\t}\n}\n")
+
+	wantFiles := []string{"a_local_test.go", "agent_test.go", "generated/keep_test.go", "mylocal/m_test.go"}
+	wantRed := []string{"example.com/rc.TestLocalFile", "example.com/rc.TestOrderIsSorted", "example.com/rc/mylocal.TestMyLocal"}
+	check := func(args ...string) {
+		t.Helper()
+		code, stdout, stderr := runRedcheckCapturing(t, bin, dir, args...)
+		if code != 0 || stderr != "" {
+			t.Fatalf("args %v: code=%d stdout=%q stderr=%q", args, code, stdout, stderr)
+		}
+		raw := parseSingleJSONObject(t, stdout)
+		var files []string
+		for _, f := range raw["test_files"].([]any) {
+			files = append(files, f.(string))
+		}
+		if !reflect.DeepEqual(files, wantFiles) {
+			t.Fatalf("args %v: test_files = %v, want %v", args, files, wantFiles)
+		}
+		var red []string
+		for _, r := range raw["red"].([]any) {
+			red = append(red, r.(string))
+		}
+		if !reflect.DeepEqual(red, wantRed) {
+			t.Fatalf("args %v: red = %v, want %v", args, red, wantRed)
+		}
+	}
+	check("--json")
+	git("add", "-f", "agent_test.go", "generated/keep_test.go")
+	git("commit", "-qm", "work unit")
+	check("--json", "--since", "HEAD~1")
+}
+
 // --falsify judges the working tree's candidate fix against HEAD and restores the source to HEAD, so a --since
 // revision would name a base it never judges: silently judging against HEAD anyway is the typo-as-answer the
 // blank --since check refuses, so the combination is a usage error before anything is saved or restored.

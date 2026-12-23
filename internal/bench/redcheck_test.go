@@ -393,6 +393,75 @@ func TestRunFilesSkipsCopiedModulesAndKeepsIgnoredWitnesses(t *testing.T) {
 	}
 }
 
+// Ignored local-only tests are deliberate: a single ignored test file, an ignored folder of
+// another name, the local-only roots and a tracked test under an ignore rule all stay reportable,
+// alongside a new untracked test.
+func TestAgentTestFilesReportsIgnoredLocalOnlyTests(t *testing.T) {
+	dir, fixture := t.TempDir(), t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	ignore := ".runs/\nmylocal/\ngenerated/\ntestLocales/\nresults/\n*_local_test.go\n"
+	base := map[string]string{
+		".gitignore":             ignore,
+		"generated/keep_test.go": "package rc\n\n// old\n",
+		"unchanged_test.go":      "package rc\n\nimport \"testing\"\n\nfunc TestUnchanged(t *testing.T) {}\n",
+	}
+	for rel, body := range base {
+		writeFile(t, dir, rel, body)
+		writeFile(t, fixture, rel, body)
+	}
+	runGit("init", "-q")
+	runGit("add", ".gitignore", "unchanged_test.go")
+	runGit("add", "-f", "generated/keep_test.go")
+	runGit("commit", "-qm", "base")
+
+	writeFile(t, dir, "a_local_test.go", "package rc\n")
+	writeFile(t, dir, "mylocal/m_test.go", "package rc\n")
+	writeFile(t, dir, "generated/keep_test.go", "package rc\n\n// new\n")
+	writeFile(t, dir, "new_test.go", "package rc\n\nimport \"testing\"\n\nfunc TestNew(t *testing.T) {}\n")
+	writeFile(t, dir, "testLocales/tests/local.test.js", "test('x', () => {})\n")
+	writeFile(t, dir, "results/run/ws/cmd/asdf/main_test.go", "package asdf\n")
+
+	want := []string{"a_local_test.go", "generated/keep_test.go", "mylocal/m_test.go", "new_test.go", "results/run/ws/cmd/asdf/main_test.go", "testLocales/tests/local.test.js"}
+	got, err := agentTestFiles(fixture, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("agent tests = %v, want %v", got, want)
+	}
+}
+
+// A nested repository is another checkout whether git ignores it, does not ignore it, or it is a
+// linked worktree (`.git` file); the walk stays out of all three while a root test still reports.
+func TestAgentTestFilesSkipsIgnoredAndLinkedNestedRepositories(t *testing.T) {
+	dir, fixture := t.TempDir(), t.TempDir()
+	writeFile(t, dir, ".gitignore", ".runs/\nnested-repo/\n")
+	writeFile(t, dir, ".runs/old/ws/.git/HEAD", "ref: refs/heads/main\n")
+	writeFile(t, dir, ".runs/old/ws/array_test.go", "package zap\n")
+	writeFile(t, dir, "nested-repo/.git/HEAD", "ref: refs/heads/main\n")
+	writeFile(t, dir, "nested-repo/old_test.go", "package nested\n")
+	writeFile(t, dir, "unignored-nested/.git/HEAD", "ref: refs/heads/main\n")
+	writeFile(t, dir, "unignored-nested/other_test.go", "package nested\n")
+	writeFile(t, dir, "linked/.git", "gitdir: ../.git/worktrees/linked\n")
+	writeFile(t, dir, "linked/linked_test.go", "package linked\n")
+	writeFile(t, dir, "root_test.go", "package rc\n")
+
+	got, err := agentTestFiles(fixture, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"root_test.go"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("agent tests = %v, want %v: nested checkouts are not the change's tests", got, want)
+	}
+}
+
 // inferRedCheckSuite keeps its order after the split: a Go module answers with its packages even when the same
 // change also touches Python, and a package.json with a vitest script names vitest rather than node.
 func TestInferRedCheckSuiteKeepsItsOrder(t *testing.T) {
