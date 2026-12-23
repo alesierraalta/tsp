@@ -16,6 +16,14 @@ type Comparison struct {
 	Rows          []CompareRow
 	// SkillVersions is set when the operator asked to compare two skill versions on one instrument.
 	SkillVersions bool
+	// Metrics compares every declared metric between the two readings, with intervals.
+	Metrics []MetricComparison
+	// Families compares caught over defects per declared family, with paired intervals.
+	Families []FamilyComparison
+	// Movers lists the cases whose caught rate moved most between the two readings.
+	Movers []CaseMover
+	// SkillFiles compares which skill files each arm's runs opened.
+	SkillFiles SkillFilesComparison
 }
 
 // CompareOptions widens what a comparison accepts.
@@ -63,6 +71,10 @@ func CompareWith(beforeDir, afterDir string, opts CompareOptions) (Comparison, e
 		row.OnlyAfterValid = (row.Before.Failed || row.Before.Invalid) && !(row.After.Failed || row.After.Invalid)
 		cmp.Rows = append(cmp.Rows, row)
 	}
+	cmp.Metrics = compareMetrics(cmp.Before, cmp.After)
+	cmp.Families = compareFamilies(cmp.Before, cmp.After)
+	cmp.Movers = compareMovers(cmp.Before, cmp.After)
+	cmp.SkillFiles = compareSkillFiles(cmp.Before, cmp.After)
 	return cmp, nil
 }
 
@@ -238,6 +250,14 @@ func readAggregate(dir string) (Aggregate, error) {
 	return agg, json.Unmarshal(data, &agg)
 }
 
+// mdCell escapes a value for a Markdown table cell: a raw pipe would split the cell in two and a
+// raw newline would end the row, so a case, family or file name that carries either would break
+// the printed table.
+func mdCell(s string) string {
+	s = strings.ReplaceAll(s, "|", "\\|")
+	return strings.ReplaceAll(s, "\n", " ")
+}
+
 // Markdown renders the comparison as a table plus the totals line.
 func (c Comparison) Markdown() string {
 	var w strings.Builder
@@ -255,6 +275,10 @@ func (c Comparison) Markdown() string {
 	if bu, au := beforeProvenance.UsageMetricsVersion, afterProvenance.UsageMetricsVersion; bu != au {
 		fmt.Fprintf(&w, "note: usage metrics version differs (%d → %d); cache_hit_rate is computed under different formulas and is not comparable across these readings.\n", bu, au)
 	}
+	w.WriteString(c.metricsMarkdown())
+	w.WriteString(c.familiesMarkdown())
+	w.WriteString(c.moversMarkdown())
+	w.WriteString(c.skillFilesMarkdown())
 	if hasPlans(c.Before) && hasPlans(c.After) {
 		fmt.Fprintf(&w, "reported (defect-runs): %d/%d → %d/%d · reported (unique defects): %d/%d → %d/%d · pinned (defect-runs): %d → %d · caught (defect-runs): %d/%d → %d/%d · caught (unique defects): %d/%d → %d/%d · precision: %s → %s · pending count: %d → %d · inconclusive: %d runs → %d runs · false positives: %d finding rows → %d finding rows · light runs: %d → %d · micro runs: %d → %d · turns: %d → %d · cost (USD): $%.3f → $%.3f\n\n",
 			c.Before.Found, c.Before.Defects, c.After.Found, c.After.Defects,
@@ -292,10 +316,10 @@ func (c Comparison) Markdown() string {
 			notes = append(notes, "NO PLAN after")
 		}
 		notes = append(notes, r.After.Catch.Notes...)
-		fmt.Fprintf(&w, "| %s | %s | %s | %s | %s | %s | %s | %s |\n", r.Case,
+		fmt.Fprintf(&w, "| %s | %s | %s | %s | %s | %s | %s | %s |\n", mdCell(r.Case),
 			beforePlanCell(r.Before, r.Before.Found), afterPlanCell(r.After, r.After.Found),
 			beforePlanCell(r.Before, r.Before.ClaimedPinned), afterPlanCell(r.After, r.After.ClaimedPinned),
-			cell(r.Before, r.Before.Caught), cell(r.After, r.After.Caught), strings.Join(notes, "; "))
+			cell(r.Before, r.Before.Caught), cell(r.After, r.After.Caught), mdCell(strings.Join(notes, "; ")))
 	}
 	return w.String()
 }

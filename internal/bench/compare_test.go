@@ -404,3 +404,33 @@ func TestCompareRefusesAHeadlessLoopReading(t *testing.T) {
 		t.Fatalf("compare must refuse a headless-loop reading beside one that never drove the loop: %v", err)
 	}
 }
+
+// Defect: a raw pipe or newline in a case name breaks the per-case Markdown table — the row
+// gains a cell or is split across lines. Cell values must be escaped.
+func TestMarkdownEscapesPipeAndNewlineInCaseName(t *testing.T) {
+	before := writeAggregate(t, filepath.Join(t.TempDir(), "before"), Aggregate{
+		TS: "t1",
+		Cases: []Result{
+			{Case: "a|b", Total: 1, Found: 1, Caught: 1, PlanFound: true},
+			{Case: "c\nd", Total: 1, Found: 1, Caught: 1, PlanFound: true},
+		},
+	})
+	after := writeAggregate(t, filepath.Join(t.TempDir(), "after"), Aggregate{
+		TS: "t2",
+		Cases: []Result{
+			{Case: "a|b", Total: 1, Found: 1, Caught: 1, PlanFound: true},
+			{Case: "c\nd", Total: 1, Found: 1, Caught: 1, PlanFound: true},
+		},
+	})
+	cmp, err := Compare(before, after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md := cmp.Markdown()
+	if !strings.Contains(md, "| a\\|b |") {
+		t.Fatalf("the case name's pipe must be escaped in the table:\n%s", md)
+	}
+	if !strings.Contains(md, "| c d |") {
+		t.Fatalf("the case name's newline must not split the table row:\n%s", md)
+	}
+}
