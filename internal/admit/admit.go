@@ -298,10 +298,10 @@ func unknownID(ids []string, rows []plan.LedgerRow) string {
 	}
 	known := make(map[string]bool, len(rows))
 	for _, row := range rows {
-		known[row.ID] = true
+		known[plan.NormalizeID(row.ID)] = true
 	}
 	for _, id := range ids {
-		if !known[id] {
+		if norm := plan.NormalizeID(id); !known[norm] {
 			return id
 		}
 	}
@@ -328,7 +328,7 @@ func ledgerIDError(w io.Writer, flag, id string, rows []plan.LedgerRow) int {
 func admitIDs(parts []string) []string {
 	var ids []string
 	for _, part := range parts {
-		if id := strings.TrimSpace(part); id != "" {
+		if id := plan.NormalizeID(part); id != "" {
 			ids = append(ids, id)
 		}
 	}

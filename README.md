@@ -1229,6 +1229,13 @@ tsp plan add-finding ... --reproduction 'go test ./...' # optional single-line c
 tsp plan settle --id F1 --status fixed # a repaired finding stops reading confirmed once its witness passes
 ```
 
+New `add-evidence`, `add-finding` and `import-garak` rows without an explicit `--id` take the next
+number plus a random 4-character lowercase base36 suffix (`E83-k3f9`, `F12-a0zq`), so rows added on
+two branches from the same base do not collide after a merge. Old bare ids such as `E1` and `F1`
+remain valid, and a command that takes an existing id (`--evidence`, `settle --id`, `plan admit
+--only`/`--record`) resolves a bare id to the unique suffixed row with that number when no exact match
+exists; the full id is written.
+
 `check` reports a Findings section that is not a table, a finding that cites no `path:line`, a
 finding citing an evidence id that is not in the ledger, a settled finding that names no pinning
 test, a `razonado` row sitting in the evidence ledger, and an `n/a` layer row without a reason in

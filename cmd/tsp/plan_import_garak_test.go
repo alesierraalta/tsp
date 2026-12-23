@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -66,6 +67,19 @@ func runCLISplit(t *testing.T, dir, bin string, args ...string) (stdout, stderr 
 	return "", "", -1
 }
 
+func generatedPlanID(id, prefix string, number int) bool {
+	start := prefix + fmt.Sprintf("%d", number) + "-"
+	if !strings.HasPrefix(id, start) || len(id) != len(start)+4 {
+		return false
+	}
+	for _, r := range id[len(start):] {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'z')) {
+			return false
+		}
+	}
+	return true
+}
+
 func TestPlanImportGarakDryRunChangesNothingAndPrintsProposal(t *testing.T) {
 	bin := buildCLI(t)
 	dir, planPath := initGarakTestPlan(t, bin)
@@ -86,9 +100,10 @@ func TestPlanImportGarakDryRunChangesNothingAndPrintsProposal(t *testing.T) {
 	}
 	for _, want := range []string{
 		"dry run",
-		"E1",
-		"C1",
-		"C2",
+		"E1-????",
+		"C1-????",
+		"C2-????",
+		"--write assigns",
 		"attack class",
 		"web_injection.MarkdownImageExfil",
 		"blocked",
@@ -100,6 +115,11 @@ func TestPlanImportGarakDryRunChangesNothingAndPrintsProposal(t *testing.T) {
 	} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("dry run stdout missing %q:\n%s", want, stdout)
+		}
+	}
+	for _, bare := range []string{"| E1 |", "| C1 |", "| C2 |"} {
+		if strings.Contains(stdout, bare) {
+			t.Fatalf("dry run must not present a bare preview id %q:\n%s", bare, stdout)
 		}
 	}
 
@@ -126,6 +146,9 @@ func TestPlanImportGarakDryRunChangesNothingAndPrintsProposal(t *testing.T) {
 			Owed    int `json:"owed"`
 			Hits    int `json:"hits"`
 		} `json:"summary"`
+		Evidence struct {
+			ID string `json:"id"`
+		} `json:"evidence"`
 		Coverage []struct {
 			ID          string `json:"id"`
 			Kind        string `json:"kind"`
@@ -144,8 +167,14 @@ func TestPlanImportGarakDryRunChangesNothingAndPrintsProposal(t *testing.T) {
 	if doc.Summary.Probes != 2 || doc.Summary.Covered != 1 || doc.Summary.Owed != 1 || doc.Summary.Hits != 2 {
 		t.Fatalf("unexpected json summary: %+v", doc.Summary)
 	}
+	if doc.Evidence.ID != "E1-????" {
+		t.Fatalf("dry run json evidence id = %q, want placeholder E1-????", doc.Evidence.ID)
+	}
 	if len(doc.Coverage) != 2 || doc.Coverage[0].Disposition != "blocked" || doc.Coverage[1].Disposition != "covered" {
 		t.Fatalf("unexpected json coverage: %+v", doc.Coverage)
+	}
+	if doc.Coverage[0].ID != "C1-????" || doc.Coverage[1].ID != "C2-????" || doc.Coverage[0].EvidenceID != doc.Evidence.ID || doc.Coverage[1].EvidenceID != doc.Evidence.ID {
+		t.Fatalf("dry run json coverage ids = %+v, want C<n>-???? citing %q", doc.Coverage, doc.Evidence.ID)
 	}
 	afterJSON, err := os.ReadFile(planPath)
 	if err != nil {
@@ -216,8 +245,12 @@ func TestPlanImportGarakRefusesReimportingTheSameReport(t *testing.T) {
 	}
 
 	// Importing the same report again must refuse with one exact error and leave the plan untouched.
+	firstEvidenceID := regexp.MustCompile(`E1-[0-9a-z]{4}`).FindString(string(first))
+	if firstEvidenceID == "" {
+		t.Fatalf("first import did not write a suffixed E1 id:\n%s", first)
+	}
 	_, stderr, code = runCLISplit(t, dir, bin, "plan", "import-garak", "--path", planPath, "--report", report, "--write")
-	wantErr := fmt.Sprintf("plan import-garak: %s (sha256:%s) was already imported as E1; nothing written\n", report, digest)
+	wantErr := fmt.Sprintf("plan import-garak: %s (sha256:%s) was already imported as %s; nothing written\n", report, digest, firstEvidenceID)
 	if code != 1 || stderr != wantErr {
 		t.Fatalf("second --write = exit %d stderr %q, want exit 1 stderr %q", code, stderr, wantErr)
 	}
@@ -263,11 +296,11 @@ func TestPlanImportGarakRefusesReimportingTheSameReport(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &doc); err != nil {
 		t.Fatalf("invalid json output: %v\n%s", err, out)
 	}
-	if !doc.Written || doc.Evidence.ID != "E2" {
-		t.Fatalf("different report must import as E2, got %+v", doc)
+	if !doc.Written || !generatedPlanID(doc.Evidence.ID, "E", 2) {
+		t.Fatalf("different report must import as E2-<suffix>, got %+v", doc)
 	}
-	if len(doc.Coverage) != 2 || doc.Coverage[0].ID != "C3" || doc.Coverage[1].ID != "C4" {
-		t.Fatalf("different report must import with fresh coverage ids C3 and C4, got %+v", doc.Coverage)
+	if len(doc.Coverage) != 2 || !generatedPlanID(doc.Coverage[0].ID, "C", 3) || !generatedPlanID(doc.Coverage[1].ID, "C", 4) {
+		t.Fatalf("different report must import with fresh coverage ids C3-<suffix> and C4-<suffix>, got %+v", doc.Coverage)
 	}
 	if chkOut, chkErr, chkCode := runCLISplit(t, dir, bin, "plan", "check", "--path", planPath); chkCode != 0 {
 		t.Fatalf("plan check after both imports exited %d\n%s\n%s", chkCode, chkOut, chkErr)
@@ -451,7 +484,7 @@ func TestPlanImportGarakWriteJSONReportsLinesAndPassesCheck(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &doc); err != nil {
 		t.Fatalf("invalid json: %v\n%s", err, stdout)
 	}
-	if !doc.Written || doc.Evidence.ID != "E1" || doc.Evidence.Line <= 0 {
+	if !doc.Written || !generatedPlanID(doc.Evidence.ID, "E", 1) || doc.Evidence.Line <= 0 {
 		t.Fatalf("unexpected json evidence: %+v", doc)
 	}
 	if len(doc.Coverage) != 2 || doc.Coverage[0].Line <= 0 || doc.Coverage[1].Line != doc.Coverage[0].Line+1 {

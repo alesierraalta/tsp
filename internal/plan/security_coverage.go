@@ -137,7 +137,7 @@ func coverageRowProblem(r row, columns map[string]int, ledgerRows map[string]boo
 func observedLedgerRows(ledger tableScan) map[string]bool {
 	observed := map[string]bool{}
 	for _, r := range ledger.rows {
-		observed[cell(r.cells, 0)] = observedLedgerRow(r, ledger.header)
+		observed[NormalizeID(cell(r.cells, 0))] = observedLedgerRow(r, ledger.header)
 	}
 	return observed
 }
@@ -146,7 +146,7 @@ func observedLedgerRows(ledger tableScan) map[string]bool {
 // observed is the one shape that can turn an incomplete sweep into a complete-looking report. Any other
 // disposition may cite evidence too, and then it has to resolve like every other citation.
 func coverageEvidenceProblems(r row, id, raw string, ledgerRows map[string]bool, required bool) []string {
-	evidence := strings.Trim(raw, "`")
+	evidence := NormalizeID(raw)
 	if placeholder.MatchString(evidence) {
 		if required {
 			return []string{fmt.Sprintf("line %d: security coverage %s is covered but cites no observed Evidence ledger row", r.line, quote(id))}

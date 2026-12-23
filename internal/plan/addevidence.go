@@ -65,10 +65,14 @@ func addEvidence(path string, e Evidence) (int, string, error) {
 		return 0, "", fmt.Errorf("%s; writing into a cut table is how rows get lost", message)
 	}
 	if strings.TrimSpace(e.ID) == "" {
-		e.ID = nextID(table, "E")
+		id, err := nextID(table, "E")
+		if err != nil {
+			return 0, "", err
+		}
+		e.ID = id
 	}
 	for _, r := range table.rows {
-		if strings.EqualFold(strings.TrimSpace(cell(r.cells, 0)), strings.TrimSpace(e.ID)) {
+		if strings.EqualFold(NormalizeID(cell(r.cells, 0)), NormalizeID(e.ID)) {
 			return 0, "", fmt.Errorf("evidence %s is already row %d: this command never overwrites an observation", quote(e.ID), r.line)
 		}
 	}

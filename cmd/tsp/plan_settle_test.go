@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -24,11 +25,19 @@ func TestPlanSettleMarksTheRepairedFindingFixed(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	rawBefore, err := os.ReadFile(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	findingID := regexp.MustCompile(`\| (F[0-9]+-[0-9a-z]{4}) \|`).FindStringSubmatch(string(rawBefore))
+	if findingID == nil {
+		t.Fatalf("plan has no suffixed finding id:\n%s", rawBefore)
+	}
 	out, code := runCLI(t, bin, "plan", "check", "--path", plan, "--pins")
 	if code != 1 || !strings.Contains(out, "passes on this code, so it pins nothing") {
 		t.Fatalf("the repaired defect's witness must be refused as stale: %d %s", code, out)
 	}
-	if !strings.Contains(out, "tsp plan settle --id F1 --status fixed") {
+	if !strings.Contains(out, "tsp plan settle --id "+findingID[1]+" --status fixed") {
 		t.Fatalf("the refusal must name the remedy that settles the row: %s", out)
 	}
 

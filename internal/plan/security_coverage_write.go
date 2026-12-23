@@ -3,7 +3,6 @@ package plan
 import (
 	"fmt"
 	"os"
-	"strconv"
 	"strings"
 )
 
@@ -71,17 +70,7 @@ func NextIDs(path string) (nextEvidence, nextCoverage int, err error) {
 }
 
 func nextNumber(table tableScan, prefix string) int {
-	highest := 0
-	for _, r := range table.rows {
-		id := strings.TrimSpace(cell(r.cells, 0))
-		if len(id) <= len(prefix) || !strings.EqualFold(id[:len(prefix)], prefix) {
-			continue
-		}
-		if n, err := strconv.Atoi(id[len(prefix):]); err == nil && n > highest {
-			highest = n
-		}
-	}
-	return highest + 1
+	return highestIDNumber(table, prefix) + 1
 }
 
 // AppendSecurityCoverage appends an optional observed Evidence ledger row and one or more Security
@@ -286,10 +275,14 @@ func appendSecurityCoverage(path string, evidence *Evidence, rows []SecurityCove
 			return AppendSecurityCoverageResult{}, fmt.Errorf("%s; writing into a cut table is how rows get lost", message)
 		}
 		if strings.TrimSpace(evCopy.ID) == "" {
-			evCopy.ID = nextID(evTable, "E")
+			id, err := nextID(evTable, "E")
+			if err != nil {
+				return AppendSecurityCoverageResult{}, err
+			}
+			evCopy.ID = id
 		}
 		for _, r := range evTable.rows {
-			if strings.EqualFold(strings.TrimSpace(cell(r.cells, 0)), strings.TrimSpace(evCopy.ID)) {
+			if strings.EqualFold(NormalizeID(cell(r.cells, 0)), NormalizeID(evCopy.ID)) {
 				return AppendSecurityCoverageResult{}, fmt.Errorf("evidence %s is already row %d: this command never overwrites an observation", quote(evCopy.ID), r.line)
 			}
 		}
@@ -334,29 +327,43 @@ func appendSecurityCoverage(path string, evidence *Evidence, rows []SecurityCove
 
 	seen := map[string]int{}
 	for _, r := range covTable.rows {
-		seen[strings.ToLower(strings.TrimSpace(cell(r.cells, 0)))] = r.line
+		seen[strings.ToLower(NormalizeID(cell(r.cells, 0)))] = r.line
 	}
-	nextCov := nextNumber(covTable, "C")
+	ledgerIDs := rowIDs(scanSection(lines, "Evidence ledger"))
+	allocTable := covTable
+	allocTable.rows = append([]row(nil), covTable.rows...)
 
 	rendered := make([]string, 0, len(rows))
 	res.CoverageIDs = make([]string, 0, len(rows))
 	for _, item := range rows {
 		if strings.TrimSpace(item.ID) == "" {
-			item.ID = "C" + strconv.Itoa(nextCov)
-			nextCov++
+			allocated, err := nextID(allocTable, "C")
+			if err != nil {
+				return AppendSecurityCoverageResult{}, err
+			}
+			item.ID = allocated
 		}
-		key := strings.ToLower(strings.TrimSpace(item.ID))
+		key := strings.ToLower(NormalizeID(item.ID))
 		if first, exists := seen[key]; exists {
 			return AppendSecurityCoverageResult{}, fmt.Errorf("security coverage %s is already row %d: this command never overwrites a coverage row", quote(item.ID), first)
 		}
 		seen[key] = -1
 		if strings.TrimSpace(item.EvidenceID) == "" && res.EvidenceID != "" {
 			item.EvidenceID = res.EvidenceID
+		} else if strings.TrimSpace(item.EvidenceID) != "" {
+			match := resolveIDRef(item.EvidenceID, ledgerIDs)
+			if len(match.ambiguous) > 0 {
+				return AppendSecurityCoverageResult{}, fmt.Errorf("security coverage %s cites evidence %s, which matches %d ledger rows (%s): pass the full id", quote(item.ID), quote(item.EvidenceID), len(match.ambiguous), quotedIDs(match.ambiguous))
+			}
+			if match.found {
+				item.EvidenceID = match.resolved
+			}
 		}
 		line, err := item.renderRow(covTable.header, columns)
 		if err != nil {
 			return AppendSecurityCoverageResult{}, err
 		}
+		allocTable.rows = append(allocTable.rows, row{cells: []string{item.ID}})
 		rendered = append(rendered, line)
 		res.CoverageIDs = append(res.CoverageIDs, item.ID)
 	}

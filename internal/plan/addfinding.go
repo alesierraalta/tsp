@@ -1,10 +1,12 @@
 package plan
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -100,8 +102,17 @@ func addFinding(path string, f Finding) (int, string, error) {
 		return 0, "", err
 	}
 	if strings.TrimSpace(f.ID) == "" {
-		f.ID = nextID(table, "F")
+		id, err := nextID(table, "F")
+		if err != nil {
+			return 0, "", err
+		}
+		f.ID = id
 	}
+	resolvedEvidence, err := resolveEvidenceRefs(f.Evidence, scanSection(lines, "Evidence ledger"))
+	if err != nil {
+		return 0, "", err
+	}
+	f.Evidence = resolvedEvidence
 	row, err := rowFor(f, table.header)
 	if err != nil {
 		return 0, "", err
@@ -111,9 +122,6 @@ func addFinding(path string, f Finding) (int, string, error) {
 	}
 	if !pathCiteRe.MatchString(f.Location) {
 		return 0, "", usagef("--location %s is not path:line, so nothing can be located", quote(f.Location))
-	}
-	if err := checkEvidence(lines, f.Evidence); err != nil {
-		return 0, "", err
 	}
 	line, err := insertRow(path, lines, table, row)
 	return line, f.ID, err
@@ -161,48 +169,91 @@ func rowFor(f Finding, header []string) (string, error) {
 	return f.row(header, status)
 }
 
-// nextID is the id after the highest <prefix><n> already in the table. Ids in any other shape are left alone,
-// and an empty table starts at 1.
-func nextID(table tableScan, prefix string) string {
+// newIDSuffix draws the random 4-character lowercase base36 suffix a generated id carries. It is a package
+// variable so tests can inject a fixed suffix or a rand failure without replacing crypto/rand.
+var newIDSuffix = randomIDSuffix
+
+func randomIDSuffix() (string, error) {
+	const alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
+	const limit = 36 * 36 * 36 * 36
+	var buf [3]byte
+	for {
+		if _, err := io.ReadFull(rand.Reader, buf[:]); err != nil {
+			return "", err
+		}
+		n := int(buf[0])<<16 | int(buf[1])<<8 | int(buf[2])
+		if n >= limit {
+			continue
+		}
+		out := make([]byte, 4)
+		for i := 3; i >= 0; i-- {
+			out[i] = alphabet[n%36]
+			n /= 36
+		}
+		return string(out), nil
+	}
+}
+
+// nextID is the id after the highest leading <prefix><n> already in the table, carrying a random suffix. A
+// suffixed id still contributes its leading number, ids in any other shape are left alone, and an empty table
+// starts at 1. It never returns an id the table already carries.
+func nextID(table tableScan, prefix string) (string, error) {
+	next := highestIDNumber(table, prefix) + 1
+	for {
+		suffix, err := newIDSuffix()
+		if err != nil {
+			return "", err
+		}
+		candidate := prefix + strconv.Itoa(next) + "-" + suffix
+		if !tableHasID(table, candidate) {
+			return candidate, nil
+		}
+		next++
+	}
+}
+
+// highestIDNumber reads the leading digits after prefix from every id in the table, so old bare ids and
+// suffixed ids both keep the numbering moving forward.
+func highestIDNumber(table tableScan, prefix string) int {
 	highest := 0
 	for _, r := range table.rows {
-		id := strings.TrimSpace(cell(r.cells, 0))
+		id := NormalizeID(cell(r.cells, 0))
 		if len(id) <= len(prefix) || !strings.EqualFold(id[:len(prefix)], prefix) {
 			continue
 		}
-		if n, err := strconv.Atoi(id[len(prefix):]); err == nil && n > highest {
+		rest := id[len(prefix):]
+		digits := 0
+		for digits < len(rest) && rest[digits] >= '0' && rest[digits] <= '9' {
+			digits++
+		}
+		if digits == 0 {
+			continue
+		}
+		if n, err := strconv.Atoi(rest[:digits]); err == nil && n > highest {
 			highest = n
 		}
 	}
-	return prefix + strconv.Itoa(highest+1)
+	return highest
+}
+
+func tableHasID(table tableScan, id string) bool {
+	want := NormalizeID(id)
+	for _, r := range table.rows {
+		if strings.EqualFold(NormalizeID(cell(r.cells, 0)), want) {
+			return true
+		}
+	}
+	return false
 }
 
 // refuseDuplicate keeps the writer what the checker assumes: an id names one row, so a row already carrying the
 // id is refused rather than overwritten.
 func refuseDuplicate(table tableScan, id string) error {
+	want := NormalizeID(id)
 	for _, r := range table.rows {
-		if strings.EqualFold(strings.TrimSpace(cell(r.cells, 0)), strings.TrimSpace(id)) {
+		if strings.EqualFold(NormalizeID(cell(r.cells, 0)), want) {
 			return fmt.Errorf("finding %s is already row %d: this command never overwrites a verdict", quote(id), r.line)
 		}
-	}
-	return nil
-}
-
-// checkEvidence reads the ids the finding cites against the ledger, exactly as the checker reads them, so the
-// writer validates what the checker will: an id that names no ledger row has to be added to the ledger first,
-// because this command writes findings only.
-func checkEvidence(lines []string, evidence string) error {
-	ledger := scanSection(lines, "Evidence ledger")
-	known := map[string]bool{}
-	for _, r := range ledger.rows {
-		known[cell(r.cells, 0)] = true
-	}
-	for _, part := range strings.FieldsFunc(evidence, func(r rune) bool { return r == ',' || r == ';' || r == '/' || r == ' ' }) {
-		id := strings.Trim(part, "`")
-		if id == "" || known[id] {
-			continue
-		}
-		return fmt.Errorf("--evidence names %s, which is not a row in the Evidence ledger: add the ledger row first, this command writes findings only", quote(id))
 	}
 	return nil
 }
