@@ -683,35 +683,159 @@ func parseCargo(out string) map[string]bool {
 
 var tapLine = regexp.MustCompile(`^( *)(ok|not ok) \d+ - (.*?)(?: # .*)?$`)
 
-// parseTAP reads node's TAP output; nested subtests are named parent/child by indentation.
+// DecodeTAPName reverses the escaping node's TAP reporter applies to a test name (#778), so an outcome read from
+// the report is keyed by the name the source holds. node's tapEscape (lib/internal/test_runner/reporters/tap.js)
+// writes \b \f \t \n \r \v as a backslash and a letter, then doubles every backslash — so a control character
+// prints as two backslashes and a letter — doubles a lone backslash, and writes # as \#. A directive (# SKIP,
+// # TODO, # time=) is an unescaped # and is stripped by the line pattern before decoding, never part of the name.
+// The mapping is lossy where node's own output collides: a tab and a backslash followed by t both print as \\t,
+// and the control character is the reading kept here.
+func DecodeTAPName(name string) string {
+	var b strings.Builder
+	for i := 0; i < len(name); {
+		if name[i] != '\\' || i+1 >= len(name) {
+			b.WriteByte(name[i])
+			i++
+			continue
+		}
+		switch name[i+1] {
+		case '\\':
+			if i+2 < len(name) && strings.IndexByte("bftnrv", name[i+2]) >= 0 {
+				b.WriteByte(tapControl(name[i+2]))
+				i += 3
+			} else {
+				b.WriteByte('\\')
+				i += 2
+			}
+		case '#':
+			b.WriteByte('#')
+			i += 2
+		default:
+			// A lone backslash node never prints: keep it and the character after it as they are.
+			b.WriteByte('\\')
+			i++
+		}
+	}
+	return b.String()
+}
+
+// tapControl is the control character a TAP escape letter stands for: b backspace, f form feed, t tab,
+// n line feed, r carriage return, v vertical tab.
+func tapControl(letter byte) byte {
+	switch letter {
+	case 'b':
+		return '\b'
+	case 'f':
+		return '\f'
+	case 't':
+		return '\t'
+	case 'n':
+		return '\n'
+	case 'r':
+		return '\r'
+	default:
+		return '\v'
+	}
+}
+
+// parseTAP reads node's TAP output; nested subtests are named parent/child by indentation. A suite node reports
+// as failed only because its children failed (type 'suite' with failureType 'subtestsFailed' in the YAML block
+// under its line) is not an outcome of its own: its children are reported under it, so the line is dropped and
+// the children keep the full path. A suite that failed by itself (a hook, its own body) keeps its line, and so
+// does a test that failed because of its subtests (t.test): only the suite kind is dropped (#779).
 func parseTAP(out string) map[string]bool {
 	res := map[string]bool{}
 	type frame struct {
 		indent int
 		name   string
+		owned  []string // the res keys this line filed: its own entry and the outcomes folded under it
 	}
 	var pending []frame // subtests seen deeper than the line being read, until their parent line closes them
-	for _, line := range strings.Split(out, "\n") {
-		m := tapLine.FindStringSubmatch(line)
+	lines := strings.Split(out, "\n")
+	for i := 0; i < len(lines); i++ {
+		m := tapLine.FindStringSubmatch(lines[i])
 		if m == nil {
 			continue
 		}
-		indent, ok, name := len(m[1]), m[2] == "ok", strings.TrimSpace(m[3])
-		// Children are printed before their parent: name them once the parent line arrives.
+		indent, ok, name := len(m[1]), m[2] == "ok", DecodeTAPName(strings.TrimRight(m[3], "\r"))
+		typ, failureType := tapOutcomeType(lines, i, indent)
+		// Children are printed before their parent: name them once the parent line arrives. Every outcome
+		// already folded under a child keeps the full path, so a test two describes deep is named
+		// grandparent/parent/child and not parent/child. Only the keys the child's own line filed move: an
+		// unrelated test whose name merely shares the child's prefix (a top-level test named 'a/b' beside a
+		// nested test named 'a') stays where it belongs.
 		var children []frame
 		for len(pending) > 0 && pending[len(pending)-1].indent > indent {
 			children = append(children, pending[len(pending)-1])
 			pending = pending[:len(pending)-1]
 		}
 		for _, c := range children {
-			passed := res[c.name]
-			delete(res, c.name)
-			res[name+"/"+c.name] = passed
+			for _, k := range c.owned {
+				if passed, held := res[k]; held {
+					res[name+"/"+k] = passed
+					delete(res, k)
+				}
+			}
 		}
-		res[name] = ok
-		pending = append(pending, frame{indent, name})
+		owned := []string{}
+		if ok || typ != "suite" || failureType != "subtestsFailed" || len(children) == 0 {
+			res[name] = ok
+			owned = append(owned, name)
+		}
+		for _, c := range children {
+			for _, k := range c.owned {
+				owned = append(owned, name+"/"+k)
+			}
+		}
+		pending = append(pending, frame{indent, name, owned})
 	}
 	return res
+}
+
+// tapOutcomeType reads the YAML block node prints under a TAP line — the block that opens with `---` indented
+// deeper than the line itself and closes with `...` — and reports the outcome's type ('test' or 'suite') and its
+// failureType. Only the block's own fields count: a block scalar such as a multi-line error message or a stack
+// trace is indented deeper than the fields and can carry lines that look like `type: 'suite'`, which must not
+// rewrite the outcome the reporter printed. A line the reporter printed without such a block yields empty
+// values, and the caller keeps the line: the block is what tells a suite that failed only because of its
+// children apart from one that failed by itself.
+func tapOutcomeType(lines []string, i, indent int) (typ, failureType string) {
+	j := i + 1
+	for j < len(lines) && strings.TrimSpace(lines[j]) == "" {
+		j++
+	}
+	if j >= len(lines) || strings.TrimSpace(lines[j]) != "---" {
+		return "", ""
+	}
+	opener := lines[j]
+	blockIndent := len(opener) - len(strings.TrimLeft(opener, " "))
+	if blockIndent <= indent {
+		return "", ""
+	}
+	for j++; j < len(lines); j++ {
+		text := lines[j]
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		fieldIndent := len(text) - len(strings.TrimLeft(text, " "))
+		if fieldIndent < blockIndent {
+			return typ, failureType
+		}
+		if fieldIndent > blockIndent {
+			continue // block scalar content (a multi-line error, a stack trace), never a field
+		}
+		field := strings.TrimSpace(text)
+		if field == "..." {
+			return typ, failureType
+		}
+		switch {
+		case strings.HasPrefix(field, "type: "):
+			typ = strings.Trim(field[len("type: "):], "'")
+		case strings.HasPrefix(field, "failureType: "):
+			failureType = strings.Trim(field[len("failureType: "):], "'")
+		}
+	}
+	return typ, failureType
 }
 
 // pytestFlags ask pytest for one summary line per test (-rA) and keep its cache out of the tree it runs in.

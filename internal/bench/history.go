@@ -46,8 +46,11 @@ type HistoryEntry struct {
 	// denominator without re-deriving it: three runs triple it, and a row that does not say so sits in
 	// the history as though it were comparable to a one-run row. A zero means the row never recorded a run
 	// count — it was written before the column existed — so no reading can be compared on it.
-	Runs                int      `json:"runs"`
-	MetricsVersion      int      `json:"metrics_version"`
+	Runs           int `json:"runs"`
+	MetricsVersion int `json:"metrics_version"`
+	// UsageMetricsVersion is versioned apart from MetricsVersion: the cache hit-rate formula changed
+	// without the score counters. A row written before the column exists reads as version 1.
+	UsageMetricsVersion int      `json:"usage_metrics_version,omitempty"`
 	UniqueDefects       int      `json:"unique_defects"`
 	UniqueFound         int      `json:"unique_found"`
 	UniqueConfirmed     int      `json:"unique_confirmed"`
@@ -100,10 +103,10 @@ const (
 	KindRescore = "rescore"
 )
 
-const historyHeader = "| ts | kind | out | model | cases | defects | reported | recall | caught | recall caught | false positives | failed | invalid | no plan | cost USD | skill version | scorer | corpus | families | light | runs | metrics version | unique defects | unique found | unique confirmed | unique caught | defect runs | controls | precision | pending | out of scope | inconclusive | unstable | agent config | environment | micro | rounds | sessions | index |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n"
+const historyHeader = "| ts | kind | out | model | cases | defects | reported | recall | caught | recall caught | false positives | failed | invalid | no plan | cost USD | skill version | scorer | corpus | families | light | runs | metrics version | usage metrics version | unique defects | unique found | unique confirmed | unique caught | defect runs | controls | precision | pending | out of scope | inconclusive | unstable | agent config | environment | micro | rounds | sessions | index |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n"
 
 // reported and caught count different things, so neither bounds the other.
-const historyIntro = "# Benchmark history\n\nOne row per `tpp bench run`; never rewritten. A `rescore` row re-reads an earlier\nrun with newer scoring rules: it spends nothing, so summing the cost column over rescore\nrows would count the same money twice. `reported and caught are independent`: reported\ncounts defects written in the plan, caught counts defects some test distinguishes, and\neither can exceed the other.\n\nEvery row names the `scorer` build that produced its numbers. When the scoring rules change,\na later rescore of one source run supersedes an earlier one, and the scorer column is what\ntells the two apart; rows are never rewritten.\n\nA row written before the adjudicated metrics carries no `metrics version` column and is read as version 1, which is why `bench compare` refuses to compare it with a row recorded under a newer metrics version.\n\nA row written before the agent-config column carries no agent-config mode and cannot be compared with one that does.\n\n"
+const historyIntro = "# Benchmark history\n\nOne row per `tpp bench run`; never rewritten. A `rescore` row re-reads an earlier\nrun with newer scoring rules: it spends nothing, so summing the cost column over rescore\nrows would count the same money twice. `reported and caught are independent`: reported\ncounts defects written in the plan, caught counts defects some test distinguishes, and\neither can exceed the other.\n\nEvery row names the `scorer` build that produced its numbers. When the scoring rules change,\na later rescore of one source run supersedes an earlier one, and the scorer column is what\ntells the two apart; rows are never rewritten.\n\nA row written before the adjudicated metrics carries no `metrics version` column and is read as version 1, which is why `bench compare` refuses to compare it with a row recorded under a newer metrics version.\n\nA row written before the `usage metrics version` column reads as version 1; its cache hit rate, when present, used the older formula, and `bench compare` says so instead of comparing the rates.\n\nA row written before the agent-config column carries no agent-config mode and cannot be compared with one that does.\n\n"
 
 // AppendHistory adds one line to history.jsonl and one row to history.md under benchDir;
 // both files are append-only and never rewritten.
@@ -191,6 +194,9 @@ func ensureHistoryHeader(md, header string) error {
 	if !strings.Contains(string(existing), "| sessions |") {
 		notes = append(notes, "Rows above this header predate the sessions column and record no sessions-per-run count.")
 	}
+	if !strings.Contains(string(existing), "| usage metrics version |") {
+		notes = append(notes, "Rows above this header predate the usage metrics version column and record no usage-metrics version: their cache hit rate, when present, was computed as cache_read / (input + cache_read).")
+	}
 	if !strings.Contains(string(existing), "| index |") {
 		notes = append(notes, "Rows above this header predate the index column and record no score: they measured a run, never a scored reading.")
 	}
@@ -206,9 +212,9 @@ func historyRow(e HistoryEntry, ts, kind string) string {
 	if unstable == "" {
 		unstable = "-"
 	}
-	return fmt.Sprintf("| %s | %s | %s | %s | %d | %d | %d | %.2f | %d | %.2f | %d | %d | %d | %d | %.3f | %s | %s | %s | %s | %d | %d | %d | %d | %d | %d | %d | %d | %d | %s | %d | %d | %d | %s | %s | %s | %d | %d | %d | %s |\n",
+	return fmt.Sprintf("| %s | %s | %s | %s | %d | %d | %d | %.2f | %d | %.2f | %d | %d | %d | %d | %.3f | %s | %s | %s | %s | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d | %s | %d | %d | %d | %s | %s | %s | %d | %d | %d | %s |\n",
 		ts, kind, e.Out, e.Model, e.Cases, e.Defects, e.Found, e.Recall, e.Caught, e.RecallCaught, e.FalsePositives, e.Failed, e.Invalid, e.NoPlan, e.CostUSD, e.SkillVersion, e.Scorer, e.Corpus, aimText(e.Families), e.LightActivated, e.Runs,
-		e.MetricsVersion, e.UniqueDefects, e.UniqueFound, e.UniqueConfirmed, e.UniqueCaught, e.DefectRuns, e.Controls, historyPrecision(e.Precision), e.PendingAdjudication, e.OutOfScope, e.Inconclusive, unstable, e.AgentConfig, e.Environment, e.MicroActivated, e.Rounds, e.Sessions, historyIndexText(e.Index))
+		e.MetricsVersion, e.UsageMetricsVersion, e.UniqueDefects, e.UniqueFound, e.UniqueConfirmed, e.UniqueCaught, e.DefectRuns, e.Controls, historyPrecision(e.Precision), e.PendingAdjudication, e.OutOfScope, e.Inconclusive, unstable, e.AgentConfig, e.Environment, e.MicroActivated, e.Rounds, e.Sessions, historyIndexText(e.Index))
 }
 
 // aimText names the families a reading was aimed at, or "-" for a reading of every case.

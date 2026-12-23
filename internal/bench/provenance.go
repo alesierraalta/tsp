@@ -23,10 +23,15 @@ import (
 // Provenance is the instrument a reading was taken with. Two numbers are comparable only when
 // these agree; a comparison that cannot say which of them moved is not a delta.
 type Provenance struct {
-	MetricsVersion int    `json:"metrics_version"`
-	Scorer         string `json:"scorer"` // build revision that produced the numbers
-	Model          string `json:"model"`
-	Runner         string `json:"runner"` // pi | claude
+	MetricsVersion int `json:"metrics_version"`
+	// UsageMetricsVersion identifies the meaning of the token counters and the cache hit rate; a reading
+	// written before the field exists reads as version 1. It is versioned apart from MetricsVersion because
+	// the score counters did not change when the hit-rate formula did, and a comparison across the two must
+	// stay possible for every other metric.
+	UsageMetricsVersion int    `json:"usage_metrics_version,omitempty"`
+	Scorer              string `json:"scorer"` // build revision that produced the numbers
+	Model               string `json:"model"`
+	Runner              string `json:"runner"` // pi | claude
 	// EscalateModel names the model a run fell back to when its first attempt pinned nothing; empty for a reading
 	// that ran one model, so an escalated reading is never compared with a plain one unawares.
 	EscalateModel string `json:"escalate_model,omitempty"`
@@ -249,19 +254,20 @@ func digestSkillFiles(files map[string][]byte) string {
 
 func provenanceForRun(opts Options, corpus string, cases int) Provenance {
 	p := Provenance{
-		MetricsVersion: MetricsVersion,
-		Scorer:         buildinfo.Revision(),
-		Model:          opts.Model,
-		Runner:         effectiveRunner(opts.Runner),
-		EscalateModel:  opts.EscalateModel,
-		SkillVersion:   SkillVersion(opts.SkillFile),
-		Corpus:         corpus,
-		Cases:          cases,
-		Runs:           opts.Runs,
-		AgentConfig:    configMode(opts.ConfigMode),
-		Environment:    environment(),
-		SuiteTools:     suiteTools(),
-		Prompt:         opts.Prompt,
+		MetricsVersion:      MetricsVersion,
+		UsageMetricsVersion: UsageMetricsVersion,
+		Scorer:              buildinfo.Revision(),
+		Model:               opts.Model,
+		Runner:              effectiveRunner(opts.Runner),
+		EscalateModel:       opts.EscalateModel,
+		SkillVersion:        SkillVersion(opts.SkillFile),
+		Corpus:              corpus,
+		Cases:               cases,
+		Runs:                opts.Runs,
+		AgentConfig:         configMode(opts.ConfigMode),
+		Environment:         environment(),
+		SuiteTools:          suiteTools(),
+		Prompt:              opts.Prompt,
 	}
 	if opts.Sessions > 1 {
 		p.Sessions = opts.Sessions
@@ -306,6 +312,7 @@ func provenanceForRescore(agg Aggregate, skillVersion string) Provenance {
 	p.AgentConfig = configMode(p.AgentConfig)
 	p.Scorer = buildinfo.Revision()
 	p.MetricsVersion = MetricsVersion
+	p.UsageMetricsVersion = UsageMetricsVersion
 	return p
 }
 
@@ -313,6 +320,9 @@ func aggregateProvenance(agg Aggregate) Provenance {
 	p := agg.Provenance
 	if p.MetricsVersion == 0 {
 		p.MetricsVersion = 1
+	}
+	if p.UsageMetricsVersion == 0 {
+		p.UsageMetricsVersion = 1
 	}
 	if p.Model == "" {
 		p.Model = agg.Model

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -561,15 +562,18 @@ func TestRunRecordsTokensAndCacheHitRate(t *testing.T) {
 	requireNodeAndGit(t)
 	caseDir := fakeCase(t)
 	agent := func(ctx context.Context, ws string, key Key, opts Options) (AgentResult, error) {
-		return AgentResult{Result: "nothing found", CostUSD: 0.01, Turns: 2, Tokens: Tokens{Input: 300, Output: 10, CacheRead: 100, CacheWrite: 5, Reasoning: 1}}, nil
+		return AgentResult{Result: "nothing found", CostUSD: 0.01, Turns: 2, Tokens: Tokens{Recorded: true, Input: 300, Output: 10, CacheRead: 100, CacheWrite: 5, Reasoning: 1}}, nil
 	}
 	out := t.TempDir()
 	agg, _ := Run(Options{CasesGlob: caseDir, Runs: 2, Timeout: time.Minute, SuiteTimeout: time.Minute, Out: out, BenchDir: t.TempDir(), Agent: agent})
-	if agg.Tokens != (Tokens{Input: 600, Output: 20, CacheRead: 200, CacheWrite: 10, Reasoning: 2}) || agg.CacheHitRate != 0.25 {
+	if agg.Tokens != (Tokens{Recorded: true, Input: 600, Output: 20, CacheRead: 200, CacheWrite: 10, Reasoning: 2}) || agg.CacheHitRate == nil || *agg.CacheHitRate != 200.0/810 {
 		t.Fatalf("aggregate tokens = %+v, hit rate %v", agg.Tokens, agg.CacheHitRate)
 	}
+	if agg.TokensRecorded != 2 {
+		t.Fatalf("usage recorded for %d runs, want the 2 case-runs", agg.TokensRecorded)
+	}
 	for _, c := range agg.Cases {
-		if c.Tokens != (Tokens{Input: 300, Output: 10, CacheRead: 100, CacheWrite: 5, Reasoning: 1}) {
+		if c.Tokens != (Tokens{Recorded: true, Input: 300, Output: 10, CacheRead: 100, CacheWrite: 5, Reasoning: 1}) {
 			t.Fatalf("run %d tokens = %+v", c.Run, c.Tokens)
 		}
 	}
@@ -577,8 +581,16 @@ func TestRunRecordsTokensAndCacheHitRate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), `"cache_hit_rate": 0.25`) || !strings.Contains(string(data), `"cache_read": 200`) {
+	rateJSON := strconv.FormatFloat(200.0/810, 'g', -1, 64)
+	if !strings.Contains(string(data), `"cache_hit_rate": `+rateJSON) || !strings.Contains(string(data), `"cache_read": 200`) || !strings.Contains(string(data), `"tokens_recorded": 2`) {
 		t.Fatalf("aggregate.json lacks the token fields:\n%s", data)
+	}
+	summary, err := os.ReadFile(filepath.Join(out, "summary.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(summary), "cache hit rate: 0.247") || !strings.Contains(string(summary), "recorded: 2/2 runs") {
+		t.Fatalf("summary lacks the token reading:\n%s", summary)
 	}
 
 	silent := func(ctx context.Context, ws string, key Key, opts Options) (AgentResult, error) {
@@ -592,6 +604,46 @@ func TestRunRecordsTokensAndCacheHitRate(t *testing.T) {
 	}
 	if strings.Contains(string(data), `"tokens"`) || strings.Contains(string(data), `"cache_hit_rate"`) {
 		t.Fatalf("a runner without token usage wrote token fields:\n%s", data)
+	}
+	if !strings.Contains(string(data), `"tokens_recorded": 0`) {
+		t.Fatalf("aggregate.json must say how many runs recorded usage:\n%s", data)
+	}
+	summary, err = os.ReadFile(filepath.Join(out, "summary.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(summary), "## Tokens\n\nnot recorded") {
+		t.Fatalf("summary must say usage was not recorded:\n%s", summary)
+	}
+}
+
+// When only some runs report usage, the aggregate says how many did and never presents the partial
+// sum as a total: the hit rate is read over the runs that recorded, with the count beside it.
+func TestRunReportsPartialTokenRecording(t *testing.T) {
+	requireNodeAndGit(t)
+	caseDir := fakeCase(t)
+	calls := 0
+	agent := func(ctx context.Context, ws string, key Key, opts Options) (AgentResult, error) {
+		calls++
+		if calls == 1 {
+			return AgentResult{Result: "nothing found", CostUSD: 0.01, Turns: 2, Tokens: Tokens{Recorded: true, Input: 300, CacheRead: 100}}, nil
+		}
+		return AgentResult{Result: "nothing found", CostUSD: 0.01, Turns: 2}, nil
+	}
+	out := t.TempDir()
+	agg, _ := Run(Options{CasesGlob: caseDir, Runs: 2, Timeout: time.Minute, SuiteTimeout: time.Minute, Out: out, BenchDir: t.TempDir(), Agent: agent})
+	if agg.TokensRecorded != 1 || agg.Tokens != (Tokens{Recorded: true, Input: 300, CacheRead: 100}) {
+		t.Fatalf("tokens = %+v recorded %d, want only the run that reported usage", agg.Tokens, agg.TokensRecorded)
+	}
+	if agg.CacheHitRate == nil || *agg.CacheHitRate != 100.0/400 {
+		t.Fatalf("hit rate = %v, want the rate over the recorded run only", agg.CacheHitRate)
+	}
+	summary, err := os.ReadFile(filepath.Join(out, "summary.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(summary), "recorded: 1/2 runs") {
+		t.Fatalf("summary must say how many runs recorded usage:\n%s", summary)
 	}
 }
 

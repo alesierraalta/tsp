@@ -250,6 +250,11 @@ func (c Comparison) Markdown() string {
 	if beforeProvenance.SuiteTools != afterProvenance.SuiteTools {
 		fmt.Fprintf(&w, "note: suite runtimes differed (%s → %s); weigh this when interpreting the comparison.\n", beforeProvenance.SuiteTools, afterProvenance.SuiteTools)
 	}
+	// The cache hit rate changed formula with usage metrics version 2. The metrics that did not change
+	// still compare; the rate itself is disclosed as not comparable rather than compared silently.
+	if bu, au := beforeProvenance.UsageMetricsVersion, afterProvenance.UsageMetricsVersion; bu != au {
+		fmt.Fprintf(&w, "note: usage metrics version differs (%d → %d); cache_hit_rate is computed under different formulas and is not comparable across these readings.\n", bu, au)
+	}
 	if hasPlans(c.Before) && hasPlans(c.After) {
 		fmt.Fprintf(&w, "reported (defect-runs): %d/%d → %d/%d · reported (unique defects): %d/%d → %d/%d · pinned (defect-runs): %d → %d · caught (defect-runs): %d/%d → %d/%d · caught (unique defects): %d/%d → %d/%d · precision: %s → %s · pending count: %d → %d · inconclusive: %d runs → %d runs · false positives: %d finding rows → %d finding rows · light runs: %d → %d · micro runs: %d → %d · turns: %d → %d · cost (USD): $%.3f → $%.3f\n\n",
 			c.Before.Found, c.Before.Defects, c.After.Found, c.After.Defects,

@@ -45,3 +45,41 @@ func TestParseStreamErrorResult(t *testing.T) {
 		t.Fatalf("success result flagged as error: %+v", ok)
 	}
 }
+
+// The result event carries the run's usage: input already excludes what the cache read and wrote,
+// and the cache writes split by lifetime.
+func TestParseStreamRecordsResultUsage(t *testing.T) {
+	stream := `{"type":"system","subtype":"init","session_id":"s-1"}` + "\n" +
+		`{"type":"assistant","message":{"id":"msg_1","content":[],"usage":{"input_tokens":2,"cache_read_input_tokens":11668,"cache_creation_input_tokens":6701,"output_tokens":4,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":6701}}}}` + "\n" +
+		`{"type":"result","subtype":"success","result":"done","num_turns":1,"usage":{"input_tokens":14,"cache_read_input_tokens":139664,"cache_creation_input_tokens":13086,"output_tokens":3251,"output_tokens_details":{"thinking_tokens":1134},"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":13086}}}`
+	got := ParseStream(strings.NewReader(stream))
+	want := Tokens{Recorded: true, Input: 14, CacheRead: 139664, CacheWrite: 13086, CacheWrite1h: 13086, Output: 3251, Reasoning: 1134}
+	if got.Tokens != want {
+		t.Fatalf("tokens = %+v, want the result event's usage %+v", got.Tokens, want)
+	}
+	if got.Tokens.CacheHitRate() != 139664.0/(14+139664+13086) {
+		t.Fatalf("hit rate = %v, want cache_read over the whole prompt", got.Tokens.CacheHitRate())
+	}
+}
+
+// A run that timed out before its result event has no result usage: the parser falls back to the
+// assistant messages, which repeat one message id with the same usage, so each distinct message
+// id counts once instead of once per event.
+func TestParseStreamUsageFallbackCountsEachMessageOnce(t *testing.T) {
+	stream := `{"type":"assistant","message":{"id":"msg_1","content":[],"usage":{"input_tokens":2,"cache_read_input_tokens":10,"output_tokens":1}}}` + "\n" +
+		`{"type":"assistant","message":{"id":"msg_1","content":[],"usage":{"input_tokens":2,"cache_read_input_tokens":10,"output_tokens":1}}}` + "\n" +
+		`{"type":"assistant","message":{"id":"msg_2","content":[],"usage":{"input_tokens":3,"cache_read_input_tokens":20,"output_tokens":2}}}`
+	got := ParseStream(strings.NewReader(stream))
+	want := Tokens{Recorded: true, Input: 5, CacheRead: 30, Output: 3}
+	if got.Tokens != want {
+		t.Fatalf("fallback tokens = %+v, want %+v (each message id once)", got.Tokens, want)
+	}
+}
+
+// A stream that reports no usage leaves the tokens not recorded, never zero.
+func TestParseStreamWithoutUsageIsNotRecorded(t *testing.T) {
+	got := ParseStream(strings.NewReader(`{"type":"result","subtype":"success","result":"done","num_turns":1}`))
+	if got.Tokens.HasUsage() {
+		t.Fatalf("tokens = %+v, want not recorded", got.Tokens)
+	}
+}

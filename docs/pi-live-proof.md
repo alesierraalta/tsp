@@ -1,16 +1,16 @@
 # Pi TSP extension: live-session proof
 
-Pinned: Pi 1.5.0 (`pi --version`), extension at `assets/hosts/pi/tsp.ts` on `main` at `cd14d69f` (after PR #352, which shipped #345-#348), `tsp` built from the same tree. Harness: [assets/hosts/pi/live/](../assets/hosts/pi/live/README.md). The model is scripted, so every result below comes from Pi's real runtime and the real extension, not from a mock of either. A first proof ran on Pi 1.4.0 against an earlier implementation of the same issues; it is superseded by this one.
+Pinned: Pi 1.11.0 (`pi --version`), extension at `assets/hosts/pi/tsp.ts` on `feat/756-owed-per-code` at `41bdf3a4`, `tsp` built from the same tree. Harness: [assets/hosts/pi/live/](../assets/hosts/pi/live/README.md). The model is scripted, so every result below comes from Pi's real runtime and the real extension, not from a mock of either. Since commit `01c6015e` (#87), an accepted offer, `/tsp run`, a required verdict or a Gentle session runs TSP in an isolated child Pi process; the parent session receives continuation messages ("TSP summary", "The TSP loop …", "The TSP run finished: …") instead of a `haz el TSP` user message. A first proof ran on Pi 1.4.0 against an earlier implementation of the same issues; it is superseded by this one.
 
 ## What was observed
 
 | Case | Result |
 | --- | --- |
 | An `edit`/`write` of non-test source produces the offer | pass |
-| Answering "Sí" sends "haz el TSP" as a user message in the same session | pass |
+| Answering "Sí" runs TSP in an isolated child Pi and the parent receives a verified summary | pass |
 | Answering "No" is remembered for those files; a different file is offered again | pass |
 | The status line shows `tsp: ask` once the offer is raised (`extension_ui_request` `setStatus` with `statusKey`, `statusText`) | pass |
-| `/tsp run` typed in the session sends "haz el TSP" and starts the run, with no offer | pass |
+| `/tsp run` typed in the session starts TSP in an isolated child Pi, with no offer | pass |
 | A "No" survives resuming the stored session with `--continue` (second Pi process) | pass; the same case fails on the extension before #346 (offered twice) |
 | Edits made during the TSP run itself produce no second offer | pass |
 | No offer after an aborted run (`agent_settled.aborted = true`) | pass |
@@ -26,6 +26,9 @@ Pinned: Pi 1.5.0 (`pi --version`), extension at `assets/hosts/pi/tsp.ts` on `mai
 | A Gentle session without a UI (`--mode json`, no `.tsp.json`) puts "haz el TSP — …" in front of the model exactly once | pass (fails on the extension before #418) |
 | A TSP loop in a session without a UI (`--mode json`) sends the fix continuation as a user message, and Pi runs it as one more request of the same run, with no dialog | pass (closed by #471) |
 | A TSP loop in a session without a UI (`--mode json`) whose tree is uncommitted asks the agent to commit, and records the round after the commit it asked for | pass (closed by #471) |
+| Reading `assets/skills/test-strategy/SKILL.md` in a linked worktree never counts as a run (#756) | pass (Pi 1.11.0, offline scripted model; 0 `findings record` calls, subsequent edit offers) |
+| An edit finished between turns triggers the offer on the next turn (#757) | pass (Pi 1.11.0, offline scripted model with `--continue`; initial baseline persisted at `session_start`) |
+| A second committed change after a recorded TSP run offers again (#756) | pass (Pi 1.11.0, offline scripted model with `--continue` and stubbed `findings coverage`) |
 
 No gap is open. The three rows that were known gaps (#345 twice, #347) carried a `gap` marker in the harness, which fails as `GAP CLOSED` when the wanted behaviour appears; each marker was removed with the change that closed it.
 

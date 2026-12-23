@@ -73,6 +73,7 @@ func comparisonProvenance() Provenance {
 		MetricsVersion: MetricsVersion, Scorer: "scorer", Model: "model", Runner: RunnerPi,
 		SkillVersion: "skill", Corpus: "sha256:corpus", Cases: 1, Runs: 1,
 		AgentConfig: ConfigBench, Environment: "linux/amd64", SuiteTools: "node v1; go v1",
+		UsageMetricsVersion: UsageMetricsVersion,
 	}
 }
 
@@ -120,6 +121,58 @@ func TestCompareMetricsVersionRequiresRescore(t *testing.T) {
 		if !strings.Contains(strings.ToLower(err.Error()), want) {
 			t.Fatalf("error %q missing %q", err, want)
 		}
+	}
+}
+
+// The cache hit rate changed formula with usage metrics version 2. A comparison across the two
+// versions still shows every metric that did not change, and says the rate is not comparable
+// instead of comparing an old rate with a new one silently. A reading written before the column
+// exists reads as version 1, so it is disclosed the same way.
+func TestCompareNotesTheUsageMetricsVersionDifference(t *testing.T) {
+	before := comparisonProvenance()
+	before.UsageMetricsVersion = 0 // written before the column existed: reads as version 1
+	after := comparisonProvenance()
+	b := writeAggregate(t, filepath.Join(t.TempDir(), "before"), comparisonAggregate(before))
+	a := writeAggregate(t, filepath.Join(t.TempDir(), "after"), comparisonAggregate(after))
+	cmp, err := Compare(b, a)
+	if err != nil {
+		t.Fatalf("metrics that did not change must still compare: %v", err)
+	}
+	if len(cmp.Rows) != 1 {
+		t.Fatalf("rows = %d, want the case compared", len(cmp.Rows))
+	}
+	md := cmp.Markdown()
+	if !strings.Contains(md, "usage metrics version") || !strings.Contains(md, "not comparable") {
+		t.Fatalf("markdown must disclose the formula change:\n%s", md)
+	}
+}
+
+// Existing results written before the usage fields exist still load (#764 acceptance). An
+// aggregate.json in the old shape — tokens without the recorded marker, cache_hit_rate as a plain
+// number, no tokens_recorded, a provenance without the usage metrics version — unmarshals into the
+// current Aggregate: the plain number reads into the pointer, the counters read as recorded, and the
+// provenance reads as usage metrics version 1.
+func TestCompareLoadsAnAggregateWrittenBeforeTheUsageFields(t *testing.T) {
+	oldDir := filepath.Join(t.TempDir(), "before")
+	if err := os.MkdirAll(oldDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldJSON := `{"ts":"t0","model":"model","provenance":{"metrics_version":2,"scorer":"scorer","model":"model","runner":"pi","skill_version":"skill","corpus":"sha256:corpus","cases":1,"runs":1,"agent_config":"bench","environment":"linux/amd64"},"cases":[{"case":"a","total":1,"plan_found":true,"tokens":{"input":40,"output":5,"cache_read":10,"cache_write":2,"reasoning":1}}],"tokens":{"input":40,"output":5,"cache_read":10,"cache_write":2,"reasoning":1},"cache_hit_rate":0.16,"defects":1,"found":1}`
+	if err := os.WriteFile(filepath.Join(oldDir, "aggregate.json"), []byte(oldJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	agg, err := readAggregate(oldDir)
+	if err != nil {
+		t.Fatalf("an older result must still load: %v", err)
+	}
+	if agg.CacheHitRate == nil || *agg.CacheHitRate != 0.16 {
+		t.Fatalf("cache_hit_rate = %v, want the plain number 0.16 read into the pointer", agg.CacheHitRate)
+	}
+	if !agg.Cases[0].Tokens.HasUsage() || agg.Cases[0].Tokens.Input != 40 {
+		t.Fatalf("older tokens must read as recorded: %+v", agg.Cases[0].Tokens)
+	}
+	if p := aggregateProvenance(agg); p.UsageMetricsVersion != 1 {
+		t.Fatalf("a reading written before the field exists reads as version 1, got %d", p.UsageMetricsVersion)
 	}
 }
 

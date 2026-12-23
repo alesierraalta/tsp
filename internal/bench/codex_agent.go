@@ -64,7 +64,7 @@ func codexArgs(key Key, opts Options, ws string) []string {
 }
 
 // codexEvent is the subset of Codex's exec JSON events a bench run needs: the thread id, the items the
-// agent completed, and the failures a turn or the stream reports.
+// agent completed, the usage a turn reports, and the failures a turn or the stream reports.
 type codexEvent struct {
 	Type     string `json:"type"`
 	ThreadID string `json:"thread_id"`
@@ -72,11 +72,31 @@ type codexEvent struct {
 	Error    struct {
 		Message string `json:"message"`
 	} `json:"error"`
-	Item struct {
+	Usage *codexUsage `json:"usage"`
+	Item  struct {
 		Type    string `json:"type"`
 		Text    string `json:"text"`
 		Command string `json:"command"`
 	} `json:"item"`
+}
+
+// codexUsage is the usage a completed turn reports. input_tokens includes both cached_input_tokens
+// and cache_write_input_tokens, so the parser removes both to keep the single input definition: the
+// prompt neither read from nor written to cache. Codex reports no cache-write lifetime split.
+type codexUsage struct {
+	InputTokens           int64 `json:"input_tokens"`
+	CachedInputTokens     int64 `json:"cached_input_tokens"`
+	CacheWriteInputTokens int64 `json:"cache_write_input_tokens"`
+	OutputTokens          int64 `json:"output_tokens"`
+	ReasoningOutputTokens int64 `json:"reasoning_output_tokens"`
+}
+
+func (u codexUsage) tokens() Tokens {
+	input := u.InputTokens - u.CachedInputTokens - u.CacheWriteInputTokens
+	if input < 0 {
+		input = 0
+	}
+	return Tokens{Recorded: true, Input: input, CacheRead: u.CachedInputTokens, CacheWrite: u.CacheWriteInputTokens, Output: u.OutputTokens, Reasoning: u.ReasoningOutputTokens}
 }
 
 // ParseCodexStream reads Codex's exec event stream into the same AgentResult the other parsers fill.
@@ -131,6 +151,9 @@ func parseCodexStream(r io.Reader, scope skillScope) AgentResult {
 		case "turn.completed":
 			reads.markRecognized()
 			out.IsError, out.ErrorText = false, ""
+			if ev.Usage != nil {
+				out.Tokens.Add(ev.Usage.tokens())
+			}
 			done = true
 		case "turn.failed":
 			reads.markRecognized()

@@ -223,6 +223,19 @@ func TestSkillReadsJSONDistinctionAndLegacyCompat(t *testing.T) {
 	}
 }
 
+func skillReadsSummarySection(summary string) string {
+	const heading = "## Skill reads"
+	start := strings.Index(summary, heading)
+	if start < 0 {
+		return ""
+	}
+	section := summary[start:]
+	if end := strings.Index(section, "\n## "); end >= 0 {
+		section = section[:end]
+	}
+	return section
+}
+
 func TestSkillReadsAggregateAndSummary(t *testing.T) {
 	t.Run("not recorded", func(t *testing.T) {
 		agg := Aggregate{Cases: []Result{{Case: "c1", Run: 1, Total: 1, PlanFound: true}}}
@@ -237,8 +250,9 @@ func TestSkillReadsAggregateAndSummary(t *testing.T) {
 		if !strings.Contains(string(raw), `"skill_reads":null`) || !strings.Contains(string(raw), `"skill_reads_recorded":0`) {
 			t.Fatalf("aggregate JSON = %s", raw)
 		}
-		if s := Summary(agg); !strings.Contains(s, "not recorded") {
-			t.Fatalf("summary missing not recorded:\n%s", s)
+		section := skillReadsSummarySection(Summary(agg))
+		if !strings.Contains(section, "not recorded") {
+			t.Fatalf("skill reads summary missing not recorded:\n%s", section)
 		}
 	})
 
@@ -258,9 +272,9 @@ func TestSkillReadsAggregateAndSummary(t *testing.T) {
 		if !strings.Contains(string(raw), `"skill_reads":{}`) || !strings.Contains(string(raw), `"skill_reads_recorded":2`) {
 			t.Fatalf("aggregate JSON = %s", raw)
 		}
-		s := Summary(agg)
-		if !strings.Contains(s, "2/2") || strings.Contains(s, "not recorded") {
-			t.Fatalf("summary should distinguish recorded-empty from not-recorded:\n%s", s)
+		section := skillReadsSummarySection(Summary(agg))
+		if !strings.Contains(section, "2/2") || strings.Contains(section, "not recorded") {
+			t.Fatalf("skill reads summary should distinguish recorded-empty from not-recorded:\n%s", section)
 		}
 	})
 
@@ -278,10 +292,10 @@ func TestSkillReadsAggregateAndSummary(t *testing.T) {
 		if !reflect.DeepEqual(agg.SkillReads, want) {
 			t.Fatalf("SkillReads = %#v, want %#v", agg.SkillReads, want)
 		}
-		s := Summary(agg)
+		section := skillReadsSummarySection(Summary(agg))
 		for _, sub := range []string{"2/3", "test-strategy/SKILL.md", "2/2", "no-excess-tests/SKILL.md", "1/2"} {
-			if !strings.Contains(s, sub) {
-				t.Fatalf("planless summary missing %q:\n%s", sub, s)
+			if !strings.Contains(section, sub) {
+				t.Fatalf("planless skill reads summary missing %q:\n%s", sub, section)
 			}
 		}
 	})
@@ -513,8 +527,9 @@ func TestSkillReadsUnparseableRetryReportsNotRecorded(t *testing.T) {
 	if agg.SkillReadsRecorded != 0 {
 		t.Fatalf("SkillReadsRecorded = %d, want 0", agg.SkillReadsRecorded)
 	}
-	if s := Summary(agg); !strings.Contains(s, "not recorded") {
-		t.Fatalf("summary missing not recorded:\n%s", s)
+	section := skillReadsSummarySection(Summary(agg))
+	if !strings.Contains(section, "not recorded") {
+		t.Fatalf("skill reads summary missing not recorded:\n%s", section)
 	}
 }
 
