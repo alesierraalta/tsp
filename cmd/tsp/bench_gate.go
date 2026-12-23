@@ -378,9 +378,17 @@ func replayFindings(path string, timeout time.Duration) (problems, unproven []st
 	return
 }
 
+// causalitySnapshot is the part of a Findings row the causality rule judges: the first file it cites and its
+// causality cell.
+type causalitySnapshot struct {
+	file      string
+	causality string
+}
+
 // causalityProblems reads every row that claims its defect came with the change and refuses the one whose file the
 // change does not touch: a defect on an untouched file was already there, and calling it introduced blocks a merge
-// for something this change did not do (#402).
+// for something this change did not do (#402). Only rows the change against base added or edited are judged; a
+// row already at the merge base whose cited file and causality match is left alone, and rows are matched by id.
 func causalityProblems(planPath, base string) []string {
 	data, err := os.ReadFile(planPath)
 	if err != nil {
@@ -391,18 +399,34 @@ func causalityProblems(planPath, base string) []string {
 	if causalityCol < 0 || findCol < 0 {
 		return nil
 	}
-	root := filepath.Dir(planPath)
-	out, err := exec.Command("git", "-C", root, "diff", "--name-only", base+"...HEAD").Output()
+	absPlan, err := filepath.Abs(planPath)
+	if err != nil {
+		return []string{fmt.Sprintf("--base %s: the change could not be read: %v", base, err)}
+	}
+	dir := filepath.Dir(absPlan)
+	mergeBaseOut, err := exec.Command("git", "-C", dir, "merge-base", base, "HEAD").Output()
+	if err != nil {
+		return []string{fmt.Sprintf("--base %s: the change could not be read: %v", base, err)}
+	}
+	mergeBase := strings.TrimSpace(string(mergeBaseOut))
+	if mergeBase == "" {
+		return []string{fmt.Sprintf("--base %s: the change could not be read: no merge base with HEAD", base)}
+	}
+	out, err := exec.Command("git", "-C", dir, "diff", "--name-only", mergeBase+"...HEAD").Output()
 	if err != nil {
 		return []string{fmt.Sprintf("--base %s: the change could not be read: %v", base, err)}
 	}
 	touched := string(out)
+	oldByID, err := causalityRowsAtBase(dir, absPlan, mergeBase)
+	if err != nil {
+		return []string{fmt.Sprintf("--base %s: the plan at %s could not be read: %v", base, mergeBase, err)}
+	}
 	var problems []string
 	for _, r := range rows {
 		if len(r) <= causalityCol || len(r) <= findCol {
 			continue
 		}
-		if !strings.EqualFold(strings.Trim(strings.TrimSpace(r[causalityCol]), "`"), "introduced") {
+		if causalityCell(r[causalityCol]) != "introduced" {
 			continue
 		}
 		id := strings.Trim(strings.TrimSpace(r[0]), "`")
@@ -411,6 +435,14 @@ func causalityProblems(planPath, base string) []string {
 			continue
 		}
 		file := cites[0].Path
+		oldRows := oldByID[strings.ToLower(id)]
+		if len(oldRows) > 1 {
+			problems = append(problems, fmt.Sprintf("finding %s repeats %d times in the plan at %s, so the change against %s cannot tell which row it matches", id, len(oldRows), mergeBase, base))
+			continue
+		}
+		if len(oldRows) == 1 && oldRows[0].causality == "introduced" && oldRows[0].file != "" && citation.SamePath(oldRows[0].file, file) {
+			continue
+		}
 		found := false
 		for _, line := range strings.Split(touched, "\n") {
 			if citation.SamePath(strings.TrimSpace(line), file) {
@@ -423,4 +455,59 @@ func causalityProblems(planPath, base string) []string {
 		}
 	}
 	return problems
+}
+
+func causalityCell(raw string) string {
+	return strings.ToLower(strings.Trim(strings.TrimSpace(raw), "`"))
+}
+
+// causalityRowsAtBase reads the Findings rows the plan carried at mergeBase. A plan path absent at that commit
+// is an empty map (every current row counts as added); a path outside the repository or an unreadable blob is
+// handled by the caller, which fails closed on a real read error.
+func causalityRowsAtBase(dir, absPlan, mergeBase string) (map[string][]causalitySnapshot, error) {
+	rootOut, err := exec.Command("git", "-C", dir, "rev-parse", "--show-toplevel").Output()
+	if err != nil {
+		return nil, err
+	}
+	root := strings.TrimSpace(string(rootOut))
+	rel, err := filepath.Rel(root, absPlan)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return map[string][]causalitySnapshot{}, nil
+	}
+	relSlash := filepath.ToSlash(rel)
+	blob, err := exec.Command("git", "-C", root, "cat-file", "blob", mergeBase+":"+relSlash).Output()
+	if err != nil {
+		treeOut, treeErr := exec.Command("git", "-C", root, "ls-tree", "--name-only", mergeBase, "--", relSlash).Output()
+		if treeErr == nil && strings.TrimSpace(string(treeOut)) == "" {
+			return map[string][]causalitySnapshot{}, nil
+		}
+		return nil, err
+	}
+	return parseCausalityRows(string(blob)), nil
+}
+
+func parseCausalityRows(doc string) map[string][]causalitySnapshot {
+	header, rows := plan.Table(doc, "Findings")
+	findCol, causalityCol := findingsColumn(header, "finding"), findingsColumn(header, "causality")
+	out := map[string][]causalitySnapshot{}
+	for _, r := range rows {
+		if len(r) == 0 {
+			continue
+		}
+		id := strings.ToLower(strings.Trim(strings.TrimSpace(r[0]), "`"))
+		if id == "" {
+			continue
+		}
+		snap := causalitySnapshot{}
+		if findCol >= 0 && findCol < len(r) {
+			if cites := citation.Extract(r[findCol]); len(cites) > 0 {
+				snap.file = cites[0].Path
+			}
+		}
+		if causalityCol >= 0 && causalityCol < len(r) {
+			snap.causality = causalityCell(r[causalityCol])
+		}
+		out[id] = append(out[id], snap)
+	}
+	return out
 }

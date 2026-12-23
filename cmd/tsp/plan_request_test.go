@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -72,7 +73,11 @@ func TestRequestCriteriaAcceptsACoveredCriterionWithARealSource(t *testing.T) {
 		t.Fatalf("add-evidence = %d %s", code, out)
 	}
 	body, _ := os.ReadFile(plan)
-	withCriterion := strings.Replace(string(body), "|---|---|---|---|---|\n", "|---|---|---|---|---|\n| C1 | the header survives | covered | E1 | - |\n", 1)
+	evidenceID := regexp.MustCompile(`\| (E[0-9]+-[0-9a-z]{4}) \|`).FindStringSubmatch(string(body))
+	if evidenceID == nil {
+		t.Fatalf("plan has no suffixed evidence id:\n%s", body)
+	}
+	withCriterion := strings.Replace(string(body), "|---|---|---|---|---|\n", "|---|---|---|---|---|\n| C1 | the header survives | covered | "+evidenceID[1]+" | - |\n", 1)
 	if err := os.WriteFile(plan, []byte(withCriterion), 0o644); err != nil {
 		t.Fatal(err)
 	}

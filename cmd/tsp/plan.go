@@ -78,7 +78,7 @@ func newPlanFlagSet() (*flag.FlagSet, *planOptions) {
 	fs.BoolVar(&opts.force, "force", false, "replace an existing plan (init only)")
 	fs.BoolVar(&opts.micro, "micro", false, "write the micro plan skeleton for one small function (init only)")
 	fs.StringVar(&opts.spec, "spec", "", "request file or - for stdin (init only); issue URLs are not fetched: gh issue view 123 | tsp plan init --spec -")
-	fs.StringVar(&opts.id, "id", "", "row id for add-finding, add-evidence and settle; omitted, the next free F or E number is taken")
+	fs.StringVar(&opts.id, "id", "", "row id for add-finding, add-evidence and settle; omitted, a new F/E id takes the next number plus a random 4-character suffix")
 	fs.StringVar(&opts.location, "location", "", "the `path:line` the finding cites (add-finding)")
 	fs.StringVar(&opts.severity, "severity", "", "consequence class (add-finding)")
 	fs.StringVar(&opts.dataSafe, "data-safe", "", "whether data is safe (add-finding)")
@@ -549,12 +549,22 @@ func resolveSandboxImage(root string, sandbox, flagSet bool, value string) (stri
 
 func runPlanAdmit(path string, execute bool, timeout time.Duration, only, record string, sandbox bool, sandboxImage string) int {
 	root := feedback.RepoRoot(".")
+	onlyIDs, err := plan.ResolveEvidenceIDRefs(path, strings.Split(only, ","))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "plan admit:", err)
+		return 2
+	}
+	recordIDs, err := plan.ResolveEvidenceIDRefs(path, strings.Split(record, ","))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "plan admit:", err)
+		return 2
+	}
 	code := admit.Run(admit.Request{
 		Path:    path,
 		Execute: execute,
 		Timeout: timeout,
-		Only:    strings.Split(only, ","),
-		Record:  strings.Split(record, ","),
+		Only:    onlyIDs,
+		Record:  recordIDs,
 		Sandbox: sandbox,
 		Image:   sandboxImage,
 		Dir:     root,

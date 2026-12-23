@@ -73,7 +73,7 @@ func TestParseAndProposeMixedReportWithHitlog(t *testing.T) {
 		NextEvidenceID: 1,
 		NextCoverageID: 1,
 	})
-	if proposed.Evidence.ID != "E1" || proposed.Evidence.Label != "observado" {
+	if proposed.Evidence.ID != "E1-????" || proposed.Evidence.Label != "observado" {
 		t.Fatalf("unexpected evidence: %+v", proposed.Evidence)
 	}
 	if !strings.Contains(proposed.Evidence.Observed, "sha256:"+rep.ReportSHA256) {
@@ -84,7 +84,7 @@ func TestParseAndProposeMixedReportWithHitlog(t *testing.T) {
 	}
 
 	c0 := proposed.Coverage[0]
-	if c0.ID != "C1" || c0.Kind != "attack class" || c0.Disposition != "blocked" || c0.Source != "testdata/valid_mixed.report.jsonl:3" {
+	if c0.ID != "C1-????" || c0.Kind != "attack class" || c0.Disposition != "blocked" || c0.Source != "testdata/valid_mixed.report.jsonl:3" {
 		t.Fatalf("unexpected owed coverage row: %+v", c0)
 	}
 	if !strings.Contains(c0.Reason, "2/40 fails") || !strings.Contains(c0.Reason, "2 hits") {
@@ -92,7 +92,7 @@ func TestParseAndProposeMixedReportWithHitlog(t *testing.T) {
 	}
 
 	c1 := proposed.Coverage[1]
-	if c1.ID != "C2" || c1.Kind != "attack class" || c1.Disposition != "covered" || c1.EvidenceID != "E1" || c1.Source != "testdata/valid_mixed.report.jsonl:5" {
+	if c1.ID != "C2-????" || c1.Kind != "attack class" || c1.Disposition != "covered" || c1.EvidenceID != "E1-????" || c1.Source != "testdata/valid_mixed.report.jsonl:5" {
 		t.Fatalf("unexpected covered coverage row: %+v", c1)
 	}
 	if !strings.Contains(c1.Reason, "not found by these probes") {

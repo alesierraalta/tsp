@@ -3707,21 +3707,22 @@ func TestPlanAddRowsAssignTheNextFreeID(t *testing.T) {
 		}
 	}
 	out, code := runCLI(t, bin, cliFindingArgs(path, "", "E7")...)
-	if code != 0 || !strings.Contains(out, "added F4 to") {
-		t.Fatalf("add-finding without --id = %d %q, want F4 taken", code, out)
+	if code != 0 || !strings.Contains(out, "added F4-") {
+		t.Fatalf("add-finding without --id = %d %q, want F4-<suffix> taken", code, out)
 	}
 	out, code = runCLI(t, bin, evidence("")...)
-	if code != 0 || !strings.Contains(out, "added E8 to") {
-		t.Fatalf("add-evidence without --id = %d %q, want E8 taken", code, out)
+	if code != 0 || !strings.Contains(out, "added E8-") {
+		t.Fatalf("add-evidence without --id = %d %q, want E8-<suffix> taken", code, out)
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, row := range []string{"| F4 | src/a.go:1 |", "| E8 | c |"} {
-		if !strings.Contains(string(raw), row) {
-			t.Fatalf("plan is missing %q:\n%s", row, raw)
-		}
+	if !regexp.MustCompile(`\| F4-[0-9a-z]{4} \| src/a\.go:1 \|`).MatchString(string(raw)) {
+		t.Fatalf("plan lacks a suffixed F4 row:\n%s", raw)
+	}
+	if !regexp.MustCompile(`\| E8-[0-9a-z]{4} \| c \|`).MatchString(string(raw)) {
+		t.Fatalf("plan lacks a suffixed E8 row:\n%s", raw)
 	}
 }
 

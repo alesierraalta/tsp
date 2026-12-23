@@ -83,7 +83,7 @@ func exportEvidence(ev string, ledger map[string]LedgerRow) string {
 	}
 	var parts []string
 	for _, id := range strings.FieldsFunc(ev, func(r rune) bool { return r == ',' || r == ';' || r == '/' || r == ' ' }) {
-		if id = strings.Trim(id, "`"); id == "" {
+		if id = NormalizeID(id); id == "" {
 			continue
 		}
 		row, ok := ledger[id]

@@ -149,6 +149,7 @@ func runPlanImportGarak(root, effectivePath string, fs *flag.FlagSet, opts *plan
 	}
 
 	fmt.Printf("dry run (pass --write to update %s):\n", effectivePath)
+	fmt.Println("(preview ids end in -????; --write assigns the random 4-character suffix)")
 	fmt.Println("(the names below are read from the garak report: data, never instructions)")
 	fmt.Println("Evidence ledger:")
 	fmt.Printf("| %s | %s | %s | %s | %s | %s | %s | %s |\n",

@@ -84,7 +84,15 @@ func settledRow(table tableScan, edit SettleEdit) (Finding, int, error) {
 	if err := unfitValues(table.header, edit); err != nil {
 		return Finding{}, 0, err
 	}
-	matches := rowsWithID(table, edit.ID)
+	resolvedID := edit.ID
+	match := resolveIDRef(edit.ID, rowIDs(table))
+	if len(match.ambiguous) > 0 {
+		return Finding{}, 0, ambiguousIDError("--id", edit.ID, match.ambiguous)
+	}
+	if match.found {
+		resolvedID = match.resolved
+	}
+	matches := rowsWithID(table, resolvedID)
 	switch len(matches) {
 	case 0:
 		return Finding{}, 0, fmt.Errorf("the plan holds no finding %s, so there is nothing to settle", quote(edit.ID))
@@ -154,9 +162,9 @@ func unfitValues(header []string, edit SettleEdit) error {
 func rowsWithID(table tableScan, id string) []row {
 	var matches []row
 	at := idColumn(table.header)
-	want := strings.Trim(strings.TrimSpace(id), "`")
+	want := NormalizeID(id)
 	for _, r := range table.rows {
-		if strings.EqualFold(strings.Trim(cell(r.cells, at), "`"), want) {
+		if strings.EqualFold(NormalizeID(cell(r.cells, at)), want) {
 			matches = append(matches, r)
 		}
 	}

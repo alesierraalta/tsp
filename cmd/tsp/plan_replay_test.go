@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -16,11 +17,15 @@ func TestPlanReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	findingID := regexp.MustCompile(`\| (F[0-9]+-[0-9a-z]{4}) \|`).FindStringSubmatch(string(original))
+	if findingID == nil {
+		t.Fatalf("plan has no suffixed finding id:\n%s", original)
+	}
 	cases := []struct {
 		name, command, want string
 		code                int
 	}{
-		{"unproven", "", "finding F1 has no reproduction, so its claim is unproven", 0},
+		{"unproven", "", "finding " + findingID[1] + " has no reproduction, so its claim is unproven", 0},
 		{"passing", "true", "reproduction passes", 1},
 		{"failing", "false", "well formed", 0},
 		{"missing", "tsp_missing_reproduction_command_399", "could not start", 1},

@@ -264,7 +264,7 @@ func ledgerProblems(ledger tableScan) (map[string]bool, []string) {
 	idLine := map[string]int{}
 	var problems []string
 	for _, r := range ledger.rows {
-		id := cell(r.cells, 0)
+		id := NormalizeID(cell(r.cells, 0))
 		if first, seen := idLine[id]; seen {
 			problems = append(problems, fmt.Sprintf("line %d: evidence %s repeats the id of the row on line %d, so a citation naming it points at two rows", r.line, quote(id), first))
 		} else {
@@ -307,10 +307,11 @@ func findingProblems(findings tableScan, ledgerIDs map[string]bool, admissions m
 	var problems []string
 	for _, r := range findings.rows {
 		id := quote(cell(r.cells, 0))
-		if first, seen := idLine[cell(r.cells, 0)]; seen {
+		key := NormalizeID(cell(r.cells, 0))
+		if first, seen := idLine[key]; seen {
 			problems = append(problems, fmt.Sprintf("line %d: finding %s repeats the id of the row on line %d, so the row a verdict or a pinning test belongs to is ambiguous", r.line, id, first))
 		} else {
-			idLine[cell(r.cells, 0)] = r.line
+			idLine[key] = r.line
 		}
 		problems = append(problems, findingRowProblems(r, id, cols, ledgerIDs, admissions)...)
 	}
@@ -409,7 +410,7 @@ func ledgerAdmissions(ledger tableScan) map[string]ledgerAdmission {
 	iMode := columnIndex(ledger.header, "mode")
 	admissions := make(map[string]ledgerAdmission, len(ledger.rows))
 	for _, r := range ledger.rows {
-		admissions[cell(r.cells, 0)] = ledgerAdmission{
+		admissions[NormalizeID(cell(r.cells, 0))] = ledgerAdmission{
 			admit:  cell(r.cells, iAdmit),
 			digest: cell(r.cells, iDigest),
 			mode:   cell(r.cells, iMode),
@@ -533,7 +534,7 @@ func Ledger(doc string) []LedgerRow {
 	ledger := make([]LedgerRow, 0, len(scan.rows))
 	for _, scanned := range scan.rows {
 		row := scanned.cells
-		r := LedgerRow{ID: cell(row, 0), Label: cell(row, len(row)-1), Cells: len(row), HeaderCells: len(scan.header)}
+		r := LedgerRow{ID: NormalizeID(cell(row, 0)), Label: cell(row, len(row)-1), Cells: len(row), HeaderCells: len(scan.header)}
 		for _, f := range []struct {
 			name  string
 			field *string
@@ -810,6 +811,14 @@ func recordCell(doc, id, column, label, value string) (string, error) {
 		return "", fmt.Errorf("the Evidence ledger header names no %s column, so row %s has nowhere to record %s: %w", label, id, value, ErrNoColumn)
 	}
 
+	match := resolveIDRef(id, rowIDs(scan))
+	if len(match.ambiguous) > 0 {
+		return "", ambiguousIDError("evidence id", id, match.ambiguous)
+	}
+	if match.found {
+		id = match.resolved
+	}
+
 	// scanTable carries the exact source line beside the cells it read, so the row a reader sees is the row
 	// this writes. Line starts preserve the original bytes; the splice still uses cellSpan rather than joining
 	// cells back together, so escaped pipes and the author's spacing survive.
@@ -818,7 +827,7 @@ func recordCell(doc, id, column, label, value string) (string, error) {
 		lineStarts[i] = lineStarts[i-1] + len(lines[i-1]) + 1
 	}
 	for _, scanned := range scan.rows {
-		if cell(scanned.cells, 0) != id {
+		if !strings.EqualFold(NormalizeID(cell(scanned.cells, 0)), NormalizeID(id)) {
 			continue
 		}
 		lineIndex := scanned.line - 1

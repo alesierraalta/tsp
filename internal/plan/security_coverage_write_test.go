@@ -66,10 +66,10 @@ func TestAppendSecurityCoverageWritesEvidenceAndRowsAtomically(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppendSecurityCoverage: %v", err)
 	}
-	if res.EvidenceID != "E1" || res.EvidenceLine <= 0 {
+	if !isSuffixedID(res.EvidenceID, "E", 1) || res.EvidenceLine <= 0 {
 		t.Fatalf("unexpected evidence result: %+v", res)
 	}
-	if len(res.CoverageIDs) != 2 || res.CoverageIDs[0] != "C1" || res.CoverageIDs[1] != "C2" {
+	if len(res.CoverageIDs) != 2 || !isSuffixedID(res.CoverageIDs[0], "C", 1) || !isSuffixedID(res.CoverageIDs[1], "C", 2) {
 		t.Fatalf("unexpected coverage ids: %+v", res.CoverageIDs)
 	}
 	if len(res.CoverageLines) != 2 || res.CoverageLines[0] <= 0 || res.CoverageLines[1] != res.CoverageLines[0]+1 {
@@ -208,9 +208,10 @@ func TestAppendGarakCoverageRefusesAReportThePlanAlreadyImported(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first AppendGarakCoverage: %v", err)
 	}
-	if res.EvidenceID != "E1" || len(res.CoverageIDs) != 1 || res.CoverageIDs[0] != "C1" {
+	if !isSuffixedID(res.EvidenceID, "E", 1) || len(res.CoverageIDs) != 1 || !isSuffixedID(res.CoverageIDs[0], "C", 1) {
 		t.Fatalf("first AppendGarakCoverage wrote %+v", res)
 	}
+	firstEvidenceID := res.EvidenceID
 	before, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -221,7 +222,7 @@ func TestAppendGarakCoverageRefusesAReportThePlanAlreadyImported(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected the re-import of the same report to be refused")
 	}
-	want := "garak.report.jsonl (sha256:" + digest + ") was already imported as E1; nothing written"
+	want := "garak.report.jsonl (sha256:" + digest + ") was already imported as " + firstEvidenceID + "; nothing written"
 	if err.Error() != want {
 		t.Fatalf("refusal %q, want %q", err.Error(), want)
 	}
@@ -257,7 +258,7 @@ func TestAppendGarakCoverageRefusesAReportThePlanAlreadyImported(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppendGarakCoverage of a different report: %v", err)
 	}
-	if res.EvidenceID != "E2" || len(res.CoverageIDs) != 1 || res.CoverageIDs[0] != "C2" {
+	if !isSuffixedID(res.EvidenceID, "E", 2) || len(res.CoverageIDs) != 1 || !isSuffixedID(res.CoverageIDs[0], "C", 2) {
 		t.Fatalf("different report must import with fresh ids, got %+v", res)
 	}
 	problems, err := Check(path)
@@ -318,8 +319,8 @@ func TestGarakReportImportedReadsOnlyImportGarakRows(t *testing.T) {
 	}
 
 	evID, imported, err := GarakReportImported(path, digest)
-	if err != nil || !imported || evID != "E2" {
-		t.Fatalf("GarakReportImported = (%q, %v, %v), want (E2, true, nil)", evID, imported, err)
+	if err != nil || !imported || !isSuffixedID(evID, "E", 2) {
+		t.Fatalf("GarakReportImported = (%q, %v, %v), want (E2-<suffix>, true, nil)", evID, imported, err)
 	}
 	if _, imported, _ := GarakReportImported(path, strings.Repeat("d", 64)); imported {
 		t.Fatal("a different digest must not read as imported")

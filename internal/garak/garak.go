@@ -335,7 +335,7 @@ func ProposeImport(rep Report, opts ProposeOptions) ProposedImport {
 		safeHitlog = safePath(hitlogShown)
 	}
 	ver := plan.Quote(rep.GarakVersion)
-	evID := "E" + strconv.Itoa(nextE)
+	evID := "E" + strconv.Itoa(nextE) + "-????"
 
 	coverage := make([]plan.SecurityCoverage, 0, len(rep.Probes))
 	covered, owed := 0, 0
@@ -355,7 +355,7 @@ func ProposeImport(rep Report, opts ProposeOptions) ProposedImport {
 			covered++
 		}
 		coverage = append(coverage, plan.SecurityCoverage{
-			ID:          "C" + strconv.Itoa(nextC+i),
+			ID:          "C" + strconv.Itoa(nextC+i) + "-????",
 			Source:      formatSource(reportShown, p.FirstEvalLine),
 			Kind:        "attack class",
 			Subject:     plan.Quote(p.Probe),
