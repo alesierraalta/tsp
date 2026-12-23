@@ -9,7 +9,8 @@
 //   "SKIPPED" means none of those happened by the end of the scenario. NOISE scenarios (j-p): TSP must not be asked
 //   or run; every offer, run or loop continuation beyond the scenario's own setup is a false question. #773 cases
 //   contain a deleted or renamed production file (q-s), a submodule edit reported once without an offer (t), and
-//   deleting only tests or documentation staying quiet (u-v).
+//   deleting only tests or documentation staying quiet (u-v). #801 cases keep the own checkout quiet until a
+//   write-capable tool call (w-x: between-turn changes with no tool use).
 // One line per scenario with the observed effects (offers, isolated runs, in-session runs, loop continuations,
 // status line, check calls), then a total. Not part of `go test` or CI: it drives a real Pi.
 import { execFileSync } from "node:child_process";
@@ -79,16 +80,17 @@ const SCENARIOS = [
     ],
     prompts: ["inspect the skill", "now edit production code"], answer: () => "No",
     notSkipped: (r) => offers(r).length > 0 || isolatedRuns(r) > 0 || owedVisible(r) },
-  // c/d: #757 — work another process finishes between two turns belongs to the next turn, not to the starting state.
-  { name: "c: another process edits production code between two turns (#757)",
+  // c/d: #757 — once the session has used a write-capable tool (#801), work another process finishes between two
+  // turns belongs to the next turn, not to the starting state.
+  { name: "c: after a writing tool, another process edits production code between two turns (#757)",
     kind: "skip",
-    script: [text("baseline")], prompts: ["hello"], answer: () => "No",
+    script: [{ tool: "bash", args: { command: "true" } }, text("baseline")], prompts: ["hello"], answer: () => "No",
     between: (sb) => writeFileSync(join(sb.repo, "src/between.js"), "export const b = 1;\n"),
     then: { script: [text("checking")], prompts: ["anything new?"] },
     notSkipped: (r) => offers(r).length > 0 || isolatedRuns(r) > 0 || owedVisible(r) },
-  { name: "d: another process edits and commits production code between two turns (#757)",
+  { name: "d: after a writing tool, another process edits and commits production code between two turns (#757)",
     kind: "skip",
-    script: [text("baseline")], prompts: ["hello"], answer: () => "No",
+    script: [{ tool: "bash", args: { command: "true" } }, text("baseline")], prompts: ["hello"], answer: () => "No",
     between: (sb) => {
       writeFileSync(join(sb.repo, "src/committed.js"), "export const c = 1;\n");
       execFileSync("git", ["-C", sb.repo, "add", "src/committed.js"]);
@@ -238,6 +240,22 @@ const SCENARIOS = [
     files: { "docs/guide.md": "# guide\n" },
     script: [{ tool: "bash", args: { command: "rm docs/guide.md" } }, text()],
     prompts: ["delete the doc"] },
+
+  // --- #801: own checkout stays quiet without a write-capable tool call ---------------------
+  { name: "w: with no tool use, another process edits production code between turns stays quiet (#801)",
+    kind: "noise", allow: 0,
+    script: [text("baseline")], prompts: ["hello"], answer: () => "No",
+    between: (sb) => writeFileSync(join(sb.repo, "src/between.js"), "export const b = 1;\n"),
+    then: { script: [text("checking")], prompts: ["anything new?"] } },
+  { name: "x: with no tool use, another process edits and commits production code between turns stays quiet (#801)",
+    kind: "noise", allow: 0,
+    script: [text("baseline")], prompts: ["hello"], answer: () => "No",
+    between: (sb) => {
+      writeFileSync(join(sb.repo, "src/committed.js"), "export const c = 1;\n");
+      execFileSync("git", ["-C", sb.repo, "add", "src/committed.js"]);
+      execFileSync("git", ["-C", sb.repo, "commit", "-qm", "between"]);
+    },
+    then: { script: [text("checking")], prompts: ["anything new?"] } },
 ];
 
 const filter = process.argv[2];

@@ -3446,6 +3446,7 @@ interface OfferState {
   pendingCommit?: string; // the refusal a verified run's record answered, whose commit request waits for a turn of its own
   delegated?: string[]; // the delegated children whose TSP run this branch already offered feedback for (#681)
   claimed?: string[]; // sibling worktree roots this session worked in (#801)
+  ownActive?: boolean; // own checkout unlocked by a write-capable tool call (#801)
   legacyRan?: boolean; // carried only when migrating an older state that had `ran: true` without `worktrees`
   legacyDeclined?: string[]; // carried only when migrating an older state that had `declined` without `worktrees`
 }
@@ -3955,7 +3956,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   // The decisions live on the session branch, so a reload, a resume and a fork rebuild them instead of forgetting them.
   const persist = () => pi.appendEntry(STATE_TYPE, {
     worktrees: serializeWorktrees(),
-    claimed: [...claimed],
+    claimed: [...claimed], ownActive,
     lastFix, pending, recordNudged, own, loop, continues, cap: loopCap, commitPending, committedTests,
     continued, decision, pendingReturn, pendingClosing, pendingCommit, delegated,
     ...(legacyRan ? { legacyRan: true } : {}),
@@ -4092,7 +4093,9 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       if (sent !== null && typeof sent === "object" && typeof sent.prompt === "string" && (sent.kind === "feedback" || sent.kind === "fix" || sent.kind === "round" || sent.kind === "commit")) {
         own = { prompt: sent.prompt, kind: sent.kind };
       }
-      if (claimed.size > 0) ownActive = true;
+      if (Object.prototype.hasOwnProperty.call(s, "ownActive")) {
+        if (s.ownActive === true) ownActive = true;
+      } else if (claimed.size > 0) ownActive = true;
       if (anyOwedInState() && decision === undefined) decision = "owed";
     } catch {
       // State an older version wrote, or that a broken write left behind, is ignored: it never fails a session.
@@ -5006,7 +5009,10 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       if (runId === undefined) { runId = mintRunId(); offer = pendingOffer ?? "none"; pendingOffer = undefined; }
     }
     if (!event.isError && submitsFeedback(event.toolName, event.input, event.content)) feedbackGiven = true;
-    if (!event.isError && typeof event.toolName === "string" && event.toolName !== "" && !isReadOnlyTool(event.toolName)) ownActive = true;
+    if (!event.isError && typeof event.toolName === "string" && event.toolName !== "" && !isReadOnlyTool(event.toolName) && !ownActive) {
+      ownActive = true;
+      persist();
+    }
     const path = (event.input as { path?: unknown }).path;
     if ((event.toolName === "edit" || event.toolName === "write") && !event.isError && typeof path === "string") {
       edited.add(path);
@@ -5311,6 +5317,8 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     if (child && tspRun && !delegatedSaid && !event.aborted && !optedOut(ctx.cwd)) delegatedSaid = recordDelegatedRun(env, sessionIdOf(ctx), ctx.cwd, runId);
     if (event.aborted || child || optedOut(ctx.cwd)) { pending = ""; return; }
     notifyChangedSubmodules(ctx, collected);
+    // A submodule change adopts its new baseline above: save it so a restore does not report the same state again.
+    if (collected.submodules.size > 0) persist();
     // A run this session delegated to a child Pi is not this session's run — the child ran and booked it in its own
     // worktree — but the human still owes it one feedback report, and the child left one record saying so. Looking for
     // it consumes nothing: the record is dropped only once the request has actually gone out, so a headless settle

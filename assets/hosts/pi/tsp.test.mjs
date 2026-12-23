@@ -10198,6 +10198,131 @@ test("#801 (10): real git: ff main to own-email origin/main commits does nothing
   }
 });
 
+test("#801 (11): a writing tool's own-checkout activity survives restore for uncommitted and committed changes made in between", async () => {
+  for (const mode of ["uncommitted", "committed"]) {
+    const g = tempGitRepo(`tsp-801-t11-${mode}-`);
+    try {
+      const entries = [];
+      const first = offerHarness({ cwd: g.repo, env: g.env, entries, answer: "No", head: (cwd) => g.git(cwd, "rev-parse", "HEAD") });
+      await first.start("startup");
+      // Only a write-capable tool call: no edit and no other state change in this turn.
+      await runWithTools(first, "warm up", [{ toolName: "bash", input: { command: "true" } }]);
+      const saved = entries.filter((e) => e.type === "custom" && e.customType === "tsp-state").at(-1)?.data;
+      assert.equal(saved?.ownActive, true, `mode=${mode}: ownActive is saved when it becomes true, even without another change`);
+      if (mode === "uncommitted") {
+        g.write(g.repo, "src/between.js", "export const b = 1;\n");
+      } else {
+        g.write(g.repo, "src/committed.js", "export const c = 1;\n");
+        g.commit(g.repo, "between");
+      }
+      const restored = offerHarness({ cwd: g.repo, env: g.env, entries, answer: "No", head: (cwd) => g.git(cwd, "rev-parse", "HEAD") });
+      await restored.start("resume");
+      await restored.run("after resume", []);
+      const checks = restored.calls.filter((c) => c.argv[0] === "check");
+      assert.equal(checks.length, 1, `mode=${mode}: saved baseline detects the change made between sessions`);
+      assert.ok(checks[0].argv.includes(mode === "uncommitted" ? "src/between.js" : "src/committed.js"), `mode=${mode}: changed file checked`);
+      assert.equal(restored.asked.length, 1, `mode=${mode}: offered`);
+    } finally {
+      g.cleanup();
+    }
+  }
+});
+
+test("#801 (12): a session with no writing tool stays quiet for its own checkout after restore", async () => {
+  for (const mode of ["uncommitted", "committed"]) {
+    const g = tempGitRepo(`tsp-801-t12-${mode}-`);
+    try {
+      const entries = [];
+      const first = offerHarness({ cwd: g.repo, env: g.env, entries, answer: "No", head: (cwd) => g.git(cwd, "rev-parse", "HEAD") });
+      await first.start("startup");
+      await runWithTools(first, "look only", [{ toolName: "read", input: { path: join(g.repo, "src/a.js") }, output: "export const a = 1;\n" }]);
+      if (mode === "uncommitted") {
+        g.write(g.repo, "src/between.js", "export const b = 1;\n");
+      } else {
+        g.write(g.repo, "src/committed.js", "export const c = 1;\n");
+        g.commit(g.repo, "between");
+      }
+      const restored = offerHarness({ cwd: g.repo, env: g.env, entries, answer: "No", head: (cwd) => g.git(cwd, "rev-parse", "HEAD") });
+      await restored.start("resume");
+      await restored.run("after resume", []);
+      assert.deepEqual(restored.calls.filter((c) => c.argv[0] === "check"), [], `mode=${mode}: no check after restore without a writing tool`);
+      assert.deepEqual(restored.asked, [], `mode=${mode}: no offer after restore without a writing tool`);
+    } finally {
+      g.cleanup();
+    }
+  }
+});
+
+test("#801 (13): saved state without ownActive loads as before, and a malformed ownActive counts as false", async () => {
+  const g = tempGitRepo("tsp-801-t13-");
+  try {
+    const ownKey = realpathSync(g.repo);
+    const headSha = g.git(g.repo, "rev-parse", "HEAD");
+    const makeEntries = (extra) => [{
+      type: "custom", customType: "tsp-state",
+      data: {
+        worktrees: { [ownKey]: { branch: "main", branches: { main: { baselineHead: headSha, baselineFiles: {}, byContent: {} } } } },
+        lastFix: "", pending: "", recordNudged: false,
+        ...extra,
+      },
+    }];
+    // Earlier state without the field: with a claimed sibling restored, the own checkout still counts as today.
+    g.write(g.repo, "src/legacy.js", "export const l = 1;\n");
+    const legacy = offerHarness({ cwd: g.repo, env: g.env, entries: makeEntries({ claimed: [join(g.base, "sib")] }), answer: "No", head: (cwd) => g.git(cwd, "rev-parse", "HEAD") });
+    await legacy.start("resume");
+    await legacy.run("after legacy resume", []);
+    const legacyChecks = legacy.calls.filter((c) => c.argv[0] === "check");
+    assert.equal(legacyChecks.length, 1, "legacy state without ownActive still counts a claimed session's own checkout");
+    assert.ok(legacyChecks[0].argv.includes("src/legacy.js"));
+    assert.equal(legacy.asked.length, 1);
+
+    // Malformed values count as false: the own checkout stays quiet until a writing tool proves otherwise.
+    let i = 0;
+    for (const ownActive of ["yes", 1, null, {}, [true]]) {
+      g.write(g.repo, `src/malformed-${i}.js`, `export const m = ${i};\n`);
+      i += 1;
+      const h = offerHarness({ cwd: g.repo, env: g.env, entries: makeEntries({ ownActive }), answer: "No", head: (cwd) => g.git(cwd, "rev-parse", "HEAD") });
+      await h.start("resume");
+      await h.run("after malformed resume", []);
+      assert.deepEqual(h.calls.filter((c) => c.argv[0] === "check"), [], `ownActive ${JSON.stringify(ownActive)} counts as false`);
+      assert.deepEqual(h.asked, [], `ownActive ${JSON.stringify(ownActive)} asks nothing`);
+    }
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#801 (14): a change declined or judged before restore is not asked again after it", async () => {
+  for (const outcome of ["declined", "judged"]) {
+    const g = tempGitRepo(`tsp-801-t14-${outcome}-`);
+    try {
+      const entries = [];
+      const first = offerHarness({
+        cwd: g.repo, env: g.env, entries, answer: outcome === "declined" ? "No" : "Sí",
+        head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      });
+      await first.start("startup");
+      await first.handlers.before_agent_start?.({ type: "before_agent_start", messageType: "user", prompt: "edit own" }, first.ctx);
+      await first.handlers.tool_call?.({ type: "tool_call", toolName: "bash", toolCallId: "e1", input: { command: "echo edit > src/owned.js" } }, first.ctx);
+      g.write(g.repo, "src/owned.js", "export const o = 1;\n");
+      await first.handlers.tool_result?.({ type: "tool_result", toolName: "bash", toolCallId: "e1", input: { command: "echo edit > src/owned.js" }, isError: false, content: [] }, first.ctx);
+      await first.beforeSettle();
+      await first.handlers.agent_settled({ type: "agent_settled", aborted: false }, first.ctx);
+      assert.equal(first.asked.length, 1, `outcome=${outcome}: first turn asks`);
+      const restored = offerHarness({
+        cwd: g.repo, env: g.env, entries, answer: outcome === "declined" ? "No" : "Sí",
+        head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      });
+      await restored.start("resume");
+      await restored.run("after resume", []);
+      assert.deepEqual(restored.asked, [], `outcome=${outcome}: already answered change is not asked again`);
+      assert.deepEqual(restored.calls.filter((c) => c.argv[0] === "check"), [], `outcome=${outcome}: no check repeated after restore`);
+    } finally {
+      g.cleanup();
+    }
+  }
+});
+
 test("#801 review A: bare words and out-of-clone absolute paths do not claim; relative path segments do", async () => {
   const g = tempGitRepo("tsp-801-ra-");
   const w1 = join(g.base, "w1");
