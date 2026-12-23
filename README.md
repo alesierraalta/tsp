@@ -1394,7 +1394,12 @@ tree. A name that would mark source as a test does not shadow a manifest — `do
 file compose runs for tests, so it is the change, not a test. Every other YAML is not: a data file or a
 fixture that happens to end in `.yml` or `.yaml` ships nothing, and neither does a manifest quoted under
 `testdata/`, `docs/`, `examples/` or `samples/`, so the rule is the path and the extension alone never
-makes one production source. Out of scope, and answered "nothing to check" today: an executable with no
+makes one production source. A deleted or renamed production path is a change like an edit: a rename counts
+both its old and new names, and deleting only tests or documentation stays quiet. A changed gitlink
+(submodule) is not production source in the parent and owes no parent test; `tsp check` and `tsp findings
+coverage` report it once with a line naming the submodule and saying TSP must run inside it, plus the
+additive `submodules` JSON field, and the Pi extension notifies once per session for each submodule and
+state without offering a parent run. Out of scope, and answered "nothing to check" today: an executable with no
 extension (nothing here reads a shebang), a root `deployment.yaml` or `kustomization.yaml` outside those
 trees, Azure and Bitbucket pipelines, `.gitlab/ci/*.yml`, and a `Dockerfile`, `Makefile` or `Jenkinsfile`.
 

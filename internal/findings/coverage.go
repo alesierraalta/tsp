@@ -46,6 +46,7 @@ type CoverageAnswer struct {
 	Round            int      `json:"round,omitempty"`
 	UncoveredFiles   []string `json:"uncovered_files"`
 	UncommittedFiles []string `json:"uncommitted_files"`
+	Submodules       []string `json:"submodules,omitempty"`
 	Waiver           bool     `json:"waiver"`
 	WaiverReason     string   `json:"waiver_reason,omitempty"`
 	OptOut           bool     `json:"opt_out"`
@@ -65,6 +66,9 @@ func (a CoverageAnswer) Text() string {
 	}
 	if len(a.UncommittedFiles) > 0 {
 		fmt.Fprintf(&b, "uncommitted: %s\n", quotePaths(a.UncommittedFiles))
+	}
+	for _, sub := range a.Submodules {
+		fmt.Fprintf(&b, "submodule %s changed and is not covered in this repository: TSP must run inside it\n", sub)
 	}
 	if a.Waiver {
 		fmt.Fprintf(&b, "waiver: %s\n", a.WaiverReason)
@@ -166,25 +170,31 @@ func isAncestor(top, anc, desc string) bool {
 	return err == nil
 }
 
-// diffTree reads production path mode/oid pairs between two commits via git plumbing.
-func diffTreeWith(top, from, to string, runGit covGitFunc) (map[string]CoverageEntry, error) {
+// diffTree reads production path mode/oid pairs between two commits via git plumbing, and reports
+// changed gitlinks separately: they are not production source in the parent.
+func diffTreeDetailedWith(top, from, to string, runGit covGitFunc) (map[string]CoverageEntry, []string, error) {
 	out, err := runGit(top, "diff-tree", "-r", "--no-renames", "--raw", "-z", from, to)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	entries := map[string]CoverageEntry{}
+	subSet := map[string]bool{}
 	fields := strings.Split(out, "\x00")
 	for i := 0; i+1 < len(fields); i += 2 {
 		meta, path := fields[i], fields[i+1]
 		if path == "" || !strings.HasPrefix(meta, ":") {
 			continue
 		}
-		if !gate.IsProductionSource(path) {
-			continue
-		}
 		parts := strings.Fields(meta[1:])
 		if len(parts) < 5 {
-			return nil, fmt.Errorf("unexpected diff-tree record for %q", path)
+			return nil, nil, fmt.Errorf("unexpected diff-tree record for %q", path)
+		}
+		if parts[0] == gate.GitlinkMode || parts[1] == gate.GitlinkMode {
+			subSet[path] = true
+			continue
+		}
+		if !gate.IsProductionSource(path) {
+			continue
 		}
 		e := CoverageEntry{BaseMode: parts[0], HeadMode: parts[1], BaseOID: parts[2], HeadOID: parts[3]}
 		if e.BaseMode == "000000" {
@@ -195,7 +205,12 @@ func diffTreeWith(top, from, to string, runGit covGitFunc) (map[string]CoverageE
 		}
 		entries[path] = e
 	}
-	return entries, nil
+	return entries, sortedEntryKeys(subSet), nil
+}
+
+func diffTreeWith(top, from, to string, runGit covGitFunc) (map[string]CoverageEntry, error) {
+	entries, _, err := diffTreeDetailedWith(top, from, to, runGit)
+	return entries, err
 }
 
 func diffTree(top, from, to string) (map[string]CoverageEntry, error) {
@@ -297,30 +312,30 @@ func threeWayMatchesHeadCtx(ctx context.Context, top string, rec CoverageEntry, 
 	return merged.String() == curHead
 }
 
-func uncommittedProdFilesWith(top string, runGit covGitFunc) []string {
-	out, err := runGit(top, "-c", "core.quotepath=false", "status", "--porcelain", "-z", "-uall")
+func uncommittedWith(top string, runGit covGitFunc) ([]string, []string) {
+	out, err := runGit(top, "-c", "core.quotepath=false", "status", "--porcelain=v2", "-z", "--untracked-files=all", "--no-renames")
 	if err != nil || out == "" {
-		return []string{}
+		return []string{}, []string{}
+	}
+	changes := gate.ParsePorcelainChanges(out)
+	subSet := map[string]bool{}
+	for _, p := range changes.Submodules {
+		if p != "" {
+			subSet[p] = true
+		}
 	}
 	seen := map[string]bool{}
-	add := func(p string) {
-		if p != "" && gate.IsProductionSource(p) {
+	for _, p := range changes.Paths {
+		if p != "" && gate.IsProductionSource(p) && !subSet[p] {
 			seen[p] = true
 		}
 	}
-	fields := strings.Split(out, "\x00")
-	for i := 0; i < len(fields); i++ {
-		entry := fields[i]
-		if len(entry) < 4 {
-			continue
-		}
-		add(entry[3:])
-		if strings.ContainsAny(entry[:2], "RC") && i+1 < len(fields) {
-			i++
-			add(fields[i])
-		}
-	}
-	return sortedEntryKeys(seen)
+	return sortedEntryKeys(seen), sortedEntryKeys(subSet)
+}
+
+func uncommittedProdFilesWith(top string, runGit covGitFunc) []string {
+	files, _ := uncommittedWith(top, runGit)
+	return files
 }
 
 func captureBranchCoverage(top, commit, explicitBase string) (*CoverageRecord, error) {
@@ -550,7 +565,9 @@ func coverageForRefCtx(ctx context.Context, dir, branch, commitRef, explicitBase
 	}
 	top = strings.TrimSpace(top)
 	if isHead {
-		ans.UncommittedFiles = uncommittedProdFilesWith(top, runGit)
+		var uncommittedSubs []string
+		ans.UncommittedFiles, uncommittedSubs = uncommittedWith(top, runGit)
+		ans.Submodules = append(ans.Submodules, uncommittedSubs...)
 	}
 
 	gs, gateErr := check.ResolveGate(top, check.Deps{})
@@ -586,9 +603,18 @@ func coverageForRefCtx(ctx context.Context, dir, branch, commitRef, explicitBase
 	}
 	ans.MergeBase = mb
 
-	curDiff, err := diffTreeWith(top, mb, commitRef, runGit)
+	curDiff, committedSubs, err := diffTreeDetailedWith(top, mb, commitRef, runGit)
 	if err != nil {
 		return setUnknown("could not read the branch production diff: "+err.Error(), "fix the git error and run `tsp findings coverage --cwd "+shellQuote(dir)+"` again")
+	}
+	if len(committedSubs) > 0 {
+		subSet := map[string]bool{}
+		for _, sub := range append(ans.Submodules, committedSubs...) {
+			if sub != "" {
+				subSet[sub] = true
+			}
+		}
+		ans.Submodules = sortedEntryKeys(subSet)
 	}
 	curFiles := sortedEntryKeys(curDiff)
 	if len(curFiles) > 0 {

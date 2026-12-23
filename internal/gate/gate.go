@@ -223,26 +223,158 @@ func IsProductionSource(file string) bool {
 	return true
 }
 
-// ParsePorcelain reads `git status --porcelain -z -uall`: a rename or copy carries the old
-// path as the following field, which is skipped so the file counts once under its new name;
-// deletions have nothing on disk to bound to the session.
+// GitlinkMode is the mode git gives a submodule entry: the path holds another repository's commit.
+const GitlinkMode = "160000"
+
+// ChangeSet is the paths a git reading touched, split by what the readers need: all names, the
+// names that are gone from the tree, and changed gitlinks, which are never production source in
+// the parent but are still reported.
+type ChangeSet struct {
+	Paths      []string
+	Deleted    []string
+	Submodules []string
+}
+
+func (c *ChangeSet) add(path string, deleted, submodule bool) {
+	if path == "" {
+		return
+	}
+	c.Paths = append(c.Paths, path)
+	if deleted {
+		c.Deleted = append(c.Deleted, path)
+	}
+	if submodule {
+		c.Submodules = append(c.Submodules, path)
+	}
+}
+
+func isGitlinkMode(mode string) bool { return mode == GitlinkMode }
+
+// ParsePorcelain reads `git status --porcelain=v2 -z --untracked-files=all --no-renames`, and
+// accepts the v1 porcelain shape too. Deletions are changes, a rename or copy keeps both names,
+// and a gitlink entry is named as a submodule rather than ordinary source.
 func ParsePorcelain(raw string) []string {
+	paths := ParsePorcelainChanges(raw).Paths
+	if paths == nil {
+		return []string{}
+	}
+	return paths
+}
+
+// ParsePorcelainChanges is ParsePorcelain with the statuses readers need for deleted paths and
+// changed submodules.
+func ParsePorcelainChanges(raw string) ChangeSet {
+	var out ChangeSet
 	fields := strings.Split(raw, "\x00")
-	out := []string{}
 	for i := 0; i < len(fields); i++ {
 		entry := fields[i]
-		if len(entry) < 4 {
+		if len(entry) < 4 || strings.HasPrefix(entry, "# ") {
 			continue
 		}
-		status := entry[:2]
-		path := entry[3:]
-		if status[0] == 'R' || status[0] == 'C' {
+		switch entry[0] {
+		case '1':
+			parts := strings.SplitN(entry, " ", 9)
+			if len(parts) == 9 {
+				sub := parts[2]
+				submodule := strings.HasPrefix(sub, "S") || isGitlinkMode(parts[3]) || isGitlinkMode(parts[4]) || isGitlinkMode(parts[5])
+				out.add(parts[8], strings.ContainsRune(parts[1], 'D'), submodule)
+				continue
+			}
+		case '2':
+			parts := strings.SplitN(entry, " ", 10)
+			if len(parts) == 10 {
+				sub := parts[2]
+				submodule := strings.HasPrefix(sub, "S") || isGitlinkMode(parts[3]) || isGitlinkMode(parts[4]) || isGitlinkMode(parts[5])
+				dst := parts[9]
+				src := ""
+				if i+1 < len(fields) {
+					i++
+					src = fields[i]
+				}
+				out.add(dst, strings.ContainsRune(parts[1], 'D'), submodule)
+				out.add(src, parts[1] == "R" || strings.HasPrefix(parts[1], "R"), submodule)
+				continue
+			}
+		case 'u':
+			parts := strings.SplitN(entry, " ", 11)
+			if len(parts) == 11 {
+				submodule := strings.Contains(parts[2], "S") || isGitlinkMode(parts[3]) || isGitlinkMode(parts[4]) || isGitlinkMode(parts[5])
+				out.add(parts[10], strings.ContainsRune(parts[1], 'D'), submodule)
+				continue
+			}
+		case '?', '!':
+			path := entry[2:]
+			if strings.HasPrefix(entry, "?? ") || strings.HasPrefix(entry, "!! ") {
+				path = entry[3:]
+			}
+			out.add(path, false, false)
+			continue
+		}
+		status, path := entry[:2], entry[3:]
+		deleted := strings.ContainsRune(status, 'D')
+		out.add(path, deleted, false)
+		if (status[0] == 'R' || status[0] == 'C') && i+1 < len(fields) {
 			i++
+			out.add(fields[i], status[0] == 'R', false)
 		}
-		if strings.ContainsRune(status, 'D') {
-			continue
+	}
+	return out
+}
+
+var diffStatus = regexp.MustCompile(`^[A-Z][0-9]*$`)
+
+// ParseDiff reads a `git diff --raw -z --no-renames` listing and accepts the name-status and
+// name-only fixtures older callers use. A gitlink is extracted before the production-source test:
+// it is not source in the parent, but a changed submodule is reported.
+func ParseDiff(raw string) ChangeSet {
+	var out ChangeSet
+	fields := strings.Split(raw, "\x00")
+	if len(fields) > 0 && strings.HasPrefix(fields[0], ":") {
+		for i := 0; i+1 < len(fields); {
+			meta, first := fields[i], fields[i+1]
+			i += 2
+			parts := strings.Fields(strings.TrimPrefix(meta, ":"))
+			if len(parts) < 5 {
+				continue
+			}
+			status := parts[4]
+			submodule := isGitlinkMode(parts[0]) || isGitlinkMode(parts[1])
+			if strings.HasPrefix(status, "R") || strings.HasPrefix(status, "C") {
+				if i < len(fields) {
+					dst := fields[i]
+					i++
+					out.add(first, strings.HasPrefix(status, "R"), submodule)
+					out.add(dst, strings.ContainsRune(status, 'D'), submodule)
+				}
+				continue
+			}
+			out.add(first, strings.ContainsRune(status, 'D'), submodule)
 		}
-		out = append(out, path)
+		return out
+	}
+	nameStatus := len(fields) > 0 && diffStatus.MatchString(fields[0])
+	if nameStatus {
+		for i := 0; i+1 < len(fields); {
+			status, path := fields[i], fields[i+1]
+			i += 2
+			if status == "" {
+				continue
+			}
+			if (strings.HasPrefix(status, "R") || strings.HasPrefix(status, "C")) && i < len(fields) {
+				dst := fields[i]
+				i++
+				out.add(path, strings.HasPrefix(status, "R"), false)
+				out.add(dst, false, false)
+				continue
+			}
+			out.add(path, strings.ContainsRune(status, 'D'), false)
+		}
+		return out
+	}
+	for _, path := range fields {
+		if path != "" {
+			out.add(path, false, false)
+		}
 	}
 	return out
 }

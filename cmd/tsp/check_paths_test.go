@@ -128,10 +128,13 @@ func TestCheckPathsAcceptsADeletedTrackedFile(t *testing.T) {
 	if strings.Contains(out+errOut, "neither a file nor a changed path") {
 		t.Fatalf("a deleted tracked file is a changed path and must not be refused:\n%s\n%s", out, errOut)
 	}
-	// The deletion alone owes no test, and the guard must not turn that quiet answer into a refusal.
+	// The deletion alone also owes a test: it is a changed production source, not quiet.
 	quiet, out, errOut := runCheckCapturing(t, "--cwd", dir, "--paths", "a.go")
-	if quiet != 0 || !strings.Contains(out, "no production source in the named paths is changed") {
-		t.Fatalf("code=%d stdout=%q stderr=%q", quiet, out, errOut)
+	if quiet != 1 || !strings.Contains(out, "a.go") || !strings.Contains(out, "no test was added or changed with it") {
+		t.Fatalf("a deleted production file owes a test: code=%d stdout=%q stderr=%q", quiet, out, errOut)
+	}
+	if strings.Contains(out, "no production source in the named paths is changed") {
+		t.Fatalf("the deleted path must be answered as changed, not as nothing to check:\n%s", out)
 	}
 }
 

@@ -2734,7 +2734,13 @@ export interface OfferOptions {
 }
 
 /** One reading of the working tree: the commit at its head, optional branch name, and a digest per file changed. */
-export interface RepoSnapshot { head: string; branch?: string; files: ReadonlyMap<string, string> }
+export interface RepoSnapshot {
+  head: string;
+  branch?: string;
+  files: ReadonlyMap<string, string>;
+  /** Changed gitlinks: path -> the submodule state git reports, when the path is a submodule. */
+  submodules?: ReadonlyMap<string, string>;
+}
 
 /** One linked worktree of the clone, as `git worktree list --porcelain` reports it. */
 export interface WorktreeInfo { path: string; prunable: boolean }
@@ -2747,6 +2753,8 @@ export interface WorktreeInfo { path: string; prunable: boolean }
 export interface RepoProbe {
   state(cwd: string, opts?: { timeoutMs?: number; isRoot?: boolean }): RepoSnapshot | undefined;
   committed(cwd: string, from: string, to: string): readonly string[];
+  /** Committed changes with gitlink metadata when the probe can supply it; paths alone otherwise. */
+  committedChanges?(cwd: string, from: string, to: string): readonly { path: string; submodule?: string }[];
   /** Puts each path back as HEAD holds it (moving one HEAD lacks to backup); returns restored paths or structured result. */
   restore?(cwd: string, paths: readonly string[]): readonly string[] | RestoreResult;
   /** The worktree root that holds a directory, or undefined outside any repository. */
@@ -3104,7 +3112,10 @@ function committedFileDigest(root: string, head: string, path: string): string |
     });
     return createHash("sha1").update(out).digest("hex");
   } catch {
-    return undefined;
+    // A path absent from the commit is a deleted file, whose snapshot digest is "". An unanswered
+    // ls-tree stays undefined so an unreadable repository stays conservative.
+    const listed = gitOut(root, ["ls-tree", "-z", head, "--", path], WORKTREE_PROBE_TIMEOUT_MS);
+    return listed === "" ? "" : undefined;
   }
 }
 
@@ -3125,9 +3136,10 @@ export const repoProbe: RepoProbe = {
     const prefix = opts?.isRoot ? "" : gitOut(cwd, ["rev-parse", "--show-prefix"], timeoutMs);
     if (prefix === undefined) return undefined;
     const trimmedPrefix = prefix.trim();
-    const out = gitOut(cwd, ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"], timeoutMs);
+    const out = gitOut(cwd, ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--no-renames"], timeoutMs);
     if (out === undefined) return undefined;
     const files = new Map<string, string>();
+    const submodules = new Map<string, string>();
     let head = "";
     let branch: string | undefined;
     const parts = out.split("\0");
@@ -3147,12 +3159,23 @@ export const repoProbe: RepoProbe = {
       if (entry.startsWith("# ")) continue;
       let relPath: string | undefined;
       let sourcePath: string | undefined;
+      let subState: string | undefined;
       if (entry.startsWith("1 ")) {
         relPath = afterFields(entry, 8);
+        const cols = entry.split(" ");
+        const sub = cols[2] ?? "";
+        if (sub.startsWith("S") || cols[3] === "160000" || cols[4] === "160000" || cols[5] === "160000") {
+          subState = cols.slice(1, 8).join("|");
+        }
       } else if (entry.startsWith("2 ")) {
         relPath = afterFields(entry, 9);
         const src = parts[++i];
         const statusCode = entry.slice(2, 4);
+        const cols = entry.split(" ");
+        const sub = cols[2] ?? "";
+        if (sub.startsWith("S") || cols[3] === "160000" || cols[4] === "160000" || cols[5] === "160000") {
+          subState = cols.slice(1, 9).join("|");
+        }
         if (src !== undefined && src !== "" && (entry.includes(" R") || statusCode.includes("R"))) {
           sourcePath = cwdPath(trimmedPrefix, src);
         }
@@ -3161,20 +3184,41 @@ export const repoProbe: RepoProbe = {
       } else if (entry.startsWith("? ")) {
         relPath = entry.slice(2);
       }
+      let path: string | undefined;
       if (relPath !== undefined) {
-        const path = cwdPath(trimmedPrefix, relPath);
+        path = cwdPath(trimmedPrefix, relPath);
         if (path !== undefined) files.set(path, digest(join(cwd, path)));
       }
       if (sourcePath !== undefined) files.set(sourcePath, digest(join(cwd, sourcePath)));
+      if (subState !== undefined) {
+        if (path !== undefined) submodules.set(path, subState);
+        if (sourcePath !== undefined) submodules.set(sourcePath, subState);
+      }
     }
-    return { head, ...(branch === undefined ? {} : { branch }), files };
+    return { head, ...(branch === undefined ? {} : { branch }), files, ...(submodules.size === 0 ? {} : { submodules }) };
   },
   committed(cwd, from, to) {
     // -z keeps paths raw: without it git quotes non-ASCII or special names ("src/\303\261.js"), and the trailing
     // quote defeats the end-anchored source-extension check, silently adopting the commit as docs-only.
-    const out = gitOut(cwd, ["diff", "--name-only", "-z", "--relative", `${from}..${to}`]);
+    const out = gitOut(cwd, ["diff", "--name-only", "-z", "--relative", "--no-renames", `${from}..${to}`]);
     if (out === undefined) return [];
     return out.split("\0").filter((path) => path !== "");
+  },
+  committedChanges(cwd, from, to) {
+    const out = gitOut(cwd, ["diff", "--raw", "-z", "--relative", "--no-renames", `${from}..${to}`]);
+    if (out === undefined) return [];
+    const parts = out.split("\0");
+    const changes: { path: string; submodule?: string }[] = [];
+    for (let i = 0; i + 1 < parts.length; i += 2) {
+      const meta = parts[i];
+      const path = parts[i + 1];
+      if (meta === undefined || !meta.startsWith(":") || path === undefined || path === "") continue;
+      const fields = meta.slice(1).split(" ");
+      if (fields.length < 5) continue;
+      if (fields[0] === "160000" || fields[1] === "160000") changes.push({ path, submodule: fields.slice(0, 5).join("|") });
+      else changes.push({ path });
+    }
+    return changes;
   },
   restore(cwd, paths) {
     const done: string[] = [];
@@ -3369,6 +3413,7 @@ interface BranchState {
   baselineHead?: string;
   baselineCommitted?: string;
   baselineFiles?: Record<string, string>;
+  baselineSubmodules?: Record<string, string>;
   lastJudged?: string;
   lastJudgedCommitted?: string;
   hasRun?: boolean;
@@ -3401,6 +3446,7 @@ interface OfferState {
   pendingCommit?: string; // the refusal a verified run's record answered, whose commit request waits for a turn of its own
   delegated?: string[]; // the delegated children whose TSP run this branch already offered feedback for (#681)
   claimed?: string[]; // sibling worktree roots this session worked in (#801)
+  ownActive?: boolean; // own checkout unlocked by a write-capable tool call (#801)
   legacyRan?: boolean; // carried only when migrating an older state that had `ran: true` without `worktrees`
   legacyDeclined?: string[]; // carried only when migrating an older state that had `declined` without `worktrees`
 }
@@ -3774,6 +3820,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   let ownActive = false; // own checkout counts once a write-capable tool call succeeds or claimed state is restored (#801)
   type SkipReason = "cap" | "budget";
   let skippedNoticeSent = false; // at most one session notice about unread worktrees (#793)
+  const submoduleNotified = new Set<string>(); // changed submodule + state already reported this session
   const skippedPreexisting = new Set<string>(); // canonical paths that existed at baseline time but could not be read yet
   const skippedAtLimit = new Map<string, Set<SkipReason>>(); // canonical paths skipped by cap/budget/timeout during openTurn
   const lastReadSeq = new Map<string, number>(); // canonical path -> monotonic sequence when last attempted (#793)
@@ -3909,7 +3956,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   // The decisions live on the session branch, so a reload, a resume and a fork rebuild them instead of forgetting them.
   const persist = () => pi.appendEntry(STATE_TYPE, {
     worktrees: serializeWorktrees(),
-    claimed: [...claimed],
+    claimed: [...claimed], ownActive,
     lastFix, pending, recordNudged, own, loop, continues, cap: loopCap, commitPending, committedTests,
     continued, decision, pendingReturn, pendingClosing, pendingCommit, delegated,
     ...(legacyRan ? { legacyRan: true } : {}),
@@ -3973,6 +4020,13 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
               if (typeof bsObj.baselineHead === "string") bs.baselineHead = bsObj.baselineHead;
               if (typeof bsObj.baselineCommitted === "string") bs.baselineCommitted = bsObj.baselineCommitted;
               if (Object.keys(baselineFiles).length > 0 || bsObj.baselineFiles !== undefined) bs.baselineFiles = baselineFiles;
+              const baselineSubmodules: Record<string, string> = {};
+              if (bsObj.baselineSubmodules !== null && typeof bsObj.baselineSubmodules === "object" && !Array.isArray(bsObj.baselineSubmodules)) {
+                for (const [sp, ss] of Object.entries(bsObj.baselineSubmodules as Record<string, unknown>)) {
+                  if (typeof ss === "string") baselineSubmodules[sp] = ss;
+                }
+              }
+              if (Object.keys(baselineSubmodules).length > 0 || bsObj.baselineSubmodules !== undefined) bs.baselineSubmodules = baselineSubmodules;
               if (typeof bsObj.lastJudged === "string") bs.lastJudged = bsObj.lastJudged;
               if (typeof bsObj.lastJudgedCommitted === "string") bs.lastJudgedCommitted = bsObj.lastJudgedCommitted;
               if (bsObj.hasRun === true) bs.hasRun = true;
@@ -4039,7 +4093,9 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       if (sent !== null && typeof sent === "object" && typeof sent.prompt === "string" && (sent.kind === "feedback" || sent.kind === "fix" || sent.kind === "round" || sent.kind === "commit")) {
         own = { prompt: sent.prompt, kind: sent.kind };
       }
-      if (claimed.size > 0) ownActive = true;
+      if (Object.prototype.hasOwnProperty.call(s, "ownActive")) {
+        if (s.ownActive === true) ownActive = true;
+      } else if (claimed.size > 0) ownActive = true;
       if (anyOwedInState() && decision === undefined) decision = "owed";
     } catch {
       // State an older version wrote, or that a broken write left behind, is ignored: it never fails a session.
@@ -4093,6 +4149,10 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     ctx.ui.notify(notice(`tsp: skipped ${count} ${noun} due to ${formatSkippedReason(byCap, byBudget)}; will check again on the next turn`), "info");
   };
   const snapshotToObj = (files: ReadonlyMap<string, string>): Record<string, string> => Object.fromEntries(files);
+  const setBaselineSubmodules = (bs: BranchState, snap: RepoSnapshot) => {
+    if (snap.submodules !== undefined && snap.submodules.size > 0) bs.baselineSubmodules = Object.fromEntries(snap.submodules);
+    else delete bs.baselineSubmodules;
+  };
   const recordBaseline = (root: string, snap: RepoSnapshot) => {
     const key = canonicalRoot(root);
     const branch = snap.branch ?? "";
@@ -4100,6 +4160,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     if (bs.baselineHead !== undefined && bs.baselineFiles !== undefined) return bs;
     bs.baselineHead = snap.head;
     bs.baselineFiles = snapshotToObj(snap.files);
+    setBaselineSubmodules(bs, snap);
     if (legacyRan && bs.hasRun !== true && bs.lastJudged === undefined) bs.legacyBaseline = true;
     knownWorktrees.add(key);
     return bs;
@@ -4114,13 +4175,20 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     bs.baselineHead = snap.head;
     bs.baselineCommitted = cKey;
     bs.baselineFiles = snapshotToObj(snap.files);
+    setBaselineSubmodules(bs, snap);
     bs.legacyBaseline = false;
     knownWorktrees.add(canonicalRoot(root));
     return { bs, cKey, uKey, contentKey: makeContentKey(cKey, uKey) };
   };
   const snapshotFromBaseline = (bs: BranchState): RepoSnapshot | undefined => {
     if (bs.baselineHead === undefined && bs.baselineFiles === undefined) return undefined;
-    return { head: bs.baselineHead ?? "", files: new Map(Object.entries(bs.baselineFiles ?? {})) };
+    const submodules = bs.baselineSubmodules !== undefined && Object.keys(bs.baselineSubmodules).length > 0
+      ? new Map(Object.entries(bs.baselineSubmodules)) : undefined;
+    return {
+      head: bs.baselineHead ?? "",
+      files: new Map(Object.entries(bs.baselineFiles ?? {})),
+      ...(submodules === undefined ? {} : { submodules }),
+    };
   };
   const rememberSiblings = (roots: readonly string[]) => {
     for (const root of roots) {
@@ -4505,9 +4573,17 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     groups: Map<string, { since: string; files: Set<string>; snap?: RepoSnapshot; committedChanged: boolean; uncommittedChanged: boolean; committedKey: string; uncommittedKey: string }>;
     skipped: SkippedSummary;
     snaps: Map<string, RepoSnapshot>;
+    submodules: Map<string, Map<string, string>>;
   }
   const collectByRoot = (of: Turn): CollectedTurn => {
     const groups = new Map<string, { since: string; files: Set<string>; snap?: RepoSnapshot; committedChanged: boolean; uncommittedChanged: boolean; committedKey: string; uncommittedKey: string }>();
+    const submodules = new Map<string, Map<string, string>>();
+    const addSubmodule = (root: string, path: string, state: string) => {
+      if (path === "" || state === "") return;
+      let seenSubs = submodules.get(root);
+      if (seenSubs === undefined) { seenSubs = new Map(); submodules.set(root, seenSubs); }
+      seenSubs.set(path, state);
+    };
     const skippedRoots = new Set<string>();
     let byCap = false;
     let byBudget = false;
@@ -4648,12 +4724,22 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       const bs = getBranchState(root, branch);
       const uKey = uncommittedProdKey(now.files);
       const cChanged = snapshot.head !== "" && now.head !== "" && now.head !== snapshot.head;
+      let submodulesChanged = false;
+      if (now.submodules !== undefined) {
+        for (const [path, state] of now.submodules) {
+          if (snapshot.submodules?.get(path) !== state) {
+            submodulesChanged = true;
+            addSubmodule(root, path, state);
+          }
+        }
+      }
+      if (submodulesChanged) setBaselineSubmodules(bs, now);
       // Fast path: when HEAD did not change and no uncommitted file changed, skip git diff / merge-base completely.
       let uncommittedChanged = false;
       for (const [path, hash] of now.files) {
         if (snapshot.files.get(path) !== hash) { uncommittedChanged = true; break; }
       }
-      if (!cChanged && !uncommittedChanged) return;
+      if (!cChanged && !uncommittedChanged && !submodulesChanged) return;
       const cKey = cChanged ? readCommittedKey(root, now.head) : (bs.baselineCommitted ?? (now.head !== "" ? `head:${now.head}` : ""));
       // Uncommitted diffs against baseline snapshot.
       if (uncommittedChanged) {
@@ -4669,30 +4755,40 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         const sameAsJudged = bs.lastJudgedCommitted !== undefined && cKey !== "" && cKey === bs.lastJudgedCommitted;
         const sameAsBaseline = bs.baselineCommitted !== undefined && cKey !== "" && cKey === bs.baselineCommitted;
         if (!sameAsJudged && !sameAsBaseline) {
-          const committedPaths = probe.committed(root, snapshot.head, now.head);
+          const committedInfo = probe.committedChanges?.(root, snapshot.head, now.head);
+          const committedPaths = committedInfo === undefined
+            ? probe.committed(root, snapshot.head, now.head)
+            : committedInfo.map((change) => change.path);
+          const committedSubs = new Map<string, string>();
+          for (const change of committedInfo ?? []) if (change.submodule !== undefined) committedSubs.set(change.path, change.submodule);
           if (committedIsDeclinedBytes(bs, root, snapshot.head, now.head, committedPaths)) {
             // The commit carries exactly the bytes this branch declined as uncommitted on the same base: the
             // human already answered No to them, so adopt the commit as the baseline instead of asking again.
             bs.baselineHead = now.head;
             bs.baselineCommitted = cKey;
+            setBaselineSubmodules(bs, now);
           } else {
             // #757: a merge or pull brings commits the user did not make; only offer the paths that are
             // the session's own change (conflict resolutions, the user's commits around the merge).
             const offeredPaths = offeredCommittedPaths(root, snapshot.head, now.head, committedPaths);
             for (const path of offeredPaths) {
               add(root, snapshot.head, path, { snap: now, committed: true, committedKey: cKey, uncommittedKey: uKey });
+              const subState = committedSubs.get(path);
+              if (subState !== undefined) addSubmodule(root, path, subState);
             }
-            if (!offeredPaths.some(isSourcePath)) {
+            if (!offeredPaths.some((path) => isSourcePath(path) && !committedSubs.has(path))) {
               // The commit(s) changed no production source (docs, config only, or code merged in from
               // another branch): they owe nothing, and adopting them as the baseline keeps idle turns
               // after them from re-reading the diff on every turn.
               bs.baselineHead = now.head;
               bs.baselineCommitted = cKey;
+              setBaselineSubmodules(bs, now);
             }
           }
         } else {
           bs.baselineHead = now.head;
           bs.baselineCommitted = cKey;
+          setBaselineSubmodules(bs, now);
         }
       }
     };
@@ -4783,11 +4879,28 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       const cKey = readCommittedKey(root, snap?.head ?? since);
       add(root, since, path, { snap, uncommitted: true, committedKey: cKey, uncommittedKey: uncommittedKeyFor(snap, [path]) });
     }
-    return { groups, skipped: { count: skippedRoots.size, byCap, byBudget }, snaps };
+    return { groups, skipped: { count: skippedRoots.size, byCap, byBudget }, snaps, submodules };
   };
   /** The groups that hold at least one path the filter keeps, ready for one check per root. */
   const rootChanges = (groups: CollectedTurn["groups"], keep: (path: string) => boolean): RootChanges[] =>
     [...groups].map(([root, group]) => ({ root, since: group.since, files: [...group.files].filter(keep) })).filter((group) => group.files.length > 0);
+  const sourceGroupsFor = (collected: CollectedTurn, groups: CollectedTurn["groups"]): RootChanges[] =>
+    rootChanges(groups, isSourcePath).map((group) => {
+      const subs = collected.submodules.get(group.root);
+      if (subs === undefined || subs.size === 0) return group;
+      return { ...group, files: group.files.filter((path) => !subs.has(path)) };
+    }).filter((group) => group.files.length > 0);
+  const notifyChangedSubmodules = (ctx: ExtensionContext, collected: CollectedTurn): void => {
+    if (!ctx.hasUI) return;
+    for (const [root, subs] of collected.submodules) {
+      for (const [path, state] of subs) {
+        const key = `${canonicalRoot(root)}\0${path}\0${state}`;
+        if (submoduleNotified.has(key)) continue;
+        submoduleNotified.add(key);
+        ctx.ui.notify(notice(`tsp: submodule ${path} changed and is not covered in this repository: TSP must run inside it`), "warning");
+      }
+    }
+  };
   /** Where the loop judges this turn: the session's own root when it changed, else the root that changed most. */
   const reviewRoot = (of: Turn | undefined, groups: CollectedTurn["groups"], fallback: string): string => {
     if (of === undefined) return fallback;
@@ -4896,7 +5009,10 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       if (runId === undefined) { runId = mintRunId(); offer = pendingOffer ?? "none"; pendingOffer = undefined; }
     }
     if (!event.isError && submitsFeedback(event.toolName, event.input, event.content)) feedbackGiven = true;
-    if (!event.isError && typeof event.toolName === "string" && event.toolName !== "" && !isReadOnlyTool(event.toolName)) ownActive = true;
+    if (!event.isError && typeof event.toolName === "string" && event.toolName !== "" && !isReadOnlyTool(event.toolName) && !ownActive) {
+      ownActive = true;
+      persist();
+    }
     const path = (event.input as { path?: unknown }).path;
     if ((event.toolName === "edit" || event.toolName === "write") && !event.isError && typeof path === "string") {
       edited.add(path);
@@ -4924,7 +5040,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     if (ctx.hasUI || child || continued || feedbackRun || fixRun || tspRun || optedOut(ctx.cwd)) return;
     if (turn === undefined) return;
     const collected = collectByRoot(turn);
-    const groups = rootChanges(collected.groups, isSourcePath);
+    const groups = sourceGroupsFor(collected, collected.groups);
     if (groups.length === 0) return;
     // After a run in a worktree, uncommitted-only edits do not re-trigger the headless continuation.
     const eligible = groups.filter((g) => {
@@ -5013,6 +5129,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       bs.baselineHead = snap.head;
       bs.baselineCommitted = committedKey;
       bs.baselineFiles = snapshotToObj(snap.files);
+      setBaselineSubmodules(bs, snap);
     } else if (committedKey !== "") {
       bs.baselineCommitted = committedKey;
     }
@@ -5199,6 +5316,9 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     // turn settles.
     if (child && tspRun && !delegatedSaid && !event.aborted && !optedOut(ctx.cwd)) delegatedSaid = recordDelegatedRun(env, sessionIdOf(ctx), ctx.cwd, runId);
     if (event.aborted || child || optedOut(ctx.cwd)) { pending = ""; return; }
+    notifyChangedSubmodules(ctx, collected);
+    // A submodule change adopts its new baseline above: save it so a restore does not report the same state again.
+    if (collected.submodules.size > 0) persist();
     // A run this session delegated to a child Pi is not this session's run — the child ran and booked it in its own
     // worktree — but the human still owes it one feedback report, and the child left one record saying so. Looking for
     // it consumes nothing: the record is dropped only once the request has actually gone out, so a headless settle
@@ -5460,7 +5580,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     // The offer is a question: only a human can answer it, so a session without a UI stops here.
     if (!ctx.hasUI) { pending = ""; return; }
     // Check if any worktree that had a previous run now has uncommitted-only production edits -> status line only (Req 4).
-    const sourceGroupsAll = rootChanges(groups, isSourcePath);
+    const sourceGroupsAll = sourceGroupsFor(collected, groups);
     if (sourceGroupsAll.length === 0) {
       // Check if an owed state reverted to clean or if any worktree still has uncommitted prod edits after a run.
       let owedUncommitted = false;
@@ -5673,6 +5793,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         wtBs.baselineHead = postSnap.head;
         if (wtCommittedChanged) wtBs.baselineCommitted = wtCommittedKey;
         else wtBs.baselineFiles = snapshotToObj(postSnap.files);
+        setBaselineSubmodules(wtBs, postSnap);
       }
       decision = (showOwedOnly || anyOwedInState()) ? "owed" : undefined; // the human answered: nothing is owed until the next change
       persist();
