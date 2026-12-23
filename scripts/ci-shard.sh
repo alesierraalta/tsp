@@ -83,6 +83,12 @@ weight() {
   echo "${WEIGHTS[$1]:-1}"
 }
 
+# Exact whole-line membership without a pipe: under `set -o pipefail`, `printf ... | grep -q`
+# fails with SIGPIPE when grep exits early on a list larger than the pipe buffer.
+has_line() {
+  grep -qxF -e "$2" <<< "$1"
+}
+
 usage() {
   echo "usage: $0 packages <index> <total> | bench-run <index> <total> |" >&2
   echo "       slice-run <package> <index> <total> |" >&2
@@ -242,7 +248,7 @@ bench_assign() {
   cases=$(own_history_ids)
   unknown=$(unknown_weight)
   for id in "${!CASE_SECONDS[@]}"; do
-    if ! printf '%s\n' "$cases" | grep -qxF -e "$id"; then
+    if ! has_line "$cases" "$id"; then
       echo "ci-shard: CASE_SECONDS names $id, which $OWN_HISTORY_CASES/$OWN_HISTORY_GLOB does not hold:" >&2
       stale=1
     fi
@@ -388,7 +394,7 @@ bench_run() {
     echo "ci-shard: go test -list printed no test for $BENCH" >&2
     return 1
   fi
-  if ! printf '%s\n' "$names" | grep -qxF -e "$OWN_HISTORY_TEST"; then
+  if ! has_line "$names" "$OWN_HISTORY_TEST"; then
     echo "ci-shard: $BENCH no longer runs $OWN_HISTORY_TEST, whose cases own cells 0-$((OWN_HISTORY_CELLS - 1))" >&2
     return 1
   fi
@@ -418,7 +424,7 @@ bench_run() {
 verify_packages() {
   local total=$1 full expected actual missing extra duplicates
   if ! full=$(go_list); then return 1; fi
-  if ! printf '%s\n' "$full" | grep -qxF "$BENCH" || ! printf '%s\n' "$full" | grep -qxF "$TSP"; then
+  if ! has_line "$full" "$BENCH" || ! has_line "$full" "$TSP"; then
     echo "ci-shard: $BENCH or $TSP is not in go list ./...: their slices would cover nothing" >&2
     return 1
   fi
@@ -474,7 +480,7 @@ verify_bench() {
     printf '  %s\n' "$unaccounted" >&2
     return 1
   fi
-  if ! printf '%s\n' "$names" | grep -qxF -e "$OWN_HISTORY_TEST"; then
+  if ! has_line "$names" "$OWN_HISTORY_TEST"; then
     echo "ci-shard: $OWN_HISTORY_TEST is not among the tests go test -list prints for $BENCH:" >&2
     echo "  it is the test whose $OWN_HISTORY_CELLS cells this split reserves; fix the name or the cells" >&2
     return 1
@@ -614,55 +620,57 @@ is_cell() {
   }
 }
 
-case "${1:-}" in
-  packages)
-    [ "$#" -eq 3 ] || usage
-    is_count "$2" && is_count "$3" || usage
-    [ "$3" -gt 0 ] || usage
-    is_cell "$2" "$3" || exit 2
-    shard_packages "$2" "$3"
-    ;;
-  bench-run)
-    [ "$#" -eq 3 ] || usage
-    is_count "$2" && is_count "$3" || usage
-    [ "$3" -gt 0 ] || usage
-    is_cell "$2" "$3" || exit 2
-    bench_run "$2" "$3"
-    ;;
-  verify-packages)
-    [ "$#" -eq 2 ] || usage
-    is_count "$2" && [ "$2" -gt 0 ] || usage
-    verify_packages "$2"
-    ;;
-  verify-bench)
-    [ "$#" -eq 2 ] || usage
-    is_count "$2" && [ "$2" -gt 0 ] || usage
-    verify_bench "$2"
-    ;;
-  slice-run)
-    [ "$#" -eq 4 ] || usage
-    is_count "$3" && is_count "$4" || usage
-    [ "$4" -gt 0 ] || usage
-    is_cell "$3" "$4" || exit 2
-    slice_run "$2" "$3" "$4"
-    ;;
-  verify-slice)
-    [ "$#" -eq 3 ] || usage
-    is_count "$3" && [ "$3" -gt 0 ] || usage
-    verify_slice "$2" "$3"
-    ;;
-  verify)
-    [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || usage
-    is_count "$2" && [ "$2" -gt 0 ] || usage
-    is_count "$3" && [ "$3" -gt 0 ] || usage
-    if [ "$#" -eq 4 ]; then
-      is_count "$4" && [ "$4" -gt 0 ] || usage
-      verify "$2" "$3" "$4"
-    else
-      verify "$2" "$3"
-    fi
-    ;;
-  *)
-    usage
-    ;;
-esac
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  case "${1:-}" in
+    packages)
+      [ "$#" -eq 3 ] || usage
+      is_count "$2" && is_count "$3" || usage
+      [ "$3" -gt 0 ] || usage
+      is_cell "$2" "$3" || exit 2
+      shard_packages "$2" "$3"
+      ;;
+    bench-run)
+      [ "$#" -eq 3 ] || usage
+      is_count "$2" && is_count "$3" || usage
+      [ "$3" -gt 0 ] || usage
+      is_cell "$2" "$3" || exit 2
+      bench_run "$2" "$3"
+      ;;
+    verify-packages)
+      [ "$#" -eq 2 ] || usage
+      is_count "$2" && [ "$2" -gt 0 ] || usage
+      verify_packages "$2"
+      ;;
+    verify-bench)
+      [ "$#" -eq 2 ] || usage
+      is_count "$2" && [ "$2" -gt 0 ] || usage
+      verify_bench "$2"
+      ;;
+    slice-run)
+      [ "$#" -eq 4 ] || usage
+      is_count "$3" && is_count "$4" || usage
+      [ "$4" -gt 0 ] || usage
+      is_cell "$3" "$4" || exit 2
+      slice_run "$2" "$3" "$4"
+      ;;
+    verify-slice)
+      [ "$#" -eq 3 ] || usage
+      is_count "$3" && [ "$3" -gt 0 ] || usage
+      verify_slice "$2" "$3"
+      ;;
+    verify)
+      [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || usage
+      is_count "$2" && [ "$2" -gt 0 ] || usage
+      is_count "$3" && [ "$3" -gt 0 ] || usage
+      if [ "$#" -eq 4 ]; then
+        is_count "$4" && [ "$4" -gt 0 ] || usage
+        verify "$2" "$3" "$4"
+      else
+        verify "$2" "$3"
+      fi
+      ;;
+    *)
+      usage
+      ;;
+  esac
+fi

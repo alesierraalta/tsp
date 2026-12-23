@@ -56,6 +56,10 @@ jobs:
       # run that verified less than it claims.
       - name: test pi extension
         run: node --test assets/hosts/pi/tsp.test.mjs
+      # scripts/ci-shard.sh runs under `set -euo pipefail`; exercise its real has_line helper on a
+      # list over the pipe buffer so an early grep exit cannot break membership checks.
+      - name: test ci-shard
+        run: ./scripts/ci-shard-test.sh
 
   # `go test ./...` is 88-93% of a round (#379), so the suite runs as a matrix of cells instead of one
   # step. scripts/ci-shard.sh owns the split: the same tree always yields the same cells, and every
