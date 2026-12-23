@@ -83,6 +83,12 @@ weight() {
   echo "${WEIGHTS[$1]:-1}"
 }
 
+# Exact whole-line membership without a pipe: under `set -o pipefail`, `printf ... | grep -q`
+# fails with SIGPIPE when grep exits early on a list larger than the pipe buffer.
+has_line() {
+  grep -qxF -e "$2" <<< "$1"
+}
+
 usage() {
   echo "usage: $0 packages <index> <total> | bench-run <index> <total> |" >&2
   echo "       slice-run <package> <index> <total> |" >&2
@@ -242,7 +248,7 @@ bench_assign() {
   cases=$(own_history_ids)
   unknown=$(unknown_weight)
   for id in "${!CASE_SECONDS[@]}"; do
-    if ! printf '%s\n' "$cases" | grep -qxF -e "$id"; then
+    if ! has_line "$cases" "$id"; then
       echo "ci-shard: CASE_SECONDS names $id, which $OWN_HISTORY_CASES/$OWN_HISTORY_GLOB does not hold:" >&2
       stale=1
     fi
@@ -388,7 +394,7 @@ bench_run() {
     echo "ci-shard: go test -list printed no test for $BENCH" >&2
     return 1
   fi
-  if ! printf '%s\n' "$names" | grep -qxF -e "$OWN_HISTORY_TEST"; then
+  if ! has_line "$names" "$OWN_HISTORY_TEST"; then
     echo "ci-shard: $BENCH no longer runs $OWN_HISTORY_TEST, whose cases own cells 0-$((OWN_HISTORY_CELLS - 1))" >&2
     return 1
   fi
@@ -418,7 +424,7 @@ bench_run() {
 verify_packages() {
   local total=$1 full expected actual missing extra duplicates
   if ! full=$(go_list); then return 1; fi
-  if ! printf '%s\n' "$full" | grep -qxF "$BENCH" || ! printf '%s\n' "$full" | grep -qxF "$TSP"; then
+  if ! has_line "$full" "$BENCH" || ! has_line "$full" "$TSP"; then
     echo "ci-shard: $BENCH or $TSP is not in go list ./...: their slices would cover nothing" >&2
     return 1
   fi
@@ -456,11 +462,10 @@ verify_packages() {
   echo "ci-shard: $total package shards partition all $(printf '%s\n' "$actual" | wc -l) packages of go list ./... less $BENCH and $TSP" >&2
 }
 
-verify_bench() {
-  local total=$1 raw names ids planned assignment i cell expected actual missing extra duplicates unaccounted
-  local count subs ids_count secs name unknown
+bench_suite_names() {
+  local raw names unaccounted
   if ! raw=$(suite_raw "$BENCH"); then return 1; fi
-  names=$(printf '%s\n' "$raw" | awk -v rule="$TEST_NAME" '$0 ~ rule' | LC_ALL=C sort)
+  names=$(printf '%s\n' "$raw" | awk -v rule="$TEST_NAME" '$0 ~ rule' | LC_ALL=C sort) || return 1
   if [ -z "$names" ]; then
     echo "ci-shard: go test -list printed no test for $BENCH" >&2
     return 1
@@ -468,19 +473,24 @@ verify_bench() {
   # The cells are compared to the names, so a name the rule drops would drop out of both sides and
   # still look like a partition. Every line -list printed has to be a name or the `ok` summary, or the
   # comparison proves nothing about the line it left out.
-  unaccounted=$(printf '%s\n' "$raw" | awk -v rule="$TEST_NAME" '$0 !~ rule && $0 !~ /^ok[[:space:]]/ && NF')
+  unaccounted=$(printf '%s\n' "$raw" | awk -v rule="$TEST_NAME" '$0 !~ rule && $0 !~ /^ok[[:space:]]/ && NF') || return 1
   if [ -n "$unaccounted" ]; then
     echo "ci-shard: go test -list printed lines that are neither a test name nor the ok summary:" >&2
     printf '  %s\n' "$unaccounted" >&2
     return 1
   fi
-  if ! printf '%s\n' "$names" | grep -qxF -e "$OWN_HISTORY_TEST"; then
+  if ! has_line "$names" "$OWN_HISTORY_TEST"; then
     echo "ci-shard: $OWN_HISTORY_TEST is not among the tests go test -list prints for $BENCH:" >&2
     echo "  it is the test whose $OWN_HISTORY_CELLS cells this split reserves; fix the name or the cells" >&2
     return 1
   fi
+  printf '%s\n' "$names"
+}
+
+verify_own_history_cases() {
+  local ids planned missing extra path
   if ! check_own_history_rule; then return 1; fi
-  ids=$(own_history_ids)
+  ids=$(own_history_ids) || return 1
   if [ -z "$ids" ]; then
     echo "ci-shard: $OWN_HISTORY_CASES/$OWN_HISTORY_GLOB holds no case: the own-history cells would run nothing" >&2
     return 1
@@ -493,7 +503,7 @@ verify_bench() {
   # that matches nothing stays literal here, and the empty-ids check above reports that case first.
   planned=$(for path in "$OWN_HISTORY_CASES"/$OWN_HISTORY_GLOB; do
     printf '%s\n' "${path##*/}"
-  done | LC_ALL=C sort)
+  done | LC_ALL=C sort) || return 1
   if [ "$ids" != "$planned" ]; then
     echo "ci-shard: $OWN_HISTORY_CASES/$OWN_HISTORY_GLOB yields cases that bench_assign does not place:" >&2
     missing=$(comm -23 <(printf '%s\n' "$planned") <(printf '%s\n' "$ids") || true)
@@ -508,67 +518,68 @@ verify_bench() {
     fi
     return 1
   fi
-  ids_count=$(printf '%s\n' "$ids" | wc -l)
-  expected=$(printf '%s\n' "$names")
-  if ! assignment=$(bench_assign "$total" "$names"); then return 1; fi
+  printf '%s\n' "$ids"
+}
+
+report_partition_gap() {
+  local expected=$1 actual=$2 extra_heading=$3 missing extra duplicates
+  missing=$(comm -23 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true)
+  extra=$(comm -13 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true)
+  duplicates=$(printf '%s\n' "$actual" | uniq -d) || return 1
+  if [ -n "$missing" ]; then
+    echo "  in no cell:" >&2
+    printf '  %s\n' "$missing" >&2
+  fi
+  if [ -n "$duplicates" ]; then
+    echo "  in more than one cell:" >&2
+    printf '  %s\n' "$duplicates" >&2
+  fi
+  if [ -n "$extra" ] && [ -z "$duplicates" ]; then
+    echo "  $extra_heading:" >&2
+    printf '  %s\n' "$extra" >&2
+  fi
+}
+
+verify_bench_top_partition() {
+  local total=$1 expected=$2 assignment=$3 actual
   # Top-level partition. Every test is placed as a whole test once, and the parent is placed once in
   # total — as the case cells below, never as a whole test that would run beside them.
-  actual=$(printf '%s\n' "$assignment" | awk -F'\t' '$2 == "test" { print $3 }')
-  actual=$(printf '%s\n%s\n' "$actual" "$OWN_HISTORY_TEST" | LC_ALL=C sort)
+  actual=$(printf '%s\n' "$assignment" | awk -F'\t' '$2 == "test" { print $3 }') || return 1
+  actual=$(printf '%s\n%s\n' "$actual" "$OWN_HISTORY_TEST" | LC_ALL=C sort) || return 1
   if [ "$actual" != "$expected" ]; then
     echo "ci-shard: the $total bench cells are not a partition of go test -list $BENCH:" >&2
-    missing=$(comm -23 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true)
-    extra=$(comm -13 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true)
-    duplicates=$(printf '%s\n' "$actual" | uniq -d)
-    if [ -n "$missing" ]; then
-      echo "  in no cell:" >&2
-      printf '  %s\n' "$missing" >&2
-    fi
-    if [ -n "$duplicates" ]; then
-      echo "  in more than one cell:" >&2
-      printf '  %s\n' "$duplicates" >&2
-    fi
-    if [ -n "$extra" ] && [ -z "$duplicates" ]; then
-      echo "  listed by go test -list but placed by no rule:" >&2
-      printf '  %s\n' "$extra" >&2
-    fi
+    report_partition_gap "$expected" "$actual" "listed by go test -list but placed by no rule" || return 1
     return 1
   fi
+}
+
+verify_bench_case_partition() {
+  local ids=$1 assignment=$2 i cell actual
   # Case partition. The parent's cells are compared to the cases the test itself globs, so a case the
   # script leaves out is named here instead of running in no cell at all.
   actual=""
   for ((i = 0; i < OWN_HISTORY_CELLS; i++)); do
-    cell=$(printf '%s\n' "$assignment" | awk -F'\t' -v want="$i" '$1 == want && $2 == "sub" { print $3 }' | LC_ALL=C sort)
+    cell=$(printf '%s\n' "$assignment" | awk -F'\t' -v want="$i" '$1 == want && $2 == "sub" { print $3 }' | LC_ALL=C sort) || return 1
     if [ -z "$cell" ]; then
       echo "ci-shard: own-history cell $i of $OWN_HISTORY_CELLS has no case" >&2
       return 1
     fi
     actual+="$cell"$'\n'
   done
-  actual=$(printf '%s' "$actual" | LC_ALL=C sort)
+  actual=$(printf '%s' "$actual" | LC_ALL=C sort) || return 1
   if [ "$actual" != "$ids" ]; then
     echo "ci-shard: the $OWN_HISTORY_CELLS own-history cells are not a partition of $OWN_HISTORY_TEST's cases:" >&2
-    missing=$(comm -23 <(printf '%s\n' "$ids") <(printf '%s\n' "$actual") || true)
-    extra=$(comm -13 <(printf '%s\n' "$ids") <(printf '%s\n' "$actual") || true)
-    duplicates=$(printf '%s\n' "$actual" | uniq -d)
-    if [ -n "$missing" ]; then
-      echo "  in no cell:" >&2
-      printf '  %s\n' "$missing" >&2
-    fi
-    if [ -n "$duplicates" ]; then
-      echo "  in more than one cell:" >&2
-      printf '  %s\n' "$duplicates" >&2
-    fi
-    if [ -n "$extra" ] && [ -z "$duplicates" ]; then
-      echo "  in no $OWN_HISTORY_CASES directory:" >&2
-      printf '  %s\n' "$extra" >&2
-    fi
+    report_partition_gap "$ids" "$actual" "in no $OWN_HISTORY_CASES directory" || return 1
     return 1
   fi
-  unknown=$(unknown_weight)
+}
+
+report_bench_cells() {
+  local total=$1 expected=$2 ids_count=$3 assignment=$4 unknown i count subs secs name
+  unknown=$(unknown_weight) || return 1
   for ((i = 0; i < total; i++)); do
-    count=$(printf '%s\n' "$assignment" | awk -F'\t' -v want="$i" '$1 == want && $2 == "test"' | wc -l)
-    subs=$(printf '%s\n' "$assignment" | awk -F'\t' -v want="$i" '$1 == want && $2 == "sub"' | wc -l)
+    count=$(printf '%s\n' "$assignment" | awk -F'\t' -v want="$i" '$1 == want && $2 == "test"' | wc -l) || return 1
+    subs=$(printf '%s\n' "$assignment" | awk -F'\t' -v want="$i" '$1 == want && $2 == "sub"' | wc -l) || return 1
     if [ "$subs" -eq 0 ] && [ "$count" -eq 0 ]; then
       echo "ci-shard: bench cell $i of $total has no tests" >&2
       return 1
@@ -585,6 +596,18 @@ verify_bench() {
     fi
   done
   echo "ci-shard: $total bench cells partition all $(printf '%s\n' "$expected" | wc -l) tests of $BENCH, and $OWN_HISTORY_CELLS of them split its $ids_count cases" >&2
+}
+
+verify_bench() {
+  local total=$1 names ids ids_count expected assignment
+  if ! names=$(bench_suite_names); then return 1; fi
+  if ! ids=$(verify_own_history_cases); then return 1; fi
+  ids_count=$(printf '%s\n' "$ids" | wc -l)
+  expected=$(printf '%s\n' "$names")
+  if ! assignment=$(bench_assign "$total" "$names"); then return 1; fi
+  verify_bench_top_partition "$total" "$expected" "$assignment" || return 1
+  verify_bench_case_partition "$ids" "$assignment" || return 1
+  report_bench_cells "$total" "$expected" "$ids_count" "$assignment" || return 1
 }
 
 verify() {
@@ -614,55 +637,57 @@ is_cell() {
   }
 }
 
-case "${1:-}" in
-  packages)
-    [ "$#" -eq 3 ] || usage
-    is_count "$2" && is_count "$3" || usage
-    [ "$3" -gt 0 ] || usage
-    is_cell "$2" "$3" || exit 2
-    shard_packages "$2" "$3"
-    ;;
-  bench-run)
-    [ "$#" -eq 3 ] || usage
-    is_count "$2" && is_count "$3" || usage
-    [ "$3" -gt 0 ] || usage
-    is_cell "$2" "$3" || exit 2
-    bench_run "$2" "$3"
-    ;;
-  verify-packages)
-    [ "$#" -eq 2 ] || usage
-    is_count "$2" && [ "$2" -gt 0 ] || usage
-    verify_packages "$2"
-    ;;
-  verify-bench)
-    [ "$#" -eq 2 ] || usage
-    is_count "$2" && [ "$2" -gt 0 ] || usage
-    verify_bench "$2"
-    ;;
-  slice-run)
-    [ "$#" -eq 4 ] || usage
-    is_count "$3" && is_count "$4" || usage
-    [ "$4" -gt 0 ] || usage
-    is_cell "$3" "$4" || exit 2
-    slice_run "$2" "$3" "$4"
-    ;;
-  verify-slice)
-    [ "$#" -eq 3 ] || usage
-    is_count "$3" && [ "$3" -gt 0 ] || usage
-    verify_slice "$2" "$3"
-    ;;
-  verify)
-    [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || usage
-    is_count "$2" && [ "$2" -gt 0 ] || usage
-    is_count "$3" && [ "$3" -gt 0 ] || usage
-    if [ "$#" -eq 4 ]; then
-      is_count "$4" && [ "$4" -gt 0 ] || usage
-      verify "$2" "$3" "$4"
-    else
-      verify "$2" "$3"
-    fi
-    ;;
-  *)
-    usage
-    ;;
-esac
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  case "${1:-}" in
+    packages)
+      [ "$#" -eq 3 ] || usage
+      is_count "$2" && is_count "$3" || usage
+      [ "$3" -gt 0 ] || usage
+      is_cell "$2" "$3" || exit 2
+      shard_packages "$2" "$3"
+      ;;
+    bench-run)
+      [ "$#" -eq 3 ] || usage
+      is_count "$2" && is_count "$3" || usage
+      [ "$3" -gt 0 ] || usage
+      is_cell "$2" "$3" || exit 2
+      bench_run "$2" "$3"
+      ;;
+    verify-packages)
+      [ "$#" -eq 2 ] || usage
+      is_count "$2" && [ "$2" -gt 0 ] || usage
+      verify_packages "$2"
+      ;;
+    verify-bench)
+      [ "$#" -eq 2 ] || usage
+      is_count "$2" && [ "$2" -gt 0 ] || usage
+      verify_bench "$2"
+      ;;
+    slice-run)
+      [ "$#" -eq 4 ] || usage
+      is_count "$3" && is_count "$4" || usage
+      [ "$4" -gt 0 ] || usage
+      is_cell "$3" "$4" || exit 2
+      slice_run "$2" "$3" "$4"
+      ;;
+    verify-slice)
+      [ "$#" -eq 3 ] || usage
+      is_count "$3" && [ "$3" -gt 0 ] || usage
+      verify_slice "$2" "$3"
+      ;;
+    verify)
+      [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || usage
+      is_count "$2" && [ "$2" -gt 0 ] || usage
+      is_count "$3" && [ "$3" -gt 0 ] || usage
+      if [ "$#" -eq 4 ]; then
+        is_count "$4" && [ "$4" -gt 0 ] || usage
+        verify "$2" "$3" "$4"
+      else
+        verify "$2" "$3"
+      fi
+      ;;
+    *)
+      usage
+      ;;
+  esac
+fi
