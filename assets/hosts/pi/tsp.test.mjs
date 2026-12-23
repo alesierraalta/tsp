@@ -3635,7 +3635,7 @@ test("a delegated change left in a sibling worktree offers without any edit tool
   const queues = new Map([[cwd, [snapshot({}), snapshot({})]], [wt, [snapshot({ "src/add.js": "one" }), snapshot({ "src/add.js": "two" })]]]);
   const { probe } = cloneProbe({ cwd, wt, states: (dir) => queues.get(dir)?.shift() });
   const h = offerHarness({ answer: "No", probe, cwd });
-  await h.run("delegate the retry", []);
+  await h.run("delegate the retry", [["invoke_subagent", `${wt}/src/add.js`]]);
   assert.deepEqual(h.calls.filter((c) => c.argv[0] === "check"), [{ argv: ROOT_CHECK(wt, ["src/add.js"]), cwd: wt }], "the worktree's own snapshot diff is the turn's change");
   assert.equal(h.asked.length, 1, "work a subagent left in its worktree is this session's turn");
 });
@@ -3730,7 +3730,7 @@ test("a sibling sweep stopped by its total budget ends within it, and a healthy 
     answers: new Map([[cwd, [snapshot({}), snapshot({})]], [healthy, [snapshot({}), snapshot({ "src/add.js": "one" })]]]),
   });
   const h = offerHarness({ answer: "No", probe, cwd });
-  await h.run("delegate the retry", []);
+  await h.run("delegate the retry", [["bash", `cd ${healthy}`]]);
   assert.ok(clock.now <= SWEEP_BUDGET_MS, `the sweep took ${clock.now} ms, over its ${SWEEP_BUDGET_MS} ms budget`);
   assert.ok(reads.filter((dir) => hung.includes(dir)).length < hung.length, "hung worktrees behind a spent budget are never read");
   assert.deepEqual(h.calls.filter((c) => c.argv[0] === "check"), [{ argv: ROOT_CHECK(healthy, ["src/add.js"]), cwd: healthy }], "the healthy worktree's change is still offered");
@@ -3793,7 +3793,7 @@ test("a sibling that failed at open is not re-read at settle (#479)", async (t) 
     answers: new Map([[cwd, [snapshot({}), snapshot({})]], [healthy, [snapshot({}), snapshot({ "src/add.js": "one" })]]]),
   });
   const h = offerHarness({ answer: "No", probe, cwd });
-  await h.run("delegate the retry", []);
+  await h.run("delegate the retry", [["bash", `cd ${healthy}`]]);
   assert.equal(reads.filter((r) => r.dir === timedOut).length, 1, "a worktree that timed out at open has no baseline to diff and is not read again");
   assert.equal(reads.filter((r) => r.dir === empty).length, 1, "a worktree that answered nothing at open is likewise skipped");
   assert.deepEqual(h.calls.filter((c) => c.argv[0] === "check"), [{ argv: ROOT_CHECK(healthy, ["src/add.js"]), cwd: healthy }], "the healthy sibling's change is still offered");
@@ -3814,7 +3814,7 @@ test("the settle re-read sweep ends within the shared budget and still offers a 
     ]),
   });
   const h = offerHarness({ answer: "No", probe, cwd });
-  await h.run("delegate the retry", []);
+  await h.run("delegate the retry", [["bash", `cd ${healthy} ${hung.join(" ")}`]]);
   const started = reads.find((r) => !r.opening && r.dir === cwd)?.at;
   assert.ok(started !== undefined, "the session root was read again at settle");
   assert.ok(clock.now - started <= WORKTREE_PROBE_BUDGET_MS, `the settle sweep took ${clock.now - started} ms, over its ${WORKTREE_PROBE_BUDGET_MS} ms budget`);
@@ -3835,7 +3835,7 @@ test("worktrees created during the turn count against the cap at settle (#479)",
     answers: new Map([[cwd, [snapshot({}), snapshot({})]], ...created.map((root) => [root, [snapshot({ "src/new.js": "one" })]])]),
   });
   const h = offerHarness({ answer: "No", probe, cwd });
-  await h.run("make worktrees", []);
+  await h.run("make worktrees", [["bash", created.map((p) => `git worktree add ${p}`).join(" && ")]]);
   assert.equal(reads.filter((r) => !r.opening && created.includes(r.dir)).length, WORKTREE_PROBE_CAP, "the cap bounds worktrees created during the turn");
   const checks = h.calls.filter((c) => c.argv[0] === "check");
   assert.equal(checks.length, WORKTREE_PROBE_CAP, "a capped new worktree's change is still offered");
@@ -7876,6 +7876,7 @@ test("#756: a second committed change after a run offers again, and unchanged co
       redcheck: { stdout: JSON.stringify({ test_files: [], red: [], pins_nothing: [] }), stderr: "", code: 0 },
     });
     await h.start("startup");
+    await h.run("warm up", [["bash", "git status"]]);
 
     // First change (committed) offers and runs.
     g.write(g.repo, "src/first.js", "export const f = 1;\n");
@@ -7926,6 +7927,7 @@ test("#756: a run in one worktree never silences a change in a second worktree",
       redcheck: { stdout: JSON.stringify({ test_files: [], red: [], pins_nothing: [] }), stderr: "", code: 0 },
     });
     await h.start("startup");
+    await h.run("warm up", [["bash", `git status && cd ${wt} && git status`]]);
 
     // Change and run in primary worktree.
     g.write(g.repo, "src/w1.js", "export const w1 = 1;\n");
@@ -7963,6 +7965,7 @@ test("#756: two worktrees changed in the same turn - the second is offered on th
       redcheck: { stdout: JSON.stringify({ test_files: [], red: [], pins_nothing: [] }), stderr: "", code: 0 },
     });
     await h.start("startup");
+    await h.run("warm up", [["bash", `git status && cd ${wt} && git status`]]);
 
     // Both worktrees changed in the same turn, by another process.
     g.write(g.repo, "src/w1.js", "export const w1 = 1;\n");
@@ -7996,7 +7999,7 @@ test("#756: reading assets/skills/test-strategy/SKILL.md in a linked worktree ne
       findings: { record: { stdout: "recorded", stderr: "", code: 0 } },
     });
     await h.start("startup");
-    await h.run("inspect skill in linked worktree", [["read", wtSkill]]);
+    await h.run("inspect skill in linked worktree", [["read", wtSkill], ["bash", "git status"]]);
     assert.equal(h.calls.filter((c) => c.argv[0] === "findings" && c.argv[1] === "record").length, 0, "linked worktree SKILL.md read must not trigger findings record");
     assert.equal(h.sent.length, 0, "linked worktree SKILL.md read must not send feedback/loop messages");
 
@@ -8021,7 +8024,7 @@ test("#756: reading the installed SKILL.md without requesting TSP never marks th
     });
     await h.start("startup");
     // Reading installed SKILL.md on a regular prompt does NOT mark the worktree as judged/hasRun.
-    await h.run("let me inspect the skill", [["read", INSTALLED_SKILL]]);
+    await h.run("let me inspect the skill", [["read", INSTALLED_SKILL], ["bash", "git status"]]);
     g.write(g.repo, "src/after.js", "export const after = 1;\n");
     await h.run("edit after reading installed skill", []);
     assert.equal(h.asked.length, 1, "uncommitted change after reading installed SKILL.md must still offer as first change");
@@ -8050,6 +8053,7 @@ test("#756: resume keeps per-worktree judged state quiet for same code and offer
     });
     const first = make();
     await first.start("startup");
+    await first.run("warm up", [["bash", "git status"]]);
     g.write(g.repo, "src/one.js", "export const one = 1;\n");
     g.commit(g.repo, "one");
     cov = covReply("not_covered", { uncovered_files: ["src/one.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
@@ -8059,7 +8063,7 @@ test("#756: resume keeps per-worktree judged state quiet for same code and offer
     const resumed = make();
     await resumed.start("resume");
     cov = covReply("covered", { round: 1, merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
-    await resumed.run("idle after resume", []);
+    await resumed.run("idle after resume", [["bash", "git status"]]);
     assert.equal(resumed.asked.length, 0, "unchanged judged code stays quiet after resume");
 
     g.write(g.repo, "src/two.js", "export const two = 2;\n");
@@ -8093,7 +8097,7 @@ test("#756: resume with legacy ran: true stays quiet on unchanged code and still
       redcheck: { stdout: JSON.stringify({ test_files: [], red: [], pins_nothing: [] }), stderr: "", code: 0 },
     });
     await h.start("resume");
-    await h.run("idle after upgrade", []);
+    await h.run("idle after upgrade", [["bash", "git status"]]);
     assert.equal(h.asked.length, 0, "old ran: true must not trigger on already-existing code");
     assert.equal(h.piSpawns.length, 0);
 
@@ -8123,6 +8127,7 @@ test("#756: answering No suppresses the same uncommitted file but a new commit o
       },
     });
     await h.start("startup");
+    await h.run("warm up", [["bash", "git status"]]);
     g.write(g.repo, "src/a.js", "export const a = 2;\n");
     await h.run("edit a", []);
     assert.equal(h.asked.length, 1, "first edit offers");
@@ -8153,7 +8158,7 @@ test("#757: detects edit between turns and edit+commit between turns", async () 
       findings: { get coverage() { return cov; } },
     });
     await h.start("startup");
-    await h.run("baseline turn", []);
+    await h.run("baseline turn", [["bash", "git status"]]);
     assert.equal(h.asked.length, 0);
 
     // Background agent edits between turn 1 and turn 2.
@@ -8192,7 +8197,7 @@ test("#757: detects commit inside turn and worktree created during the session, 
       },
     });
     await h.start("startup");
-    await h.run("just looking", []);
+    await h.run("just looking", [["bash", "git status"]]);
     assert.equal(h.asked.length, 0, "changes older than the session must not be attributed to it");
 
     // Commit inside the turn: simulate via git during a turn by running before_agent_start -> commit -> settle.
@@ -8201,7 +8206,8 @@ test("#757: detects commit inside turn and worktree created during the session, 
     await h.run("committed inside turn", []);
     assert.equal(h.asked.length, 1, "commit inside turn is detected");
 
-    // Worktree created during the session with uncommitted source.
+    // Worktree created during the session with uncommitted source: the session named its path first.
+    await h.run("name worktree path", [["bash", `git worktree add ${createdWt} -b created-wt`]]);
     g.git(g.repo, "worktree", "add", "-q", createdWt, "-b", "created-wt");
     g.write(createdWt, "src/wt_new.js", "export const w = 1;\n");
     await h.run("after creating worktree", []);
@@ -8230,7 +8236,7 @@ test("#757: switching to an existing branch does not attribute its old commits t
       },
     });
     await h.start("startup");
-    await h.run("on main", []);
+    await h.run("on main", [["bash", "git status"]]);
     assert.equal(h.asked.length, 0);
 
     // Switch to existing branch with old commits.
@@ -8268,7 +8274,7 @@ test("#757: checkout of a different commit plus fresh dirty edit in one turn off
       },
     });
     await h.start("startup");
-    await h.run("on main", []);
+    await h.run("on main", [["bash", "git status"]]);
     assert.equal(h.asked.length, 0);
 
     // ONE observation window: checkout the old commit (detached) AND make a fresh dirty edit.
@@ -8299,7 +8305,7 @@ test("#757: declined A, commit different B, restore dirty A in one turn — B mu
       },
     });
     await h.start("startup");
-    await h.run("idle", []);
+    await h.run("idle", [["bash", "git status"]]);
     assert.equal(h.asked.length, 0);
 
     // Dirty edit A -> offer -> decline (answer is "No").
@@ -8473,7 +8479,7 @@ test("#757: commit mine then pull --rebase in one turn offers only mine.js", asy
       },
     });
     await h.start("startup");
-    await h.run("baseline", []);
+    await h.run("baseline", [["bash", "git status"]]);
     assert.equal(h.asked.length, 0);
 
     // Someone else pushes a foreign commit to remote main.
@@ -8519,7 +8525,7 @@ test("#757: commit then pull that creates a merge in one turn offers only mine.j
       },
     });
     await h.start("startup");
-    await h.run("baseline", []);
+    await h.run("baseline", [["bash", "git status"]]);
     assert.equal(h.asked.length, 0);
 
     // Someone else pushes a foreign commit to remote main.
@@ -8560,7 +8566,7 @@ test("#757: merge of a local unpublished branch written during the session offer
       },
     });
     await h.start("startup");
-    await h.run("baseline", []);
+    await h.run("baseline", [["bash", "git status"]]);
     assert.equal(h.asked.length, 0);
 
     // A local, unpublished branch written during the session.
@@ -8578,14 +8584,15 @@ test("#757: merge of a local unpublished branch written during the session offer
   }
 });
 
-// 7. Commit and push to the tracked base in one turn (remote ref already contains it): 1 offer.
-test("#757: commit and push to tracked base in one turn still offers the commit", async () => {
+// 7. Commit and push to the session's own branch in one turn (remote branch already contains it): 1 offer.
+test("#757: commit and push to its own branch in one turn still offers the commit", async () => {
   const g = tempGitRepo("tsp-757-push-");
   const remote = join(g.base, "remote");
   try {
     g.git(g.base, "init", "-q", "--bare", "-b", "main", remote);
     g.git(g.repo, "remote", "add", "origin", remote);
     g.git(g.repo, "push", "-q", "origin", "main");
+    g.git(g.repo, "checkout", "-qb", "feature");
 
     const h = offerHarness({
       cwd: g.repo,
@@ -8596,15 +8603,15 @@ test("#757: commit and push to tracked base in one turn still offers the commit"
       },
     });
     await h.start("startup");
-    await h.run("baseline", []);
+    await h.run("baseline", [["bash", "git status"]]);
     assert.equal(h.asked.length, 0);
 
-    // ONE turn: commit mine, then push to the tracked base (remote ref now contains it).
+    // ONE turn: commit mine, then push to its own remote branch (remote ref now contains it).
     g.write(g.repo, "src/mine.js", "export const mine = 1;\n");
     g.commit(g.repo, "my own commit");
-    g.git(g.repo, "push", "-q", "origin", "main");
+    g.git(g.repo, "push", "-q", "origin", "feature");
     await h.run("commit + push", []);
-    assert.equal(h.asked.length, 1, "a commit pushed to the tracked base is still the session's own");
+    assert.equal(h.asked.length, 1, "a commit pushed to its own branch is still the session's own");
     const check = h.calls.find((c) => c.argv[0] === "check" && c.argv.includes("src/mine.js"));
     assert.ok(check !== undefined, "the check names mine.js");
   } finally {
@@ -8630,7 +8637,7 @@ test("#757: conflict resolved with content matching neither side is offered", as
       },
     });
     await h.start("startup");
-    await h.run("baseline", []);
+    await h.run("baseline", [["bash", "git status"]]);
     assert.equal(h.asked.length, 0);
 
     // Someone else changes src/a.js on a branch and pushes it.
@@ -8677,7 +8684,7 @@ test("#757: repository without remotes behaves as before", async () => {
       },
     });
     await h.start("startup");
-    await h.run("baseline", []);
+    await h.run("baseline", [["bash", "git status"]]);
     assert.equal(h.asked.length, 0);
 
     // A plain commit in a repository with no remotes: offered as before.
@@ -8711,7 +8718,7 @@ test("#756: amend and rebase without production content change do not ask again"
       redcheck: { stdout: JSON.stringify({ test_files: [], red: [], pins_nothing: [] }), stderr: "", code: 0 },
     });
     await h.start("startup");
-    await h.run("baseline", []);
+    await h.run("baseline", [["bash", "git status"]]);
     // Wait: feat.js was pre-existing before session! Now add a new committed file and run TSP on it.
     g.write(g.repo, "src/feat2.js", "export const f2 = 1;\n");
     g.commit(g.repo, "feat2 commit");
@@ -8756,6 +8763,7 @@ test("#756: two worktrees with interleaved work keep independent state", async (
       },
     });
     await h.start("startup");
+    await h.run("warm up", [["bash", `git status && cd ${wt2} && git status`]]);
 
     // Edit in wt1 -> No.
     g.write(g.repo, "src/one.js", "export const one = 1;\n");
@@ -8807,7 +8815,9 @@ test("#757: a worktree skipped by the time limit is reported once and retried on
       { path: slow, prunable: false },
     ],
   };
-  const h = offerHarness({ cwd, probe, answer: "No" });
+  const claimedEntries = [{ type: "custom", customType: "tsp-state", data: { worktrees: {}, claimed: [healthy, slow], lastFix: "", pending: "", recordNudged: false } }];
+  const h = offerHarness({ cwd, probe, answer: "No", entries: claimedEntries });
+  await h.start("startup");
   turnNum = 1; await h.run("turn 1", []);
   turnNum = 2; await h.run("turn 2", []);
   const skipNotes = h.notes.filter((n) => /skipped/i.test(n.message) && /worktree/i.test(n.message));
@@ -8835,7 +8845,9 @@ test("#793 (a): more worktrees than the cap gives one info notice with count and
     states: () => snapshot({}),
     worktrees: siblings.map((path) => ({ path, prunable: false })),
   });
-  const h = offerHarness({ cwd, probe, answer: "No" });
+  const claimedEntries = [{ type: "custom", customType: "tsp-state", data: { worktrees: {}, claimed: siblings, lastFix: "", pending: "", recordNudged: false } }];
+  const h = offerHarness({ cwd, probe, answer: "No", entries: claimedEntries });
+  await h.start("startup");
   await h.run("turn 1", []);
   const skipNotes1 = h.notes.filter((n) => /skipped/i.test(n.message) && /worktree/i.test(n.message));
   assert.equal(skipNotes1.length, 1, "exactly one notice for all capped worktrees");
@@ -8863,7 +8875,9 @@ test("#793 (b): worktrees skipped by the time budget give one notice naming the 
     },
     worktrees: siblings.map((path) => ({ path, prunable: false })),
   });
-  const h = offerHarness({ cwd, probe, answer: "No" });
+  const claimedEntries = [{ type: "custom", customType: "tsp-state", data: { worktrees: {}, claimed: siblings, lastFix: "", pending: "", recordNudged: false } }];
+  const h = offerHarness({ cwd, probe, answer: "No", entries: claimedEntries });
+  await h.start("startup");
   await h.run("turn 1", []);
   const skipNotes = h.notes.filter((n) => /skipped/i.test(n.message) && /worktree/i.test(n.message));
   assert.equal(skipNotes.length, 1, "exactly one notice for budget-skipped worktrees");
@@ -8893,7 +8907,9 @@ test("#793 (c): a change in the last of 2*cap+5 worktrees is offered within 3 tu
     },
     worktrees: siblings.map((path) => ({ path, prunable: false })),
   });
-  const h = offerHarness({ cwd, probe, answer: "No" });
+  const claimedEntries = [{ type: "custom", customType: "tsp-state", data: { worktrees: {}, claimed: siblings, lastFix: "", pending: "", recordNudged: false } }];
+  const h = offerHarness({ cwd, probe, answer: "No", entries: claimedEntries });
+  await h.start("startup");
   // Baseline all siblings across 3 turns (cap = 20 per turn).
   await h.run("baseline 1", []);
   await h.run("baseline 2", []);
@@ -9118,6 +9134,7 @@ test("#756: coverage command missing or too old falls back to turn-based checks 
       },
     });
     await h.start("startup");
+    await h.run("warm up", [["bash", "git status"]]);
     // Run TSP once so subsequent committed changes ask `tsp findings coverage --json`.
     await h.run("haz el TSP", []);
     g.write(g.repo, "src/one.js", "export const one = 1;\n");
@@ -9152,7 +9169,7 @@ test("#757: a pre-existing dirty production file in a linked worktree is not att
       findings: { coverage: covReply("nothing_to_cover") },
     });
     await h.start("startup");
-    await h.run("idle turn", []);
+    await h.run("idle turn", [["bash", `git status && cd ${wt2} && git status`]]);
     assert.equal(h.asked.length, 0, "a pre-existing dirty file in a linked worktree must not be attributed to the session");
     assert.equal(h.piSpawns.length, 0);
 
@@ -9178,7 +9195,7 @@ test("#757: a docs-only commit becomes the baseline and later turns read --since
       findings: { coverage: covReply("nothing_to_cover") },
     });
     await h.start("startup");
-    await h.run("idle", []);
+    await h.run("idle", [["bash", "git status"]]);
     assert.equal(h.asked.length, 0);
 
     g.write(g.repo, "README.md", "# docs\n");
@@ -9212,7 +9229,7 @@ test("#757: a commit in a linked worktree between turns is detected", async () =
       findings: { coverage: covReply("nothing_to_cover") },
     });
     await h.start("startup");
-    await h.run("idle", []);
+    await h.run("idle", [["bash", `git status && cd ${wt2} && git status`]]);
     assert.equal(h.asked.length, 0);
 
     g.write(wt2, "src/c.js", "export const c = 1;\n");
@@ -9244,6 +9261,7 @@ test("#756: coverage unknown after a run falls back to the turn check for the ne
       redcheck: { stdout: JSON.stringify({ test_files: [], red: [], pins_nothing: [] }), stderr: "", code: 0 },
     });
     await h.start("startup");
+    await h.run("warm up", [["bash", "git status"]]);
     g.write(g.repo, "src/first.js", "export const f = 1;\n");
     g.commit(g.repo, "first");
     cov = covReply("not_covered", { uncovered_files: ["src/first.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
@@ -9279,7 +9297,7 @@ test("#756: a production edit in the same turn as `git checkout -b` is offered, 
       head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
     });
     await h.start("startup");
-    await h.run("idle", []);
+    await h.run("idle", [["bash", "git status"]]);
     assert.equal(h.asked.length, 0);
 
     g.git(g.repo, "checkout", "-qb", "feat");
@@ -9303,7 +9321,7 @@ test("#756: a production edit in the same turn as a detached checkout of the cur
       head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
     });
     await h.start("startup");
-    await h.run("idle", []);
+    await h.run("idle", [["bash", "git status"]]);
 
     g.git(g.repo, "checkout", "-q", "--detach", "HEAD");
     g.write(g.repo, "src/add.js", "export const add = 1;\n");
@@ -9324,7 +9342,7 @@ test("#756: creating a branch without touching production stays quiet, and a lat
       head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
     });
     await h.start("startup");
-    await h.run("idle", []);
+    await h.run("idle", [["bash", "git status"]]);
 
     g.git(g.repo, "checkout", "-qb", "feat");
     await h.run("branch only", []);
@@ -9347,7 +9365,7 @@ test("#756: a committed change to a non-ASCII-named source file is offered, not 
       head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
     });
     await h.start("startup");
-    await h.run("idle", []);
+    await h.run("idle", [["bash", "git status"]]);
 
     g.write(g.repo, "src/ñ.js", "export const n = 1;\n");
     g.commit(g.repo, "non-ascii source");
@@ -9393,6 +9411,7 @@ test("#756: committing the exact bytes declined as uncommitted does not ask agai
       head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
     });
     await first.start("startup");
+    await first.run("warm up", [["bash", "git status"]]);
 
     g.write(g.repo, "src/add.js", "export const add = 1;\n");
     await first.run("edit add", []);
@@ -9407,6 +9426,7 @@ test("#756: committing the exact bytes declined as uncommitted does not ask agai
       head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
     });
     await resumed.start("resume");
+    await resumed.run("warm up", [["bash", "git status"]]);
 
     g.commit(g.repo, "add");
     await resumed.run("committed the declined bytes", []);
@@ -9427,6 +9447,7 @@ test("#756: a declined uncommitted edit stays quiet when a branch is created aft
       head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
     });
     await h.start("startup");
+    await h.run("warm up", [["bash", "git status"]]);
 
     g.write(g.repo, "src/add.js", "export const add = 1;\n");
     await h.run("edit add", []);
@@ -9463,7 +9484,7 @@ test("resume with restored state that never baselined the own root still detects
         head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
       });
       await h.start("resume");
-      await h.run("quiet turn", []);
+      await h.run("quiet turn", [["bash", "git status"]]);
       assert.equal(h.asked.length, 0, `a quiet turn offers nothing (${keyShape} key)`);
       g.write(g.repo, "src/between.js", "export const b = 1;\n");
       await h.run("next turn", []);
@@ -9533,6 +9554,7 @@ test("a required gate is still evaluated when the restored state belongs to a di
     // Phase 1: a real run on this repository leaves a judged entry and hasRun in the persisted state.
     const first = make(askVerdict("debt src/one.js"));
     await first.start("startup");
+    await first.run("warm up", [["bash", "git status"]]);
     g.write(g.repo, "src/one.js", "export const one = 1;\n");
     g.commit(g.repo, "one");
     cov = covReply("not_covered", { uncovered_files: ["src/one.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
@@ -9556,6 +9578,7 @@ test("a required gate is still evaluated when the restored state belongs to a di
         : errorVerdict(`--since ${since} is not a commit in this repository`);
     });
     await second.start("resume");
+    await second.run("warm up", [["bash", "git status"]]);
     g.write(g.repo, "src/two.js", "export const two = 2;\n");
     g.commit(g.repo, "two");
     await second.run("commit two", []);
@@ -9593,6 +9616,7 @@ test("same-path same-commit replacement does not let stale hasRun suppress an un
     // Phase 1: a real run on this repository leaves hasRun=true and a judged entry in the persisted state.
     const first = make(askVerdict("debt src/one.js"));
     await first.start("startup");
+    await first.run("warm up", [["bash", "git status"]]);
     g.write(g.repo, "src/one.js", "export const one = 1;\n");
     g.commit(g.repo, "one");
     cov = covReply("not_covered", { uncovered_files: ["src/one.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
@@ -9622,6 +9646,7 @@ test("same-path same-commit replacement does not let stale hasRun suppress an un
     // the old incarnation's hasRun=true.
     const second = make((_n, argv) => askVerdict("debt src/two.js"));
     await second.start("resume");
+    await second.run("warm up", [["bash", "git status"]]);
     g.write(g.repo, "src/two.js", "export const two = 2;\n");
     await second.run("edit two uncommitted", [["edit", "src/two.js"]]);
     const checkCalls = second.calls.filter((c) => c.argv[0] === "check").length;
@@ -9653,6 +9678,7 @@ test("same-path same-commit replacement does not let stale hasRun suppress a req
     // Phase 1: a required gate triggers one automatic isolated run (no dialog), leaving hasRun=true.
     const first = make(requiredVerdict("debt src/one.js"));
     await first.start("startup");
+    await first.run("warm up", [["bash", "git status"]]);
     g.write(g.repo, "src/one.js", "export const one = 1;\n");
     g.commit(g.repo, "one");
     cov = covReply("not_covered", { uncovered_files: ["src/one.js"], merge_base: g.git(g.repo, "merge-base", "main", "HEAD") });
@@ -9679,6 +9705,7 @@ test("same-path same-commit replacement does not let stale hasRun suppress a req
     // suppress it (hasRun suppresses uncommitted-only changes at the group-collection stage).
     const second = make(requiredVerdict("debt src/two.js"));
     await second.start("resume");
+    await second.run("warm up", [["bash", "git status"]]);
     g.write(g.repo, "src/two.js", "export const two = 2;\n");
     await second.run("edit two uncommitted after replacement", [["edit", "src/two.js"]]);
     assert.equal(second.piSpawns.length, 1, `required gate ran exactly one isolated run after replacement: spawns=${second.piSpawns.length}`);
@@ -9688,6 +9715,7 @@ test("same-path same-commit replacement does not let stale hasRun suppress a req
     // suppresses the required gate for an uncommitted-only change.
     const control = make(requiredVerdict("debt src/one.js"));
     await control.start("resume");
+    await control.run("warm up", [["bash", "git status"]]);
     g.write(g.repo, "src/three.js", "export const three = 3;\n");
     await control.run("edit three same directory", [["edit", "src/three.js"]]);
     assert.equal(control.piSpawns.length, 0, "same-directory resume does not re-run: valid hasRun suppresses uncommitted edit");
@@ -9717,6 +9745,7 @@ test("same-path same-commit replacement does not inherit a stale declined offer"
     // Phase 1: uncommitted edit offers, the user declines ("No"), leaving a declined entry.
     const first = make("No");
     await first.start("startup");
+    await first.run("warm up", [["bash", "git status"]]);
     g.write(g.repo, "src/one.js", "export const one = 1;\n");
     await first.run("edit one uncommitted", []);
     assert.equal(first.asked.length, 1, "the uncommitted edit offers");
@@ -9735,6 +9764,7 @@ test("same-path same-commit replacement does not inherit a stale declined offer"
     // the same uncommitted file (different content triggers change detection; same path matches the decline).
     const control = make("No");
     await control.start("resume");
+    await control.run("warm up", [["bash", "git status"]]);
     g.write(g.repo, "src/one.js", "export const one = 2;\n");
     await control.run("edit one same directory", []);
     assert.equal(control.asked.length, 0, "same-directory resume keeps the decline valid: no re-offer");
@@ -9753,12 +9783,596 @@ test("same-path same-commit replacement does not inherit a stale declined offer"
     // the same uncommitted edit is offered again.
     const second = make("No");
     await second.start("resume");
+    await second.run("warm up", [["bash", "git status"]]);
     g.write(g.repo, "src/one.js", "export const one = 1;\n");
     await second.run("edit one after replacement", []);
     assert.equal(second.asked.length, 1, `the same edit is offered again after replacement: offers=${second.asked.length}`);
     assert.equal(second.piSpawns.length, 0, "zero child runs after decline in replacement");
   } finally {
     g.cleanup();
+  }
+});
+
+// --- Issue #801: claim-gated sibling worktrees and own checkout ---
+
+async function runWithTools(h, prompt, calls, { aborted = false } = {}) {
+  await h.handlers.before_agent_start?.({ type: "before_agent_start", messageType: "user", prompt }, h.ctx);
+  for (const [i, call] of calls.entries()) {
+    const { toolName, input, isError = false, output = "" } = call;
+    const toolCallId = `tool-${i}`;
+    await h.handlers.tool_call?.({ type: "tool_call", toolName, toolCallId, input }, h.ctx);
+    await h.handlers.tool_result?.({
+      type: "tool_result",
+      toolName,
+      toolCallId,
+      input,
+      isError,
+      content: output === "" ? [] : [{ type: "text", text: output }],
+    }, h.ctx);
+  }
+  const proposal = aborted ? undefined : await h.beforeSettle();
+  await h.handlers.agent_settled({ type: "agent_settled", aborted }, h.ctx);
+  return proposal;
+}
+
+test("#801 (1): a change in an unclaimed sibling with no tool call causes no check, offer, or run (UI and headless)", async () => {
+  const g = tempGitRepo("tsp-801-t1-");
+  const sib = join(g.base, "sib");
+  try {
+    g.git(g.repo, "worktree", "add", "-qb", "sib-branch", sib);
+    for (const hasUI of [true, false]) {
+      const h = offerHarness({
+        cwd: g.repo, env: g.env, hasUI, answer: "No",
+        head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+        check: requiredVerdict("no test added"),
+      });
+      await h.start("startup");
+      g.write(sib, "src/other.js", "export const other = 1;\n");
+      const proposal = await h.run("just thinking", []);
+      assert.deepEqual(h.calls.filter((c) => c.argv[0] === "check"), [], `hasUI=${hasUI}: no check on unclaimed sibling`);
+      assert.deepEqual(h.asked, [], `hasUI=${hasUI}: no offer on unclaimed sibling`);
+      assert.deepEqual(h.piSpawns, [], `hasUI=${hasUI}: no automatic run on unclaimed sibling`);
+      assert.equal(proposal, undefined, `hasUI=${hasUI}: no headless continuation on unclaimed sibling`);
+      assert.equal(h.notes.filter((n) => /skipped/i.test(n.message) && /worktree/i.test(n.message)).length, 0, `hasUI=${hasUI}: no skipped notice`);
+      // Clean up sibling change between UI and headless sub-checks.
+      rmSync(join(sib, "src/other.js"), { force: true });
+    }
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#801 (2): git worktree list, git status, and reading a sibling file do not claim it", async () => {
+  const g = tempGitRepo("tsp-801-t2-");
+  const sib = join(g.base, "sib");
+  try {
+    g.git(g.repo, "worktree", "add", "-qb", "sib-branch", sib);
+    const listOutput = g.git(g.repo, "worktree", "list");
+    const h = offerHarness({
+      cwd: g.repo, env: g.env, answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      check: requiredVerdict("no test added"),
+    });
+    await h.start("startup");
+    g.write(sib, "src/other.js", "export const other = 1;\n");
+    await runWithTools(h, "research the repo", [
+      { toolName: "bash", input: { command: "git worktree list" }, output: listOutput },
+      { toolName: "bash", input: { command: "git status" }, output: "On branch main\n" },
+      { toolName: "read", input: { path: join(sib, "src/other.js") }, output: "export const other = 1;\n" },
+    ]);
+    assert.deepEqual(h.calls.filter((c) => c.argv[0] === "check"), [], "no check after read-only lookups and worktree list output");
+    assert.deepEqual(h.asked, [], "no offer after read-only lookups");
+    assert.deepEqual(h.piSpawns, [], "no automatic run after read-only lookups");
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#801 (3): a bash command naming a sibling by absolute path, ../name, or symlinked path claims and offers", async () => {
+  const modes = ["abs", "rel", "symlink"];
+  for (const mode of modes) {
+    const g = tempGitRepo(`tsp-801-t3-${mode}-`);
+    const sib = join(g.base, "sib-target");
+    const sym = join(g.base, "sib-link");
+    try {
+      g.git(g.repo, "worktree", "add", "-qb", `feat-${mode}`, sib);
+      if (mode === "symlink") symlinkSync(sib, sym);
+      const ref = mode === "abs" ? sib : mode === "rel" ? "../sib-target" : sym;
+      const h = offerHarness({
+        cwd: g.repo, env: g.env, answer: "No",
+        head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      });
+      await h.start("startup");
+      await h.handlers.before_agent_start?.({ type: "before_agent_start", messageType: "user", prompt: `edit via ${mode}` }, h.ctx);
+      await h.handlers.tool_call?.({ type: "tool_call", toolName: "bash", toolCallId: "c1", input: { command: `cd ${ref} && echo hi` } }, h.ctx);
+      g.write(sib, "src/feature.js", "export const f = 1;\n");
+      await h.handlers.tool_result?.({ type: "tool_result", toolName: "bash", toolCallId: "c1", input: { command: `cd ${ref} && echo hi` }, isError: false, content: [] }, h.ctx);
+      await h.beforeSettle();
+      await h.handlers.agent_settled({ type: "agent_settled", aborted: false }, h.ctx);
+      const checks = h.calls.filter((c) => c.argv[0] === "check");
+      assert.equal(checks.length, 1, `mode=${mode}: check ran for claimed sibling`);
+      assert.equal(realpathSync(checks[0].cwd), realpathSync(sib), `mode=${mode}: checked at sibling root`);
+      assert.ok(checks[0].argv.includes("src/feature.js"), `mode=${mode}: changed file checked`);
+      assert.equal(h.asked.length, 1, `mode=${mode}: offered`);
+    } finally {
+      g.cleanup();
+    }
+  }
+});
+
+test("#801 (4): a delegated task whose prompt names the sibling claims it, offered when changes land two turns later", async () => {
+  const g = tempGitRepo("tsp-801-t4-");
+  const sib = join(g.base, "bg-sib");
+  try {
+    g.git(g.repo, "worktree", "add", "-qb", "bg-branch", sib);
+    const h = offerHarness({
+      cwd: g.repo, env: g.env, answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+    });
+    await h.start("startup");
+    // Turn 1: delegate work in nested input referencing sibling folder via ../bg-sib/src/bg.js.
+    await runWithTools(h, "delegate background task", [
+      { toolName: "invoke_subagent", input: { task: { prompt: "Implement helper in ../bg-sib/src/bg.js" } }, output: "launched" },
+    ]);
+    assert.equal(h.asked.length, 0, "no change yet on turn 1");
+    // Turn 2: unrelated turn, still no change in sibling.
+    await h.run("continue chatting", []);
+    assert.equal(h.asked.length, 0, "no change yet on turn 2");
+    // Turn 3: background work lands in sibling two turns later.
+    g.write(sib, "src/bg.js", "export const bg = 1;\n");
+    await h.run("check status", []);
+    const checks = h.calls.filter((c) => c.argv[0] === "check");
+    assert.equal(checks.length, 1, "background change offered two turns after claim");
+    assert.equal(realpathSync(checks[0].cwd), realpathSync(sib));
+    assert.ok(checks[0].argv.includes("src/bg.js"));
+    assert.equal(h.asked.length, 1);
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#801 (5): git worktree add <path> in the session claims the worktree created during the turn, then changes are offered", async () => {
+  const g = tempGitRepo("tsp-801-t5-");
+  const created = join(g.base, "new-wt");
+  try {
+    const h = offerHarness({
+      cwd: g.repo, env: g.env, answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+    });
+    await h.start("startup");
+    await h.handlers.before_agent_start?.({ type: "before_agent_start", messageType: "user", prompt: "create worktree" }, h.ctx);
+    const cmd = `git worktree add -b new-branch ${created}`;
+    await h.handlers.tool_call?.({ type: "tool_call", toolName: "bash", toolCallId: "wt1", input: { command: cmd } }, h.ctx);
+    g.git(g.repo, "worktree", "add", "-qb", "new-branch", created);
+    g.write(created, "src/created.js", "export const c = 1;\n");
+    await h.handlers.tool_result?.({ type: "tool_result", toolName: "bash", toolCallId: "wt1", input: { command: cmd }, isError: false, content: [] }, h.ctx);
+    await h.beforeSettle();
+    await h.handlers.agent_settled({ type: "agent_settled", aborted: false }, h.ctx);
+    const checks = h.calls.filter((c) => c.argv[0] === "check");
+    assert.equal(checks.length, 1, "newly created worktree named by git worktree add is checked");
+    assert.equal(realpathSync(checks[0].cwd), realpathSync(created));
+    assert.ok(checks[0].argv.includes("src/created.js"));
+    assert.equal(h.asked.length, 1);
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#801 (6): naming w1 does not claim w10", async () => {
+  const g = tempGitRepo("tsp-801-t6-");
+  const w1 = join(g.base, "w1");
+  const w10 = join(g.base, "w10");
+  try {
+    g.git(g.repo, "worktree", "add", "-qb", "b1", w1);
+    g.git(g.repo, "worktree", "add", "-qb", "b10", w10);
+    const h = offerHarness({
+      cwd: g.repo, env: g.env, answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+    });
+    await h.start("startup");
+    await runWithTools(h, "touch w1 only", [
+      { toolName: "bash", input: { command: "echo ok > /dev/null # ../w1" } },
+    ]);
+    g.write(w10, "src/ten.js", "export const ten = 10;\n");
+    await h.run("next turn", []);
+    assert.deepEqual(h.calls.filter((c) => c.argv[0] === "check"), [], "w10 must not be claimed when w1 was named");
+    assert.deepEqual(h.asked, [], "no offer for w10");
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#801 (7): another session changes a sibling before this session claims it; only the second file is charged", async () => {
+  const g = tempGitRepo("tsp-801-t7-");
+  const sib = join(g.base, "later-sib");
+  try {
+    g.git(g.repo, "worktree", "add", "-qb", "later-branch", sib);
+    const h = offerHarness({
+      cwd: g.repo, env: g.env, answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+    });
+    await h.start("startup");
+    // Another session edits first.js while sib is unclaimed.
+    g.write(sib, "src/first.js", "export const first = 1;\n");
+    await h.run("research turn", []);
+    assert.equal(h.asked.length, 0, "unclaimed sibling change starts nothing");
+
+    // Later, this session claims sib and writes second.js.
+    await h.handlers.before_agent_start?.({ type: "before_agent_start", messageType: "user", prompt: "now work in later-sib" }, h.ctx);
+    const cmd = `cd ${sib} && echo second`;
+    await h.handlers.tool_call?.({ type: "tool_call", toolName: "bash", toolCallId: "claim1", input: { command: cmd } }, h.ctx);
+    g.write(sib, "src/second.js", "export const second = 2;\n");
+    await h.handlers.tool_result?.({ type: "tool_result", toolName: "bash", toolCallId: "claim1", input: { command: cmd }, isError: false, content: [] }, h.ctx);
+    await h.beforeSettle();
+    await h.handlers.agent_settled({ type: "agent_settled", aborted: false }, h.ctx);
+
+    const checks = h.calls.filter((c) => c.argv[0] === "check");
+    assert.equal(checks.length, 1, "check runs for newly claimed sibling");
+    assert.ok(checks[0].argv.includes("src/second.js"), "second.js is charged");
+    assert.ok(!checks[0].argv.includes("src/first.js"), "first.js from another session before claim is NOT charged");
+    assert.equal(h.asked.length, 1);
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#801 (8): claims survive restore, and old saved state without claimed field treats judged/declined worktrees as claimed only", async () => {
+  const g = tempGitRepo("tsp-801-t8-");
+  const claimedSib = join(g.base, "claimed-sib");
+  const unclaimedSib = join(g.base, "unclaimed-sib");
+  try {
+    g.git(g.repo, "worktree", "add", "-qb", "claimed-b", claimedSib);
+    g.git(g.repo, "worktree", "add", "-qb", "unclaimed-b", unclaimedSib);
+
+    // Part A: claim survives restore.
+    const entries = [];
+    const first = offerHarness({ cwd: g.repo, env: g.env, entries, answer: "No", head: (cwd) => g.git(cwd, "rev-parse", "HEAD") });
+    await first.start("startup");
+    await runWithTools(first, "claim one", [{ toolName: "bash", input: { command: `cd ${claimedSib}` } }]);
+    const restored = offerHarness({ cwd: g.repo, env: g.env, entries, answer: "No", head: (cwd) => g.git(cwd, "rev-parse", "HEAD") });
+    await restored.start("resume");
+    g.write(claimedSib, "src/after-restore.js", "export const r = 1;\n");
+    g.write(unclaimedSib, "src/foreign.js", "export const f = 1;\n");
+    await restored.run("after resume", []);
+    const checksA = restored.calls.filter((c) => c.argv[0] === "check");
+    assert.equal(checksA.length, 1, "only the restored claimed sibling is checked");
+    assert.equal(realpathSync(checksA[0].cwd), realpathSync(claimedSib));
+    assert.ok(checksA[0].argv.includes("src/after-restore.js"));
+
+    // Part B: legacy saved state without `claimed` field:
+    // claimedSib has a judged entry -> treated as claimed; unclaimedSib has only baseline -> unclaimed.
+    const claimedCanon = realpathSync(claimedSib);
+    const unclaimedCanon = realpathSync(unclaimedSib);
+    const headSha = g.git(claimedSib, "rev-parse", "HEAD");
+    const legacyEntries = [{
+      type: "custom",
+      customType: "tsp-state",
+      data: {
+        worktrees: {
+          [claimedCanon]: {
+            branch: "claimed-b",
+            branches: {
+              "claimed-b": {
+                baselineHead: headSha,
+                baselineFiles: {},
+                hasRun: true,
+                lastJudged: "old",
+                byContent: { old: { outcome: "judged", attempts: 0 } },
+              },
+            },
+          },
+          [unclaimedCanon]: {
+            branch: "unclaimed-b",
+            branches: {
+              "unclaimed-b": {
+                baselineHead: headSha,
+                baselineFiles: {},
+                byContent: {},
+              },
+            },
+          },
+        },
+        lastFix: "", pending: "", recordNudged: false,
+      },
+    }];
+    const legacy = offerHarness({
+      cwd: g.repo, env: g.env, entries: legacyEntries, answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: { coverage: covReply("not_covered", { uncovered_files: ["src/new-claimed.js"] }) },
+    });
+    await legacy.start("resume");
+    g.write(claimedSib, "src/new-claimed.js", "export const nc = 1;\n");
+    g.commit(claimedSib, "new work in claimed");
+    g.write(unclaimedSib, "src/new-unclaimed.js", "export const nu = 1;\n");
+    g.commit(unclaimedSib, "new work in unclaimed");
+    await legacy.run("after legacy resume", []);
+    const checksB = legacy.calls.filter((c) => c.argv[0] === "check");
+    assert.equal(checksB.length, 1, "legacy state treats only judged/run/declined worktrees as claimed");
+    assert.equal(realpathSync(checksB[0].cwd), realpathSync(claimedSib));
+    assert.ok(checksB[0].argv.includes("src/new-claimed.js"));
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#801 (9): own checkout does nothing with no tool call, and offers once a bash call succeeds", async () => {
+  const g = tempGitRepo("tsp-801-t9-");
+  try {
+    const h = offerHarness({ cwd: g.repo, env: g.env, answer: "No", head: (cwd) => g.git(cwd, "rev-parse", "HEAD") });
+    await h.start("startup");
+    g.write(g.repo, "src/external.js", "export const ext = 1;\n");
+    await h.run("no tools turn", []);
+    assert.deepEqual(h.calls.filter((c) => c.argv[0] === "check"), [], "no check in own checkout with no tool call");
+    assert.deepEqual(h.asked, [], "no offer in own checkout with no tool call");
+
+    await h.handlers.before_agent_start?.({ type: "before_agent_start", messageType: "user", prompt: "write with bash" }, h.ctx);
+    await h.handlers.tool_call?.({ type: "tool_call", toolName: "bash", toolCallId: "b1", input: { command: "echo hi > src/mine.js" } }, h.ctx);
+    g.write(g.repo, "src/mine.js", "export const mine = 1;\n");
+    await h.handlers.tool_result?.({ type: "tool_result", toolName: "bash", toolCallId: "b1", input: { command: "echo hi > src/mine.js" }, isError: false, content: [] }, h.ctx);
+    await h.beforeSettle();
+    await h.handlers.agent_settled({ type: "agent_settled", aborted: false }, h.ctx);
+
+    const checks = h.calls.filter((c) => c.argv[0] === "check");
+    assert.equal(checks.length, 1, "own checkout offered once bash call succeeded");
+    assert.ok(checks[0].argv.includes("src/mine.js"), "own change charged");
+    assert.ok(!checks[0].argv.includes("src/external.js"), "change before session touched own checkout is NOT charged");
+    assert.equal(h.asked.length, 1);
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#801 (10): real git: ff main to own-email origin/main commits does nothing; same commits on a feature branch pushed to its own remote branch offer", async () => {
+  const g = tempGitRepo("tsp-801-t10-");
+  const remote = join(g.base, "remote");
+  try {
+    g.git(g.base, "init", "-q", "--bare", "-b", "main", remote);
+    g.git(g.repo, "remote", "add", "origin", remote);
+    g.git(g.repo, "push", "-q", "origin", "main");
+    const h = offerHarness({
+      cwd: g.repo, env: g.env, answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: { coverage: covReply("not_covered", { uncovered_files: ["src/upstream.js", "src/feature.js"] }) },
+    });
+    await h.start("startup");
+    await h.run("baseline", [["bash", "git status"]]);
+    assert.equal(h.asked.length, 0);
+
+    // Another clone with the same user's email commits to main and pushes it.
+    const clone2 = join(g.base, "clone2");
+    g.git(g.base, "clone", "-q", remote, clone2);
+    g.git(clone2, "config", "user.email", "test@example.test");
+    g.git(clone2, "config", "user.name", "Test");
+    g.write(clone2, "src/upstream.js", "export const upstream = 1;\n");
+    g.commit(clone2, "upstream commit");
+    g.git(clone2, "push", "-q", "origin", "main");
+    g.git(g.repo, "pull", "-q", "--ff-only", "origin", "main");
+    await h.run("after ff main", []);
+    assert.deepEqual(h.calls.filter((c) => c.argv[0] === "check"), [], "ff main to origin/main never checks");
+    assert.deepEqual(h.asked, [], "ff main to origin/main never offers");
+
+    // Same commit shape on a feature branch pushed to its own remote branch is offered.
+    g.git(g.repo, "checkout", "-qb", "feature");
+    await h.run("on feature branch", []);
+    g.write(g.repo, "src/feature.js", "export const feature = 1;\n");
+    g.commit(g.repo, "feature commit");
+    g.git(g.repo, "push", "-q", "origin", "feature");
+    await h.run("feature commit pushed", []);
+    const checks = h.calls.filter((c) => c.argv[0] === "check");
+    assert.equal(checks.length, 1, "own feature branch commit is checked");
+    assert.ok(checks[0].argv.includes("src/feature.js"), "feature file charged");
+    assert.equal(h.asked.length, 1, "feature commit offered");
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#801 review A: bare words and out-of-clone absolute paths do not claim; relative path segments do", async () => {
+  const g = tempGitRepo("tsp-801-ra-");
+  const w1 = join(g.base, "w1");
+  const mainWt = join(g.base, "main");
+  try {
+    g.git(g.repo, "worktree", "add", "-qb", "w1-b", w1);
+    g.git(g.repo, "worktree", "add", "-qb", "main-b", mainWt);
+    const h = offerHarness({ cwd: g.repo, env: g.env, answer: "No", head: (cwd) => g.git(cwd, "rev-parse", "HEAD") });
+    await h.start("startup");
+    await runWithTools(h, "bare words", [
+      { toolName: "bash", input: { command: "echo w1 is done with the main docs" } },
+      { toolName: "invoke_subagent", input: { task: { prompt: "inspect /other/place/w1/a and /other/place/main/b" } } },
+    ]);
+    g.write(w1, "src/a.js", "export const a = 1;\n");
+    g.write(mainWt, "src/b.js", "export const b = 1;\n");
+    await h.run("after bare words", []);
+    assert.deepEqual(h.calls.filter((c) => c.argv[0] === "check"), [], "bare words and absolute paths elsewhere never claim");
+    assert.deepEqual(h.asked, [], "no offer for bare words or absolute paths elsewhere");
+
+    const h2 = offerHarness({ cwd: g.repo, env: g.env, answer: "No", head: (cwd) => g.git(cwd, "rev-parse", "HEAD") });
+    await h2.start("startup");
+    await h2.handlers.before_agent_start?.({ type: "before_agent_start", messageType: "user", prompt: "relative path" }, h2.ctx);
+    const input = { command: "echo ../other/w1/a" };
+    await h2.handlers.tool_call?.({ type: "tool_call", toolName: "bash", toolCallId: "rel1", input }, h2.ctx);
+    g.write(w1, "src/rel.js", "export const rel = 1;\n");
+    await h2.handlers.tool_result?.({ type: "tool_result", toolName: "bash", toolCallId: "rel1", input, isError: false, content: [] }, h2.ctx);
+    await h2.beforeSettle();
+    await h2.handlers.agent_settled({ type: "agent_settled", aborted: false }, h2.ctx);
+    const checks = h2.calls.filter((c) => c.argv[0] === "check");
+    assert.equal(checks.length, 1, "a relative path segment claims the worktree");
+    assert.equal(realpathSync(checks[0].cwd), realpathSync(w1));
+    assert.ok(checks[0].argv.includes("src/rel.js"));
+    assert.equal(h2.asked.length, 1);
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#801 review B: a pending worktree path survives a long delegation naming many repository paths", async () => {
+  const g = tempGitRepo("tsp-801-rb-");
+  const created = join(g.base, "pending-wt");
+  try {
+    const h = offerHarness({ cwd: g.repo, env: g.env, answer: "No", head: (cwd) => g.git(cwd, "rev-parse", "HEAD") });
+    await h.start("startup");
+    await h.run("prepare worktree", [["bash", `git worktree add ${created} -b pending-b`]]);
+    const words = Array.from({ length: 500 }, (_, i) => `word${i}token`).join(" ");
+    const repoPaths = Array.from({ length: 40 }, (_, i) => `src/part${i}/file.js`).join(" ");
+    await h.run("long delegation", [["invoke_subagent", `${words} ${repoPaths}`]]);
+    assert.equal(h.asked.length, 0);
+    g.git(g.repo, "worktree", "add", "-qb", "pending-b", created);
+    g.write(created, "src/pending.js", "export const p = 1;\n");
+    await h.run("after worktree appears", []);
+    const checks = h.calls.filter((c) => c.argv[0] === "check");
+    assert.equal(checks.length, 1, "the pending worktree path was not evicted");
+    assert.equal(realpathSync(checks[0].cwd), realpathSync(created));
+    assert.ok(checks[0].argv.includes("src/pending.js"));
+    assert.equal(h.asked.length, 1);
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#801 review C: a 20 KB prompt naming the worktree at the very end still claims it", async () => {
+  const g = tempGitRepo("tsp-801-rc-");
+  const sib = join(g.base, "big-sib");
+  try {
+    g.git(g.repo, "worktree", "add", "-qb", "big-b", sib);
+    const h = offerHarness({ cwd: g.repo, env: g.env, answer: "No", head: (cwd) => g.git(cwd, "rev-parse", "HEAD") });
+    await h.start("startup");
+    const filler = Array.from({ length: 3000 }, () => "filler").join(" ");
+    const prompt = `${filler}\nwork in ../big-sib/src/big.js`;
+    await h.handlers.before_agent_start?.({ type: "before_agent_start", messageType: "user", prompt: "big prompt" }, h.ctx);
+    const input = { task: { prompt } };
+    await h.handlers.tool_call?.({ type: "tool_call", toolName: "invoke_subagent", toolCallId: "big1", input }, h.ctx);
+    g.write(sib, "src/big.js", "export const big = 1;\n");
+    await h.handlers.tool_result?.({ type: "tool_result", toolName: "invoke_subagent", toolCallId: "big1", input, isError: false, content: [] }, h.ctx);
+    await h.beforeSettle();
+    await h.handlers.agent_settled({ type: "agent_settled", aborted: false }, h.ctx);
+    const checks = h.calls.filter((c) => c.argv[0] === "check");
+    assert.equal(checks.length, 1, "the path at the end of a 20 KB prompt is read");
+    assert.equal(realpathSync(checks[0].cwd), realpathSync(sib));
+    assert.ok(checks[0].argv.includes("src/big.js"));
+    assert.equal(h.asked.length, 1);
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#801 review D: lookup and non-repository tools never unlock the own checkout", async () => {
+  const g = tempGitRepo("tsp-801-rd1-");
+  try {
+    const h = offerHarness({ cwd: g.repo, env: g.env, answer: "No", head: (cwd) => g.git(cwd, "rev-parse", "HEAD") });
+    await h.start("startup");
+    const names = [
+      "web_search", "radius_web_search", "fetch_content", "get_search_content", "source_check", "todo",
+      "mem_search", "mem_save", "codegraph_explore", "mcp__codegraph__codegraph_explore", "lens_diagnostics",
+      "project_report", "module_report", "symbol_search", "read_symbol", "read_enclosing", "ask_user_question",
+      "subagent_status", "subagent_result", "subagent_list_tasks", "job_list",
+    ];
+    await runWithTools(h, "lookups only", names.map((toolName, i) => ({ toolName, input: { query: `q${i}` } })));
+    g.write(g.repo, "src/own.js", "export const own = 1;\n");
+    await h.run("after lookups", []);
+    assert.deepEqual(h.calls.filter((c) => c.argv[0] === "check"), [], "lookup tools do not unlock the own checkout");
+    assert.deepEqual(h.asked, [], "no offer after lookup-only chat");
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#801 review D: write-capable lookalike tool names still unlock the own checkout", async () => {
+  const g = tempGitRepo("tsp-801-rd2-");
+  try {
+    for (const toolName of ["read_and_write", "search_replace", "find_and_replace"]) {
+      const h = offerHarness({ cwd: g.repo, env: g.env, answer: "No", head: (cwd) => g.git(cwd, "rev-parse", "HEAD") });
+      await h.start("startup");
+      await h.handlers.before_agent_start?.({ type: "before_agent_start", messageType: "user", prompt: `use ${toolName}` }, h.ctx);
+      const input = { path: "src/a.js" };
+      await h.handlers.tool_call?.({ type: "tool_call", toolName, toolCallId: `${toolName}-1`, input }, h.ctx);
+      g.write(g.repo, `src/changed-${toolName}.js`, "export const c = 1;\n");
+      await h.handlers.tool_result?.({ type: "tool_result", toolName, toolCallId: `${toolName}-1`, input, isError: false, content: [] }, h.ctx);
+      await h.beforeSettle();
+      await h.handlers.agent_settled({ type: "agent_settled", aborted: false }, h.ctx);
+      const checks = h.calls.filter((c) => c.argv[0] === "check");
+      assert.equal(checks.length, 1, `${toolName} must unlock the own checkout`);
+      assert.ok(checks[0].argv.includes(`src/changed-${toolName}.js`));
+      assert.equal(h.asked.length, 1);
+    }
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#801 review: trailing prose punctuation is stripped from path tokens; exact period names still claim", async () => {
+  const cases = [
+    ["absolute period", (p) => `Work in ${p}.`],
+    ["relative period", () => "Work in ../w07."],
+    ["parenthesized", (p) => `Work in (${p})`],
+    ["markdown bold", (p) => `Work in **${p}**`],
+    ["trailing colon", (p) => `Work in ${p}:`],
+    ["markdown link", (p) => `Work in [w07](${p})`],
+    ["file url", (p) => `Work in file://${p}/a.js`],
+    ["long option", (p) => `Work in --cwd=${p}`],
+    ["newline", (p) => `Work in ${p}\nnext line`],
+  ];
+  for (const [label, text] of cases) {
+    const g = tempGitRepo(`tsp-801-punct-${label.replace(/[^a-z]/g, "")}-`);
+    const w07 = join(g.base, "w07");
+    try {
+      g.git(g.repo, "worktree", "add", "-qb", "w07-b", w07);
+      const h = offerHarness({ cwd: g.repo, env: g.env, answer: "No", head: (cwd) => g.git(cwd, "rev-parse", "HEAD") });
+      await h.start("startup");
+      await h.handlers.before_agent_start?.({ type: "before_agent_start", messageType: "user", prompt: `punctuation ${label}` }, h.ctx);
+      const input = { task: { prompt: text(w07) } };
+      await h.handlers.tool_call?.({ type: "tool_call", toolName: "invoke_subagent", toolCallId: "p1", input }, h.ctx);
+      g.write(w07, "src/x.js", "export const x = 1;\n");
+      await h.handlers.tool_result?.({ type: "tool_result", toolName: "invoke_subagent", toolCallId: "p1", input, isError: false, content: [] }, h.ctx);
+      await h.beforeSettle();
+      await h.handlers.agent_settled({ type: "agent_settled", aborted: false }, h.ctx);
+      const checks = h.calls.filter((c) => c.argv[0] === "check");
+      assert.equal(checks.length, 1, `${label} claims w07`);
+      assert.equal(realpathSync(checks[0].cwd), realpathSync(w07), `${label} checks w07`);
+      assert.ok(checks[0].argv.includes("src/x.js"));
+    } finally {
+      g.cleanup();
+    }
+  }
+
+  const negative = tempGitRepo("tsp-801-punct-neg-");
+  const w07 = join(negative.base, "w07");
+  try {
+    negative.git(negative.repo, "worktree", "add", "-qb", "w07-b", w07);
+    const h = offerHarness({ cwd: negative.repo, env: negative.env, answer: "No", head: (cwd) => negative.git(cwd, "rev-parse", "HEAD") });
+    await h.start("startup");
+    await h.handlers.before_agent_start?.({ type: "before_agent_start", messageType: "user", prompt: "longer name" }, h.ctx);
+    const input = { task: { prompt: `Work in ${w07}0` } };
+    await h.handlers.tool_call?.({ type: "tool_call", toolName: "invoke_subagent", toolCallId: "n1", input }, h.ctx);
+    negative.write(w07, "src/x.js", "export const x = 1;\n");
+    await h.handlers.tool_result?.({ type: "tool_result", toolName: "invoke_subagent", toolCallId: "n1", input, isError: false, content: [] }, h.ctx);
+    await h.beforeSettle();
+    await h.handlers.agent_settled({ type: "agent_settled", aborted: false }, h.ctx);
+    assert.deepEqual(h.calls.filter((c) => c.argv[0] === "check"), [], "/abs/w070 must not claim w07");
+    assert.deepEqual(h.asked, []);
+  } finally {
+    negative.cleanup();
+  }
+
+  const period = tempGitRepo("tsp-801-punct-name-");
+  const named = join(period.base, "w07.");
+  try {
+    period.git(period.repo, "worktree", "add", "-qb", "w07b", named);
+    const h = offerHarness({ cwd: period.repo, env: period.env, answer: "No", head: (cwd) => period.git(cwd, "rev-parse", "HEAD") });
+    await h.start("startup");
+    await h.handlers.before_agent_start?.({ type: "before_agent_start", messageType: "user", prompt: "period folder" }, h.ctx);
+    const input = { task: { prompt: `Work in ${named}` } };
+    await h.handlers.tool_call?.({ type: "tool_call", toolName: "invoke_subagent", toolCallId: "d1", input }, h.ctx);
+    period.write(named, "src/dot.js", "export const d = 1;\n");
+    await h.handlers.tool_result?.({ type: "tool_result", toolName: "invoke_subagent", toolCallId: "d1", input, isError: false, content: [] }, h.ctx);
+    await h.beforeSettle();
+    await h.handlers.agent_settled({ type: "agent_settled", aborted: false }, h.ctx);
+    const checks = h.calls.filter((c) => c.argv[0] === "check");
+    assert.equal(checks.length, 1, "exact period folder spelling still claims");
+    assert.equal(realpathSync(checks[0].cwd), realpathSync(named));
+    assert.ok(checks[0].argv.includes("src/dot.js"));
+    assert.equal(h.asked.length, 1);
+  } finally {
+    period.cleanup();
   }
 });
 

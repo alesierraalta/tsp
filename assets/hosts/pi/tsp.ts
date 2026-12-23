@@ -15,7 +15,7 @@ import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { accessSync, chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir, totalmem } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 // pi maps this import to its own bundled copy for extensions (docs/extensions.md, Available Imports), and
 // docs/tui.md:26-28 requires its column-aware helpers for every rendered line: a themed line carries SGR
@@ -2694,6 +2694,16 @@ function gitOut(cwd: string, args: readonly string[], timeoutMs?: number): strin
   }
 }
 
+/** The remote default branch ref: origin/HEAD, then origin/main, then origin/master; undefined keeps old behaviour. */
+function remoteDefaultBranchRef(root: string): string | undefined {
+  const sym = gitOut(root, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], WORKTREE_PROBE_TIMEOUT_MS)?.trim();
+  if (sym !== undefined && sym !== "" && gitOut(root, ["show-ref", "--verify", "--quiet", sym], WORKTREE_PROBE_TIMEOUT_MS) !== undefined) return sym;
+  for (const ref of ["refs/remotes/origin/main", "refs/remotes/origin/master"]) {
+    if (gitOut(root, ["show-ref", "--verify", "--quiet", ref], WORKTREE_PROBE_TIMEOUT_MS) !== undefined) return ref;
+  }
+  return undefined;
+}
+
 /** The nearest directory that exists, so a path whose file or directory is new still resolves to a worktree root. */
 function nearestDir(dir: string): string | undefined {
   let cur = dir;
@@ -2719,6 +2729,74 @@ function canonicalRoot(root: string): string {
     if (existsSync(trimmed)) return slashPath(realpathSync(trimmed));
   } catch { /* fall through */ }
   return slashPath(trimmed);
+}
+
+/** A path spelling with symlinks resolved through its nearest existing ancestor, so a missing leaf still matches. */
+function canonicalSpelling(p: string): string {
+  const normalized = slashPath(resolve(p));
+  try {
+    if (existsSync(normalized)) return slashPath(realpathSync(normalized));
+    const dir = nearestDir(dirname(normalized));
+    if (dir !== undefined) return slashPath(resolve(realpathSync(dir), relative(dir, normalized)));
+  } catch { /* fall through */ }
+  return normalized;
+}
+
+const READ_ONLY_TOOLS = new Set([
+  "read", "read_file", "grep", "grep_search", "find", "find_files", "ls", "list", "list_dir", "list_files",
+  "glob", "search", "search_files", "tree", "view", "view_file", "stat", "cat", "head", "tail", "rg", "ripgrep",
+  "web_search", "radius_web_search", "fetch_content", "get_search_content", "source_check", "todo",
+  "lens_diagnostics", "project_report", "module_report", "symbol_search", "read_symbol", "read_enclosing",
+  "subagent_status", "subagent_result", "subagent_list", "job_list",
+]);
+const READ_ONLY_TOOL_PREFIXES = ["mem_", "codegraph", "mcp__codegraph__", "ask_user_", "subagent_list_"];
+
+/** Tools that only look things up: their input never claims a worktree and never unlocks the own checkout. */
+function isReadOnlyTool(toolName: string): boolean {
+  const name = toolName.trim().toLowerCase();
+  return READ_ONLY_TOOLS.has(name) || READ_ONLY_TOOL_PREFIXES.some((prefix) => name.startsWith(prefix));
+}
+
+/** Every string value in a tool input, nested objects and arrays included, bounded so a huge payload costs nothing. */
+function collectToolInputStrings(value: unknown, out: string[] = [], seen = new WeakSet<object>(), budget = { n: 0 }): string[] {
+  if (budget.n >= 400) return out;
+  if (typeof value === "string") { budget.n += 1; out.push(value); return out; }
+  if (value === null || typeof value !== "object") return out;
+  if (seen.has(value)) return out;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) collectToolInputStrings(item, out, seen, budget);
+  } else {
+    for (const item of Object.values(value as Record<string, unknown>)) collectToolInputStrings(item, out, seen, budget);
+  }
+  return out;
+}
+
+const MAX_CLAIM_TEXT_CHARS = 64 * 1024;
+
+/** Path tokens, plus whole path segments from relative tokens only; a bare word is never a name. */
+interface ClaimTokens { tokens: { raw: string; absolute: boolean }[]; names: string[] }
+function claimTokensFromText(text: string): ClaimTokens {
+  const bounded = text.slice(0, MAX_CLAIM_TEXT_CHARS).replace(/\\/g, "/");
+  const tokens: { raw: string; absolute: boolean }[] = [];
+  const names: string[] = [];
+  const addToken = (raw: string, absolute: boolean) => {
+    if (raw.length <= 1) return;
+    tokens.push({ raw, absolute });
+    if (absolute) return;
+    for (const segment of raw.split("/")) {
+      if (segment === "" || segment === "." || segment === ".." || segment.length > 128) continue;
+      names.push(segment);
+    }
+  };
+  for (const m of bounded.matchAll(/(?:^|[\s"'`=:(,;|&<>{}*_\[\]])((?:\/|\.{1,2}\/|[A-Za-z0-9._-]+\/)[^\s"'`;|&<>(){},]*)/g)) {
+    const raw = m[1];
+    if (raw === undefined) continue;
+    addToken(raw, raw.startsWith("/"));
+    const trimmed = raw.replace(/[.,;:!?)\]}*_]+$/, "");
+    if (trimmed !== raw) addToken(trimmed, trimmed.startsWith("/"));
+  }
+  return { tokens, names };
 }
 
 /** Stable filesystem identity of a directory: device:inode, with birthtime when the filesystem provides it.
@@ -3241,6 +3319,7 @@ interface OfferState {
   continued?: boolean; decision?: string; pendingReturn?: PendingReturn; pendingClosing?: string;
   pendingCommit?: string; // the refusal a verified run's record answered, whose commit request waits for a turn of its own
   delegated?: string[]; // the delegated children whose TSP run this branch already offered feedback for (#681)
+  claimed?: string[]; // sibling worktree roots this session worked in (#801)
   legacyRan?: boolean; // carried only when migrating an older state that had `ran: true` without `worktrees`
   legacyDeclined?: string[]; // carried only when migrating an older state that had `declined` without `worktrees`
 }
@@ -3260,6 +3339,7 @@ export const WORKTREE_PROBE_CAP = 20;
 export const WORKTREE_PROBE_TIMEOUT_MS = 1500;
 /** The whole sibling sweep's budget: a per-worktree timeout alone lets hung worktrees add up (#476). */
 export const WORKTREE_PROBE_BUDGET_MS = 3000;
+const MAX_PENDING_CLAIMS = 128;
 
 /** One failed review step, as a headless session records it: there is no chat for the notice to land in. */
 export interface LoopFailure { command: string; exit: number; output: string }
@@ -3603,6 +3683,11 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   let turn: Turn | undefined; // the repository tree this run found, read only when the offer can fire
   const worktrees = new Map<string, WorktreeRecord>(); // per-worktree (canonical path) state, keyed by branch & production content
   const knownWorktrees = new Set<string>(); // canonical paths already seen since the session initialized
+  const claimed = new Set<string>(); // sibling roots this session worked in, canonical paths (#801)
+  const pendingClaims: string[] = []; // out-of-checkout path tokens kept until a worktree shows up (#801)
+  const pendingClaimKeys = new Set<string>();
+  const knownSiblingPaths = new Map<string, string>(); // canonical root -> listed path, refreshed only on listings
+  let ownActive = false; // own checkout counts once a write-capable tool call succeeds or claimed state is restored (#801)
   type SkipReason = "cap" | "budget";
   let skippedNoticeSent = false; // at most one session notice about unread worktrees (#793)
   const skippedPreexisting = new Set<string>(); // canonical paths that existed at baseline time but could not be read yet
@@ -3724,6 +3809,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   // The decisions live on the session branch, so a reload, a resume and a fork rebuild them instead of forgetting them.
   const persist = () => pi.appendEntry(STATE_TYPE, {
     worktrees: serializeWorktrees(),
+    claimed: [...claimed],
     lastFix, pending, recordNudged, own, loop, continues, cap: loopCap, commitPending, committedTests,
     continued, decision, pendingReturn, pendingClosing, pendingCommit, delegated,
     ...(legacyRan ? { legacyRan: true } : {}),
@@ -3731,6 +3817,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   } satisfies OfferState);
   const restore = (ctx: { sessionManager?: { getBranch?: () => readonly unknown[] } }) => {
     worktrees.clear(); knownWorktrees.clear(); skippedPreexisting.clear(); skippedAtLimit.clear(); lastReadSeq.clear(); readSeq = 0; legacyDeclined.clear(); legacyRan = false; sessionBaselined = false;
+    claimed.clear(); pendingClaims.length = 0; pendingClaimKeys.clear(); knownSiblingPaths.clear(); ownActive = false;
     lastFix = ""; pending = ""; recordNudged = false; own = undefined; loop = undefined; decision = undefined;
     continues = 0; loopCap = 0; commitPending = false; committedTests = []; pendingOffer = undefined; continued = false; pendingReturn = undefined; pendingClosing = undefined;
     pendingCommit = ""; delegated = [];
@@ -3800,6 +3887,17 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
           knownWorktrees.add(canonicalRoot(rootKey));
         }
         if (worktrees.size > 0) sessionBaselined = true;
+        if (Array.isArray(s.claimed)) {
+          for (const root of s.claimed) if (typeof root === "string") { const key = canonicalRoot(root); if (key !== "") claimed.add(key); }
+        } else {
+          // Legacy state without the field: worktrees the session already judged, ran or declined count as claimed.
+          for (const [rootKey, wt] of worktrees) {
+            const known = Object.values(wt.branches).some((bs) =>
+              bs.hasRun === true || bs.lastJudged !== undefined ||
+              Object.values(bs.byContent).some((e) => e.outcome === "judged" || e.outcome === "declined"));
+            if (known) claimed.add(canonicalRoot(rootKey));
+          }
+        }
         if (s.legacyRan === true) legacyRan = true;
         if (Array.isArray(s.legacyDeclined)) for (const path of s.legacyDeclined) if (typeof path === "string") legacyDeclined.add(path);
       } else {
@@ -3829,6 +3927,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       if (sent !== null && typeof sent === "object" && typeof sent.prompt === "string" && (sent.kind === "feedback" || sent.kind === "fix" || sent.kind === "round" || sent.kind === "commit")) {
         own = { prompt: sent.prompt, kind: sent.kind };
       }
+      if (claimed.size > 0) ownActive = true;
       if (anyOwedInState() && decision === undefined) decision = "owed";
     } catch {
       // State an older version wrote, or that a broken write left behind, is ignored: it never fails a session.
@@ -3911,6 +4010,77 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     if (bs.baselineHead === undefined && bs.baselineFiles === undefined) return undefined;
     return { head: bs.baselineHead ?? "", files: new Map(Object.entries(bs.baselineFiles ?? {})) };
   };
+  const rememberSiblings = (roots: readonly string[]) => {
+    for (const root of roots) {
+      const key = canonicalRoot(root);
+      if (key !== "") knownSiblingPaths.set(key, root);
+    }
+  };
+  const addPendingClaim = (value: string) => {
+    if (value === "" || pendingClaimKeys.has(value)) return;
+    if (pendingClaims.length >= MAX_PENDING_CLAIMS) {
+      const old = pendingClaims.shift();
+      if (old !== undefined) pendingClaimKeys.delete(old);
+    }
+    pendingClaims.push(value);
+    pendingClaimKeys.add(value);
+  };
+  const pathValueNamesRoot = (value: string, root: string, canon: string): boolean => {
+    const rp = slashPath(resolve(root));
+    return value === canon || value === rp || value.startsWith(`${canon}/`) || value.startsWith(`${rp}/`);
+  };
+  const nameValueNamesRoot = (value: string, root: string, canon: string): boolean =>
+    value === basename(slashPath(root)) || value === basename(canon);
+  const claimSiblingRoot = (root: string) => {
+    const key = canonicalRoot(root);
+    if (key === "" || claimed.has(key)) return;
+    claimed.add(key);
+    persist();
+  };
+  const findKnownSibling = (kind: "path" | "name", value: string): string | undefined => {
+    for (const [canon, root] of knownSiblingPaths) {
+      const matches = kind === "path" ? pathValueNamesRoot(value, root, canon) : nameValueNamesRoot(value, root, canon);
+      if (matches) return root;
+    }
+    return undefined;
+  };
+  const claimKnownSibling = (kind: "path" | "name", value: string): boolean => {
+    const hit = findKnownSibling(kind, value);
+    if (hit === undefined) return false;
+    claimSiblingRoot(hit);
+    return true;
+  };
+  const resolvePendingClaims = (roots: readonly string[]) => {
+    if (pendingClaims.length === 0) return;
+    const entries = roots.map((root) => ({ root, canon: canonicalRoot(root) }));
+    for (let i = 0; i < pendingClaims.length;) {
+      const claim = pendingClaims[i];
+      if (claim === undefined) { i += 1; continue; }
+      const hit = entries.find((entry) => pathValueNamesRoot(claim, entry.root, entry.canon));
+      if (hit === undefined) { i += 1; continue; }
+      pendingClaims.splice(i, 1);
+      pendingClaimKeys.delete(claim);
+      claimSiblingRoot(hit.root);
+    }
+  };
+  const recordToolCallClaims = (toolName: unknown, input: unknown, cwd: string) => {
+    if (typeof toolName !== "string" || isReadOnlyTool(toolName)) return;
+    const rawTokens = new Map<string, boolean>();
+    const names = new Set<string>();
+    for (const text of collectToolInputStrings(input)) {
+      const tokens = claimTokensFromText(text);
+      for (const token of tokens.tokens) if (!rawTokens.has(token.raw)) rawTokens.set(token.raw, token.absolute);
+      for (const name of tokens.names) names.add(name);
+    }
+    const own = slashPath(canonicalRoot(turn?.root ?? ownRoot(cwd)));
+    for (const [raw, absolute] of rawTokens) {
+      const canonical = canonicalSpelling(absolute ? resolve(raw) : resolve(cwd, raw));
+      if (claimKnownSibling("path", canonical)) continue;
+      if (canonical === own || canonical.startsWith(`${own}/`)) continue;
+      addPendingClaim(canonical);
+    }
+    for (const name of names) claimKnownSibling("name", name);
+  };
   const readCommittedKey = (root: string, snapHead: string, mergeBase = ""): string => {
     if (snapHead === "") return "";
     return committedProdKeyFromGit(root, mergeBase, snapHead) ?? `head:${snapHead}`;
@@ -3987,9 +4157,13 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     const ownKey = canonicalRoot(root);
     const candidates = (probe.worktrees?.(ctx.cwd) ?? [])
       .filter((sibling) => !sibling.prunable && sibling.path.trim() !== "" && canonicalRoot(sibling.path) !== ownKey);
-    const ordered = orderByOldestRead(candidates.map((s) => s.path));
+    const siblingPaths = candidates.map((s) => s.path);
+    rememberSiblings(siblingPaths);
+    resolvePendingClaims(siblingPaths);
+    const ordered = orderByOldestRead(siblingPaths);
     for (const sibPath of ordered) {
       const sibKey = canonicalRoot(sibPath);
+      if (!claimed.has(sibKey)) continue;
       knownWorktrees.add(sibKey);
       if (probed >= WORKTREE_PROBE_CAP) {
         skippedPreexisting.add(sibKey);
@@ -4116,18 +4290,21 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     const rootKey = canonicalRoot(root);
     const existingOwn = worktrees.get(rootKey);
     const ownBs = existingOwn !== undefined ? activeBranchState(existingOwn) : undefined;
-    if (ownBs !== undefined && (ownBs.baselineHead !== undefined || ownBs.baselineFiles !== undefined)) {
+    const ownBaseline = ownBs !== undefined ? snapshotFromBaseline(ownBs) : undefined;
+    if (ownActive && ownBaseline !== undefined) {
       // Steady-state idle turn optimization: reuse stored baseline instead of re-reading at turn open.
-      of.opened.set(root, snapshotFromBaseline(ownBs));
-      if (turnHead === "" && ownBs.baselineHead !== undefined) turnHead = ownBs.baselineHead;
+      of.opened.set(root, ownBaseline);
+      if (turnHead === "" && ownBs?.baselineHead !== undefined) turnHead = ownBs.baselineHead;
     } else {
       const ownSnap = readState(root, undefined, root === cwd);
       of.opened.set(root, ownSnap);
       // A root the restored state never baselined — a moved repository, a foreign or corrupt key — would
       // otherwise compare every turn against a fresh read and never see an edit made between turns:
-      // capture its baseline now, whenever the read succeeds.
+      // capture its baseline now, whenever the read succeeds. While the session has not shown it can write,
+      // the own baseline follows the disk so changes made before the first write are never charged.
       if (ownSnap !== undefined) {
-        recordBaseline(root, ownSnap);
+        if (ownActive) recordBaseline(root, ownSnap);
+        else updateBaselineToSnap(root, ownSnap);
       }
     }
     let probed = 0;
@@ -4136,32 +4313,45 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     const left = (): number => WORKTREE_PROBE_BUDGET_MS - (Date.now() - started);
     /** True once the whole sweep has spent its budget. */
     const spent = (): boolean => left() <= 0;
-    for (const sibling of orderByOldestRead(siblingRoots(of))) {
+    const listedSiblings = siblingRoots(of);
+    rememberSiblings(listedSiblings);
+    resolvePendingClaims(listedSiblings);
+    const isClaimedPath = (root: string): boolean => claimed.has(canonicalRoot(root));
+    const ordered = [
+      ...orderByOldestRead(listedSiblings.filter(isClaimedPath)),
+      ...orderByOldestRead(listedSiblings.filter((root) => !isClaimedPath(root))),
+    ];
+    for (const sibling of ordered) {
       const sibKey = canonicalRoot(sibling);
+      const isClaimed = claimed.has(sibKey);
       const existingSib = worktrees.get(sibKey);
       const sibBs = existingSib !== undefined ? activeBranchState(existingSib) : undefined;
-      if (sibBs !== undefined && (sibBs.baselineHead !== undefined || sibBs.baselineFiles !== undefined)) {
+      if (isClaimed && sibBs !== undefined && (sibBs.baselineHead !== undefined || sibBs.baselineFiles !== undefined)) {
         of.known.add(slashPath(sibling));
         of.opened.set(sibling, snapshotFromBaseline(sibBs));
         continue;
       }
       // A worktree created after the session already baselined is NOT baselined here: leave it out of `of.known`
       // so `collectByRoot` sees everything it holds as new work of the session (#757).
-      if (sessionBaselined && !skippedPreexisting.has(sibKey) && !knownWorktrees.has(sibKey)) {
+      if (isClaimed && sessionBaselined && !skippedPreexisting.has(sibKey) && !knownWorktrees.has(sibKey)) {
         continue;
       }
       of.known.add(slashPath(sibling));
       // Bounded twice: a fixed number of reads, and a whole-sweep budget so hung worktrees cannot add up.
       if (probed >= WORKTREE_PROBE_CAP) {
-        if (!sessionBaselined) skippedPreexisting.add(sibKey);
-        of.failed.add(slashPath(sibling));
-        addSkipReason(skippedAtLimit, sibling, "cap");
+        if (isClaimed) {
+          if (!sessionBaselined) skippedPreexisting.add(sibKey);
+          of.failed.add(slashPath(sibling));
+          addSkipReason(skippedAtLimit, sibling, "cap");
+        }
         continue;
       }
       if (spent()) {
-        if (!sessionBaselined) skippedPreexisting.add(sibKey);
-        of.failed.add(slashPath(sibling));
-        addSkipReason(skippedAtLimit, sibling, "budget");
+        if (isClaimed) {
+          if (!sessionBaselined) skippedPreexisting.add(sibKey);
+          of.failed.add(slashPath(sibling));
+          addSkipReason(skippedAtLimit, sibling, "budget");
+        }
         continue;
       }
       probed += 1;
@@ -4173,12 +4363,15 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       const readElapsed = Date.now() - readStart;
       of.opened.set(sibling, atOpen);
       if (atOpen === undefined) {
-        if (!sessionBaselined) skippedPreexisting.add(sibKey);
-        of.failed.add(slashPath(sibling));
-        if (readElapsed >= budgetForRead && budgetForRead > 0) addSkipReason(skippedAtLimit, sibling, "budget");
+        if (isClaimed) {
+          if (!sessionBaselined) skippedPreexisting.add(sibKey);
+          of.failed.add(slashPath(sibling));
+          if (readElapsed >= budgetForRead && budgetForRead > 0) addSkipReason(skippedAtLimit, sibling, "budget");
+        }
       } else {
         skippedPreexisting.delete(sibKey);
-        if (!sessionBaselined || !worktrees.has(sibKey)) recordBaseline(sibling, atOpen);
+        if (!isClaimed) updateBaselineToSnap(sibling, atOpen);
+        else if (!sessionBaselined || !worktrees.has(sibKey)) recordBaseline(sibling, atOpen);
       }
     }
     sessionBaselined = true;
@@ -4266,6 +4459,14 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       const notRemoteOut = gitOut(root, ["rev-list", `${fromHead}..${toHead}`, "--not", "--remotes"], WORKTREE_PROBE_TIMEOUT_MS);
       if (notRemoteOut === undefined) return paths;
       const notRemote = new Set(notRemoteOut.split("\n").filter((s) => s.trim() !== ""));
+      // A commit already on the remote default branch never counts as this session's change, whoever committed it.
+      const defaultRef = remoteDefaultBranchRef(root);
+      let notOnDefault: Set<string> | undefined;
+      if (defaultRef !== undefined) {
+        const out = gitOut(root, ["rev-list", `${fromHead}..${toHead}`, "--not", defaultRef], WORKTREE_PROBE_TIMEOUT_MS);
+        if (out === undefined) return paths;
+        notOnDefault = new Set(out.split("\n").filter((s) => s.trim() !== ""));
+      }
       const owed = new Set<string>();
       const SHA_RE = /^[0-9a-f]{40}$|^[0-9a-f]{64}$/;
       let commitCount = 0;
@@ -4292,9 +4493,10 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
           if (stripped !== "") files.push(stripped);
         }
         const reachableFromRemote = !notRemote.has(sha);
+        const reachableFromDefault = notOnDefault !== undefined && !notOnDefault.has(sha);
         const emailMatches = email === userEmail;
         const dateAtOrAfterStart = date >= sessionStartSec;
-        const isForeign = reachableFromRemote && !(emailMatches && dateAtOrAfterStart);
+        const isForeign = reachableFromDefault || (reachableFromRemote && !(emailMatches && dateAtOrAfterStart));
         if (!isForeign) {
           for (const f of files) owed.add(f);
         }
@@ -4388,13 +4590,21 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       if (reasons.has("budget")) byBudget = true;
     }
     skippedAtLimit.clear();
+    const listedSiblings = of.probed ? siblingRoots(of) : [];
+    if (listedSiblings.length > 0) {
+      rememberSiblings(listedSiblings);
+      resolvePendingClaims(listedSiblings);
+    }
     const editedAbs = [...edited].map((given) => slashPath(isAbsolute(given) ? resolve(given) : resolve(of.cwd, given)));
     const isEditedRoot = (root: string): boolean => {
       const prefix = `${slashPath(root)}/`;
       return editedAbs.some((p) => p.startsWith(prefix));
     };
     const ownSnap = of.opened.get(of.root);
-    if (ownSnap !== undefined && !of.failed.has(slashPath(of.root))) {
+    if (!ownActive) {
+      const now = readState(of.root, undefined, of.root === of.cwd);
+      if (now !== undefined) updateBaselineToSnap(of.root, now);
+    } else if (ownSnap !== undefined && !of.failed.has(slashPath(of.root))) {
       const now = readState(of.root, undefined, of.root === of.cwd);
       if (now !== undefined) compareRoot(of.root, ownSnap, now);
     }
@@ -4402,6 +4612,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     const editedSiblings: string[] = [];
     for (const [root, snapshot] of of.opened) {
       if (root === of.root || of.failed.has(slashPath(root)) || snapshot === undefined) continue;
+      if (!claimed.has(canonicalRoot(root))) continue;
       if (isEditedRoot(root)) editedSiblings.push(root);
       else siblingEntries.push(root);
     }
@@ -4430,7 +4641,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     }
     // A worktree created during the session/turn was not there to open, so everything it still holds is new.
     let created = 0;
-    for (const root of of.probed ? orderByOldestRead(siblingRoots(of)) : []) {
+    for (const root of of.probed ? orderByOldestRead(listedSiblings.filter((r) => claimed.has(canonicalRoot(r)))) : []) {
       if (of.known.has(slashPath(root))) continue;
       of.known.add(slashPath(root));
       if (created >= WORKTREE_PROBE_CAP) {
@@ -4452,6 +4663,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       // A directory no git can place (no repository, or a git reader that cannot answer) keeps the old reading: the
       // session's own root. A path the root does not hold is dropped by the relative check below.
       const root = turnRootOf(of, dirname(absolute)) ?? of.root;
+      if (root !== of.root && !claimed.has(canonicalRoot(root))) continue;
       const path = slashPath(relative(root, absolute));
       if (path === "" || path === ".." || path.startsWith("../") || isAbsolute(path)) continue;
       const snap = snaps.get(root) ?? of.opened.get(root);
@@ -4510,6 +4722,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   // kept. Outside a TSP run nothing changes.
   pi.on("tool_call", (event, ctx) => {
     activeCtx = ctx;
+    recordToolCallClaims(event.toolName, event.input, ctx.cwd);
     if (event.toolName !== "bash") return;
     const input = event.input as { command?: unknown; timeout?: unknown };
     if (typeof input.command !== "string") return;
@@ -4571,8 +4784,25 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       if (runId === undefined) { runId = mintRunId(); offer = pendingOffer ?? "none"; pendingOffer = undefined; }
     }
     if (!event.isError && submitsFeedback(event.toolName, event.input, event.content)) feedbackGiven = true;
+    if (!event.isError && typeof event.toolName === "string" && event.toolName !== "" && !isReadOnlyTool(event.toolName)) ownActive = true;
     const path = (event.input as { path?: unknown }).path;
-    if ((event.toolName === "edit" || event.toolName === "write") && !event.isError && typeof path === "string") edited.add(path);
+    if ((event.toolName === "edit" || event.toolName === "write") && !event.isError && typeof path === "string") {
+      edited.add(path);
+      const absolute = slashPath(isAbsolute(path) ? resolve(path) : resolve(ctx.cwd, path));
+      const matched = claimKnownSibling("path", canonicalSpelling(absolute));
+      if (!matched) {
+        const own = ownRoot(ctx.cwd);
+        const ownPrefix = `${slashPath(own)}/`;
+        if (!absolute.startsWith(ownPrefix)) {
+          const found = probe.toplevel?.(dirname(absolute));
+          if (found !== undefined && slashPath(found) !== slashPath(own)) {
+            const a = probe.commonDir?.(own);
+            const b = probe.commonDir?.(found);
+            if (a === undefined || b === undefined || slashPath(resolve(own, a)) === slashPath(resolve(found, b))) claimSiblingRoot(found);
+          }
+        }
+      }
+    }
     return patch;
   });
   pi.on("agent_before_settle", async (event, ctx) => {
