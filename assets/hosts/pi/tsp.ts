@@ -3199,9 +3199,12 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   let turn: Turn | undefined; // the repository tree this run found, read only when the offer can fire
   const worktrees = new Map<string, WorktreeRecord>(); // per-worktree (canonical path) state, keyed by branch & production content
   const knownWorktrees = new Set<string>(); // canonical paths already seen since the session initialized
-  const skippedNotified = new Set<string>(); // canonical paths already reported as skipped by the probe time limit/cap
+  type SkipReason = "cap" | "budget";
+  let skippedNoticeSent = false; // at most one session notice about unread worktrees (#793)
   const skippedPreexisting = new Set<string>(); // canonical paths that existed at baseline time but could not be read yet
-  const skippedAtLimit = new Set<string>(); // paths skipped specifically by timeout/budget/cap during the current turn
+  const skippedAtLimit = new Map<string, Set<SkipReason>>(); // canonical paths skipped by cap/budget/timeout during openTurn
+  const lastReadSeq = new Map<string, number>(); // canonical path -> monotonic sequence when last attempted (#793)
+  let readSeq = 0;
   const legacyDeclined = new Set<string>(); // paths declined in an older persisted state without `worktrees`
   let legacyRan = false; // older persisted state had `ran: true` without `worktrees`
   let sessionBaselined = false; // true once initial baseline was captured for existing roots
@@ -3322,7 +3325,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     ...(legacyDeclined.size > 0 ? { legacyDeclined: [...legacyDeclined] } : {}),
   } satisfies OfferState);
   const restore = (ctx: { sessionManager?: { getBranch?: () => readonly unknown[] } }) => {
-    worktrees.clear(); knownWorktrees.clear(); skippedPreexisting.clear(); skippedAtLimit.clear(); legacyDeclined.clear(); legacyRan = false; sessionBaselined = false;
+    worktrees.clear(); knownWorktrees.clear(); skippedPreexisting.clear(); skippedAtLimit.clear(); lastReadSeq.clear(); readSeq = 0; legacyDeclined.clear(); legacyRan = false; sessionBaselined = false;
     lastFix = ""; pending = ""; recordNudged = false; own = undefined; loop = undefined; decision = undefined;
     continues = 0; loopCap = 0; commitPending = false; committedTests = []; pendingOffer = undefined; continued = false; pendingReturn = undefined; pendingClosing = undefined;
     pendingCommit = ""; delegated = [];
@@ -3449,11 +3452,29 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   const paint = (ctx: ExtensionContext) => {
     try { ctx.ui.setStatus("tsp", statusFor(effectiveDecision(), loop)); } catch { /* a status write never fails a turn */ }
   };
-  const notifySkipped = (ctx: ExtensionContext, root: string) => {
+  const markRead = (root: string) => {
     const key = canonicalRoot(root);
-    if (key === "" || skippedNotified.has(key)) return;
-    skippedNotified.add(key);
-    if (ctx.hasUI) ctx.ui.notify(notice(`tsp: skipped worktree ${root} due to probe time limit; will check again on the next turn`), "warning");
+    if (key !== "") lastReadSeq.set(key, ++readSeq);
+  };
+  const orderByOldestRead = (roots: readonly string[]): string[] =>
+    [...roots].sort((a, b) => (lastReadSeq.get(canonicalRoot(a)) ?? 0) - (lastReadSeq.get(canonicalRoot(b)) ?? 0));
+  const addSkipReason = (map: Map<string, Set<SkipReason>>, root: string, reason: SkipReason) => {
+    const key = canonicalRoot(root);
+    if (key === "") return;
+    let set = map.get(key);
+    if (set === undefined) { set = new Set(); map.set(key, set); }
+    set.add(reason);
+  };
+  const formatSkippedReason = (byCap: boolean, byBudget: boolean): string => {
+    if (byCap && byBudget) return `the per-turn cap (${WORKTREE_PROBE_CAP}) and the time budget`;
+    if (byCap) return `the per-turn cap (${WORKTREE_PROBE_CAP})`;
+    return "the time budget";
+  };
+  const notifySkippedSummary = (ctx: ExtensionContext, count: number, byCap: boolean, byBudget: boolean) => {
+    if (skippedNoticeSent || count <= 0 || !ctx.hasUI) return;
+    skippedNoticeSent = true;
+    const noun = count === 1 ? "worktree" : "worktrees";
+    ctx.ui.notify(notice(`tsp: skipped ${count} ${noun} due to ${formatSkippedReason(byCap, byBudget)}; will check again on the next turn`), "info");
   };
   const snapshotToObj = (files: ReadonlyMap<string, string>): Record<string, string> => Object.fromEntries(files);
   const recordBaseline = (root: string, snap: RepoSnapshot) => {
@@ -3555,29 +3576,46 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     const left = (): number => WORKTREE_PROBE_BUDGET_MS - (Date.now() - started);
     const spent = (): boolean => left() <= 0;
     let probed = 0;
-    for (const sibling of probe.worktrees?.(ctx.cwd) ?? []) {
-      if (sibling.prunable || sibling.path.trim() === "" || canonicalRoot(sibling.path) === canonicalRoot(root)) continue;
-      const sibKey = canonicalRoot(sibling.path);
+    const skipped = new Set<string>();
+    let byCap = false;
+    let byBudget = false;
+    const ownKey = canonicalRoot(root);
+    const candidates = (probe.worktrees?.(ctx.cwd) ?? [])
+      .filter((sibling) => !sibling.prunable && sibling.path.trim() !== "" && canonicalRoot(sibling.path) !== ownKey);
+    const ordered = orderByOldestRead(candidates.map((s) => s.path));
+    for (const sibPath of ordered) {
+      const sibKey = canonicalRoot(sibPath);
       knownWorktrees.add(sibKey);
-      if (probed >= WORKTREE_PROBE_CAP || spent()) {
+      if (probed >= WORKTREE_PROBE_CAP) {
         skippedPreexisting.add(sibKey);
-        notifySkipped(ctx, sibling.path);
+        skipped.add(sibKey);
+        byCap = true;
+        continue;
+      }
+      if (spent()) {
+        skippedPreexisting.add(sibKey);
+        skipped.add(sibKey);
+        byBudget = true;
         continue;
       }
       probed += 1;
       const budgetForRead = Math.min(WORKTREE_PROBE_TIMEOUT_MS, left());
       const readStart = Date.now();
-      const snap = readState(sibling.path, budgetForRead, true);
+      markRead(sibPath);
+      const snap = readState(sibPath, budgetForRead, true);
       if (snap === undefined) {
         skippedPreexisting.add(sibKey);
-        if (Date.now() - readStart >= budgetForRead && budgetForRead > 0) notifySkipped(ctx, sibling.path);
+        if (Date.now() - readStart >= budgetForRead && budgetForRead > 0) {
+          skipped.add(sibKey);
+          byBudget = true;
+        }
         continue;
       }
       skippedPreexisting.delete(sibKey);
-      skippedNotified.delete(sibKey);
-      recordBaseline(sibling.path, snap);
+      recordBaseline(sibPath, snap);
       recorded = true;
     }
+    notifySkippedSummary(ctx, skipped.size, byCap, byBudget);
     if (recorded) persist();
   };
   /** A restored baselineHead this repository does not contain belongs to a different repository that once
@@ -3693,7 +3731,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     const left = (): number => WORKTREE_PROBE_BUDGET_MS - (Date.now() - started);
     /** True once the whole sweep has spent its budget. */
     const spent = (): boolean => left() <= 0;
-    for (const sibling of siblingRoots(of)) {
+    for (const sibling of orderByOldestRead(siblingRoots(of))) {
       const sibKey = canonicalRoot(sibling);
       const existingSib = worktrees.get(sibKey);
       const sibBs = existingSib !== undefined ? activeBranchState(existingSib) : undefined;
@@ -3709,26 +3747,32 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       }
       of.known.add(slashPath(sibling));
       // Bounded twice: a fixed number of reads, and a whole-sweep budget so hung worktrees cannot add up.
-      if (probed >= WORKTREE_PROBE_CAP || spent()) {
+      if (probed >= WORKTREE_PROBE_CAP) {
         if (!sessionBaselined) skippedPreexisting.add(sibKey);
         of.failed.add(slashPath(sibling));
-        skippedAtLimit.add(slashPath(sibling));
+        addSkipReason(skippedAtLimit, sibling, "cap");
+        continue;
+      }
+      if (spent()) {
+        if (!sessionBaselined) skippedPreexisting.add(sibKey);
+        of.failed.add(slashPath(sibling));
+        addSkipReason(skippedAtLimit, sibling, "budget");
         continue;
       }
       probed += 1;
       // A read may not outlive the budget either: the last one gets only what the sweep has left of it.
       const budgetForRead = Math.min(WORKTREE_PROBE_TIMEOUT_MS, left());
       const readStart = Date.now();
+      markRead(sibling);
       const atOpen = readState(sibling, budgetForRead, true);
       const readElapsed = Date.now() - readStart;
       of.opened.set(sibling, atOpen);
       if (atOpen === undefined) {
         if (!sessionBaselined) skippedPreexisting.add(sibKey);
         of.failed.add(slashPath(sibling));
-        if (readElapsed >= budgetForRead && budgetForRead > 0) skippedAtLimit.add(slashPath(sibling));
+        if (readElapsed >= budgetForRead && budgetForRead > 0) addSkipReason(skippedAtLimit, sibling, "budget");
       } else {
         skippedPreexisting.delete(sibKey);
-        skippedNotified.delete(sibKey);
         if (!sessionBaselined || !worktrees.has(sibKey)) recordBaseline(sibling, atOpen);
       }
     }
@@ -3742,14 +3786,28 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
    * discovers worktrees created during the session, handles branch switches without attributing old commits,
    * and tracks skipped worktrees so they are reported once and retried next turn.
    */
+  interface SkippedSummary {
+    count: number;
+    byCap: boolean;
+    byBudget: boolean;
+  }
   interface CollectedTurn {
     groups: Map<string, { since: string; files: Set<string>; snap?: RepoSnapshot; committedChanged: boolean; uncommittedChanged: boolean; committedKey: string; uncommittedKey: string }>;
-    skipped: string[];
+    skipped: SkippedSummary;
     snaps: Map<string, RepoSnapshot>;
   }
   const collectByRoot = (of: Turn): CollectedTurn => {
     const groups = new Map<string, { since: string; files: Set<string>; snap?: RepoSnapshot; committedChanged: boolean; uncommittedChanged: boolean; committedKey: string; uncommittedKey: string }>();
-    const skipped: string[] = [];
+    const skippedRoots = new Set<string>();
+    let byCap = false;
+    let byBudget = false;
+    const recordSkip = (root: string, reason: SkipReason) => {
+      const key = canonicalRoot(root);
+      if (key === "") return;
+      skippedRoots.add(key);
+      if (reason === "cap") byCap = true;
+      else byBudget = true;
+    };
     const snaps = new Map<string, RepoSnapshot>();
     // The settle re-reads get their own total budget: hung worktrees cannot add up to a timeout each (#479).
     const started = Date.now();
@@ -3919,51 +3977,66 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         }
       }
     };
+    for (const [key, reasons] of skippedAtLimit) {
+      skippedRoots.add(key);
+      if (reasons.has("cap")) byCap = true;
+      if (reasons.has("budget")) byBudget = true;
+    }
+    skippedAtLimit.clear();
+    const editedAbs = [...edited].map((given) => slashPath(isAbsolute(given) ? resolve(given) : resolve(of.cwd, given)));
+    const isEditedRoot = (root: string): boolean => {
+      const prefix = `${slashPath(root)}/`;
+      return editedAbs.some((p) => p.startsWith(prefix));
+    };
+    const ownSnap = of.opened.get(of.root);
+    if (ownSnap !== undefined && !of.failed.has(slashPath(of.root))) {
+      const now = readState(of.root, undefined, of.root === of.cwd);
+      if (now !== undefined) compareRoot(of.root, ownSnap, now);
+    }
+    const siblingEntries: string[] = [];
+    const editedSiblings: string[] = [];
     for (const [root, snapshot] of of.opened) {
-      if (of.failed.has(slashPath(root))) {
-        if (skippedAtLimit.has(slashPath(root))) {
-          skipped.push(root);
-          skippedAtLimit.delete(slashPath(root));
-        }
+      if (root === of.root || of.failed.has(slashPath(root)) || snapshot === undefined) continue;
+      if (isEditedRoot(root)) editedSiblings.push(root);
+      else siblingEntries.push(root);
+    }
+    for (const root of [...editedSiblings, ...orderByOldestRead(siblingEntries)]) {
+      const snapshot = of.opened.get(root);
+      if (snapshot === undefined) continue;
+      if (spent()) { recordSkip(root, "budget"); continue; }
+      const budgetForRead = Math.min(WORKTREE_PROBE_TIMEOUT_MS, left());
+      const readStart = Date.now();
+      markRead(root);
+      const now = readState(root, budgetForRead, true);
+      if (now === undefined) {
+        if (Date.now() - readStart >= budgetForRead && budgetForRead > 0) recordSkip(root, "budget");
         continue;
       }
-      if (snapshot === undefined) continue;
-      if (root === of.root) {
-        const now = readState(root, undefined, root === of.cwd);
-        if (now === undefined) continue;
-        compareRoot(root, snapshot, now);
-      } else {
-        if (spent()) { skipped.push(root); continue; }
-        const budgetForRead = Math.min(WORKTREE_PROBE_TIMEOUT_MS, left());
-        const readStart = Date.now();
-        const now = readState(root, budgetForRead, true);
-        if (now === undefined) {
-          if (Date.now() - readStart >= budgetForRead && budgetForRead > 0) skipped.push(root);
-          continue;
-        }
-        skippedNotified.delete(canonicalRoot(root));
-        compareRoot(root, snapshot, now);
-      }
+      compareRoot(root, snapshot, now);
     }
     // A worktree created during the session/turn was not there to open, so everything it still holds is new.
     let created = 0;
-    for (const root of of.probed ? siblingRoots(of) : []) {
+    for (const root of of.probed ? orderByOldestRead(siblingRoots(of)) : []) {
       if (of.known.has(slashPath(root))) continue;
       of.known.add(slashPath(root));
-      if (created >= WORKTREE_PROBE_CAP || spent()) {
-        skipped.push(root);
+      if (created >= WORKTREE_PROBE_CAP) {
+        recordSkip(root, "cap");
+        continue;
+      }
+      if (spent()) {
+        recordSkip(root, "budget");
         continue;
       }
       created += 1;
       const budgetForRead = Math.min(WORKTREE_PROBE_TIMEOUT_MS, left());
       const readStart = Date.now();
+      markRead(root);
       const now = readState(root, budgetForRead, true);
       if (now === undefined) {
-        if (Date.now() - readStart >= budgetForRead && budgetForRead > 0) skipped.push(root);
+        if (Date.now() - readStart >= budgetForRead && budgetForRead > 0) recordSkip(root, "budget");
         continue;
       }
       snaps.set(root, now);
-      skippedNotified.delete(canonicalRoot(root));
       knownWorktrees.add(canonicalRoot(root));
       const cKey = now.head !== "" ? `head:${now.head}` : "";
       const uKey = uncommittedProdKey(now.files);
@@ -3983,7 +4056,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       const cKey = readCommittedKey(root, snap?.head ?? since);
       add(root, since, path, { snap, uncommitted: true, committedKey: cKey, uncommittedKey: uncommittedKeyFor(snap, [path]) });
     }
-    return { groups, skipped, snaps };
+    return { groups, skipped: { count: skippedRoots.size, byCap, byBudget }, snaps };
   };
   /** The groups that hold at least one path the filter keeps, ready for one check per root. */
   const rootChanges = (groups: CollectedTurn["groups"], keep: (path: string) => boolean): RootChanges[] =>
@@ -4330,7 +4403,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     const tree = turn ?? bareTurn(ctx.cwd);
     const collected = collectByRoot(tree);
     const groups = collected.groups;
-    for (const skippedRoot of collected.skipped) notifySkipped(ctx, skippedRoot);
+    notifySkippedSummary(ctx, collected.skipped.count, collected.skipped.byCap, collected.skipped.byBudget);
     const fresh = rootChanges(groups, () => true).flatMap((group) => group.files);
     // A test the turn wrote is what a finding has to be recorded for, and the offer keeps only source paths.
     const freshTests = fresh.filter((path) => TEST_PATH.test(path));

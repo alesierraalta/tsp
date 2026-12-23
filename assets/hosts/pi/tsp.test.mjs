@@ -7531,14 +7531,127 @@ test("#757: a worktree skipped by the time limit is reported once and retried on
   const h = offerHarness({ cwd, probe, answer: "No" });
   turnNum = 1; await h.run("turn 1", []);
   turnNum = 2; await h.run("turn 2", []);
-  const skipNotes = h.notes.filter((n) => /skipped worktree/i.test(n.message) && n.message.includes(slow));
+  const skipNotes = h.notes.filter((n) => /skipped/i.test(n.message) && /worktree/i.test(n.message));
   assert.equal(skipNotes.length, 1, "skipped worktree is reported once");
+  assert.equal(skipNotes[0].type, "info", "skipped notice uses info level");
+  assert.match(skipNotes[0].message, /\b1 worktree\b/, "reports count without path list");
+  assert.match(skipNotes[0].message, /time budget/i, "names time budget as reason");
+  assert.ok(!skipNotes[0].message.includes(slow), "does not include worktree path");
 
   // Turn 3: slow responds with initial baseline; turn 4: slow changes -> detected!
   turnNum = 3; await h.run("turn 3", []);
   assert.ok(reads.some((r) => r.turnNum === 3 && r.dir === slow), "skipped worktree is checked again on the next turn");
   turnNum = 4; await h.run("turn 4", []);
   assert.equal(h.asked.length, 1, "change in previously skipped worktree is detected once readable");
+});
+
+// #793: single session notice for unread worktrees, fair rotation, and missing/prunable exclusion
+test("#793 (a): more worktrees than the cap gives one info notice with count and cap reason, none on turn 2", async () => {
+  const cwd = "/repo";
+  const count = WORKTREE_PROBE_CAP + 5;
+  const siblings = Array.from({ length: count }, (_, i) => `/repo-worktrees/w${i}`);
+  const { probe } = cloneProbe({
+    cwd,
+    wt: siblings[0],
+    states: () => snapshot({}),
+    worktrees: siblings.map((path) => ({ path, prunable: false })),
+  });
+  const h = offerHarness({ cwd, probe, answer: "No" });
+  await h.run("turn 1", []);
+  const skipNotes1 = h.notes.filter((n) => /skipped/i.test(n.message) && /worktree/i.test(n.message));
+  assert.equal(skipNotes1.length, 1, "exactly one notice for all capped worktrees");
+  assert.equal(skipNotes1[0].type, "info", "notice uses info level");
+  assert.match(skipNotes1[0].message, /\b5\b/, "notice reports the exact skipped count");
+  assert.match(skipNotes1[0].message, /cap/i, "notice names the per-turn cap as reason");
+  assert.ok(!skipNotes1[0].message.includes("/repo-worktrees/"), "notice does not list worktree paths");
+
+  await h.run("turn 2", []);
+  const skipNotes2 = h.notes.filter((n) => /skipped/i.test(n.message) && /worktree/i.test(n.message));
+  assert.equal(skipNotes2.length, 1, "second turn adds no additional notice");
+});
+
+test("#793 (b): worktrees skipped by the time budget give one notice naming the time budget", async (t) => {
+  const cwd = "/repo";
+  const siblings = Array.from({ length: 6 }, (_, i) => `/repo-worktrees/b${i}`);
+  const clock = { now: 0 };
+  t.mock.method(Date, "now", () => clock.now);
+  const { probe } = cloneProbe({
+    cwd,
+    wt: siblings[0],
+    states: (dir) => {
+      if (dir !== cwd) clock.now += 1000;
+      return snapshot({});
+    },
+    worktrees: siblings.map((path) => ({ path, prunable: false })),
+  });
+  const h = offerHarness({ cwd, probe, answer: "No" });
+  await h.run("turn 1", []);
+  const skipNotes = h.notes.filter((n) => /skipped/i.test(n.message) && /worktree/i.test(n.message));
+  assert.equal(skipNotes.length, 1, "exactly one notice for budget-skipped worktrees");
+  assert.equal(skipNotes[0].type, "info", "notice uses info level");
+  assert.match(skipNotes[0].message, /\b3\b/, "notice reports the exact skipped count");
+  assert.match(skipNotes[0].message, /time budget/i, "notice names the time budget as reason");
+  assert.doesNotMatch(skipNotes[0].message, /\bcap\b/i, "notice does not blame the cap when only budget skipped them");
+  assert.ok(!skipNotes[0].message.includes("/repo-worktrees/"), "notice does not list worktree paths");
+});
+
+test("#793 (c): a change in the last of 2*cap+5 worktrees is offered within 3 turns under budget rotation", async (t) => {
+  const cwd = "/repo";
+  const total = 2 * WORKTREE_PROBE_CAP + 5;
+  const siblings = Array.from({ length: total }, (_, i) => `/repo-worktrees/r${i}`);
+  const last = siblings.at(-1);
+  const clock = { now: 0 };
+  t.mock.method(Date, "now", () => clock.now);
+  let changed = false;
+  let readCost = 0;
+  const { probe } = cloneProbe({
+    cwd,
+    wt: last,
+    states: (dir) => {
+      if (dir !== cwd) clock.now += readCost;
+      if (dir === last && changed) return snapshot({ "src/last.js": "v2" });
+      return snapshot({});
+    },
+    worktrees: siblings.map((path) => ({ path, prunable: false })),
+  });
+  const h = offerHarness({ cwd, probe, answer: "No" });
+  // Baseline all siblings across 3 turns (cap = 20 per turn).
+  await h.run("baseline 1", []);
+  await h.run("baseline 2", []);
+  await h.run("baseline 3", []);
+  assert.equal(h.asked.length, 0, "no offers while baselining");
+
+  // Now each sibling re-read takes 150ms so the 3000ms budget fits 20 per turn.
+  changed = true;
+  readCost = WORKTREE_PROBE_BUDGET_MS / WORKTREE_PROBE_CAP;
+  await h.run("check 1", []);
+  await h.run("check 2", []);
+  await h.run("check 3", []);
+  assert.equal(h.asked.length, 1, "change in the last worktree is offered within 3 turns");
+  assert.deepEqual(
+    h.calls.filter((c) => c.argv[0] === "check"),
+    [{ argv: ROOT_CHECK(last, ["src/last.js"]), cwd: last }],
+  );
+});
+
+test("#793 (d): a missing or prunable directory is neither read, counted against the cap, nor reported", async () => {
+  const cwd = "/repo";
+  const missing = "/repo-worktrees/missing";
+  const siblings = Array.from({ length: WORKTREE_PROBE_CAP }, (_, i) => `/repo-worktrees/d${i}`);
+  const reads = [];
+  const { probe } = cloneProbe({
+    cwd,
+    wt: siblings[0],
+    states: (dir) => { reads.push(dir); return snapshot({}); },
+    worktrees: [{ path: missing, prunable: true }, ...siblings.map((path) => ({ path, prunable: false }))],
+  });
+  const h = offerHarness({ cwd, probe, answer: "No" });
+  await h.run("turn 1", []);
+  assert.ok(!reads.includes(missing), "missing/prunable worktree is never read");
+  const sibReads = new Set(reads.filter((d) => siblings.includes(d)));
+  assert.equal(sibReads.size, WORKTREE_PROBE_CAP, "missing/prunable worktree is not counted against the cap");
+  const skipNotes = h.notes.filter((n) => /skipped/i.test(n.message) && /worktree/i.test(n.message));
+  assert.equal(skipNotes.length, 0, "no skipped notice is emitted when only a prunable worktree was omitted");
 });
 
 // #759: timeout, unjudgeable redcheck, resume after failure, success on retry, limit of retries reached, user cancel
