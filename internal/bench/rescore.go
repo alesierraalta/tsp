@@ -68,14 +68,18 @@ func Rescore(results string, lookup func(caseName string) (string, error), suite
 		}
 		ws := filepath.Join(dir, "ws")
 		if st, err := os.Stat(ws); err == nil && st.IsDir() {
-			scored, err := ScoreWorkspaceWithAdjudication(ws, key, adj)
+			// The catch check runs before the scoring so the finding linkage can use its executable evidence.
+			catch := Discriminate(caseDir, ws, key, suiteTimeout)
+			scored, err := scoreWorkspaceLinked(ws, key, adj, catch)
 			if err != nil {
 				return agg, fmt.Errorf("%s: %w", old.Case, err)
 			}
 			res = merge(res, scored)
-			res.Catch = Discriminate(caseDir, ws, key, suiteTimeout)
+			res.Catch = catch
 		} else {
-			scored, err := ScorePlanFileWithAdjudication(filepath.Join(dir, "test-plan.md"), key, adj)
+			// No workspace to re-check: the run's own recorded catch result stands, and the finding linkage
+			// uses it — a reading kept without caught_by simply has no executable evidence to link with.
+			scored, err := scoreKeptPlanLinked(caseDir, dir, old, key, adj)
 			if err != nil {
 				return agg, fmt.Errorf("%s: %w", old.Case, err)
 			}
@@ -101,6 +105,44 @@ func Rescore(results string, lookup func(caseName string) (string, error), suite
 		return agg, err
 	}
 	return agg, nil
+}
+
+// scoreKeptPlanLinked scores the plan a run kept beside its result.json when no workspace was kept.
+// The kept plan is the whole document the run delivered, and the case fixture may ship its own plan at
+// the same path — a source-referenced case materializes the project's own docs/testing/test-plan.md —
+// so scoring that document whole would credit the fixture's rows to the run. The run's own workspace
+// scoring credits only the rows it added (planCredit), and the rescore must read the same way: when the
+// fixture holds a plan at the path the run read (old.PlanPath, else the default), the score is restricted
+// to the rows the kept plan added over it, through scoreAddedPlan, with the adjudication renumbered onto
+// those rows. A fixture without a plan offers no baseline and the whole kept plan is scored as before; a
+// baseline that exists but cannot be read credits nothing and says why, as planCredit does for a
+// workspace with no baseline it can read.
+func scoreKeptPlanLinked(caseDir, dir string, old Result, key Key, adj *Adjudication) (Result, error) {
+	planPath := filepath.Join(dir, "test-plan.md")
+	cur, err := os.ReadFile(planPath)
+	if err != nil {
+		// A kept plan that cannot be read is scored exactly as the plan-file reader scores it.
+		return scorePlanFileWithAdjudication(planPath, key, adj, &old.Catch)
+	}
+	rel := old.PlanPath
+	if rel == "" {
+		rel = PlanPath
+	}
+	orig, origErr := os.ReadFile(filepath.Join(caseDir, FixtureDir, rel))
+	switch {
+	case origErr == nil:
+		added, err := scoreAddedPlan(string(orig), string(cur), key, adj, &old.Catch)
+		added.PlanFound = true
+		return added, err
+	case !errors.Is(origErr, os.ErrNotExist):
+		r := Score("", key)
+		r.PlanFound = true
+		r.Notes = append(r.Notes, fmt.Sprintf("baseline plan %s could not be read (%v); no plan credit was counted", rel, origErr))
+		return r, nil
+	default:
+		// A fixture without a plan keeps the reading the kept plan has on its own.
+		return scorePlanWithAdjudication(string(cur), key, adj, &old.Catch)
+	}
 }
 
 // runAdjudication reads the record kept in a run's directory and checks it decides this run.
