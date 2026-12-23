@@ -296,13 +296,19 @@ func agentTestFiles(fixture, ws string) ([]string, error) {
 }
 
 // changedTest reports whether a walked path is a test file the change made, and whether the walk must stay out
-// of it. Only files git knows count: a benchmark run leaves ignored copies (results/, .agent-config/) that look
-// like the repository's tests and would be staged as the change's own, overflowing the suite's argument list.
+// of it. A benchmark run leaves ignored copies (results/, .agent-config/) that look like the repository's tests
+// and would be staged as the change's own, overflowing the suite's argument list. A nested repository is another
+// checkout, never a package of this one, so the walk stays out of it too.
 func changedTest(path string, info os.FileInfo, fixture, ws string) (bool, bool, error) {
 	rel, _ := filepath.Rel(ws, path)
 	if info.IsDir() {
 		if rel != "." && (ignoredPathRe.MatchString(filepath.ToSlash(rel)+"/") || scratchPathRe.MatchString(filepath.ToSlash(rel)+"/")) {
 			return false, true, nil
+		}
+		if rel != "." {
+			if _, err := os.Lstat(filepath.Join(path, ".git")); err == nil {
+				return false, true, nil
+			}
 		}
 		// A virtual environment carries pyvenv.cfg whatever it is called (`python -m venv env`).
 		if _, err := os.Stat(filepath.Join(path, "pyvenv.cfg")); err == nil {
