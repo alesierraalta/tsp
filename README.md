@@ -607,6 +607,13 @@ Load the extension (`pi --extension <path>/tsp.ts`, or let Pi load it from
 watched it fire here, so merging `assets/hosts/pi/settings.stop-hook.json` into Pi's settings is
 ready to test, not working.
 
+While a TSP run, loop turn, or isolated child is active in Pi, the extension kills any new
+descendant process whose resident memory exceeds the smaller of 8 GB and half of total RAM
+(`TSP_MEMORY_CEILING_MB` overrides it in whole MB above zero); processes that were already
+running when the run started, and anything they start, are left alone. This runs on Linux via
+`/proc` only; where `/proc` is missing or unreadable, nothing is watched, nothing fails, and
+nothing is printed.
+
 ### Upgrading from rdd-plus
 
 An existing TPP install moves over with `tpp update` (bridge
