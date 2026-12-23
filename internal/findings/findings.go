@@ -109,7 +109,7 @@ func loadForBranchWithGit(dir, explicitBranch string, gitFn func(dir string, arg
 		name = name[:175] + "-" + fmt.Sprintf("%x", hash[:12])
 	}
 	path := filepath.Join(root, "findings", fmt.Sprintf("%x", sum[:8]), name+".json")
-	r := &registry{Version: 1, Repository: top, Branch: branch, NextID: 1}
+	r := &registry{Version: 2, Repository: top, Branch: branch, NextID: 1}
 	b, e := os.ReadFile(path)
 	if errors.Is(e, os.ErrNotExist) {
 		return r, path, top, nil
@@ -121,8 +121,15 @@ func loadForBranchWithGit(dir, explicitBranch string, gitFn func(dir string, arg
 	if e = json.Unmarshal(b, &r); e != nil {
 		return nil, "", "", fmt.Errorf("unreadable registry: %w", e)
 	}
-	if r == nil || r.Version != 1 || r.Branch != branch || r.NextID < 1 {
+	if r == nil || (r.Version != 1 && r.Version != 2) || r.Branch != branch || r.NextID < 1 {
 		return nil, "", "", fmt.Errorf("unreadable registry: invalid version, branch or next id")
+	}
+	if r.Version == 1 {
+		// A registry recorded before test names were decoded from node's TAP output holds the escaped spelling
+		// (#778): migrate it once, in memory, so the next save writes version 2 and no finding is left unsettled
+		// forever because of the old spelling.
+		decodeStoredNames(r)
+		r.Version = 2
 	}
 	seen := map[string]bool{}
 	for _, f := range r.Findings {
@@ -132,6 +139,43 @@ func loadForBranchWithGit(dir, explicitBranch string, gitFn func(dir string, arg
 		seen[f.ID] = true
 	}
 	return r, path, top, nil
+}
+
+// decodeStoredNames migrates a version 1 registry, recorded before test names were decoded from node's TAP
+// output (#778), to the decoded spelling: the finding names and the loop's bookkeeping keys that embed a test
+// name are reversed with the same DecodeTAPName the parser uses, so a finding recorded under the old spelling
+// still matches the test a fixed run reports and settles instead of staying unsettled forever. A key is decoded
+// whole: its test name is the last field and test names can hold colons, so the fields cannot be split safely.
+func decodeStoredNames(r *registry) {
+	for i := range r.Findings {
+		r.Findings[i].Test = bench.DecodeTAPName(r.Findings[i].Test)
+	}
+	l := r.Loop
+	if l == nil {
+		return
+	}
+	if l.StartedFailing != nil {
+		keys := make(map[string]int, len(l.StartedFailing))
+		for key, n := range l.StartedFailing {
+			keys[bench.DecodeTAPName(key)] = n
+		}
+		l.StartedFailing = keys
+	}
+	if l.Recovered != nil {
+		keys := make(map[string]bool, len(l.Recovered))
+		for key, recovered := range l.Recovered {
+			keys[bench.DecodeTAPName(key)] = recovered
+		}
+		l.Recovered = keys
+	}
+	for i, key := range l.Unsettled {
+		l.Unsettled[i] = bench.DecodeTAPName(key)
+	}
+	if l.Final != nil {
+		for i := range l.Final.Items {
+			l.Final.Items[i].Test = bench.DecodeTAPName(l.Final.Items[i].Test)
+		}
+	}
 }
 func save(r *registry, path string) error {
 	b, e := json.MarshalIndent(r, "", "  ")
@@ -334,15 +378,19 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 	if open(r.Loop) && roundBase(r.Loop, start) != base {
 		return failure(errors.New("the TSP loop moved while this round was judged: record it again"))
 	}
-	var out, skipped strings.Builder
+	var out, skipped, unjudged strings.Builder
 	created := []string{}
 	witnesses := []classWitness{}
+	unplaceable := []string{}
 	for _, name := range rep.Red {
 		file, fingerprint, promise := locate(top, name, rep.TestFiles)
 		// A witness the tree cannot place is not recorded: a finding with no file reads as debt no review can
-		// settle, and the round would report a defect as pinned that nothing here can judge.
+		// settle. It is named on an unjudged line of the round's output instead of refusing the round, so one
+		// unplaceable name — a suite node reports but no test body holds, a name a helper built at runtime —
+		// never hides the witnesses around it. The round is still refused when no witness can be placed at all.
 		if file == "" {
-			return failure(fmt.Errorf("cannot judge %s: no test of that name is in %s, so the round would pin a witness no review could read", name, top))
+			unplaceable = append(unplaceable, name)
+			continue
 		}
 		if ignored(top, file) {
 			fmt.Fprintf(&skipped, "skipped %s %s: witness under a git-ignored path\n", file, name)
@@ -368,6 +416,14 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 		f.File, f.Fingerprint, f.Promise, f.Commit, f.Time = file, fingerprint, promise, commit, time.Now().UTC()
 		fmt.Fprintf(&out, "%s recorded %s %s\n", f.ID, f.File, f.Test)
 	}
+	for _, name := range unplaceable {
+		fmt.Fprintf(&unjudged, "unjudged %s: no test of that name is in %s\n", name, top)
+	}
+	// No witness could be placed: the round is refused before anything is saved, and the first unplaceable
+	// name says why, as before.
+	if out.Len() == 0 && len(unplaceable) > 0 {
+		return failure(fmt.Errorf("cannot judge %s: no test of that name is in %s, so the round would pin a witness no review could read", unplaceable[0], top))
+	}
 	if endedOn(r.Loop, start) {
 		r.Loop.Closed = false
 	}
@@ -392,7 +448,7 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 	if out.Len() == 0 {
 		return diagnostics.String() + skipped.String() + "nothing recorded: every witness lives under a path git ignores\n", 1
 	}
-	return diagnostics.String() + skipped.String() + out.String(), 0
+	return diagnostics.String() + skipped.String() + unjudged.String() + out.String(), 0
 }
 
 // HasRound reports whether a TSP round is on record for the current branch: a round that pinned nothing counts,
