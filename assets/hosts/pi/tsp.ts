@@ -2040,25 +2040,66 @@ function stringList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }
 
+const MAX_CAUSE_CHARS = 200;
+
+function formatCauseLine(text: string): string {
+  const clean = stripControls(text.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\s+/g, " ")).trim();
+  return capChars(clean, MAX_CAUSE_CHARS);
+}
+
+function firstUsefulStderrLine(stderr: string): string {
+  for (const raw of stderr.split(/\r\n|\r|\n/)) {
+    const line = formatCauseLine(raw);
+    if (line !== "" && !/^usage (of|:)/i.test(line)) return line;
+  }
+  return "";
+}
+
+interface RedcheckReply {
+  facts?: RedcheckFacts;
+  error?: string;
+  exit?: number;
+}
+
+function parseRedcheckReply(stdout: string): RedcheckReply {
+  let parsed: unknown;
+  try { parsed = JSON.parse(stdout.trim()); } catch { return {}; }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+  const obj = parsed as { error?: unknown; exit?: unknown; test_files?: unknown; red?: unknown; pins_nothing?: unknown; new_code?: unknown };
+  const exit = typeof obj.exit === "number" && Number.isFinite(obj.exit) ? obj.exit : undefined;
+  const withExit = exit === undefined ? {} : { exit };
+  if (typeof obj.error === "string") return { error: obj.error, ...withExit };
+  if (exit === 2) return withExit;
+  if (!Array.isArray(obj.test_files)) return withExit;
+  return {
+    ...withExit,
+    facts: {
+      testFiles: stringList(obj.test_files),
+      red: stringList(obj.red),
+      pinsNothing: stringList(obj.pins_nothing),
+      newCode: stringList(obj.new_code),
+    },
+  };
+}
+
 /**
  * `tsp redcheck --json`, or undefined when the parent could not judge the tests: a reply carrying `error`, an
  * `exit` of 2 (the CLI's "nothing could be judged"), or no `test_files` list is not an empty clean report, and
  * reading it as one turns an unjudged run into "verified".
  */
 function parseRedcheckJson(stdout: string): RedcheckFacts | undefined {
-  let parsed: unknown;
-  try { parsed = JSON.parse(stdout.trim()); } catch { return undefined; }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-  const obj = parsed as { error?: unknown; exit?: unknown; test_files?: unknown; red?: unknown; pins_nothing?: unknown; new_code?: unknown };
-  if (typeof obj.error === "string") return undefined;
-  if (obj.exit === 2) return undefined;
-  if (!Array.isArray(obj.test_files)) return undefined;
-  return {
-    testFiles: stringList(obj.test_files),
-    red: stringList(obj.red),
-    pinsNothing: stringList(obj.pins_nothing),
-    newCode: stringList(obj.new_code),
-  };
+  return parseRedcheckReply(stdout).facts;
+}
+
+/** What redcheck said when it could not judge: its own error, or its exit code and first useful stderr line. */
+function redcheckFailureCause(stdout: string, stderr: string, code: number): string {
+  const reply = parseRedcheckReply(stdout);
+  const error = reply.error === undefined ? "" : formatCauseLine(reply.error);
+  if (error !== "") return error;
+  const exit = reply.exit ?? code;
+  const stderrLine = firstUsefulStderrLine(stderr);
+  const base = `redcheck exited ${exit}`;
+  return formatCauseLine(stderrLine === "" ? base : `${base}: ${stderrLine}`);
 }
 
 interface CheckFacts {
@@ -2644,6 +2685,20 @@ function formatUnverifiedSummary(
   return mandatoryText;
 }
 
+/** True when a not-verified summary has something for the model to act on (a file, restore, undo or question). */
+function unverifiedNeedsAttention(
+  unverifiedTests: readonly string[],
+  extra: readonly string[],
+  structured: { moved?: readonly RestoreMovedEntry[]; undoScript?: string } | undefined,
+  question: string | undefined,
+): boolean {
+  if (question !== undefined) return true;
+  if (unverifiedTests.length > 0) return true;
+  if ((structured?.moved?.length ?? 0) > 0) return true;
+  if (structured?.undoScript !== undefined) return true;
+  return extra.some((line) => /not restored|could not restore|no backup dir|moved .* to backup/i.test(line));
+}
+
 export interface OfferOptions {
   optedOut?: (cwd: string) => boolean; // the repo's .no-testing-gate opt-out, shared with the Stop gate
   env?: Readonly<Record<string, string | undefined>>; // defaults to process.env
@@ -2750,6 +2805,11 @@ const READ_ONLY_TOOLS = new Set([
   "subagent_status", "subagent_result", "subagent_list", "job_list",
 ]);
 const READ_ONLY_TOOL_PREFIXES = ["mem_", "codegraph", "mcp__codegraph__", "ask_user_", "subagent_list_"];
+const DELEGATION_TOOLS = new Set(["invoke_subagent"]);
+
+function isDelegationTool(toolName: unknown): boolean {
+  return typeof toolName === "string" && DELEGATION_TOOLS.has(toolName.trim().toLowerCase());
+}
 
 /** Tools that only look things up: their input never claims a worktree and never unlocks the own checkout. */
 function isReadOnlyTool(toolName: string): boolean {
@@ -3299,6 +3359,8 @@ interface BranchState {
   hasRun?: boolean;
   legacyBaseline?: boolean;
   byContent: Record<string, ContentEntry>;
+  /** Unjudged automatic-run attempts in this branch by stable cause kind (redcheck, timeout, check, ...). */
+  causeAttempts?: Record<string, number>;
 }
 
 interface WorktreeRecord {
@@ -3308,6 +3370,10 @@ interface WorktreeRecord {
    * same path is a different incarnation: its stale judged/declined/hasRun entries must not suppress new offers.
    * Absent on legacy state written before this field existed, which is kept for backwards compatibility. */
   fsId?: string;
+}
+
+function branchAutoStopped(bs: BranchState | undefined): boolean {
+  return bs?.causeAttempts !== undefined && Object.values(bs.causeAttempts).some((n) => n >= MAX_AUTO_ATTEMPTS);
 }
 
 /** What the offer remembers on the session branch: a reload, a resume or a fork rebuilds exactly this. */
@@ -3731,6 +3797,9 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   let loop: LoopStatus | undefined; // the loop the branch is in, for the status line
   let pendingReturn: PendingReturn | undefined;
   let pendingClosing: string | undefined;
+  const activeDelegations = new Map<string, Set<string>>();
+  const deferredAutoRuns = new Map<string, { worktree: string; paths: string[]; since: string; keyInfo?: { branch: string; contentKey: string; committedKey: string }; why: string }>();
+  const deferredHeadless = new Map<string, { worktree: string; paths: string[]; since: string; keyInfo?: { branch: string; contentKey: string; committedKey: string }; why: string }>();
   // A user's message that merely starts like one of the extension's own is the user's: it never runs the loop.
   let own: OwnMessage | undefined;
 
@@ -3821,6 +3890,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     lastFix = ""; pending = ""; recordNudged = false; own = undefined; loop = undefined; decision = undefined;
     continues = 0; loopCap = 0; commitPending = false; committedTests = []; pendingOffer = undefined; continued = false; pendingReturn = undefined; pendingClosing = undefined;
     pendingCommit = ""; delegated = [];
+    activeDelegations.clear(); deferredAutoRuns.clear(); deferredHeadless.clear();
     try {
       let data: unknown;
       for (const entry of (ctx.sessionManager?.getBranch?.() ?? []) as { type?: unknown; customType?: unknown; data?: unknown }[]) {
@@ -3872,6 +3942,13 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
               if (typeof bsObj.lastJudgedCommitted === "string") bs.lastJudgedCommitted = bsObj.lastJudgedCommitted;
               if (bsObj.hasRun === true) bs.hasRun = true;
               if (bsObj.legacyBaseline === true) bs.legacyBaseline = true;
+              if (bsObj.causeAttempts !== null && typeof bsObj.causeAttempts === "object" && !Array.isArray(bsObj.causeAttempts)) {
+                const causeAttempts: Record<string, number> = {};
+                for (const [kind, count] of Object.entries(bsObj.causeAttempts as Record<string, unknown>)) {
+                  if (kind !== "" && typeof count === "number" && Number.isFinite(count) && count >= 0) causeAttempts[kind] = Math.floor(count);
+                }
+                if (Object.keys(causeAttempts).length > 0) bs.causeAttempts = causeAttempts;
+              }
               branches[bName] = bs;
             }
           }
@@ -4080,6 +4157,52 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       addPendingClaim(canonical);
     }
     for (const name of names) claimKnownSibling("name", name);
+  };
+  const delegationTargets = (input: unknown, cwd: string): Set<string> => {
+    const targets = new Set<string>();
+    const own = canonicalRoot(ownRoot(cwd));
+    if (own !== "") targets.add(own);
+    const addPath = (absolute: string) => {
+      const canon = canonicalSpelling(absolute);
+      if (own !== "" && (canon === own || canon.startsWith(`${own}/`))) { targets.add(own); return; }
+      const known = findKnownSibling("path", canon);
+      if (known !== undefined) {
+        const key = canonicalRoot(known);
+        if (key !== "") targets.add(key);
+        return;
+      }
+      for (const key of knownSiblingPaths.keys()) if (canon === key || canon.startsWith(`${key}/`)) { targets.add(key); return; }
+      const probed = probe.toplevel?.(dirname(canon));
+      if (probed !== undefined) {
+        const key = canonicalRoot(probed);
+        if (key !== "") targets.add(key);
+      }
+    };
+    for (const text of collectToolInputStrings(input)) {
+      const tokens = claimTokensFromText(text);
+      for (const token of tokens.tokens) addPath(token.absolute ? resolve(token.raw) : resolve(cwd, token.raw));
+      for (const name of tokens.names) {
+        const known = findKnownSibling("name", name);
+        if (known !== undefined) {
+          const key = canonicalRoot(known);
+          if (key !== "") targets.add(key);
+        }
+      }
+    }
+    return targets;
+  };
+  const beginDelegation = (toolCallId: unknown, input: unknown, cwd: string) => {
+    if (typeof toolCallId !== "string" || toolCallId === "") return;
+    activeDelegations.set(toolCallId, delegationTargets(input, cwd));
+  };
+  const endDelegation = (toolCallId: unknown) => {
+    if (typeof toolCallId === "string") activeDelegations.delete(toolCallId);
+  };
+  const worktreeHasActiveDelegation = (root: string): boolean => {
+    const key = canonicalRoot(root);
+    if (key === "") return false;
+    for (const targets of activeDelegations.values()) if (targets.has(key)) return true;
+    return false;
   };
   const readCommittedKey = (root: string, snapHead: string, mergeBase = ""): string => {
     if (snapHead === "") return "";
@@ -4723,6 +4846,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   pi.on("tool_call", (event, ctx) => {
     activeCtx = ctx;
     recordToolCallClaims(event.toolName, event.input, ctx.cwd);
+    if (isDelegationTool(event.toolName)) beginDelegation(event.toolCallId, event.input, ctx.cwd);
     if (event.toolName !== "bash") return;
     const input = event.input as { command?: unknown; timeout?: unknown };
     if (typeof input.command !== "string") return;
@@ -4737,6 +4861,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   });
   pi.on("tool_result", (event, ctx) => {
     activeCtx = ctx;
+    endDelegation(event.toolCallId);
     // #769: when a bash command this extension clamped to the ceiling did not finish in that time, tell the agent
     // what happened and what to do first. Other errors (non-zero exit, abort) are not repeated. Pi 1.11.0's bash
     // tool ends a timeout with the status "Command timed out after N seconds" and a non-zero exit with the
@@ -4810,36 +4935,67 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     // reaches the agent as one continuation: an aborted run never fires this boundary, a child has nobody to run
     // for, and this turn's continuation or an already-judged commit answers it.
     if (ctx.hasUI || child || continued || feedbackRun || fixRun || tspRun || optedOut(ctx.cwd)) return;
+    const continueRequired = () => {
+      const q = openQuestion(lastAssistantText(event, ctx));
+      if (q !== undefined) { pendingReturn = { question: q, resumed: false }; persist(); }
+      continued = true;
+      return {
+        entries: [...((event as { entries?: readonly unknown[] }).entries ?? []), { type: "custom_message", customType: "tsp-required", content: TSP_PROMPT, display: false }],
+        continue: true,
+      };
+    };
+    for (const [key, deferred] of [...deferredHeadless]) {
+      if (worktreeHasActiveDelegation(deferred.worktree)) continue;
+      deferredHeadless.delete(key);
+      if (!(await readFeatures(ctx.cwd, env, exec)).autoRun) continue;
+      const bs = getBranchState(deferred.worktree, deferred.keyInfo?.branch ?? "");
+      if (branchAutoStopped(bs)) continue;
+      return continueRequired();
+    }
     if (turn === undefined) return;
     const collected = collectByRoot(turn);
     const groups = rootChanges(collected.groups, isSourcePath);
     if (groups.length === 0) return;
     // After a run in a worktree, uncommitted-only edits do not re-trigger the headless continuation.
-    const eligible = groups.filter((g) => {
+    const candidateGroups = groups.filter((g) => {
       const info = collected.groups.get(g.root);
       const branch = info?.snap?.branch ?? worktrees.get(canonicalRoot(g.root))?.branch ?? "";
       const bs = worktrees.get(canonicalRoot(g.root))?.branches[branch];
+      if (branchAutoStopped(bs)) return false;
       if (bs?.hasRun === true && info !== undefined && !info.committedChanged) return false;
       const ck = makeContentKey(info?.committedKey ?? "", info?.uncommittedKey ?? "");
       const existing = bs?.byContent[ck];
       if (existing?.outcome === "judged" || existing?.outcome === "aborted" || existing?.outcome === "exhausted") return false;
       return true;
     });
-    if (eligible.length === 0) return;
-    const verdict = await verdictForRoots(eligible, checkEnv(), exec);
-    if (verdict === undefined || verdict === "stale" || verdict.decision !== DECISION_REQUIRED) return;
+    if (candidateGroups.length === 0) return;
+    const verdictAll = await verdictForRoots(candidateGroups, checkEnv(), exec);
+    if (verdictAll === undefined || verdictAll === "stale" || verdictAll.decision !== DECISION_REQUIRED) return;
     // The toggle decides who acts on the debt. Off there is nobody to ask in a session without a UI, so the required
     // run is not requested either: the debt stands and the human keeps deciding (#471).
     if (!(await readFeatures(ctx.cwd, env, exec)).autoRun) return;
-    const q = openQuestion(lastAssistantText(event, ctx));
-    if (q !== undefined) { pendingReturn = { question: q, resumed: false }; persist(); }
-    continued = true;
-    return {
-      entries: [...((event as { entries?: readonly unknown[] }).entries ?? []), { type: "custom_message", customType: "tsp-required", content: TSP_PROMPT, display: false }],
-      continue: true,
-    };
+    const free = candidateGroups.filter((g) => !worktreeHasActiveDelegation(g.root));
+    if (free.length === 0) {
+      const chosen = candidateGroups.find((g) => g.root === verdictAll.root) ?? candidateGroups[0];
+      const info = collected.groups.get(chosen.root);
+      const branch = info?.snap?.branch ?? worktrees.get(canonicalRoot(chosen.root))?.branch ?? "";
+      const committedKey = info?.committedKey ?? "";
+      const contentKey = makeContentKey(committedKey, info?.uncommittedKey ?? "");
+      const why = verdictAll.reason === "" ? "the repository requires it" : verdictAll.reason;
+      deferredHeadless.set(canonicalRoot(chosen.root), {
+        worktree: chosen.root, paths: [...chosen.files], since: chosen.since,
+        keyInfo: { branch, contentKey, committedKey }, why,
+      });
+      return;
+    }
+    let verdict = verdictAll;
+    if (!free.some((g) => g.root === verdictAll.root)) {
+      verdict = await verdictForRoots(free, checkEnv(), exec);
+      if (verdict === undefined || verdict === "stale" || verdict.decision !== DECISION_REQUIRED) return;
+    }
+    return continueRequired();
   });
-  const deliverSummary = (_ctx: ExtensionContext, summary: string, q: string | undefined) => {
+  const deliverSummary = (_ctx: ExtensionContext, summary: string, q: string | undefined, actionable = true) => {
     if (q !== undefined) {
       pendingReturn = { question: q, resumed: true };
       persist();
@@ -4848,9 +5004,10 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       pi.sendUserMessage(`${capChars(summary, MAX_SUMMARY_CHARS)}\n\n${REASK_LEAD} ${q}`);
       return;
     }
+    if (!actionable) return;
     pi.sendUserMessage(capChars(summary, MAX_SUMMARY_CHARS));
   };
-  const recordUnjudged = (ctx: ExtensionContext, worktree: string, branch: string, contentKey: string, committedKey: string, cause: string, unjudgedFiles: readonly string[], aborted: boolean, unavailable = false) => {
+  const recordUnjudged = (ctx: ExtensionContext, worktree: string, branch: string, contentKey: string, committedKey: string, kind: string, cause: string, unjudgedFiles: readonly string[], aborted: boolean, unavailable = false) => {
     const bs = getBranchState(worktree, branch);
     const prev = bs.byContent[contentKey];
     const files = [...new Set(unjudgedFiles)].sort();
@@ -4867,7 +5024,10 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       return;
     }
     const attempts = (prev?.attempts ?? 0) + 1;
-    const exhausted = attempts >= MAX_AUTO_ATTEMPTS;
+    const causeAttempts = bs.causeAttempts ?? (bs.causeAttempts = {});
+    const kindAttempts = (causeAttempts[kind] ?? 0) + 1;
+    causeAttempts[kind] = kindAttempts;
+    const exhausted = attempts >= MAX_AUTO_ATTEMPTS || kindAttempts >= MAX_AUTO_ATTEMPTS;
     bs.byContent[contentKey] = {
       outcome: exhausted ? "exhausted" : "owed",
       attempts,
@@ -4877,9 +5037,9 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     };
     decision = "owed";
     persist();
-    if (exhausted && ctx.hasUI) {
+    if (exhausted && ctx.hasUI && (attempts === MAX_AUTO_ATTEMPTS || kindAttempts === MAX_AUTO_ATTEMPTS)) {
       const fileList = files.length > 0 ? files.join(", ") : "none";
-      ctx.ui.notify(notice(`TSP automatic run stopped after ${MAX_AUTO_ATTEMPTS} attempts for this code: ${cause}. Files left unjudged: ${fileList}. Run /tsp run manually.`), "warning");
+      ctx.ui.notify(notice(`TSP automatic run stopped after ${MAX_AUTO_ATTEMPTS} attempts for this branch: ${cause}. Files left unjudged: ${fileList}. Run /tsp run manually.`), "warning");
     }
   };
   const markWorktreeJudged = (worktree: string, branch: string, contentKey: string, committedKey: string, snap?: RepoSnapshot) => {
@@ -4888,6 +5048,10 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     bs.legacyBaseline = false;
     bs.lastJudged = contentKey;
     bs.lastJudgedCommitted = committedKey;
+    delete bs.causeAttempts;
+    const deferredKey = canonicalRoot(worktree);
+    deferredAutoRuns.delete(deferredKey);
+    deferredHeadless.delete(deferredKey);
     clearStaleOwedEntries(bs, contentKey);
     bs.byContent[contentKey] = { outcome: "judged", attempts: 0, committedKey };
     if (snap !== undefined) {
@@ -4916,7 +5080,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         skillMissingSaid = true;
         const summary = formatUnverifiedSummary(`${SKILL_NAME} skill not installed: run \`tsp sync --hosts pi\``, []);
         ctx.ui.notify(notice(summary), "warning");
-        deliverSummary(ctx, summary, q);
+        deliverSummary(ctx, summary, q, unverifiedNeedsAttention([], [], undefined, q));
       }
       return;
     }
@@ -4959,10 +5123,10 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       // the run would only repeat the notice.
       piUnavailable = true;
       const unverified = unverifiedTestFiles(worktree, probe, testsBefore);
-      recordUnjudged(ctx, worktree, branch, contentKey, committedKey, "pi unavailable", [...changedPaths, ...unverified], false, true);
+      recordUnjudged(ctx, worktree, branch, contentKey, committedKey, "pi", "pi unavailable", [...changedPaths, ...unverified], false, true);
       const summary = formatUnverifiedSummary("pi unavailable", unverified);
       ctx.ui.notify(notice(summary), "warning");
-      deliverSummary(ctx, summary, q);
+      deliverSummary(ctx, summary, q, unverifiedNeedsAttention(unverified, [], undefined, q));
       return;
     }
 
@@ -4976,35 +5140,41 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         : childResult.timedOut
           ? `timeout after ${childTimeoutMs}ms`
           : `child exited ${childResult.code ?? "unknown"}`;
-      recordUnjudged(ctx, worktree, branch, contentKey, committedKey, failReason, [...changedPaths, ...unverified], childResult.aborted);
+      const kind = childResult.aborted ? "aborted" : childResult.timedOut ? "timeout" : "child";
+      recordUnjudged(ctx, worktree, branch, contentKey, committedKey, kind, failReason, [...changedPaths, ...unverified], childResult.aborted);
       const baseHeaderLength = formatUnverifiedSummary(failReason, unverified).length;
       const cleanup = childResult.timedOut && !childResult.aborted
         ? cleanUpChildTests(worktree, probe, testsBefore, unverified, testsBeforeContents, baseHeaderLength)
         : { lines: [], moved: [] };
-      const summary = formatUnverifiedSummary(failReason, unverified, cleanup.lines, {
+      const structured = {
         moved: cleanup.moved,
         ...(cleanup.undoScript === undefined ? {} : { undoScript: cleanup.undoScript }),
-      });
+      };
+      const summary = formatUnverifiedSummary(failReason, unverified, cleanup.lines, structured);
       ctx.ui.notify(notice(summary), "warning");
-      deliverSummary(ctx, summary, q);
+      deliverSummary(ctx, summary, q, unverifiedNeedsAttention(unverified, cleanup.lines, structured, q));
       return;
     }
 
     let redcheck: RedcheckFacts | undefined;
+    let redcheckCause = "";
     try {
       const rc = await exec(["redcheck", "--cwd", worktree, "--json", ...(since === "" ? [] : ["--since", since])], { cwd: worktree, env: checkEnv() });
       redcheck = parseRedcheckJson(rc.stdout);
-    } catch {
+      if (redcheck === undefined) redcheckCause = redcheckFailureCause(rc.stdout, rc.stderr, rc.code);
+    } catch (error) {
       redcheck = undefined;
+      redcheckCause = formatCauseLine(`redcheck could not run: ${error instanceof Error ? error.message : String(error)}`);
     }
 
     // Redcheck is what says the new tests pin something: a reply that judged nothing is not an empty report.
     if (redcheck === undefined) {
       const unverified = unverifiedTestFiles(worktree, probe, testsBefore);
-      recordUnjudged(ctx, worktree, branch, contentKey, committedKey, "redcheck could not judge the tests", [...changedPaths, ...unverified], false);
-      const summary = formatUnverifiedSummary("redcheck could not judge the tests", unverified);
+      const reason = `redcheck could not judge the tests: ${redcheckCause || "no reason given"}`;
+      recordUnjudged(ctx, worktree, branch, contentKey, committedKey, "redcheck", reason, [...changedPaths, ...unverified], false);
+      const summary = formatUnverifiedSummary(reason, unverified);
       ctx.ui.notify(notice(summary), "warning");
-      deliverSummary(ctx, summary, q);
+      deliverSummary(ctx, summary, q, unverifiedNeedsAttention(unverified, [], undefined, q));
       return;
     }
 
@@ -5019,10 +5189,10 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
 
     if (checkFacts === undefined) {
       const unverified = unverifiedTestFiles(worktree, probe, testsBefore);
-      recordUnjudged(ctx, worktree, branch, contentKey, committedKey, "tsp check missing or unreadable", [...changedPaths, ...unverified], false);
+      recordUnjudged(ctx, worktree, branch, contentKey, committedKey, "check", "tsp check missing or unreadable", [...changedPaths, ...unverified], false);
       const summary = formatUnverifiedSummary("tsp check missing or unreadable", unverified);
       ctx.ui.notify(notice(summary), "warning");
-      deliverSummary(ctx, summary, q);
+      deliverSummary(ctx, summary, q, unverifiedNeedsAttention(unverified, [], undefined, q));
       return;
     }
 
@@ -5045,7 +5215,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         persist();
       } else {
         // A round that failed to record leaves the change owed instead of pretending it was recorded.
-        recordUnjudged(ctx, worktree, branch, contentKey, committedKey, unbooked, changedPaths, false);
+        recordUnjudged(ctx, worktree, branch, contentKey, committedKey, "record", unbooked, changedPaths, false);
       }
     } else {
       markWorktreeJudged(worktree, branch, contentKey, committedKey, postSnap);
@@ -5106,6 +5276,15 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       if (step.answer === undefined) return;
       pi.appendEntry(LOOP_TYPE, { next: step.answer, round: step.loop?.round ?? 0, maxRounds: step.loop?.maxRounds ?? 0, open: step.loop?.open ?? 0 });
     };
+    for (const [key, deferred] of [...deferredAutoRuns]) {
+      if (worktreeHasActiveDelegation(deferred.worktree)) continue;
+      deferredAutoRuns.delete(key);
+      decision = DECISION_REQUIRED;
+      persist();
+      ctx.ui.notify(notice(`TSP required: ${deferred.why}`), "info");
+      await runIsolatedTsp(ctx, deferred.worktree, deferred.paths, deferred.since, openQuestion(lastAssistantText(event, ctx)), false, deferred.keyInfo);
+      return;
+    }
     /** Ends the loop with its reason on the session, once, and clears what this branch was carrying. */
     let closingSent = false;
     const sendClosing = (outcome: string) => {
@@ -5487,8 +5666,17 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
           return;
         }
         const entry = wtBs.byContent[wtContentKey];
-        if (entry?.outcome === "aborted" || entry?.outcome === "exhausted") {
+        if (entry?.outcome === "aborted" || entry?.outcome === "exhausted" || branchAutoStopped(wtBs)) {
           decision = "owed";
+          persist();
+          return;
+        }
+        if (worktreeHasActiveDelegation(worktree)) {
+          deferredAutoRuns.set(canonicalRoot(worktree), {
+            worktree, paths: [...worktreePaths], since: worktreeSince, why, keyInfo,
+          });
+          decision = "owed";
+          persist();
           return;
         }
         decision = DECISION_REQUIRED;
