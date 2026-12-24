@@ -37,7 +37,7 @@ export interface RegisteredTool {
 
 export type TppDispatch =
   | { kind: "check"; rest: string[] } | { kind: "feedback-summary" }
-  | { kind: "doctor"; mode: "auto" | "gentle" } | { kind: "run" } | { kind: "help"; reason: string };
+  | { kind: "doctor"; mode: "auto" | "gentle" } | { kind: "run" } | { kind: "last" } | { kind: "help"; reason: string };
 
 // The Gentle-owned tools registered by gentle-pi, by exact name — not any gentle_* prefix.
 const GENTLE_TOOLS = new Set(["gentle_odd_phase", "gentle_review", "gentle_review_capture", "gentle_review_capture_group", "gentle_review_scope"]);
@@ -49,7 +49,7 @@ export function observesGentleSession(tools: readonly RegisteredTool[]): boolean
   return tools.some((t) => GENTLE_TOOLS.has(t.name) || (t.sourceInfo?.path ?? "").split(/[\\/]+/).some((s) => GENTLE_DIRS.has(s)));
 }
 
-const HELP = "Usage: /tsp run · /tsp check [--path <plan.md>] [--suite \"<test command>\"] [--no-test-needed \"<reason>\"] · /tsp feedback --summary · /tsp doctor [--mode auto|gentle]";
+const HELP = "Usage: /tsp run · /tsp check [--path <plan.md>] [--suite \"<test command>\"] [--no-test-needed \"<reason>\"] · /tsp feedback --summary · /tsp doctor [--mode auto|gentle] · /tsp last";
 
 /** Splits arguments on whitespace, keeping a single- or double-quoted span as one word; null when a quote is left open. */
 function splitArgs(raw: string): string[] | null {
@@ -84,6 +84,7 @@ export function parseTppCommand(rawArgs: string): TppDispatch {
   switch (head) {
     case undefined: return { kind: "help", reason: "no subcommand" };
     case "check": return { kind: "check", rest };
+    case "last": return rest.length === 0 ? { kind: "last" } : { kind: "help", reason: "last takes no arguments" };
     case "run": return rest.length === 0 ? { kind: "run" } : { kind: "help", reason: "run takes no arguments" };
     case "feedback":
       return rest.length === 1 && rest[0] === "--summary" ? { kind: "feedback-summary" } : { kind: "help", reason: "feedback supports only --summary" };
@@ -215,6 +216,7 @@ export interface TppDeps {
   notify: (message: string, type?: "info" | "warning" | "error") => void;
   setStatus?: (text: string | undefined) => void; // status-bar writer; called only when hasUI
   startRun?: () => void | Promise<void>; // `/tsp run`: the same isolated run the offer performs when it is accepted
+  last?: () => readonly string[]; // `/tsp last`: the full text of what was shortened
   show?: (text: string | undefined) => void; // panel writer for a report a toast cannot hold
 }
 
@@ -223,7 +225,11 @@ const notice = (text: string): string => (text.trim().length <= MAX_NOTICE ? tex
 
 // #827: a 100-column terminal less Pi's padding and its "Warning: " prefix.
 const NOTICE_COLUMNS = 89;
-const PANEL_HINT = " · full text in panel";
+const LAST_HINT = " · /tsp last";
+
+const LAST_KEPT = 10;
+const SUBCOMMANDS = ["run", "check", "feedback --summary", "doctor", "last"];
+const FOLDED_TYPE = "tsp-agent-message";
 
 /** One of the two lines of a short notice: `text` gives way when it does not fit, `keep` does not. */
 export interface NoticeLine { text: string; keep?: string }
@@ -237,18 +243,45 @@ const cutColumns = (text: string, max: number): string => {
     if (width > max) break;
     out += ch;
   }
+  // A command quoted in backticks is never left half written.
+  if (out.split("`").length % 2 === 0) out = out.slice(0, out.lastIndexOf("`"));
   return `${out.trimEnd()}…`;
 };
 
 /** One sentence over both lines, cut from its end; `keep` closes the second line whatever is cut. */
-const wrapTwo = (text: string, keep: string): string => {
-  if (visibleWidth(`${text}${keep}`) <= NOTICE_COLUMNS) return `${text}${keep}${PANEL_HINT}`;
+const wrapTwo = (text: string, keep: string, hint: string): string => {
+  if (visibleWidth(`${text}${keep}`) <= NOTICE_COLUMNS) return `${text}${keep}${hint}`;
   let first = cutColumns(text, NOTICE_COLUMNS + 1).replace(/…$/, "");
   const space = first.lastIndexOf(" ");
   if (first.length < text.length && space > first.length / 2) first = first.slice(0, space);
   const rest = text.slice(first.length).trim();
-  const room = NOTICE_COLUMNS - visibleWidth(PANEL_HINT) - visibleWidth(keep);
-  return `${first}\n${`${rest === "" ? "" : cutColumns(rest, room)}${keep}${PANEL_HINT}`.replace(/^ · /, "")}`;
+  const room = NOTICE_COLUMNS - visibleWidth(hint) - visibleWidth(keep);
+  return `${first}\n${`${rest === "" ? "" : cutColumns(rest, room)}${keep}${hint}`.replace(/^ · /, "")}`;
+};
+
+/** Every character of one line, over as many rows of `width` columns as it takes. */
+const wrapAll = (line: string, width: number): string[] => {
+  const rows = [""];
+  let used = 0;
+  for (const ch of stripControls(line.replace(/\t/g, " "))) {
+    const size = visibleWidth(ch);
+    if (used + size > width && used > 0) { rows.push(""); used = 0; }
+    rows[rows.length - 1] += ch;
+    used += size;
+  }
+  return rows;
+};
+
+/** A message to the agent, folded: what it is in two lines, and the key that shows the rest. */
+const foldedRows = (content: string, key: string): string[] => {
+  const hint = ` · ${key} to expand`;
+  const rows = content.split("\n").filter((row) => row.trim() !== "");
+  if ((rows[0] ?? "").startsWith("TSP summary")) {
+    const fitted = fitNotice(content.split(`\n\n${REASK_LEAD}`)[0] ?? content, undefined, hint);
+    const shown = fitted.text.split("\n");
+    return fitted.cut || shown.length > 1 ? shown : [...shown, hint.slice(3)];
+  }
+  return [rows[0] ?? "", `(${hint.slice(3)})`];
 };
 
 /** The two lines of a run summary: conclusion and cause first, then what is unverified and what there is to do. */
@@ -269,7 +302,7 @@ function summaryLines(rows: readonly string[]): NoticeLine[] {
     const undo = after("- undo script: ");
     const actions: string[] = [];
     if (undo !== undefined) actions.push(`undo: sh ${undo}`);
-    else if (rows.some((row) => row.includes("; undo with: "))) actions.push("undo commands in panel");
+    else if (rows.some((row) => row.includes("; undo with: "))) actions.push("undo commands: /tsp last");
     if (rows.some((row) => row.startsWith("- not restored") || row.startsWith("- could not restore"))) actions.push("files left modified");
     if (rows.some((row) => row.startsWith("- moved "))) actions.push("files moved to backup");
     const noBackup = after("- no backup dir: ");
@@ -277,14 +310,15 @@ function summaryLines(rows: readonly string[]): NoticeLine[] {
     if (files === undefined && actions.length === 0) return [{ text: header }];
     const count = files === undefined ? "" : `${files.count} test ${files.count === 1 ? "file" : "files"} unverified`;
     // An undo script already says that files were left modified or moved.
-    const todo = (undo !== undefined ? actions.slice(0, 1) : actions).join(" · ");
+    const todo = (undo !== undefined ? actions.slice(0, 1) : actions).join(" · ")
+      .replace(`undo: sh ${undo}`, (whole) => (visibleWidth(whole) + visibleWidth(LAST_HINT) > NOTICE_COLUMNS ? "undo: /tsp last" : whole));
     // A cause longer than one line takes what it needs of the second; an undo path needs that line whole.
     if (undo === undefined && visibleWidth(header) > NOTICE_COLUMNS) {
       return [{ text: header, keep: [count, todo].filter(Boolean).map((part) => ` · ${part}`).join("") }];
     }
     if (files === undefined) return [{ text: header }, { text: "", keep: todo }];
     const keep = [others(files.count), todo === "" ? "" : ` · ${todo}`].join("");
-    const room = NOTICE_COLUMNS - visibleWidth(keep) - visibleWidth(PANEL_HINT) - visibleWidth(count) - 2;
+    const room = NOTICE_COLUMNS - visibleWidth(keep) - visibleWidth(LAST_HINT) - visibleWidth(count) - 2;
     if (room >= 8) return [{ text: header }, { text: `${count}: ${cutColumns(files.first, room)}`, keep }];
     // No room for a name beside the action: the count moves up beside the cause and the action keeps its line.
     if (todo !== "") return [{ text: header, keep: ` · ${count}` }, { text: "", keep: todo }];
@@ -294,7 +328,6 @@ function summaryLines(rows: readonly string[]): NoticeLine[] {
   const uncollected = after("- not verified by redcheck: ");
   const unnamed = after("- redcheck named ");
   const ignored = rows.find((row) => row.includes("ignored by git"));
-  const unrecorded = after("- tsp findings record failed, so this round was not recorded: ");
   const owes = rows.some((row) => row.startsWith("- the isolated run already ran"));
   const found: string[] = [];
   if (uncollected !== undefined) {
@@ -302,7 +335,6 @@ function summaryLines(rows: readonly string[]): NoticeLine[] {
     found.push(`not verified: ${cutColumns(list.first, 60)}${others(list.count)}`);
   }
   if (unnamed !== undefined) found.push(`redcheck named ${unnamed.replace(", without saying which", "")}`);
-  if (unrecorded !== undefined) found.push(`not recorded: ${unrecorded}`);
   if (owes) found.push(`check: ${after("- check verdict: ") ?? "debt open"}`);
   const added = after("- tests added: ");
   const tests = added === undefined || added === "none" ? "no tests added" : `${listed(added).count} tests added`;
@@ -318,7 +350,7 @@ function summaryLines(rows: readonly string[]): NoticeLine[] {
 }
 
 /** At most two lines of NOTICE_COLUMNS; `cut` says the full text holds more than what is shown. */
-export function fitNotice(full: string, lines?: readonly NoticeLine[]): { text: string; cut: boolean } {
+export function fitNotice(full: string, lines?: readonly NoticeLine[], more: string = LAST_HINT): { text: string; cut: boolean } {
   const rows = full.split("\n").map((row) => stripControls(row.replace(/\t/g, " ")).trimEnd()).filter((row) => row !== "");
   if (rows.length <= 2 && rows.every((row) => visibleWidth(row) <= NOTICE_COLUMNS)) return { text: rows.join("\n"), cut: false };
   const first = rows[0] ?? "";
@@ -332,17 +364,20 @@ export function fitNotice(full: string, lines?: readonly NoticeLine[]): { text: 
   if (tail === undefined || (tail.text === "" && (tail.keep ?? "") === "")) {
     // A count closing the sentence is how many more there are: it is not cut away.
     const count = / \(\+\d+ more\)$/.exec(head.text)?.[0] ?? "";
-    return { text: wrapTwo(head.text.slice(0, head.text.length - count.length), `${count}${head.keep ?? ""}`), cut: true };
+    const keep = `${count}${head.keep ?? ""}`;
+    const fits = visibleWidth(keep) + visibleWidth(more) <= NOTICE_COLUMNS;
+    return { text: wrapTwo(head.text.slice(0, head.text.length - count.length), fits ? keep : " · run /tsp last", fits ? more : ""), cut: true };
   }
-  const fit = (line: NoticeLine, reserved: number): string => {
-    const keep = line.keep ?? "";
-    const room = NOTICE_COLUMNS - reserved - visibleWidth(keep);
-    return room < 1 ? cutColumns(`${line.text}${keep}`, NOTICE_COLUMNS - reserved) : `${cutColumns(line.text, room)}${keep}`;
+  const fit = (line: NoticeLine, hint: string): string => {
+    let keep = line.keep ?? "";
+    // What the user has to do is never cut in half: what does not fit is read back with /tsp last.
+    if (visibleWidth(keep) + visibleWidth(hint) > NOTICE_COLUMNS) { keep = " · run /tsp last"; hint = ""; }
+    const room = NOTICE_COLUMNS - visibleWidth(hint) - visibleWidth(keep);
+    return `${line.text === "" ? keep.replace(/^ · /, "") : `${cutColumns(line.text, room)}${keep}`}${hint}`;
   };
-  const hint = visibleWidth(PANEL_HINT);
-  // The second line gives the hint up when the action needs the whole of it.
-  const below = visibleWidth(tail.keep ?? "") + hint <= NOTICE_COLUMNS;
-  return { text: `${fit(head, below ? 0 : hint)}${below ? "" : PANEL_HINT}\n${fit(tail, below ? hint : 0)}${below ? PANEL_HINT : ""}`, cut: true };
+  // A second line that already names /tsp last needs no second mention of it.
+  const hint = (tail.keep ?? "").endsWith("/tsp last") ? "" : more;
+  return { text: `${fit(head, "")}\n${fit(tail, hint)}`, cut: true };
 }
 
 /** Runs one invocation; every render is guarded by hasUI so headless sessions still get the child process. */
@@ -350,6 +385,11 @@ export async function runTppCommand(rawArgs: string, deps: TppDeps): Promise<voi
   const d = parseTppCommand(rawArgs);
   if (d.kind === "help") {
     if (deps.hasUI) deps.notify(`${d.reason}. ${HELP}`, "warning");
+    return;
+  }
+  if (d.kind === "last") {
+    const cut = deps.last?.() ?? [];
+    if (deps.hasUI) deps.notify(cut.length > 0 ? cut.join("\n\n") : "tsp last: nothing was shortened in this session", "info");
     return;
   }
   if (d.kind === "run") {
@@ -3668,7 +3708,7 @@ interface Turn {
   probed: boolean; // the roots were read at the start: only then can a sibling worktree be discovered at settle
 }
 
-function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
+function registerOffer(pi: ExtensionAPI, opts: OfferOptions): ((ctx: ExtensionContext) => Promise<void>) & { last: () => readonly string[] } {
   const optedOut = opts.optedOut ?? ((cwd: string) => existsSync(join(cwd, ".no-testing-gate")));
   const env = opts.env ?? process.env;
   const head = opts.head ?? headAt;
@@ -3890,6 +3930,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     runningTaskSeenAt = event.running ? Date.now() : 0;
   };
   try {
+    // SAFETY: an older host has no event bus; every member is optional, read with `?.`, inside this try.
     const events = (pi as unknown as { events?: { on?: (name: string, handler: (data: unknown) => void) => (() => void) | void } }).events;
     const unsubscribe = events?.on?.(HERDR_DESKTOP_TASKS_CHANNEL, onTaskStatusEvent);
     if (typeof unsubscribe === "function") unsubscribeTaskEvents = unsubscribe;
@@ -4120,7 +4161,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   const send = (prompt: string, kind: OwnMessage["kind"]) => {
     if (kind === "commit") commitPending = true;
     own = { prompt, kind };
-    pi.sendUserMessage(prompt);
+    tellAgent(prompt);
     persist();
   };
   let guardNotified = false; // a publish-guard install or PATH failure is reported once per session
@@ -4137,29 +4178,45 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     }
   };
   const announced = new Set<string>(); // every automatic notice of this session, so none is printed twice
-  let panelNotices: string[] = []; // the full text of what was cut since the user last typed
+  let lastCut: string[] = []; // the full text of the latest shortened notices, read back with `/tsp last`
   let answeringCommand = false; // `/tsp run` is an answer the user asked for: it keeps its full text
-  /** Every automatic notice goes through here: at most two lines, once per session, the rest in the panel. */
-  const announce = (ctx: ExtensionContext, full: string, type: "info" | "warning" | "error", lines?: readonly NoticeLine[]) => {
+  let sawMessageType = false; // this Pi says what starts a run, so it also announces a run a custom message starts
+  const remember = (full: string) => { lastCut = [...lastCut.filter((text) => text !== full), full].slice(-LAST_KEPT); };
+  /**
+   * Every automatic notice goes through here: at most two lines, the rest read back with `/tsp last`. `fact` names what
+   * is new about a text already said (a run, a changed state): without one, the same text is said once per session.
+   */
+  const announce = (ctx: ExtensionContext, full: string, type: "info" | "warning" | "error", lines?: readonly NoticeLine[], fact = "") => {
     let shown = notice(full);
     if (!answeringCommand) {
-      if (announced.has(full.trim())) return;
-      announced.add(full.trim());
+      const said = `${fact}\0${full.trim()}`;
+      if (announced.has(said)) return;
+      announced.add(said);
       const fitted = fitNotice(full, lines);
       shown = fitted.text;
-      if (fitted.cut && ctx.hasUI) {
-        panelNotices.push(full.trim());
-        // One widget entry, because Pi cuts a widget after ten entries, not after ten lines.
-        try { ctx.ui.setWidget("tsp-notice", [panelNotices.join("\n\n")]); } catch { /* a host without widgets */ }
-      }
+      if (fitted.cut) remember(full.trim());
     }
     ctx.ui.notify(shown, type);
   };
-  pi.on("input", (event, ctx) => {
-    if ((event as { source?: unknown }).source === "extension" || panelNotices.length === 0) return;
-    panelNotices = [];
-    try { ctx.ui.setWidget("tsp-notice", undefined); } catch { /* a host without widgets */ }
-  });
+  /** Folding needs the TUI, a renderer, and an idle agent: a custom message steers a streaming one instead. */
+  const canFold = (ctx: ExtensionContext | undefined): boolean => sawMessageType && ctx?.mode === "tui" && ctx.isIdle?.() !== false
+    && typeof pi.registerMessageRenderer === "function" && typeof pi.sendMessage === "function";
+  /** The agent gets the whole text and a turn either way; the TUI shows it folded to two lines. */
+  const tellAgent = (content: string, display = true) => {
+    if (canFold(activeCtx)) pi.sendMessage({ customType: FOLDED_TYPE, content, display }, { triggerTurn: true });
+    else pi.sendUserMessage(content);
+  };
+  pi.registerMessageRenderer?.(FOLDED_TYPE, (message, options, theme) => ({
+    render: (width: number) => {
+      const content = typeof message.content === "string" ? message.content : "";
+      const key = options.keyText?.("app.tools.expand") || "ctrl+o";
+      const pad = " ".repeat(options.outputPad);
+      const room = Math.max(1, width - options.outputPad * 2);
+      const rows = options.expanded ? content.split("\n").flatMap((row) => wrapAll(row, room)) : foldedRows(content, key).map((row) => cutColumns(row, room));
+      return rows.map((row) => `${pad}${theme.fg("customMessageText", row)}`);
+    },
+    invalidate() {},
+  }));
   /** Writes the status line; a status write never fails a turn, and a host without one simply has no line. */
   const paint = (ctx: ExtensionContext) => {
     try { ctx.ui.setStatus("tsp", statusFor(effectiveDecision(), loop)); } catch { /* a status write never fails a turn */ }
@@ -4467,7 +4524,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     writesKnown = reason === "new" || ((reason === "startup" || reason === undefined)
       && !(ctx.sessionManager?.getBranch?.() ?? []).some((entry) => (entry as { type?: unknown }).type === "message"));
     if (reason === "new") { sessionWritten.clear(); saidIgnored = ""; }
-    if (reason === "new" || reason === "resume") announced.clear();
+    if (reason === "new" || reason === "resume") { announced.clear(); lastCut = []; }
     if (reason === "new" || reason === "startup") {
       sessionStartMs = Date.now();
       sessionStartKnown = true;
@@ -4953,7 +5010,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         if (submoduleNotified.has(key)) continue;
         submoduleNotified.add(key);
         announce(ctx, `tsp: submodule ${path} changed and is not covered in this repository: TSP must run inside it`, "warning",
-          [{ text: `tsp: submodule ${path} changed and is not covered here`, keep: " · TSP must run inside it" }]);
+          [{ text: `tsp: submodule ${path} changed and is not covered here`, keep: " · TSP must run inside it" }], key);
       }
     }
   };
@@ -4973,8 +5030,12 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     const ownExisting = worktrees.get(canonicalRoot(ctx.cwd));
     const ownBs = ownExisting !== undefined ? activeBranchState(ownExisting) : undefined;
     turnHead = ownBs?.baselineHead !== undefined && ownBs.baselineHead !== "" ? ownBs.baselineHead : head(ctx.cwd);
-    const user = event.messageType === "user";
-    const mine = user && own !== undefined && (event.prompt ?? "").trim() === own.prompt.trim() ? own.kind : undefined;
+    if (event.messageType !== undefined) sawMessageType = true;
+    // A folded message is what the user message was: the same text, starting the same kind of run.
+    const folded = event.messageType === "custom" && event.message?.customType === FOLDED_TYPE ? String(event.message.content) : undefined;
+    const user = event.messageType === "user" || folded !== undefined;
+    const prompt = folded ?? (event.messageType === "custom" ? "" : event.prompt ?? "");
+    const mine = user && own !== undefined && prompt.trim() === own.prompt.trim() ? own.kind : undefined;
     if (user) { if (own !== undefined) { own = undefined; persist(); } feedbackGiven = false; }
     feedbackRun = mine === "feedback";
     commitRun = mine === "commit";
@@ -4984,7 +5045,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     activeCtx = ctx;
     activeBashCalls.clear();
     flushPendingMemoryKills();
-    tspRequested = !feedbackRun && !fixRun && user && (mine === "round" || mine === "commit" || isTspRequest(event.prompt));
+    tspRequested = !feedbackRun && !fixRun && user && (mine === "round" || mine === "commit" || isTspRequest(prompt));
     tspRun = tspRequested;
     memoryWatchRun = tspRun || fixRun;
     syncMemoryWatcher();
@@ -5126,17 +5187,23 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       continue: true,
     };
   });
-  const deliverSummary = (_ctx: ExtensionContext, summary: string, q: string | undefined, actionable = true) => {
+  /** A run's result: said once, as a notice or as the folded message that carries it to the agent, never as both. */
+  const deliverSummary = (ctx: ExtensionContext, summary: string, q: string | undefined, actionable = true, type: "info" | "warning" = "warning") => {
+    const sends = q !== undefined || actionable;
+    const fold = sends && canFold(ctx);
+    if (!fold || answeringCommand) announce(ctx, summary, type, undefined, runId);
+    else if (fitNotice(summary).cut) remember(summary);
+    activeCtx = ctx;
     if (q !== undefined) {
       pendingReturn = { question: q, resumed: true };
       persist();
       // The question is the model's own and is re-asked whole: only the summary body is bounded, so a long question
       // loses nothing but its place after the facts.
-      pi.sendUserMessage(`${capChars(summary, MAX_SUMMARY_CHARS)}\n\n${REASK_LEAD} ${q}`);
+      tellAgent(`${capChars(summary, MAX_SUMMARY_CHARS)}\n\n${REASK_LEAD} ${q}`, !answeringCommand);
       return;
     }
     if (!actionable) return;
-    pi.sendUserMessage(capChars(summary, MAX_SUMMARY_CHARS));
+    tellAgent(capChars(summary, MAX_SUMMARY_CHARS), !answeringCommand);
   };
   const recordUnjudged = (ctx: ExtensionContext, worktree: string, branch: string, contentKey: string, committedKey: string, kind: string, cause: string, unjudgedFiles: readonly string[], aborted: boolean, unavailable = false) => {
     const bs = getBranchState(worktree, branch);
@@ -5172,7 +5239,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       const fileList = files.length > 0 ? files.join(", ") : "none";
       announce(ctx, `TSP automatic run stopped after ${MAX_AUTO_ATTEMPTS} attempts for this branch: ${cause}. Files left unjudged: ${fileList}. Run /tsp run manually.`, "warning", [
         { text: `TSP automatic run stopped after ${MAX_AUTO_ATTEMPTS} attempts for this branch: ${cause}`, keep: ` · unjudged: ${cutColumns(files[0] ?? "none", 30)}${files.length > 1 ? ` (+${files.length - 1} more)` : ""} · run /tsp run` },
-      ]);
+      ], `${worktree}\0${branch}\0${contentKey}`);
     }
   };
   const markWorktreeJudged = (worktree: string, branch: string, contentKey: string, committedKey: string, snap?: RepoSnapshot) => {
@@ -5207,10 +5274,9 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     // again and runs as soon as the skill is there. Only the sentence is said once, as it is for a missing `pi`.
     const skillFile = skill(env);
     if (skillFile === undefined) {
-      if (!skillMissingSaid) {
+      if (!skillMissingSaid || acceptedOffer) {
         skillMissingSaid = true;
         const summary = formatUnverifiedSummary(`${SKILL_NAME} skill not installed: run \`tsp sync --hosts pi\``, []);
-        announce(ctx, summary, "warning");
         deliverSummary(ctx, summary, q, unverifiedNeedsAttention([], [], undefined, q));
       }
       return;
@@ -5257,7 +5323,6 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       const unverified = unverifiedTestFiles(worktree, probe, testsBefore);
       recordUnjudged(ctx, worktree, branch, contentKey, committedKey, "pi", "pi unavailable", [...changedPaths, ...unverified], false, true);
       const summary = formatUnverifiedSummary("pi unavailable", unverified);
-      announce(ctx, summary, "warning");
       deliverSummary(ctx, summary, q, unverifiedNeedsAttention(unverified, [], undefined, q));
       return;
     }
@@ -5283,7 +5348,6 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         ...(cleanup.undoScript === undefined ? {} : { undoScript: cleanup.undoScript }),
       };
       const summary = formatUnverifiedSummary(failReason, unverified, cleanup.lines, structured);
-      announce(ctx, summary, "warning");
       deliverSummary(ctx, summary, q, unverifiedNeedsAttention(unverified, cleanup.lines, structured, q));
       return;
     }
@@ -5345,7 +5409,6 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       const reason = redcheckCause.startsWith("This tsp is too old") ? redcheckCause : `redcheck could not judge the tests: ${redcheckCause || "no reason given"}`;
       recordUnjudged(ctx, worktree, branch, contentKey, committedKey, "redcheck", reason, [...changedPaths, ...unverified], false);
       const summary = formatUnverifiedSummary(reason, unverified);
-      announce(ctx, summary, "warning");
       deliverSummary(ctx, summary, q, unverifiedNeedsAttention(unverified, [], undefined, q));
       return;
     }
@@ -5368,7 +5431,6 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       const unverified = unverifiedTestFiles(worktree, probe, testsBefore);
       recordUnjudged(ctx, worktree, branch, contentKey, committedKey, "check", reason, [...changedPaths, ...unverified], false);
       const summary = formatUnverifiedSummary(reason, unverified);
-      announce(ctx, summary, "warning");
       deliverSummary(ctx, summary, q, unverifiedNeedsAttention(unverified, [], undefined, q));
       return;
     }
@@ -5400,8 +5462,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     } else {
       markWorktreeJudged(worktree, branch, contentKey, committedKey, postSnap);
     }
-    announce(ctx, summary, "info");
-    deliverSummary(ctx, summary, q);
+    deliverSummary(ctx, summary, q, true, "info");
   };
   const settleRun = async (event: { aborted: boolean }, ctx: ExtensionContext) => {
     continued = false;
@@ -5448,6 +5509,8 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     // A notification is a UI write, so a headless loop sends the same continuation and renders nothing: there is no
     // chat to toast into and no panel to hold a review. Every continuation is the interactive loop's own message.
     const notify: Notify = (message, type) => { if (ctx.hasUI) announce(ctx, message, type ?? "info"); };
+    // A review is the result of this run, new even when it reads like the last one; an error is the same failure again.
+    const notifyRun: Notify = (message, type) => { if (ctx.hasUI) announce(ctx, message, type ?? "info", undefined, type === "error" ? "" : String(runGeneration)); };
     let showReview: ((text: string | undefined) => void) | undefined;
     if (ctx.hasUI) showReview = (text) => ctx.ui.setWidget("tsp-review", text === undefined ? undefined : text.split("\n"));
     // A review that fails has nobody to read its notice without a UI, so the session keeps it as an entry: the
@@ -5472,13 +5535,13 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         const q = pendingReturn.question;
         pendingReturn = { question: q, resumed: true };
         persist();
-        pi.sendUserMessage(`The TSP run is finished. ${q}`);
+        tellAgent(`The TSP run is finished. ${q}`);
         return;
       }
       // The outcome alone lets the agent close the turn with a bare status, so the closing line asks it to
       // report what the run found, what it changed and what remains (#706).
       const report = "Tell the user what this TSP run found, what it changed, and what remains.";
-      pi.sendUserMessage(outcome.endsWith(".")
+      tellAgent(outcome.endsWith(".")
         ? `The TSP run finished: ${outcome} ${report}`
         : `The TSP run finished: ${outcome}. ${report}`);
     };
@@ -5571,7 +5634,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       // The notice waits for a turn of its own: sent beside the loop's message, it would read as one instruction.
       const text = pendingRecord;
       pendingRecord = "";
-      if (ctx.hasUI) notify(notice("this TSP run pinned a test and recorded no finding, so the plan does not hold it"), "warning");
+      if (ctx.hasUI) notifyRun(notice("this TSP run pinned a test and recorded no finding, so the plan does not hold it"), "warning");
       continueLoop(text, "record");
       return;
     }
@@ -5582,7 +5645,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       return;
     }
     if (tspRun || fixRun) {
-      const step = await reviewFindings(loopCwd, env, exec, notify, tspRun, showReview, logFailure);
+      const step = await reviewFindings(loopCwd, env, exec, notifyRun, tspRun, showReview, logFailure);
       if (step.refused === undefined) logLoop?.(step); // a refusal is the commit request, not the loop's answer
       loop = step.loop;
       // The loop's own round bound decides how many continuations this session may send: two per round.
@@ -5648,7 +5711,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         lastFix = "";
         loop = undefined; // the loop stopped: nothing is running any more
         persist();
-        notify(notice("the fix run changed nothing tsp findings next can see: the TSP loop stops here and needs your decision"), "warning");
+        notifyRun(notice("the fix run changed nothing tsp findings next can see: the TSP loop stops here and needs your decision"), "warning");
         sendClosing("fix changed nothing");
         return;
       }
@@ -5670,7 +5733,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       if (pendingRecord !== "") {
         const text = pendingRecord;
         pendingRecord = "";
-        notify(notice("this TSP run pinned a test and recorded no finding, so the plan does not hold it"), "warning");
+        notifyRun(notice("this TSP run pinned a test and recorded no finding, so the plan does not hold it"), "warning");
         continueLoop(text, "record");
         return;
       }
@@ -5860,7 +5923,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       }
       decision = DECISION_REQUIRED;
       announce(ctx, `TSP required: ${why} · automatic run disabled (tsp feature enable auto-run)`, "warning",
-        [{ text: `TSP required: ${why}`, keep: " · automatic run disabled (tsp feature enable auto-run)" }]);
+        [{ text: `TSP required: ${why}`, keep: " · automatic run disabled (tsp feature enable auto-run)" }], `${worktree}\0${wtContentKey}`);
     }
     if (isContentDeclined(wtBs, wtCommittedKey, wtUncommittedKey, worktreePaths, wtCommittedChanged)) {
       decision = (showOwedOnly || anyOwedInState()) ? "owed" : undefined;
@@ -5952,20 +6015,22 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       await flushHostRun(false, ctx);
     }
   };
-  return startRun;
+  return Object.assign(startRun, { last: (): readonly string[] => lastCut });
 }
 
 export default function (pi: ExtensionAPI, offer: OfferOptions = {}) {
   const env = offer.env ?? process.env;
   const startRun = registerOffer(pi, offer);
   const register = (name: "tsp" | "tpp") => pi.registerCommand(name, {
-    description: `${name} run · check · feedback --summary · doctor [--mode auto|gentle] in this session`,
+    description: `${name} run · check · feedback --summary · doctor [--mode auto|gentle] · last in this session`,
+    getArgumentCompletions: (prefix: string) => SUBCOMMANDS.filter((value) => value.startsWith(prefix)).map((value) => ({ value, label: value })),
     handler: (args: string, ctx: ExtensionCommandContext) =>
       runTppCommand(args, {
         tools: pi.getAllTools(), cwd: ctx.cwd, env, hasUI: ctx.hasUI, exec: execTpp,
         notify: (message, type) => ctx.ui.notify(message, type),
         setStatus: (text) => ctx.ui.setStatus("tsp", text),
         startRun: () => startRun(ctx),
+        last: startRun.last,
         show: (text) => ctx.ui.setWidget("tsp-output", text === undefined ? undefined : text.split("\n")),
       }),
   });

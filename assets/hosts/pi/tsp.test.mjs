@@ -328,7 +328,7 @@ const defaultHarnessTspHome = mkdtempSync(join(tmpdir(), "tsp-harness-home-"));
 process.once("exit", () => { try { rmSync(defaultHarnessTspHome, { recursive: true, force: true }); } catch {} });
 
 function offerHarness(opts = {}) {
-  const { hasUI = true, optedOut = false, env: rawEnv = {}, tools = [], findings = {}, head = () => "abc123", check = askVerdict("run m1: layers swept: 1 of 3"), redcheck, status, probe, entries = [], feedback, cwd = "/repo", sessionId, spawnPi, signal, childTimeoutMs, skillPath, child: delegatedChild = false, customUI = true, sgrTheme = false, memoryWatcher, onToolCall, onSend, withEvents = true } = opts;
+  const { mode, renderers: hasRenderers = true, hasUI = true, optedOut = false, env: rawEnv = {}, tools = [], findings = {}, head = () => "abc123", check = askVerdict("run m1: layers swept: 1 of 3"), redcheck, status, probe, entries = [], feedback, cwd = "/repo", sessionId, spawnPi, signal, childTimeoutMs, skillPath, child: delegatedChild = false, customUI = true, sgrTheme = false, memoryWatcher, onToolCall, onSend, withEvents = true } = opts;
   const env = (rawEnv.TSP_HOME || rawEnv.TPP_HOME || rawEnv.RDD_PLUS_HOME) ? rawEnv : { ...rawEnv, TSP_HOME: defaultHarnessTspHome };
   const answer = "answer" in opts ? opts.answer : "Sí"; // undefined means the user dismissed the question
   // shown is what the status line read at the moment each dialog opened: the line exists to show the debt while
@@ -363,6 +363,7 @@ function offerHarness(opts = {}) {
     return { code: 0, timedOut: false, aborted: false };
   };
   const handlers = {};
+  const folded = [], renderers = {};
   const eventListeners = new Map();
   let unsubscribeCalls = 0;
   const events = withEvents ? {
@@ -381,6 +382,8 @@ function offerHarness(opts = {}) {
     on: (event, handler) => { handlers[event] = handler; },
     ...(events ? { events } : {}),
     sendUserMessage: (text) => { sent.push(text); return onSend?.(text); },
+    sendMessage: (message, options) => { folded.push({ message, options }); },
+    ...(hasRenderers ? { registerMessageRenderer: (type, renderer) => { renderers[type] = renderer; } } : {}),
     appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
   };
   // The telemetry sink is faked beside every other collaborator: a harness never spawns a child on its own.
@@ -411,7 +414,7 @@ function offerHarness(opts = {}) {
   // The cancellable loader the run shows while the child works: the harness presses Escape when a test asks it to.
   const screens = [];
   const pressEscape = () => { for (const screen of screens) if (!screen.finished()) screen.component.handleInput?.("escape"); };
-  const ctx = { hasUI, cwd, signal, sessionManager: { getBranch: () => entries, getSessionId: () => sessionId }, ui: {
+  const ctx = { mode, isIdle: () => true, hasUI, cwd, signal, sessionManager: { getBranch: () => entries, getSessionId: () => sessionId }, ui: {
     select: async (title, options) => { shown.push(statuses.at(-1)); asked.push({ title, options }); return answer; },
     notify: (message, type) => notes.push({ message, type }),
     setStatus: (_key, text) => statuses.push(text),
@@ -428,7 +431,7 @@ function offerHarness(opts = {}) {
   const shutdown = async (reason = "quit") => { await handlers.session_shutdown?.({ type: "session_shutdown", reason }, ctx); };
   const beforeSettle = async () => handlers.agent_before_settle?.({ type: "agent_before_settle", entries: [] }, ctx);
   const run = async (prompt, edits, { aborted = false, usage = [], compactions = 0 } = {}) => {
-    await handlers.before_agent_start?.({ type: "before_agent_start", messageType: "user", prompt }, ctx);
+    await handlers.before_agent_start?.({ type: "before_agent_start", ...(typeof prompt === "string" ? { messageType: "user", prompt } : { messageType: "custom", message: prompt }) }, ctx);
     for (const message of usage) await handlers.message_end?.({ type: "message_end", message }, ctx);
     for (let i = 0; i < compactions; i++) await handlers.session_compact?.({ type: "session_compact", reason: "threshold" }, ctx);
     for (const [i, [toolName, path, isError = false, output = "", timeout]] of edits.entries()) {
@@ -443,7 +446,9 @@ function offerHarness(opts = {}) {
     await handlers.agent_settled({ type: "agent_settled", aborted }, ctx);
     return proposal;
   };
-  return { asked, sent, calls, checkEnvs, notes, statuses, shown, widgets, entries, envs, recorded, piSpawns, screens, pressEscape, run, start, shutdown, beforeSettle, boundedTimeouts, toolResults, handlers, ctx, commands, events, getUnsubscribeCalls: () => unsubscribeCalls };
+  const command = (args) => commands.find(({ name }) => name === "tsp").options.handler(args, ctx);
+  const render = (message, expanded = false) => renderers[message.customType](message, { expanded, outputPad: 1 }, { fg: (_color, text) => text }).render(100);
+  return { folded, command, commands, render, asked, sent, calls, checkEnvs, notes, statuses, shown, widgets, entries, envs, recorded, piSpawns, screens, pressEscape, run, start, shutdown, beforeSettle, boundedTimeouts, toolResults, handlers, ctx, commands, events, getUnsubscribeCalls: () => unsubscribeCalls };
 }
 
 // The check's argv: one object of output, the turn's own base commit, and one --paths per path.
@@ -2226,7 +2231,7 @@ test("loop verdicts drive the next turn without an offer", async () => {
     const calls = h.calls.length, notes = h.notes.length;
     await h.run(h.sent[0], [["edit", "a.go"]]);
     assert.deepEqual(h.calls.slice(calls).map(c => c.argv), [["findings", "next", "--cwd", "/repo", "--json"]]);
-    assert.deepEqual(h.notes.slice(notes), shown === "review\nreason" ? [] : [{ message: short(shown), type }], `${next}: an end shows its message, the same text only once (#827)`);
+    assert.deepEqual(h.notes.slice(notes), [{ message: short(shown), type }], `${next}: an end shows its whole message, a fix or a round its reason`);
     assert.deepEqual(h.sent.slice(1), sent ? [sent] : []);
     assert.deepEqual(h.asked, []);
   }
@@ -2254,7 +2259,7 @@ test("a round prompt the loop sent records a new round and a user interruption o
     const feedback = h.sent[2];
     await h.run(interruption === "user" ? "stop" : feedback, [], { aborted: interruption === "abort" });
     assert.deepEqual(h.calls.slice(calls).map(c => c.argv), [["findings", "record", "--cwd", "/repo"], ["findings", "next", "--cwd", "/repo", "--json"], ["plan", "count", "--json"], ["feedback", "--template"]]);
-    assert.deepEqual(h.notes.slice(notes), [], "the same text is not shown twice (#827)");
+    assert.deepEqual(h.notes.slice(notes), [{ message: "review\nreason", type: "info" }]);
     assert.deepEqual(h.sent.slice(2), [feedback]);
     assert.deepEqual(h.asked, []);
   }
@@ -2968,7 +2973,7 @@ test("with the automatic run switched off a required verdict asks, and the quest
   assert.equal(h.asked.length, 1, "the debt is still owed: switching the toggle off moves the decision, not the debt");
   assert.deepEqual(h.asked[0].options, ["Sí", "No"]);
   assert.match(h.asked[0].title, /no test was added or changed with it/);
-  assert.equal(h.notes[0].message, "TSP required: a verified Gentle session is active: TSP is required\nautomatic run disabled (tsp feature enable auto-run) · full text in panel");
+  assert.equal(h.notes[0].message, "TSP required: a verified Gentle session is active: TSP is required\nautomatic run disabled (tsp feature enable auto-run) · /tsp last");
   assert.equal(h.notes[0].type, "warning");
   assert.equal(h.piSpawns.length, 1, "Sí still runs it in isolation: only the automatic send is off");
   assert.equal(h.sent.length, 1);
@@ -6334,7 +6339,7 @@ test("a run that was not verified retries at most twice for the same code; Sí s
   assert.equal(h.statuses.at(-1), "tsp: owed");
   await h.run("change a retry", [["edit", "src/a.ts"]]);
   assert.equal(h.piSpawns.length, 2, "retries once automatically for the same code (attempt 2 of 2)");
-  assert.equal(childNotices().length, 1, "the same text is shown once per session (#827)");
+  assert.equal(childNotices().length, 2, "each run's result is shown, even with the same text");
   const said = h.notes.length;
   await h.run("change a third", [["edit", "src/a.ts"]]);
   assert.equal(h.piSpawns.length, 2, "does not auto-retry past two attempts for the same code");
@@ -6344,7 +6349,7 @@ test("a run that was not verified retries at most twice for the same code; Sí s
   await h.run("change d", [["edit", "src/d.ts"]]);
   assert.equal(h.asked.length, 1, "the ask verdict still shows the question");
   assert.equal(h.piSpawns.length, 3, "an explicit Sí runs the isolated child again");
-  assert.equal(childNotices().length, 1, "the same text is not printed again, even after Sí (#827); the status line keeps the debt");
+  assert.equal(childNotices().length, 3, "the run the user just asked for says its result");
   assert.equal(h.sent.length, 0);
 });
 
@@ -10630,7 +10635,7 @@ test("#803 (a): an unjudged redcheck with nothing to act on is only a notice, ke
   assert.equal(notices.length, 1, "the unjudged summary is shown once through ui.notify");
   assert.equal(notices[0].type, "warning");
   assert.match(notices[0].message, /redcheck could not judge the tests/);
-  assert.match(panelText(h), /test files left unverified: none/);
+  assert.match(await lastText(h), /test files left unverified: none/);
   const saved = h.entries.filter((e) => e.type === "custom" && e.customType === "tsp-state").at(-1);
   assert.equal(saved.data.decision, "owed", "the debt stays recorded as owed");
   const branches = Object.values(Object.values(saved.data.worktrees ?? {})[0]?.branches ?? {});
@@ -11052,7 +11057,7 @@ test("a changed submodule is notified once per session and state without offerin
   assert.equal(notes().length, 1, "the same submodule state is not notified again");
   subState = new Map([["vendor/lib", "state-2"]]);
   await h.run("move the submodule", [["bash", "make sub2"]]);
-  assert.equal(notes().length, 1, "the same text is shown once per session, whatever state it is about (#827)");
+  assert.equal(notes().length, 2, "a new submodule state is notified once");
   assert.equal(h.asked.length, 0);
   assert.equal(h.piSpawns.length, 0);
 });
@@ -11182,8 +11187,8 @@ const isolatedRun = async (opts) => {
 // A notice too long for two lines is shown as this; the panel holds the whole.
 const short = (full) => tspExports.fitNotice(full).text;
 // A short notice wraps its sentence over two lines; a notice that was not cut keeps its own lines.
-const oneSentence = (message) => message.endsWith("full text in panel")
-  ? message.replace(/(?: · |\n)full text in panel$/, "").replaceAll("\n", " ")
+const oneSentence = (message) => message.endsWith("/tsp last")
+  ? message.replace(/(?: · |\n)\/tsp last$/, "").replaceAll("\n", " ")
   : message;
 const unjudgedRun = async (opts) => {
   const h = offerHarness({ check: askThenNone, ...opts });
@@ -11492,7 +11497,7 @@ test("an all-uncollected error keeps the first file and its reason readable", as
     + [1, 2, 3].map((n) => `could not collect: ${file(n)} (ModuleNotFoundError: No module named 'x')`).join("; ") + "; select the project environment";
   const { h, summary } = await unjudgedRun({ redcheck: tspReply({ error, exit: 2 }, 2) });
   assert.match(summary, /could not collect services\/backend\/tests\/unit\/test_billing_1\.py .*\(\+2 more\)/);
-  assert.match(panelText(h), /could not collect services\/backend\/tests\/unit\/test_billing_1\.py \(ModuleNotFoundError: No module named 'x'\) \(\+2 more\)/);
+  assert.match(await lastText(h), /could not collect services\/backend\/tests\/unit\/test_billing_1\.py \(ModuleNotFoundError: No module named 'x'\) \(\+2 more\)/);
 });
 
 test("one file written as ./a, a or an absolute path is one file", async () => {
@@ -11688,7 +11693,7 @@ const printedLines = (message, type) => {
 const shortEnough = (note) => assert.ok(printedLines(note.message, note.type) <= 2, `more than two lines at 100 columns: ${note.message}`);
 const longName = (i) => `packages/payments/settlement/reconciliation/ledger_entry_rounding_${String(i).padStart(2, "0")}.test.ts`;
 const redcheckOf = (files) => ({ stdout: JSON.stringify({ test_files: files, red: files, pins_nothing: [] }), stderr: "", code: 0 });
-const panelText = (h) => h.widgets.filter(({ lines }) => lines !== undefined).map(({ lines }) => lines.join("\n")).at(-1) ?? "";
+const lastText = async (h) => { await h.command("last"); return h.notes.pop().message; };
 
 test("#827: 45 worktrees over several turns print only short results", async () => {
   const cwd = "/repo";
@@ -11697,14 +11702,17 @@ test("#827: 45 worktrees over several turns print only short results", async () 
   const entries = [{ type: "custom", customType: "tsp-state", data: { worktrees: {}, claimed: siblings, lastFix: "", pending: "", recordNudged: false } }];
   let runs = 0;
   const h = offerHarness({
-    cwd, probe, entries,
+    cwd, probe, entries, mode: "tui",
     check: requiredVerdict("the verified Gentle signal is active (TSP_GENTLE_OBSERVATION), so TSP is required for this change before it ships", "the verified Gentle signal is active (TSP_GENTLE_OBSERVATION)"),
     redcheck: () => { runs += 1; return redcheckOf(Array.from({ length: 12 }, (_, i) => longName(runs * 20 + i))); },
   });
   await h.start("startup");
   for (let turn = 0; turn < 5; turn++) await h.run(`turn ${turn}`, [["edit", `${siblings[turn]}/src/a.js`]]);
-  const total = h.notes.reduce((n, note) => n + printedLines(note.message, note.type), 0);
-  process.stdout.write(`# 45 worktrees, 5 turns: ${total} printed lines in ${h.notes.length} notices, ${h.sent.join("\n").length} chars sent as prompts\n`);
+  const noticeLines = h.notes.reduce((n, note) => n + printedLines(note.message, note.type), 0);
+  const userLines = h.sent.reduce((n, text) => n + printedLines(text), 0);
+  const foldedLines = h.folded.filter(({ message }) => message.display).reduce((n, { message }) => n + h.render(message).length, 0);
+  const total = noticeLines + userLines + foldedLines;
+  process.stdout.write(`# 45 worktrees, 5 turns: ${total} chat lines (${noticeLines} notices, ${userLines} user messages, ${foldedLines} folded)\n`);
   h.notes.forEach(shortEnough);
   assert.ok(total <= 10, `${total} lines`);
   assert.ok(!h.notes.some((n) => /TSP required|worktree/i.test(n.message)), "what asks nothing stays out of the chat");
@@ -11725,19 +11733,34 @@ test("#827: a cut not-verified summary with 30 files still says not verified and
   shortEnough(note);
   assert.match(note.message, /30 test files unverified/);
   assert.match(note.message, /redcheck could not judge/);
-  assert.match(note.message, /full text in panel/);
-  assert.match(panelText(h), /test files left unverified: /);
+  assert.match(note.message, /\/tsp last$/);
+  assert.match(await lastText(h), /test files left unverified: .*ledger_entry_rounding_00/);
 });
 
-test("#827: the same notice is shown once per session and a different failure is still shown", async () => {
-  let why = "boom one";
-  const h = offerHarness({ redcheck: () => ({ stdout: "", stderr: why, code: 3 }) });
+test("#827: a new run's result is shown even when its text is the same", async () => {
+  const h = offerHarness({ redcheck: () => ({ stdout: "", stderr: "boom", code: 3 }) });
   await h.run("change a", [["edit", "src/a.js"]]);
   await h.run("change b", [["edit", "src/b.js"]]);
-  assert.equal(h.notes.filter((n) => /not verified/.test(n.message)).length, 1, JSON.stringify(h.notes));
+  assert.equal(h.notes.filter((n) => /^TSP summary: not verified/.test(n.message)).length, 2, JSON.stringify(h.notes));
+});
+
+test("#827: the same failure with the same cause and nothing new is silent", async () => {
+  let why = "boom one";
+  const h = offerHarness({ check: () => errorVerdict(why) });
+  await h.run("change a", [["edit", "src/a.js"]]);
+  await h.run("change b", [["edit", "src/b.js"]]);
+  assert.equal(h.notes.filter((n) => /boom one/.test(n.message)).length, 1, JSON.stringify(h.notes));
   why = "boom two";
   await h.run("change c", [["edit", "src/c.js"]]);
-  assert.equal(h.notes.filter((n) => /not verified/.test(n.message)).length, 2, JSON.stringify(h.notes));
+  assert.equal(h.notes.filter((n) => /boom two/.test(n.message)).length, 1, JSON.stringify(h.notes));
+});
+
+test("#827: an answer the user just gave is answered, even with the same text", async () => {
+  const h = offerHarness({ skillPath: () => undefined });
+  await h.run("change a", [["edit", "src/a.js"]]);
+  await h.run("change b", [["edit", "src/b.js"]]);
+  assert.equal(h.asked.length, 2);
+  assert.equal(h.notes.filter((n) => /skill not installed/.test(n.message)).length, 2, JSON.stringify(h.notes));
 });
 
 test("#827: every kind of automatic notice fits two lines at its longest, keeping its action", () => {
@@ -11813,4 +11836,94 @@ test("#747 (5): a backup dir failure for a held-before file is reported once wit
     process.env.HOME = home;
     process.env.TMPDIR = tmp;
   }
+});
+
+test("#827: the full text never opens by itself; /tsp last shows it, and help and completions name it", async () => {
+  const h = offerHarness({ redcheck: redcheckOf(Array.from({ length: 12 }, (_, i) => longName(i))) });
+  await h.run("change a", [["edit", "src/a.js"]]);
+  assert.match(h.notes[0].message, /\/tsp last$/);
+  assert.deepEqual(h.widgets.filter(({ lines }) => lines?.join("").includes("TSP summary")), [], "nothing opens on its own");
+  assert.match(await lastText(h), /- tests added: .*ledger_entry_rounding_00/);
+  assert.equal(parseTppCommand("last").kind, "last");
+  await h.command("");
+  assert.match(h.notes.at(-1).message, /\/tsp last/);
+  const completions = h.commands[0].options.getArgumentCompletions("la");
+  assert.deepEqual(completions.map(({ value }) => value), ["last"]);
+});
+
+const tuiRun = async (opts = {}) => {
+  const h = offerHarness({ mode: "tui", redcheck: redcheckOf(Array.from({ length: 12 }, (_, i) => longName(i))), ...opts });
+  await h.run("change a", [["edit", "src/a.js"]]);
+  return h;
+};
+
+test("#827: in the TUI the agent gets the whole summary as one folded message, and no second notice", async () => {
+  const h = await tuiRun();
+  assert.equal(h.sent.length, 0);
+  assert.equal(h.folded.length, 1);
+  const [{ message, options }] = h.folded;
+  assert.equal(message.display, true);
+  assert.equal(options.triggerTurn, true);
+  assert.match(message.content, /^TSP summary \(verified\)\n- tests added: .*ledger_entry_rounding_00.*\n- witnesses/s);
+  assert.equal(h.notes.filter((n) => /TSP summary/.test(n.message)).length, 0, "the result appears once");
+  const closed = h.render(message);
+  assert.equal(closed.length, 2);
+  for (const line of closed) assert.ok(standInVisibleWidth(line) <= 100, line);
+  assert.match(closed.join("\n"), /verified[^]*ctrl\+o/);
+  const open = h.render(message, true);
+  assert.equal(open.map((line) => line.trim()).join("").replaceAll(" ", ""), message.content.replace(/\s/g, ""), "unfolding shows every character");
+  for (const line of open) assert.ok(standInVisibleWidth(line) <= 100, line);
+});
+
+test("#827: print, RPC, a child session and a host without renderers keep the user message", async () => {
+  for (const opts of [{ mode: "print" }, { mode: "rpc" }, { mode: undefined }, { renderers: false }]) {
+    const h = await tuiRun(opts);
+    assert.equal(h.folded.length, 0, JSON.stringify(opts));
+    assert.equal(h.sent.length, 1, JSON.stringify(opts));
+  }
+});
+
+test("#827: the loop knows its own folded prompt: the fix run is judged and the next request follows", async () => {
+  const fix = { stdout: JSON.stringify({ next: "fix", review: "review 2", lines: [], reason: "one open", message: "F1 open a_test.go TestA\nsettle each item", notes: [] }), stderr: "", code: 1 };
+  const clean = { stdout: JSON.stringify({ next: "done", review: "review 3", lines: [], reason: "converged", message: "converged", notes: [] }), stderr: "", code: 0 };
+  const replies = [fix, clean];
+  const h = offerHarness({ mode: "tui", findings: { get next() { return replies.shift(); } } });
+  await h.run("haz el TSP", []);
+  assert.equal(h.sent.length, 0);
+  assert.equal(h.folded[0].message.content, `${FIX_LEAD}\n\nF1 open a_test.go TestA\nsettle each item`);
+  assert.equal(h.render(h.folded[0].message).length, 2);
+  const calls = h.calls.length;
+  await h.run(h.folded[0].message, [["edit", "a.go"]]);
+  assert.deepEqual(h.calls.slice(calls).map((c) => c.argv[1]).slice(0, 1), ["next"], "a fix run is read, not recorded as a new TSP run");
+  assert.match(h.folded.at(-1).message.content, /^The TSP run finished/);
+});
+
+test("#827: /tsp run keeps its full answer and hands the agent the summary without printing it again", async () => {
+  const h = await tuiRun();
+  const notes = h.notes.length, sent = h.folded.length;
+  await h.command("run");
+  assert.ok(h.notes.slice(notes).some((n) => /- tests added: /.test(n.message)), "the command answers in full");
+  assert.equal(h.folded.length, sent + 1);
+  assert.equal(h.folded.at(-1).message.display, false);
+});
+
+test("#827: an undo command that does not fit is replaced by /tsp last, never cut", () => {
+  const list = `${longName(0)}, (+29 more)`;
+  const undo = `/home/${"deeply/".repeat(20)}undo.sh`;
+  const shown = tspExports.fitNotice(`TSP summary: not verified: timeout\n- test files left unverified: ${list}\n- undo script: ${undo}`);
+  shortEnough({ message: shown.text, type: "warning" });
+  assert.match(shown.text, /undo: \/tsp last$/);
+  assert.ok(!shown.text.includes("/home/"), shown.text);
+  const command = tspExports.fitNotice(`tsp: ${"the runner could not start because of a long reason ".repeat(3)}run \`tsp sync --hosts pi\` first`);
+  assert.equal((command.text.match(/`/g) ?? []).length % 2, 0, command.text);
+  assert.match(command.text, /\/tsp last$/);
+  const wide = tspExports.fitNotice("stopped\n".repeat(3), [{ text: "stopped" }, { text: "", keep: ` · run: ${"x".repeat(120)}` }]);
+  assert.match(wide.text, /\/tsp last$/);
+  assert.ok(!wide.text.includes("xxx"), wide.text);
+});
+
+test("#827: the cause of an unrecorded round is printed once, not again in the folded summary", () => {
+  const shown = tspExports.fitNotice(`TSP summary (tests verified, round not recorded)\n- tsp findings record failed, so this round was not recorded: the disk is full\n- tests added: a.test.js\n- witnesses (redcheck): a.test.js\n- check verdict: none`);
+  assert.match(shown.text, /round not recorded/);
+  assert.ok(!shown.text.includes("the disk is full"), "the warning beside it carries the cause");
 });

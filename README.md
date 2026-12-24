@@ -589,7 +589,8 @@ ignored, and a ledger that lives under a different directory is reached with `--
 ### The Pi extension (opt-in)
 
 The TSP core is shared: the Pi extension is a thin adapter over the same binaries — `/tsp check`,
-`/tsp feedback --summary`, and `/tsp doctor` run the CLI documented here. It adds no skills and
+`/tsp feedback --summary`, and `/tsp doctor` run the CLI documented here, and
+`/tsp last` shows in full what the chat shortened. It adds no skills and
 duplicates nothing of Gentle's: ODD, Engram memory, and the review lifecycle remain Gentle's
 (gentle-ai / gentle-pi), and the extension never calls review authority.
 
