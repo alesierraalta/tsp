@@ -1375,3 +1375,24 @@ ok 2 - s
 		t.Fatalf("got %v want %v", got, want)
 	}
 }
+
+func TestPerTestEarlyEndNamesOnlyAnUnfinishedTest(t *testing.T) {
+	const run = `{"Action":"run","Package":"p","Test":"A"}` + "\n"
+	const pass = `{"Action":"pass","Package":"p","Test":"A"}` + "\n"
+	const said = `{"Action":"output","Package":"p","Test":"A","Output":"signal: killed\\n"}` + "\n"
+	const early = "the run ended early (killed by a signal, exit code -1)"
+	for _, c := range []struct {
+		code      int
+		out, want string
+	}{
+		{-1, "no report", early},
+		{-1, run + pass, early},
+		{-1, run, early + " while running p.A"},
+		{1, run + said + pass, ""},
+		{1, run, ""},
+	} {
+		if got := EarlyEnd(c.code, c.out); got != c.want {
+			t.Errorf("EarlyEnd(%d, %q) = %q, want %q", c.code, c.out, got, c.want)
+		}
+	}
+}
