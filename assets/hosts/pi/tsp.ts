@@ -1882,23 +1882,27 @@ const NAMED_TEST = /(_test\.(go|py)|\.(test|spec)\.[cm]?[jt]sx?|(^|\/)test_[^/]*
 const NO_TEST_DIRS = ["node_modules", "vendor", "docs", "testdata", "fixtures", "__fixtures__", ".venv", "venv", "site-packages", ".claude", ".atl"];
 
 /**
- * The tests this session wrote among what redcheck judges (the changes since `since`, and untracked files, ignored
- * ones too) that its answer does not name. Evidence is a tool call, the isolated run, or a change time in the session.
+ * The tests this session wrote that redcheck's answer does not name. The files its tool calls wrote are checked as they
+ * are; git is asked only for test-named paths, for what bash, the isolated run or a commit wrote, never for every file.
  */
-function unnamedTests(worktree: string, since: string, named: ReadonlySet<string>, written: ReadonlySet<string>, sessionStart: number): string[] {
-  const lines = (args: string[]) => (gitOut(worktree, ["-c", "core.quotePath=false", ...args], WORKTREE_PROBE_TIMEOUT_MS) ?? "").split("\n");
-  const changed = new Set([
-    ...lines(["diff", "--name-only", since || "HEAD"]),
-    ...lines(["ls-files", "--others", "--", ".", ...NO_TEST_DIRS.map((dir) => `:(exclude,glob)**/${dir}/**`)]),
-  ]);
-  return [...changed].filter((file) => {
-    if (!NAMED_TEST.test(file) || named.has(file) || file.split("/").some((part) => NO_TEST_DIRS.includes(part))) return false;
+function unnamedTests(worktree: string, since: string, named: ReadonlySet<string>, written: ReadonlySet<string>, sessionStart: number): Uncollected[] {
+  const specs = [...["test_*.py", "*_test.py", "*_test.go", "*.test.*", "*.spec.*"].map((name) => `:(glob)**/${name}`), ...NO_TEST_DIRS.map((dir) => `:(exclude,glob)**/${dir}/**`)];
+  const answers = [["diff", "--name-only", "-z", since || "HEAD"], ["ls-files", "--others", "-z"]]
+    .map((args) => gitOut(worktree, [...args, "--", ...specs], WORKTREE_PROBE_TIMEOUT_MS));
+  const root = canonicalSpelling(slashPath(worktree));
+  const known = [...written].map((path) => slashPath(relative(root, path))).filter((file) => !file.startsWith("../"));
+  const unnamed = [...new Set([...known, ...answers.flatMap((out) => out?.split("\0") ?? [])])].flatMap((file) => {
+    if (!NAMED_TEST.test(file) || named.has(file) || file.split("/").some((part) => NO_TEST_DIRS.includes(part))) return [];
     try {
       const path = join(worktree, file);
       const { ctimeMs } = statSync(path);
-      return written.has(canonicalSpelling(slashPath(path))) || ctimeMs >= sessionStart - 20;
-    } catch { return false; }
+      if (!written.has(canonicalSpelling(slashPath(path))) && ctimeMs < sessionStart - 20) return [];
+    } catch { return []; }
+    return [{ file, reason: "redcheck did not name it" }];
   });
+  // A directory without `.git` is not a checkout, so there was nothing git could have listed.
+  if (answers.includes(undefined) && existsSync(join(worktree, ".git"))) unnamed.push({ file: "other tests of this session", reason: "git could not list them" });
+  return unnamed;
 }
 
 /** Every file of an `error` answer that could not be collected is inside its text: the first one, and the count. */
@@ -5143,9 +5147,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         } else {
           const named = new Set([...facts.testFiles, ...missedFiles].map(key));
           // Without the session's start, the isolated run's own start still dates what that run wrote.
-          for (const file of unnamedTests(worktree, since, named, sessionWritten, sessionStartKnown && writesKnown ? sessionStartMs : childStartMs)) {
-            redcheck.uncollected.push({ file, reason: "redcheck did not name it" });
-          }
+          redcheck.uncollected.push(...unnamedTests(worktree, since, named, sessionWritten, sessionStartKnown && writesKnown ? sessionStartMs : childStartMs));
         }
         const missed = new Set(missedFiles.map(key).filter((file) => foreign.has(file)));
         const all = new Set([...missed, ...listed.map(key).filter((file) => foreign.has(file))]);

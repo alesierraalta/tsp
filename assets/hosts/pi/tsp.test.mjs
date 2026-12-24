@@ -11629,3 +11629,41 @@ test("an uncollected path that two test files end with is one line that says so"
   assert.match(h.sent[0], /^- tests added: src\/a\.test\.ts$/m);
   assert.match(h.sent[0], /^- not verified by redcheck: tests\/test_x\.py \(could be a\/tests\/test_x\.py or b\/tests\/test_x\.py\): boom$/m);
 });
+
+const UNNAMED = "- not verified by redcheck: local/test_new.py (redcheck did not name it)";
+const NOTHING = { test_files: [], red: [], exit: 1 };
+
+test("thousands of ignored files do not hide a test redcheck never named", async () => {
+  // Their listing is past the 1 MiB a git call may answer with.
+  const flood = (g) => {
+    g.write(g.repo, ".git/info/exclude", "build/\n");
+    const dir = join(g.repo, "build", "classes");
+    mkdirSync(dir, { recursive: true });
+    for (let i = 0; i < 14_000; i++) writeFileSync(join(dir, `Generated${"x".repeat(70)}${i}.class`), "");
+  };
+  for (const [by, how] of Object.entries(writers("local/test_new.py"))) {
+    if (by === "committed") continue;
+    const [summary] = await ignoredRun({ reply: NOTHING, during: flood, ...how });
+    assert.ok(summary.split("\n").includes(UNNAMED), `${by}: ${summary}`);
+  }
+});
+
+test("git failing to list tests is said, and known edits are still named", async () => {
+  const bin = mkdtempSync(join(tmpdir(), "tsp-git-fails-"));
+  const path = process.env.PATH;
+  const real = path.split(":").map((dir) => join(dir, "git")).find((file) => existsSync(file));
+  writeFileSync(join(bin, "git"), `#!/bin/sh\nfor a; do [ "$a" = --others ] && exit 128; done\nexec ${real} "$@"\n`);
+  chmodSync(join(bin, "git"), 0o755);
+  try {
+    process.env.PATH = `${bin}:${path}`;
+    for (const [by, how] of [["edit", writers("local/test_new.py").edit], ["bash", writers("local/test_new.py").bash]]) {
+      const [summary] = await ignoredRun({ reply: NOTHING, ...how });
+      assert.match(summary, /^TSP summary \(partly verified\)/, by);
+      assert.match(summary, /git could not list/, by);
+      assert.equal(summary.includes("local/test_new.py"), by === "edit", summary);
+    }
+  } finally {
+    process.env.PATH = path;
+    rmSync(bin, { recursive: true, force: true });
+  }
+});
