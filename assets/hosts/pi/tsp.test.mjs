@@ -2647,11 +2647,16 @@ test("a tsp too old to answer is reported once, never mistaken for a repository 
   assert.deepEqual(h.sent, [], "and not an authorization to run");
 });
 
-test("a reply that is not a verdict, without the flag parser's words, stays silent", async () => {
+test("#833: a reply that is not a verdict is said once, with its cause, and asks nothing", async () => {
   const h = offerHarness({ check: { stdout: "not json at all\n", stderr: "", code: 0 } });
   await h.run("add a retry limit", [["edit", "internal/retry/retry.go"]]);
-  assert.deepEqual(h.notes, [], "an unreadable reply is no criterion, so it says nothing");
-  assert.deepEqual(h.asked, []);
+  await h.run("add a retry limit", [["edit", "internal/retry/retry.go"]]);
+  assert.equal(h.notes.length, 1, "one sentence per session, not one per turn");
+  assert.equal(h.notes[0].type, "warning");
+  assert.match(h.notes[0].message, /tsp check.*not json at all/);
+  assert.doesNotMatch(h.notes[0].message, /tsp update/, "an unreadable reply does not mean an old binary");
+  assert.deepEqual(h.asked, [], "an unreadable reply is not a question");
+  assert.deepEqual(h.sent, [], "and not an authorization to run");
 });
 
 test("a TSP run whose agent already submitted its feedback is not asked for it again", async () => {
@@ -11169,3 +11174,164 @@ test("an answered deletion or rename is not offered again when committed", async
   }
 });
 
+
+// #830 and #833: what redcheck, check, record and coverage could not do is said, and never read as verified.
+const tspReply = (body, code = 0) => ({ stdout: JSON.stringify(body), stderr: "", code });
+const redReply = (extra, exit = 0) => tspReply({ test_files: ["src/a.test.ts"], red: ["TestA"], pins_nothing: [], new_code: [], uncollected: [], exit, ...extra }, exit);
+const askThenNone = (n) => (n === 1 ? askVerdict("needs test") : tspReply({ decision: "none", debt: "", reason: "nothing owed", exit: 0 }));
+const isolatedRun = async (opts) => {
+  const h = offerHarness({ check: askThenNone, ...opts });
+  await h.run("change a", [["edit", "src/a.ts"]]);
+  assert.equal(h.sent.length, 1);
+  return h;
+};
+// A run that judged nothing and left no test behind is only notified, never sent into the chat.
+const unjudgedRun = async (opts) => {
+  const h = offerHarness({ check: askThenNone, ...opts });
+  await h.run("change a", [["edit", "src/a.ts"]]);
+  const summaries = h.notes.filter((n) => n.message.startsWith("TSP summary"));
+  assert.equal(summaries.length, 1);
+  assert.equal(h.sent.length, 0);
+  return { h, summary: summaries[0].message };
+};
+
+test("#830: a mixed redcheck answer says what was judged and what was not, with the reason", async () => {
+  const h = await isolatedRun({ redcheck: redReply({ test_files: ["src/a.test.ts", "tests/test_b.py"], uncollected: [{ file: "tests/test_b.py", reason: "ImportError: no module named b" }] }) });
+  const [summary] = h.sent;
+  assert.match(summary, /^TSP summary \(partly verified\)/);
+  assert.match(summary, /^- tests added: src\/a\.test\.ts$/m);
+  assert.match(summary, /^- not verified by redcheck: tests\/test_b\.py \(ImportError: no module named b\)$/m);
+});
+
+test("#830: with everything collected, or no uncollected field, the run is verified", async () => {
+  for (const extra of [{}, { uncollected: undefined }]) {
+    const h = await isolatedRun({ redcheck: redReply(extra) });
+    assert.match(h.sent[0], /^TSP summary \(verified\)/);
+    assert.doesNotMatch(h.sent[0], /not verified by redcheck/);
+  }
+});
+
+test("#830: with nothing collected the run is not verified, at any exit code", async () => {
+  const uncollected = [{ file: "tests/test_b.py", reason: "fixture db is missing" }];
+  const replies = [
+    redReply({ test_files: ["tests/test_b.py"], red: [], uncollected }, 1),
+    tspReply({ error: "no test file could be collected", uncollected, exit: 2 }, 2),
+  ];
+  for (const redcheck of replies) {
+    const { h, summary } = await unjudgedRun({ redcheck });
+    assert.match(summary, /^TSP summary: not verified: redcheck could not judge the tests/);
+    assert.match(summary, /tests\/test_b\.py \(fixture db is missing\)/);
+    assert.doesNotMatch(summary, /tests added/);
+    assert.equal(h.calls.filter((c) => c.argv[1] === "record").length, 0, "no round is recorded for an unjudged run");
+  }
+});
+
+test("#830: a new-code file that is also uncollected is never listed as a test added", async () => {
+  const h = await isolatedRun({ redcheck: redReply({ test_files: ["tests/test_b.py"], red: [], new_code: ["new_thing"], uncollected: [{ file: "tests/test_b.py", reason: "cannot import name new_thing" }] }) });
+  assert.match(h.sent[0], /^TSP summary \(partly verified\)/);
+  assert.match(h.sent[0], /^- tests added: none$/m);
+  assert.match(h.sent[0], /witnesses on new code: new_thing/);
+  assert.match(h.sent[0], /not verified by redcheck: tests\/test_b\.py/);
+});
+
+test("#830: a git-ignored test this session did not change is left out of the summary", async () => {
+  const g = tempGitRepo("tsp-830-ignored-");
+  try {
+    g.write(g.repo, ".gitignore", "local/\n");
+    g.commit(g.repo, "ignore local");
+    g.write(g.repo, "local/test_old.py", "def test_old(): pass\n");
+    g.write(g.repo, "local/test_stale.py", "def test_stale(): pass\n");
+    const past = new Date(Date.now() - 3_600_000);
+    utimesSync(join(g.repo, "local/test_old.py"), past, past);
+    utimesSync(join(g.repo, "local/test_stale.py"), past, past);
+    const files = ["local/test_old.py", "local/test_stale.py", "local/test_new.py"];
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      check: askThenNone,
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      redcheck: redReply({ test_files: files, red: [], uncollected: [{ file: "local/test_old.py", reason: "boom" }] }, 1),
+    });
+    g.write(g.repo, "local/test_new.py", "def test_new(): pass\n");
+    g.write(g.repo, "src/a.js", "export const a = 1;\n");
+    await h.run("change a", [["edit", "src/a.js"]]);
+    assert.equal(h.sent.length, 1);
+    assert.match(h.sent[0], /^TSP summary \(verified\)/);
+    assert.match(h.sent[0], /^- tests added: local\/test_new\.py$/m);
+    assert.doesNotMatch(h.sent[0], /test_old|test_stale/);
+  } finally {
+    g.cleanup();
+  }
+});
+
+test("#833: a `tsp check` that cannot answer is said once with its cause and starts nothing", async () => {
+  const cases = [
+    [new Error("spawn tsp EACCES"), "tsp check: failed: spawn tsp EACCES"],
+    [{ stdout: "", stderr: "panic: boom\n", code: 2 }, "tsp check: failed: exited 2: panic: boom"],
+    [{ stdout: "segfault", stderr: "", code: 139 }, "tsp check: failed: exited 139: segfault"],
+    [tspReply({ decision: "maybe" }), 'tsp check: failed: unknown decision "maybe"'],
+    [tspReply({ decision: "error", reason: "disk full", exit: 2 }, 2), "tsp check: disk full"],
+  ];
+  for (const [check, message] of cases) {
+    const h = offerHarness({ check });
+    await h.run("one", [["edit", "src/a.ts"]]);
+    await h.run("two", [["edit", "src/b.ts"]]);
+    assert.deepEqual(h.notes.filter((n) => n.message.startsWith("tsp check")).map((n) => n.message), [message]);
+    assert.equal(h.piSpawns.length, 0);
+    assert.equal(h.asked.length, 0);
+    assert.equal(h.sent.length, 0);
+  }
+});
+
+test("#833: after an isolated run, a `tsp check` error keeps its reason", async () => {
+  const { h, summary } = await unjudgedRun({ check: (n) => (n === 1 ? askVerdict("needs test") : tspReply({ decision: "error", reason: "disk full", exit: 2 }, 2)), redcheck: redReply({}) });
+  assert.match(summary, /^TSP summary: not verified: tsp check: disk full/);
+  assert.equal(h.notes.filter((n) => /disk full/.test(n.message)).length, 1);
+  assert.equal(h.piSpawns.length, 1);
+});
+
+test("#833: a redcheck that fails on plain stdout names that line", async () => {
+  const { summary } = await unjudgedRun({ redcheck: { stdout: "cannot open the worktree\n", stderr: "", code: 1 } });
+  assert.match(summary, /redcheck exited 1: cannot open the worktree/);
+});
+
+test("#833: a verified run whose round was not recorded says both, with the cause", async () => {
+  const h = await isolatedRun({ redcheck: redReply({}), findings: { record: { stdout: "", stderr: "tsp findings: the registry is locked\n", code: 2 } } });
+  assert.match(h.sent[0], /^TSP summary \(tests verified, round not recorded\)/);
+  assert.match(h.sent[0], /^- `tsp findings record` failed: tsp findings: the registry is locked$/m);
+  assert.deepEqual(h.notes.filter((n) => n.type === "warning").map((n) => n.message), ["tsp findings record failed, round not recorded: tsp findings: the registry is locked"]);
+});
+
+test("#833: a `tsp findings coverage` failure is not an old version, is not kept, and is said once", async () => {
+  const failures = [
+    [{ stdout: "", stderr: "panic: boom\n", code: 2 }, "tsp findings coverage failed: exited 2: panic: boom"],
+    [new Error("spawn tsp EACCES"), "tsp findings coverage failed: spawn tsp EACCES"],
+    [Object.assign(new Error("Command failed: tsp findings coverage"), { killed: true, signal: "SIGTERM" }), "tsp findings coverage failed: killed by SIGTERM"],
+  ];
+  for (const [coverage, message] of failures) {
+    const g = tempGitRepo("tsp-833-cov-");
+    try {
+      g.git(g.repo, "checkout", "-qb", "feat");
+      const h = offerHarness({
+        cwd: g.repo,
+        env: g.env,
+        answer: "No",
+        head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+        findings: { record: { stdout: "recorded", stderr: "", code: 0 }, coverage },
+      });
+      await h.start("startup");
+      await h.run("warm up", [["bash", "git status"]]);
+      await h.run("haz el TSP", []);
+      for (const name of ["one", "two"]) {
+        g.write(g.repo, `src/${name}.js`, `export const ${name} = 1;\n`);
+        g.commit(g.repo, name);
+        await h.run(name, []);
+      }
+      assert.equal(h.calls.filter((c) => c.argv[1] === "coverage").length, 2, "a transient failure is asked again");
+      assert.deepEqual(h.notes.filter((n) => /coverage/.test(n.message)).map((n) => n.message), [message]);
+      assert.equal(h.notes.filter((n) => /tsp update/.test(n.message)).length, 0);
+    } finally {
+      g.cleanup();
+    }
+  }
+});

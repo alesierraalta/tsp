@@ -1078,8 +1078,8 @@ function submitsFeedback(toolName: string, input: unknown, content: unknown): bo
  * criterion and policy in one object. The edit list only says the agent touched source; the check answers for those
  * paths alone, so a plan target still open from earlier work is never mistaken for a debt this run created, and it
  * reads the commit this turn started from as well, so a turn that committed its work unit is still answered for.
- * `decision` is required, ask or none; anything else — an error verdict, a reply that is not one object, a child that
- * cannot run — yields no criterion and the offer stays silent.
+ * `decision` is required, ask or none; anything else — a reply that is not one object, a child that cannot run — is
+ * an error verdict carrying its cause: it starts nothing and is said.
  * A tsp older than this extension refuses the flag itself; that is not a verdict and not silence either, so it is
  * reported as `stale` and the caller says so once instead of going quiet about an install that cannot answer.
  */
@@ -1090,17 +1090,17 @@ async function checkVerdict(cwd: string, env: Readonly<Record<string, string | u
     // rather than splitting it, so folding the list into one value would hide exactly that file.
     const argv = ["check", "--cwd", cwd, "--json", ...(since === "" ? [] : ["--since", since]), ...paths.flatMap((p) => ["--paths", p])];
     result = await exec(argv, { cwd, env: { ...env } });
-  } catch {
-    return undefined;
+  } catch (error) {
+    return failedCheck(`failed: ${thrownCause(error)}`);
   }
   let reply: unknown;
   try {
     reply = JSON.parse(result.stdout.trim());
   } catch {
-    return STALE_CHECK.test(`${result.stdout}\n${result.stderr}`) ? "stale" : undefined;
+    return STALE_CHECK.test(`${result.stdout}\n${result.stderr}`) ? "stale" : failedCheck(checkFailureCause(result));
   }
   const { decision, debt, reason } = (reply ?? {}) as { decision?: unknown; debt?: unknown; reason?: unknown };
-  if (decision !== DECISION_NONE && decision !== DECISION_ASK && decision !== DECISION_REQUIRED && decision !== DECISION_ERROR) return undefined;
+  if (decision !== DECISION_NONE && decision !== DECISION_ASK && decision !== DECISION_REQUIRED && decision !== DECISION_ERROR) return failedCheck(checkFailureCause(result));
   // A debt that was named but does not survive reading is not the same as one never named: the first asks
   // nothing, because the check did find something a human cannot read; the second falls back to the level's reason.
   const named = typeof debt === "string" && debt.trim() !== "";
@@ -1110,6 +1110,27 @@ async function checkVerdict(cwd: string, env: Readonly<Record<string, string | u
     debt: named ? reasonOf(debt) : "",
     reason: typeof reason === "string" ? reasonOf(reason) : "",
   };
+}
+
+const failedCheck = (reason: string): Verdict => ({ decision: DECISION_ERROR, named: false, debt: "", reason });
+
+function thrownCause(error: unknown): string {
+  const { killed, signal } = (error ?? {}) as { killed?: boolean; signal?: string };
+  if (killed === true && signal) return `killed by ${signal}`;
+  return formatCauseLine(error instanceof Error ? error.message : String(error));
+}
+
+function exitCause(result: ExecResult): string {
+  return `exited ${result.code}: ${firstUsefulStderrLine(result.stderr) || firstUsefulStderrLine(result.stdout) || "no output"}`;
+}
+
+/** Why a `tsp check --json` reply is not a verdict: its own reason, or how the command failed. */
+function checkFailureCause(result: ExecResult): string {
+  let reply: { decision?: unknown; reason?: unknown } = {};
+  try { reply = (JSON.parse(result.stdout.trim()) ?? {}) as typeof reply; } catch { /* not JSON: the exit says it */ }
+  if (reply.decision === DECISION_ERROR) return typeof reply.reason === "string" && reply.reason.trim() !== "" ? reasonOf(reply.reason) : "no reason given";
+  if (typeof reply.decision === "string") return `failed: unknown decision "${formatCauseLine(reply.decision)}"`;
+  return `failed: ${exitCause(result)}`;
 }
 
 // What a tsp that predates `check --json` prints instead of a verdict: the flag parser's own words, never a check's.
@@ -1762,6 +1783,32 @@ interface RedcheckFacts {
   red: string[];
   pinsNothing: string[];
   newCode: string[];
+  uncollected: Uncollected[];
+}
+
+interface Uncollected { file: string; reason: string }
+
+function uncollectedList(value: unknown): Uncollected[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => {
+    const { file, reason } = (item ?? {}) as { file?: unknown; reason?: unknown };
+    return typeof file === "string" ? [{ file, reason: typeof reason === "string" ? formatCauseLine(reason) : "" }] : [];
+  });
+}
+
+function uncollectedNames(uncollected: readonly Uncollected[]): string {
+  return formatSummaryList(uncollected.map(({ file, reason }) => (reason === "" ? file : `${file} (${reason})`)), "");
+}
+
+/** Git-ignored test files older than this session: redcheck names them on every run, and no run here wrote them. */
+function ignoredUntouched(worktree: string, files: readonly string[], sessionStartMs: number): Set<string> {
+  const older = files.filter((file) => {
+    // The second of slack covers a filesystem clock that lags `Date.now()`.
+    try { return lstatSync(join(worktree, file)).mtimeMs < sessionStartMs - 1000; } catch { return false; }
+  });
+  if (older.length === 0) return new Set();
+  const out = gitOut(worktree, ["-c", "core.quotePath=false", "check-ignore", "--", ...older], WORKTREE_PROBE_TIMEOUT_MS);
+  return new Set((out ?? "").split("\n").filter((line) => line !== ""));
 }
 
 function stringList(value: unknown): string[] {
@@ -1787,47 +1834,41 @@ interface RedcheckReply {
   facts?: RedcheckFacts;
   error?: string;
   exit?: number;
+  uncollected: Uncollected[];
 }
 
 function parseRedcheckReply(stdout: string): RedcheckReply {
   let parsed: unknown;
-  try { parsed = JSON.parse(stdout.trim()); } catch { return {}; }
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-  const obj = parsed as { error?: unknown; exit?: unknown; test_files?: unknown; red?: unknown; pins_nothing?: unknown; new_code?: unknown };
+  try { parsed = JSON.parse(stdout.trim()); } catch { return { uncollected: [] }; }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return { uncollected: [] };
+  const obj = parsed as { error?: unknown; exit?: unknown; test_files?: unknown; red?: unknown; pins_nothing?: unknown; new_code?: unknown; uncollected?: unknown };
   const exit = typeof obj.exit === "number" && Number.isFinite(obj.exit) ? obj.exit : undefined;
-  const withExit = exit === undefined ? {} : { exit };
-  if (typeof obj.error === "string") return { error: obj.error, ...withExit };
-  if (exit === 2) return withExit;
-  if (!Array.isArray(obj.test_files)) return withExit;
-  return {
-    ...withExit,
-    facts: {
-      testFiles: stringList(obj.test_files),
-      red: stringList(obj.red),
-      pinsNothing: stringList(obj.pins_nothing),
-      newCode: stringList(obj.new_code),
-    },
-  };
+  const uncollected = uncollectedList(obj.uncollected);
+  const unjudged = { ...(exit === undefined ? {} : { exit }), uncollected };
+  if (typeof obj.error === "string") return { error: obj.error, ...unjudged };
+  if (exit === 2) return unjudged;
+  if (!Array.isArray(obj.test_files)) return unjudged;
+  // An uncollected file has no verdict, so it is taken out of every list that reads as one.
+  const missed = new Set(uncollected.map(({ file }) => file));
+  const judged = (value: unknown) => stringList(value).filter((item) => !missed.has(item));
+  const facts = { testFiles: judged(obj.test_files), red: judged(obj.red), pinsNothing: judged(obj.pins_nothing), newCode: judged(obj.new_code), uncollected };
+  if (missed.size > 0 && facts.testFiles.length + facts.red.length + facts.pinsNothing.length + facts.newCode.length === 0) return unjudged;
+  return { ...unjudged, facts };
 }
 
 /**
- * `tsp redcheck --json`, or undefined when the parent could not judge the tests: a reply carrying `error`, an
- * `exit` of 2 (the CLI's "nothing could be judged"), or no `test_files` list is not an empty clean report, and
- * reading it as one turns an unjudged run into "verified".
+ * What redcheck said when it could not judge: its own error and the files it could not collect, or its exit code and
+ * first useful line of stderr, or of plain stdout.
  */
-function parseRedcheckJson(stdout: string): RedcheckFacts | undefined {
-  return parseRedcheckReply(stdout).facts;
-}
-
-/** What redcheck said when it could not judge: its own error, or its exit code and first useful stderr line. */
-function redcheckFailureCause(stdout: string, stderr: string, code: number): string {
+function redcheckFailureCause(stdout: string, stderr: string, code: number, uncollected: readonly Uncollected[]): string {
   const reply = parseRedcheckReply(stdout);
   const error = reply.error === undefined ? "" : formatCauseLine(reply.error);
-  if (error !== "") return error;
+  const said = [error, uncollectedNames(uncollected)].filter((part) => part !== "").join("; ");
+  if (said !== "") return said;
   const exit = reply.exit ?? code;
-  const stderrLine = firstUsefulStderrLine(stderr);
+  const line = firstUsefulStderrLine(stderr) || (stdout.trim().startsWith("{") ? "" : firstUsefulStderrLine(stdout));
   const base = `redcheck exited ${exit}`;
-  return formatCauseLine(stderrLine === "" ? base : `${base}: ${stderrLine}`);
+  return formatCauseLine(line === "" ? base : `${base}: ${line}`);
 }
 
 interface CheckFacts {
@@ -2308,7 +2349,7 @@ const DEBT_CLOSING = [
   "- do not run the test-strategy skill in this chat for this debt",
 ];
 
-function formatVerifiedSummary(redcheck: RedcheckFacts, check: CheckFacts): string {
+function formatVerifiedSummary(redcheck: RedcheckFacts, check: CheckFacts, unrecorded: string): string {
   const testsAdded = formatSummaryList(redcheck.testFiles, "none");
   const witnesses = formatSummaryList(redcheck.red, "none");
   // An unjudgeable suite names its cause, and that cause is what the reader needs: the debt alone presents a plain
@@ -2332,8 +2373,12 @@ function formatVerifiedSummary(redcheck: RedcheckFacts, check: CheckFacts): stri
   const onNewCode = redcheck.newCode.length === 0
     ? []
     : [`- witnesses on new code: ${formatSummaryList(redcheck.newCode, "none")}`];
+  const partly = redcheck.uncollected.length > 0;
+  const state = `${partly ? "partly verified" : unrecorded === "" ? "verified" : "tests verified"}${unrecorded === "" ? "" : ", round not recorded"}`;
   const facts = [
-    "TSP summary (verified)",
+    `TSP summary (${state})`,
+    ...(partly ? [`- not verified by redcheck: ${uncollectedNames(redcheck.uncollected)}`] : []),
+    ...(unrecorded === "" ? [] : [`- \`tsp findings record\` failed: ${formatCauseLine(unrecorded)}`]),
     `- tests added: ${testsAdded}`,
     `- witnesses (redcheck): ${witnesses}`,
     ...onNewCode,
@@ -2740,17 +2785,16 @@ function parseCoverageJson(stdout: string): CoverageFacts | undefined {
   };
 }
 
-async function queryCoverage(cwd: string, env: Readonly<Record<string, string | undefined>>, exec: ExecTpp): Promise<CoverageFacts | "unavailable"> {
+async function queryCoverage(cwd: string, env: Readonly<Record<string, string | undefined>>, exec: ExecTpp): Promise<CoverageFacts | "unavailable" | { failed: string }> {
   let result: ExecResult;
   try {
     result = await exec(["findings", "coverage", "--cwd", cwd, "--json"], { cwd, env: { ...env } });
-  } catch {
-    return "unavailable";
+  } catch (error) {
+    return { failed: thrownCause(error) };
   }
   const parsed = parseCoverageJson(result.stdout);
   if (parsed !== undefined) return parsed;
-  if (UNAVAILABLE_COVERAGE.test(`${result.stderr}\n${result.stdout}`) || result.stdout.trim() === "") return "unavailable";
-  return "unavailable";
+  return UNAVAILABLE_COVERAGE.test(`${result.stderr}\n${result.stdout}`) ? "unavailable" : { failed: exitCause(result) };
 }
 
 /** `--git-common-dir` may be relative to the worktree root on older git; resolve it the way git meant it. */
@@ -3202,11 +3246,13 @@ async function recordRound(cwd: string, env: Readonly<Record<string, string | un
   try {
     const r = await exec(["findings", "record", "--cwd", cwd], { cwd, env: { ...env } });
     if (r.code === 0 || r.code === 1) return "";
-    return notice(r.stderr.trim() || r.stdout.trim() || `tsp findings record: exited ${r.code}`);
+    return notice(r.stderr.trim() || r.stdout.trim() || `exited ${r.code}`);
   } catch (error) {
-    return notice(`tsp: ${error instanceof Error ? error.message : String(error)} — no round was recorded for this run`);
+    return thrownCause(error);
   }
 }
+
+const unrecordedNotice = (cause: string): string => notice(`tsp findings record failed, round not recorded: ${formatCauseLine(cause)}`);
 
 /** How many Findings rows the repository's plan holds, or undefined when it cannot say. */
 export async function planFindingCount(cwd: string, env: Readonly<Record<string, string | undefined>>, exec: ExecTpp): Promise<number | undefined> {
@@ -3543,7 +3589,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   let turnHead = ""; // the commit this turn started from: what --since reads the work unit against
   let staleNotified = false; // a tsp too old to answer is reported once, not once per turn
   let skillMissingSaid = false; // the missing-skill sentence is said once, while the branch is asked again every turn
-  let errorNotified = false; // a policy that could not be read is reported once, without becoming debt
+  const saidFailures = new Set<string>(); // each command failure is said once per session, without becoming debt
   let tspRun = false;
   let tspRequested = false; // true only when TSP was explicitly requested (command, prompt, or extension's own round/commit message) — never from reading a skill file
   const boundedBashCalls = new Set<string>(); // bash toolCallIds whose timeout this extension clamped to the ceiling (#769)
@@ -4019,6 +4065,15 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   const ensureCoverage = async (root: string, ctx: ExtensionContext): Promise<CoverageFacts | "unavailable"> => {
     if (coverageUnavailable) return "unavailable";
     const cov = await queryCoverage(root, checkEnv(), exec);
+    if (cov !== "unavailable" && "failed" in cov) {
+      // Not kept: the next turn asks again, and this one falls back as if the command were missing.
+      const message = `tsp findings coverage failed: ${cov.failed}`;
+      if (!saidFailures.has(message) && ctx.hasUI) {
+        saidFailures.add(message);
+        ctx.ui.notify(notice(message), "warning");
+      }
+      return "unavailable";
+    }
     if (cov === "unavailable") {
       coverageUnavailable = true;
       if (!coverageUnavailableSaid && ctx.hasUI) {
@@ -4940,8 +4995,13 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     let redcheckCause = "";
     try {
       const rc = await exec(["redcheck", "--cwd", worktree, "--json", ...(since === "" ? [] : ["--since", since])], { cwd: worktree, env: checkEnv() });
-      redcheck = parseRedcheckJson(rc.stdout);
-      if (redcheck === undefined) redcheckCause = redcheckFailureCause(rc.stdout, rc.stderr, rc.code);
+      const reply = parseRedcheckReply(rc.stdout);
+      const files = [...(reply.facts?.testFiles ?? []), ...reply.uncollected.map(({ file }) => file)];
+      // After a resume or fork the original start is unknown, so nothing is old enough to hide.
+      const stale = ignoredUntouched(worktree, files, sessionStartKnown ? sessionStartMs : 0);
+      const uncollected = reply.uncollected.filter(({ file }) => !stale.has(file));
+      redcheck = reply.facts && { ...reply.facts, testFiles: reply.facts.testFiles.filter((file) => !stale.has(file)), uncollected };
+      if (redcheck === undefined) redcheckCause = redcheckFailureCause(rc.stdout, rc.stderr, rc.code, uncollected);
     } catch (error) {
       redcheck = undefined;
       redcheckCause = formatCauseLine(`redcheck could not run: ${error instanceof Error ? error.message : String(error)}`);
@@ -4959,31 +5019,40 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     }
 
     let checkFacts: CheckFacts | undefined;
+    let checkCause = "";
     try {
       const checkArgv = ["check", "--cwd", worktree, "--json", ...(since === "" ? [] : ["--since", since])];
       const chk = await exec(checkArgv, { cwd: worktree, env: checkEnv() });
       checkFacts = parseCheckFacts(chk.stdout);
-    } catch {
+      if (checkFacts === undefined) checkCause = checkFailureCause(chk);
+    } catch (error) {
       checkFacts = undefined;
+      checkCause = `failed: ${thrownCause(error)}`;
     }
 
     if (checkFacts === undefined) {
+      const reason = `tsp check: ${checkCause}`;
+      saidFailures.add(reason);
       const unverified = unverifiedTestFiles(worktree, probe, testsBefore);
-      recordUnjudged(ctx, worktree, branch, contentKey, committedKey, "check", "tsp check missing or unreadable", [...changedPaths, ...unverified], false);
-      const summary = formatUnverifiedSummary("tsp check missing or unreadable", unverified);
+      recordUnjudged(ctx, worktree, branch, contentKey, committedKey, "check", reason, [...changedPaths, ...unverified], false);
+      const summary = formatUnverifiedSummary(reason, unverified);
       ctx.ui.notify(notice(summary), "warning");
       deliverSummary(ctx, summary, q, unverifiedNeedsAttention(unverified, [], undefined, q));
       return;
     }
 
-    const summary = formatVerifiedSummary(redcheck, checkFacts);
     // Booking the round is what `tsp check` reads as "a run is on record" for this branch (#342); without it every
     // later check owes the run again. It is the one thing the in-chat settle path did for a TSP run that the
     // isolated run has to do for itself.
     const unbooked = await recordRound(worktree, checkEnv(), exec);
     const postSnap = readState(worktree, undefined, true);
+    const summary = formatVerifiedSummary(redcheck, checkFacts, unbooked);
     if (unbooked !== "") {
-      ctx.ui.notify(notice(unbooked), "warning");
+      const warning = unrecordedNotice(unbooked);
+      if (!saidFailures.has(warning)) {
+        saidFailures.add(warning);
+        ctx.ui.notify(warning, "warning");
+      }
       if (DIRTY_TREE_REFUSAL.test(unbooked)) {
         // The brief forbids the child to commit, so a dirty tree is the one refusal the loop already has an answer
         // for (#471, #505): its commit request waits for a turn of its own and books the round once committed.
@@ -5156,7 +5225,10 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         // remains is what a commit request may never put in a commit, and then the refusal stands as it is.
         const unbooked = await recordRound(loopCwd, checkEnv(), exec);
         persist();
-        if (unbooked !== "") notify(notice(unbooked), "warning");
+        if (unbooked !== "" && !saidFailures.has(unrecordedNotice(unbooked))) {
+          saidFailures.add(unrecordedNotice(unbooked));
+          notify(unrecordedNotice(unbooked), "warning");
+        }
         return;
       }
       committedTests = named.filter((p) => TEST_PATH.test(p));
@@ -5399,10 +5471,11 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       }
       if (bestAsk === undefined) bestAsk = { group, verdict: v };
     }
-    if (errors.length > 0 && !errorNotified) {
-      errorNotified = true;
-      const why = errors.find((line) => line !== "") ?? "the repository could not say whether TSP is required";
-      ctx.ui.notify(notice(`tsp check: ${why}`), "warning");
+    for (const error of errors) {
+      const message = `tsp check: ${error || "the repository could not say whether TSP is required"}`;
+      if (saidFailures.has(message)) continue;
+      saidFailures.add(message);
+      ctx.ui.notify(notice(message), "warning");
     }
     const chosen = bestRequired ?? bestAsk;
     if (chosen === undefined) {
