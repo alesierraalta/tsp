@@ -3,8 +3,6 @@ package findings
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -18,7 +16,6 @@ import (
 	"github.com/alesierraalta/tsp/internal/bench"
 	"github.com/alesierraalta/tsp/internal/check"
 	"github.com/alesierraalta/tsp/internal/gate"
-	"github.com/alesierraalta/tsp/internal/state"
 )
 
 // Coverage states returned by Coverage.
@@ -56,6 +53,11 @@ type CoverageAnswer struct {
 	Reason           string   `json:"reason"`
 	Message          string   `json:"message"`
 	comparedWith     string
+}
+
+func (a *CoverageAnswer) asUnknown(reason, msg string) (CoverageAnswer, int) {
+	a.State, a.Exit, a.Reason, a.Message = CoverageUnknown, ExitUnknown, reason, msg
+	return *a, ExitUnknown
 }
 
 // Text renders CoverageAnswer for human readers, quoting file names.
@@ -176,20 +178,16 @@ func isAncestor(top, anc, desc string) bool {
 
 // diffTree reads production path mode/oid pairs between two commits via git plumbing, and reports
 // changed gitlinks separately: they are not production source in the parent.
-func diffTreeDetailedWith(top, from, to string, runGit covGitFunc) (map[string]CoverageEntry, []string, error) {
-	out, err := runGit(top, "diff-tree", "-r", "--no-renames", "--raw", "-z", from, to)
+func diffTreeRawWith(top string, runGit covGitFunc, args ...string) (map[string]CoverageEntry, []string, error) {
+	out, err := runGit(top, append([]string{"diff-tree"}, args...)...)
 	if err != nil {
 		return nil, nil, err
 	}
 	return parseDiffTreeRaw(out)
 }
 
-func diffTreeRootWith(top, commit string, runGit covGitFunc) (map[string]CoverageEntry, []string, error) {
-	out, err := runGit(top, "diff-tree", "--root", "-r", "--no-renames", "--raw", "-z", "--no-commit-id", commit)
-	if err != nil {
-		return nil, nil, err
-	}
-	return parseDiffTreeRaw(out)
+func diffTreeDetailedWith(top, from, to string, runGit covGitFunc) (map[string]CoverageEntry, []string, error) {
+	return diffTreeRawWith(top, runGit, "-r", "--no-renames", "--raw", "-z", from, to)
 }
 
 func parseDiffTreeRaw(out string) (map[string]CoverageEntry, []string, error) {
@@ -197,31 +195,37 @@ func parseDiffTreeRaw(out string) (map[string]CoverageEntry, []string, error) {
 	subSet := map[string]bool{}
 	fields := strings.Split(out, "\x00")
 	for i := 0; i+1 < len(fields); i += 2 {
-		meta, path := fields[i], fields[i+1]
-		if path == "" || !strings.HasPrefix(meta, ":") {
-			continue
+		if err := parseDiffTreeRecord(fields[i], fields[i+1], entries, subSet); err != nil {
+			return nil, nil, err
 		}
-		parts := strings.Fields(meta[1:])
-		if len(parts) < 5 {
-			return nil, nil, fmt.Errorf("unexpected diff-tree record for %q", path)
-		}
-		if parts[0] == gate.GitlinkMode || parts[1] == gate.GitlinkMode {
-			subSet[path] = true
-			continue
-		}
-		if !gate.IsProductionSource(path) {
-			continue
-		}
-		e := CoverageEntry{BaseMode: parts[0], HeadMode: parts[1], BaseOID: parts[2], HeadOID: parts[3]}
-		if e.BaseMode == "000000" {
-			e.BaseMode, e.BaseOID = "", ""
-		}
-		if e.HeadMode == "000000" {
-			e.HeadMode, e.HeadOID = "", ""
-		}
-		entries[path] = e
 	}
 	return entries, sortedEntryKeys(subSet), nil
+}
+
+func parseDiffTreeRecord(meta, path string, entries map[string]CoverageEntry, subSet map[string]bool) error {
+	if path == "" || !strings.HasPrefix(meta, ":") {
+		return nil
+	}
+	parts := strings.Fields(meta[1:])
+	if len(parts) < 5 {
+		return fmt.Errorf("unexpected diff-tree record for %q", path)
+	}
+	if parts[0] == gate.GitlinkMode || parts[1] == gate.GitlinkMode {
+		subSet[path] = true
+		return nil
+	}
+	if !gate.IsProductionSource(path) {
+		return nil
+	}
+	e := CoverageEntry{BaseMode: parts[0], HeadMode: parts[1], BaseOID: parts[2], HeadOID: parts[3]}
+	if e.BaseMode == "000000" {
+		e.BaseMode, e.BaseOID = "", ""
+	}
+	if e.HeadMode == "000000" {
+		e.HeadMode, e.HeadOID = "", ""
+	}
+	entries[path] = e
+	return nil
 }
 
 func diffTreeWith(top, from, to string, runGit covGitFunc) (map[string]CoverageEntry, error) {
@@ -475,388 +479,6 @@ func sortedEntryKeys[V any](m map[string]V) []string {
 	return keys
 }
 
-type remoteTrackingRef struct {
-	name  string
-	short string
-	sha   string
-}
-
-var errRemoteNotTrackingName = errors.New("remote is a URL or path, not a remote-tracking name")
-
-func readRemoteTrackingRefsWith(top, remote string, runGit covGitFunc) ([]remoteTrackingRef, error) {
-	if remote == "" || trackingRefFor(remote, "probe") == "" {
-		return nil, errRemoteNotTrackingName
-	}
-	out, err := runGit(top, "for-each-ref", "--format=%(refname)%09%(objectname)", "refs/remotes/"+remote+"/")
-	if err != nil {
-		return nil, err
-	}
-	var refs []remoteTrackingRef
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		parts := strings.Split(line, "\t")
-		if len(parts) < 2 {
-			continue
-		}
-		name, sha := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
-		if name == "" || sha == "" {
-			continue
-		}
-		refs = append(refs, remoteTrackingRef{name: name, short: strings.TrimPrefix(name, "refs/remotes/"), sha: sha})
-	}
-	return refs, nil
-}
-
-func destinationTrackingRefExists(refs []remoteTrackingRef, ref string) bool {
-	if ref == "" {
-		return false
-	}
-	for _, r := range refs {
-		if r.name == ref {
-			return true
-		}
-	}
-	return false
-}
-
-func remoteRefShortForCommit(refs []remoteTrackingRef, sha string) string {
-	best := ""
-	for _, r := range refs {
-		if r.sha != sha || strings.HasSuffix(r.short, "/HEAD") {
-			continue
-		}
-		if best == "" || len(r.short) < len(best) {
-			best = r.short
-		}
-	}
-	return best
-}
-
-// newRemoteBranchNeededWith answers which production paths a push creating a remote branch publishes
-// that no branch of that remote already holds. The new commits are one `rev-list --not --remotes=<remote>`
-// (never a loop over refs); a non-merge commit contributes its changed paths, a merge commit only the
-// paths whose tree entry differs from every parent, and each candidate is then compared by its FINAL
-// content at the pushed commit against the maximal remote-held boundary commits (the parents just
-// outside the unpublished set). Comparing final content, not per-commit diffs, is sound because a file
-// changed and changed back to what the remote base holds publishes no new content; comparing against
-// remote-held boundary commits (not a single guessed default branch) makes a branch cut from origin/dev
-// answer only for its own commits.
-func newRemoteBranchNeededWith(ctx context.Context, top, commitRef, remote string, refs []remoteTrackingRef, runGit covGitFunc) (map[string]CoverageEntry, string, string, error) {
-	out, err := runGit(top, "rev-parse", "--verify", "--quiet", strings.TrimSpace(commitRef)+"^{commit}")
-	if err != nil {
-		return nil, "", "", err
-	}
-	sha := strings.TrimSpace(out)
-	out, err = runGit(top, "rev-list", "--parents", sha, "--not", "--remotes="+remote)
-	if err != nil {
-		return nil, "", "", err
-	}
-	type unpublishedCommit struct {
-		sha     string
-		parents []string
-	}
-	var unpublished []unpublishedCommit
-	uSet := map[string]bool{}
-	for _, line := range strings.Split(out, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
-		}
-		c := unpublishedCommit{sha: fields[0]}
-		if len(fields) > 1 {
-			c.parents = append(c.parents, fields[1:]...)
-		}
-		unpublished = append(unpublished, c)
-		uSet[c.sha] = true
-	}
-	if len(unpublished) == 0 {
-		return map[string]CoverageEntry{}, "", "", nil
-	}
-	boundary := map[string]bool{}
-	for _, c := range unpublished {
-		for _, p := range c.parents {
-			if !uSet[p] {
-				boundary[p] = true
-			}
-		}
-	}
-	candidates := map[string]bool{}
-	for _, c := range unpublished {
-		if ctx.Err() != nil {
-			return nil, "", "", ctx.Err()
-		}
-		var parentKeys []map[string]bool
-		if len(c.parents) == 0 {
-			entries, _, err := diffTreeRootWith(top, c.sha, runGit)
-			if err != nil {
-				return nil, "", "", err
-			}
-			keys := map[string]bool{}
-			for p := range entries {
-				keys[p] = true
-			}
-			parentKeys = append(parentKeys, keys)
-		} else {
-			for _, p := range c.parents {
-				entries, _, err := diffTreeDetailedWith(top, p, c.sha, runGit)
-				if err != nil {
-					return nil, "", "", err
-				}
-				keys := map[string]bool{}
-				for path := range entries {
-					keys[path] = true
-				}
-				parentKeys = append(parentKeys, keys)
-			}
-		}
-		if len(parentKeys) == 1 {
-			for p := range parentKeys[0] {
-				candidates[p] = true
-			}
-			continue
-		}
-		for p := range parentKeys[0] {
-			differsFromAll := true
-			for _, keys := range parentKeys[1:] {
-				if !keys[p] {
-					differsFromAll = false
-					break
-				}
-			}
-			if differsFromAll {
-				candidates[p] = true
-			}
-		}
-	}
-	boundaryList := sortedEntryKeys(boundary)
-	maximal := boundaryList
-	if len(boundaryList) > 0 {
-		args := append([]string{"merge-base", "--independent"}, boundaryList...)
-		if out, err := runGit(top, args...); err == nil {
-			seen := map[string]bool{}
-			var independent []string
-			for _, sha := range strings.Fields(out) {
-				if !seen[sha] {
-					seen[sha] = true
-					independent = append(independent, sha)
-				}
-			}
-			if len(independent) > 0 {
-				sort.Strings(independent)
-				maximal = independent
-			}
-		} else if ctx.Err() != nil {
-			return nil, "", "", ctx.Err()
-		}
-	}
-	primary, primaryRef := "", ""
-	for _, base := range maximal {
-		if primary == "" {
-			primary = base
-		}
-		if short := remoteRefShortForCommit(refs, base); short != "" {
-			primary, primaryRef = base, short
-			break
-		}
-	}
-	if primaryRef == "" {
-		primaryRef = primary
-	}
-	needed := map[string]CoverageEntry{}
-	for _, path := range sortedEntryKeys(candidates) {
-		if ctx.Err() != nil {
-			return nil, "", "", ctx.Err()
-		}
-		headMode, headOID, err := lsTreeWith(top, sha, path, runGit)
-		if err != nil {
-			return nil, "", "", err
-		}
-		if len(maximal) > 0 {
-			equalsRemoteBase := false
-			for _, base := range maximal {
-				bm, bo, err := lsTreeWith(top, base, path, runGit)
-				if err != nil {
-					return nil, "", "", err
-				}
-				if bm == headMode && bo == headOID {
-					equalsRemoteBase = true
-					break
-				}
-			}
-			if equalsRemoteBase {
-				continue
-			}
-		}
-		baseMode, baseOID := "", ""
-		if primary != "" {
-			baseMode, baseOID, err = lsTreeWith(top, primary, path, runGit)
-			if err != nil {
-				return nil, "", "", err
-			}
-		}
-		needed[path] = CoverageEntry{BaseMode: baseMode, BaseOID: baseOID, HeadMode: headMode, HeadOID: headOID}
-	}
-	if len(needed) == 0 {
-		return needed, "", "", nil
-	}
-	return needed, primary, primaryRef, nil
-}
-
-// mergedRemoteUnchangedPathsWith finds files whose final content at commitRef came unchanged from a
-// merged parent branch that this remote already holds, so pushing an existing branch does not ask
-// about code the remote already has. Merge parents after the first are the merged branches.
-func mergedRemoteUnchangedPathsWith(ctx context.Context, top, commitRef, mergeBase, remote string, curDiff map[string]CoverageEntry, runGit covGitFunc) (map[string]bool, error) {
-	out, err := runGit(top, "rev-list", "--merges", "--parents", commitRef, "--not", mergeBase)
-	if err != nil {
-		return nil, err
-	}
-	held := map[string]bool{}
-	computeHeld := func(parent string) (bool, error) {
-		if held, ok := held[parent]; ok {
-			return held, nil
-		}
-		out, err := runGit(top, "rev-list", "--max-count=1", parent, "--not", "--remotes="+remote)
-		if err != nil {
-			return false, err
-		}
-		isHeld := strings.TrimSpace(out) == ""
-		held[parent] = isHeld
-		return isHeld, nil
-	}
-	drop := map[string]bool{}
-	for _, line := range strings.Split(out, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 3 {
-			continue
-		}
-		for _, parent := range fields[2:] {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			isHeld, err := computeHeld(parent)
-			if err != nil {
-				return nil, err
-			}
-			if !isHeld {
-				continue
-			}
-			for path, final := range curDiff {
-				if drop[path] {
-					continue
-				}
-				pm, po, err := lsTreeWith(top, parent, path, runGit)
-				if err != nil {
-					return nil, err
-				}
-				if pm == final.HeadMode && po == final.HeadOID {
-					drop[path] = true
-				}
-			}
-		}
-	}
-	return drop, nil
-}
-
-func loadOtherBranchCoverage(top, currentBranch string, runGit covGitFunc) map[string]map[string]bool {
-	common, err := runGit(top, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if err != nil {
-		return nil
-	}
-	root, err := state.Root()
-	if err != nil {
-		return nil
-	}
-	sum := sha256.Sum256([]byte(filepath.Clean(strings.TrimSpace(common))))
-	dir := filepath.Join(root, "findings", fmt.Sprintf("%x", sum[:8]))
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil
-	}
-	set := map[string]map[string]bool{}
-	for _, ent := range entries {
-		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
-			continue
-		}
-		b, err := os.ReadFile(filepath.Join(dir, ent.Name()))
-		if err != nil {
-			continue
-		}
-		var doc struct {
-			Version int    `json:"version"`
-			Branch  string `json:"branch"`
-			Loop    *Loop  `json:"loop"`
-		}
-		if json.Unmarshal(b, &doc) != nil || doc.Version < 1 || doc.Version > 2 || doc.Branch == "" || doc.Branch == currentBranch || doc.Loop == nil {
-			continue
-		}
-		for _, round := range doc.Loop.Rounds {
-			cov := round.Coverage
-			if cov == nil || cov.Scoped {
-				continue
-			}
-			for path, e := range cov.Entries {
-				if set[path] == nil {
-					set[path] = map[string]bool{}
-				}
-				set[path][e.HeadMode+"\x00"+e.HeadOID] = true
-			}
-		}
-	}
-	return set
-}
-
-func filterCrossBranchCovered(top, currentBranch, commitRef string, curDiff map[string]CoverageEntry, paths []string, runGit covGitFunc) []string {
-	if len(paths) == 0 {
-		return paths
-	}
-	other := loadOtherBranchCoverage(top, currentBranch, runGit)
-	if len(other) == 0 {
-		return paths
-	}
-	var remaining []string
-	for _, path := range paths {
-		mode, oid := "", ""
-		if e, ok := curDiff[path]; ok {
-			mode, oid = e.HeadMode, e.HeadOID
-		} else {
-			m, o, err := lsTreeWith(top, commitRef, path, runGit)
-			if err != nil {
-				remaining = append(remaining, path)
-				continue
-			}
-			mode, oid = m, o
-		}
-		if other[path][mode+"\x00"+oid] {
-			continue
-		}
-		remaining = append(remaining, path)
-	}
-	return remaining
-}
-
-func uncoveredPathsForNeededCtx(ctx context.Context, top, _ string, rec *CoverageRecord, needed map[string]CoverageEntry, runGit covGitFunc) ([]string, error) {
-	var uncovered []string
-	for _, path := range sortedEntryKeys(needed) {
-		curEntry := needed[path]
-		recEntry, ok := rec.Entries[path]
-		if !ok {
-			uncovered = append(uncovered, path)
-			continue
-		}
-		if curEntry.HeadMode == recEntry.HeadMode && curEntry.HeadOID == recEntry.HeadOID {
-			continue
-		}
-		if threeWayMatchesHeadCtx(ctx, top, recEntry, curEntry.BaseMode, curEntry.BaseOID, curEntry.HeadMode, curEntry.HeadOID, runGit) {
-			continue
-		}
-		uncovered = append(uncovered, path)
-	}
-	return uncovered, nil
-}
-
 func uncoveredPathsWith(top string, rec *CoverageRecord, curDiff map[string]CoverageEntry, runGit covGitFunc) ([]string, error) {
 	return uncoveredPathsForRefCtx(context.Background(), top, "HEAD", rec, curDiff, runGit)
 }
@@ -945,12 +567,128 @@ func coverageForRefCtx(ctx context.Context, dir, branch, commitRef, explicitBase
 	return coverageForRefOptsCtx(ctx, dir, branch, commitRef, explicitBase, nil, runGit)
 }
 
-type coverageOptions struct {
-	newRemoteBranch bool
-	remote          string
-	remoteRefs      []remoteTrackingRef
-	compareNote     string
-	mergeRemote     string
+func coverageTopWith(dir string, isHead bool, ans *CoverageAnswer, runGit covGitFunc) (string, CoverageAnswer, int) {
+	top, err := runGit(dir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		failAns, code := ans.asUnknown("not a git repository", "run this command inside a git repository")
+		return "", failAns, code
+	}
+	top = strings.TrimSpace(top)
+	if isHead {
+		var uncommittedSubs []string
+		ans.UncommittedFiles, uncommittedSubs = uncommittedWith(top, runGit)
+		ans.Submodules = append(ans.Submodules, uncommittedSubs...)
+	}
+	return top, CoverageAnswer{}, 0
+}
+
+func coverageGateWith(top string, ans *CoverageAnswer) (CoverageAnswer, int) {
+	gs, gateErr := check.ResolveGate(top, check.Deps{})
+	ans.Gate, ans.GateReason, ans.OptOut = gs.Decision.Level, gs.Decision.Reason, gs.OptOut
+	if gateErr != nil {
+		if ans.GateReason == "" {
+			ans.GateReason = gateErr.Error()
+		}
+		return ans.asUnknown(gateErr.Error(), gateErr.Error())
+	}
+	return CoverageAnswer{}, 0
+}
+
+func coverageRegistryWith(top, dir, branch string, ans *CoverageAnswer, runGit covGitFunc) (*registry, CoverageAnswer, int) {
+	r, _, _, loadErr := loadForBranchWithGit(top, branch, func(d string, args ...string) (string, error) {
+		out, err := runGit(d, args...)
+		return strings.TrimSpace(out), err
+	})
+	if loadErr != nil {
+		if NoRecord(loadErr) {
+			failAns, code := ans.asUnknown(loadErr.Error(), "switch to a branch, run TSP, then run `"+recordCommand(dir)+"`")
+			return nil, failAns, code
+		}
+		failAns, code := ans.asUnknown(loadErr.Error(), "inspect or repair the findings registry; coverage cannot be confirmed while it is unreadable")
+		return nil, failAns, code
+	}
+	return r, CoverageAnswer{}, 0
+}
+
+func mergeCoverageSubmodulesWith(ans *CoverageAnswer, committedSubs []string) {
+	if len(committedSubs) == 0 {
+		return
+	}
+	subSet := map[string]bool{}
+	for _, sub := range append(ans.Submodules, committedSubs...) {
+		if sub != "" {
+			subSet[sub] = true
+		}
+	}
+	ans.Submodules = sortedEntryKeys(subSet)
+}
+
+func checkCoverageWaiverWith(top, commitRef string, isHead bool, ans *CoverageAnswer, plan coverageDiffPlan, runGit covGitFunc) {
+	waiverFiles := sortedEntryKeys(plan.waiverDiff)
+	if reason, ok := check.Waived(top, waiverFiles, check.Deps{ReadFile: commitWaiverReaderWith(top, commitRef, isHead, plan.waiverDiff, runGit)}); ok {
+		ans.Waiver, ans.WaiverReason = true, reason
+	}
+}
+
+func nothingToCoverAnswer(ans *CoverageAnswer, plan coverageDiffPlan) (CoverageAnswer, int) {
+	ans.State, ans.Exit = CoverageNothingToCover, ExitNothingToCover
+	if plan.newBranch {
+		ans.Reason = "no production source is published that " + plan.remote + " does not already hold"
+		ans.Message = ans.Reason
+	} else {
+		ans.Reason = "no production source changed against " + plan.baseRef
+		ans.Message = "nothing to cover: no production source changed against " + plan.baseRef
+	}
+	return *ans, ExitNothingToCover
+}
+
+func coverageWithoutRecordedRoundWith(top, commitRef, dir, branch string, ans *CoverageAnswer, curDiff map[string]CoverageEntry, curFiles []string, runGit covGitFunc) (CoverageAnswer, int) {
+	uncovered := filterCrossBranchCovered(top, branch, commitRef, curDiff, curFiles, runGit)
+	if len(uncovered) == 0 {
+		ans.State, ans.Exit = CoverageCovered, ExitCovered
+		ans.Reason = "recorded coverage under another local branch matches every pushed production file"
+		ans.Message = "covered by recorded coverage on another branch"
+		return *ans, ExitCovered
+	}
+	ans.State, ans.Exit, ans.UncoveredFiles = CoverageNotCovered, ExitNotCovered, uncovered
+	ans.Reason = "no TSP round is recorded for branch " + branch
+	ans.Message = coverageDebtMessage(*ans, dir, 0, uncovered)
+	return *ans, ExitNotCovered
+}
+
+func validateLastCoverageRoundWith(last Round, dir string, ans *CoverageAnswer) (CoverageAnswer, int, bool) {
+	if last.Coverage == nil {
+		reason := "the last recorded round has no stored coverage entries"
+		failAns, code := ans.asUnknown(reason, reason+"; run TSP and then `"+recordCommand(dir)+"`")
+		return failAns, code, true
+	}
+	if last.Coverage.Scoped {
+		reason := fmt.Sprintf("round %d only covered a partial scope, so full branch coverage cannot be confirmed", last.N)
+		failAns, code := ans.asUnknown(reason, reason+"; run TSP on the full branch and then `"+recordCommand(dir)+"`")
+		return failAns, code, true
+	}
+	return CoverageAnswer{}, 0, false
+}
+
+func uncoveredForRoundWith(ctx context.Context, top, commitRef string, last Round, plan coverageDiffPlan, runGit covGitFunc) ([]string, error) {
+	if plan.newBranch {
+		return uncoveredPathsForNeededCtx(ctx, top, commitRef, last.Coverage, plan.curDiff, runGit)
+	}
+	return uncoveredPathsForRefCtx(ctx, top, commitRef, last.Coverage, plan.curDiff, runGit)
+}
+
+func coveredRoundAnswer(ans *CoverageAnswer, last Round, baseRef string) (CoverageAnswer, int) {
+	ans.State, ans.Exit = CoverageCovered, ExitCovered
+	ans.Reason = fmt.Sprintf("round %d covers the current production diff against %s", last.N, baseRef)
+	ans.Message = fmt.Sprintf("covered by round %d", last.N)
+	return *ans, ExitCovered
+}
+
+func notCoveredRoundAnswer(last Round, dir string, ans *CoverageAnswer, uncovered []string) (CoverageAnswer, int) {
+	ans.State, ans.Exit, ans.UncoveredFiles = CoverageNotCovered, ExitNotCovered, uncovered
+	ans.Reason = fmt.Sprintf("production files changed since round %d: %s", last.N, quotePaths(uncovered))
+	ans.Message = coverageDebtMessage(*ans, dir, last.N, uncovered)
+	return *ans, ExitNotCovered
 }
 
 func coverageForRefOptsCtx(ctx context.Context, dir, branch, commitRef, explicitBase string, opts *coverageOptions, runGit covGitFunc) (CoverageAnswer, int) {
@@ -964,181 +702,46 @@ func coverageForRefOptsCtx(ctx context.Context, dir, branch, commitRef, explicit
 		UncoveredFiles:   []string{},
 		UncommittedFiles: []string{},
 	}
-	setUnknown := func(reason, msg string) (CoverageAnswer, int) {
-		ans.State, ans.Exit, ans.Reason, ans.Message = CoverageUnknown, ExitUnknown, reason, msg
-		return ans, ExitUnknown
+	top, failAns, failCode := coverageTopWith(dir, isHead, &ans, runGit)
+	if failCode != 0 {
+		return failAns, failCode
 	}
-
-	top, err := runGit(dir, "rev-parse", "--show-toplevel")
-	if err != nil {
-		return setUnknown("not a git repository", "run this command inside a git repository")
+	if nextAns, code := coverageGateWith(top, &ans); code != 0 {
+		return nextAns, code
 	}
-	top = strings.TrimSpace(top)
-	if isHead {
-		var uncommittedSubs []string
-		ans.UncommittedFiles, uncommittedSubs = uncommittedWith(top, runGit)
-		ans.Submodules = append(ans.Submodules, uncommittedSubs...)
-	}
-
-	gs, gateErr := check.ResolveGate(top, check.Deps{})
-	ans.Gate, ans.GateReason, ans.OptOut = gs.Decision.Level, gs.Decision.Reason, gs.OptOut
-	if gateErr != nil {
-		if ans.GateReason == "" {
-			ans.GateReason = gateErr.Error()
-		}
-		return setUnknown(gateErr.Error(), gateErr.Error())
-	}
-
-	r, _, _, loadErr := loadForBranchWithGit(top, branch, func(d string, args ...string) (string, error) {
-		out, err := runGit(d, args...)
-		return strings.TrimSpace(out), err
-	})
-	if loadErr != nil {
-		if NoRecord(loadErr) {
-			return setUnknown(loadErr.Error(), "switch to a branch, run TSP, then run `"+recordCommand(dir)+"`")
-		}
-		return setUnknown(loadErr.Error(), "inspect or repair the findings registry; coverage cannot be confirmed while it is unreadable")
+	r, nextAns, code := coverageRegistryWith(top, dir, branch, &ans, runGit)
+	if code != 0 {
+		return nextAns, code
 	}
 	ans.Branch = r.Branch
-
-	var baseRef, mb string
-	var curDiff map[string]CoverageEntry
-	var committedSubs []string
-	newBranchComparison := false
-	if opts != nil && opts.newRemoteBranch {
-		needed, primary, primaryRef, buildErr := newRemoteBranchNeededWith(ctx, top, commitRef, opts.remote, opts.remoteRefs, runGit)
-		if buildErr != nil && ctx.Err() != nil {
-			return setUnknown("could not read unpublished commits: "+buildErr.Error(), buildErr.Error())
-		}
-		if buildErr != nil {
-			opts = &coverageOptions{compareNote: fmt.Sprintf("could not compute unpublished commits for %s; compared with default base (git failed: %v)", opts.remote, buildErr)}
-		} else {
-			newBranchComparison = true
-			baseRef = primaryRef
-			mb = primary
-			curDiff = needed
-			ans.Base = baseRef
-			ans.MergeBase = mb
-			if baseRef != "" {
-				ans.comparedWith = fmt.Sprintf("unpublished commits on %s against %s", opts.remote, baseRef)
-			}
-		}
+	plan, failAns, failCode := planCoverageDiffWith(ctx, top, commitRef, dir, explicitBase, opts, &ans, runGit)
+	if failCode != 0 {
+		return failAns, failCode
 	}
-	waiverDiff := curDiff
-	if !newBranchComparison {
-		baseRef, err = resolveBaseWith(top, strings.TrimSpace(explicitBase), runGit)
-		if err != nil {
-			return setUnknown(err.Error(), "pass the base branch: `"+coverageCommand(dir)+"`")
-		}
-		ans.Base = baseRef
-
-		mb, err = mergeBaseOfWith(top, baseRef, commitRef, runGit)
-		if err != nil {
-			return setUnknown(err.Error(), "no common ancestor with "+baseRef+": pass the right base with `"+coverageCommand(dir)+"`")
-		}
-		ans.MergeBase = mb
-
-		curDiff, committedSubs, err = diffTreeDetailedWith(top, mb, commitRef, runGit)
-		if err != nil {
-			return setUnknown("could not read the branch production diff: "+err.Error(), "fix the git error and run `tsp findings coverage --cwd "+shellQuote(dir)+"` again")
-		}
-		waiverDiff = curDiff
-		if opts != nil && opts.mergeRemote != "" {
-			waiverDiff = make(map[string]CoverageEntry, len(curDiff))
-			for path, entry := range curDiff {
-				waiverDiff[path] = entry
-			}
-			drop, dropErr := mergedRemoteUnchangedPathsWith(ctx, top, commitRef, mb, opts.mergeRemote, curDiff, runGit)
-			if dropErr != nil && ctx.Err() != nil {
-				return setUnknown("could not inspect merged remote branches: "+dropErr.Error(), dropErr.Error())
-			}
-			if dropErr != nil {
-				ans.comparedWith = fmt.Sprintf("default base %s (could not inspect merged branches on %s: %v)", baseRef, opts.mergeRemote, dropErr)
-			} else {
-				for path := range drop {
-					delete(curDiff, path)
-				}
-			}
-		}
-		if ans.comparedWith == "" && opts != nil && opts.compareNote != "" {
-			ans.comparedWith = opts.compareNote + " (default base " + baseRef + ")"
-		}
-		if ans.comparedWith == "" {
-			ans.comparedWith = baseRef
-		}
-	}
-	if len(committedSubs) > 0 {
-		subSet := map[string]bool{}
-		for _, sub := range append(ans.Submodules, committedSubs...) {
-			if sub != "" {
-				subSet[sub] = true
-			}
-		}
-		ans.Submodules = sortedEntryKeys(subSet)
-	}
-	curFiles := sortedEntryKeys(curDiff)
-	waiverFiles := sortedEntryKeys(waiverDiff)
-	if len(curFiles) > 0 {
-		if reason, ok := check.Waived(top, waiverFiles, check.Deps{ReadFile: commitWaiverReaderWith(top, commitRef, isHead, waiverDiff, runGit)}); ok {
-			ans.Waiver, ans.WaiverReason = true, reason
-		}
-	}
+	mergeCoverageSubmodulesWith(&ans, plan.committedSubs)
+	curFiles := sortedEntryKeys(plan.curDiff)
 	if len(curFiles) == 0 {
-		ans.State, ans.Exit = CoverageNothingToCover, ExitNothingToCover
-		if newBranchComparison {
-			ans.Reason = "no production source is published that " + opts.remote + " does not already hold"
-			ans.Message = ans.Reason
-		} else {
-			ans.Reason = "no production source changed against " + baseRef
-			ans.Message = "nothing to cover: no production source changed against " + baseRef
-		}
-		return ans, ExitNothingToCover
+		return nothingToCoverAnswer(&ans, plan)
 	}
+	checkCoverageWaiverWith(top, commitRef, isHead, &ans, plan, runGit)
 	if r.Loop == nil || len(r.Loop.Rounds) == 0 {
-		uncovered := filterCrossBranchCovered(top, r.Branch, commitRef, curDiff, curFiles, runGit)
-		if len(uncovered) == 0 {
-			ans.State, ans.Exit = CoverageCovered, ExitCovered
-			ans.Reason = "recorded coverage under another local branch matches every pushed production file"
-			ans.Message = "covered by recorded coverage on another branch"
-			return ans, ExitCovered
-		}
-		ans.State, ans.Exit, ans.UncoveredFiles = CoverageNotCovered, ExitNotCovered, uncovered
-		ans.Reason = "no TSP round is recorded for branch " + r.Branch
-		ans.Message = coverageDebtMessage(ans, dir, 0, uncovered)
-		return ans, ExitNotCovered
+		return coverageWithoutRecordedRoundWith(top, commitRef, dir, r.Branch, &ans, plan.curDiff, curFiles, runGit)
 	}
-
 	last := r.Loop.Rounds[len(r.Loop.Rounds)-1]
 	ans.Round = last.N
-	if last.Coverage == nil {
-		reason := "the last recorded round has no stored coverage entries"
-		return setUnknown(reason, reason+"; run TSP and then `"+recordCommand(dir)+"`")
+	if failAns, failCode, failed := validateLastCoverageRoundWith(last, dir, &ans); failed {
+		return failAns, failCode
 	}
-	if last.Coverage.Scoped {
-		reason := fmt.Sprintf("round %d only covered a partial scope, so full branch coverage cannot be confirmed", last.N)
-		return setUnknown(reason, reason+"; run TSP on the full branch and then `"+recordCommand(dir)+"`")
-	}
-
-	var uncovered []string
-	if newBranchComparison {
-		uncovered, err = uncoveredPathsForNeededCtx(ctx, top, commitRef, last.Coverage, curDiff, runGit)
-	} else {
-		uncovered, err = uncoveredPathsForRefCtx(ctx, top, commitRef, last.Coverage, curDiff, runGit)
-	}
+	uncovered, err := uncoveredForRoundWith(ctx, top, commitRef, last, plan, runGit)
 	if err != nil {
-		return setUnknown("could not inspect git tree entries: "+err.Error(), "fix the git error and run `tsp findings coverage --cwd "+shellQuote(dir)+"` again")
+		failAns, code := ans.asUnknown("could not inspect git tree entries: "+err.Error(), "fix the git error and run `tsp findings coverage --cwd "+shellQuote(dir)+"` again")
+		return failAns, code
 	}
-	uncovered = filterCrossBranchCovered(top, r.Branch, commitRef, curDiff, uncovered, runGit)
+	uncovered = filterCrossBranchCovered(top, r.Branch, commitRef, plan.curDiff, uncovered, runGit)
 	if len(uncovered) == 0 {
-		ans.State, ans.Exit = CoverageCovered, ExitCovered
-		ans.Reason = fmt.Sprintf("round %d covers the current production diff against %s", last.N, baseRef)
-		ans.Message = fmt.Sprintf("covered by round %d", last.N)
-		return ans, ExitCovered
+		return coveredRoundAnswer(&ans, last, plan.baseRef)
 	}
-	ans.State, ans.Exit, ans.UncoveredFiles = CoverageNotCovered, ExitNotCovered, uncovered
-	ans.Reason = fmt.Sprintf("production files changed since round %d: %s", last.N, quotePaths(uncovered))
-	ans.Message = coverageDebtMessage(ans, dir, last.N, uncovered)
-	return ans, ExitNotCovered
+	return notCoveredRoundAnswer(last, dir, &ans, uncovered)
 }
 
 func coverageDebtMessage(ans CoverageAnswer, dir string, round int, files []string) string {

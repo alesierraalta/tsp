@@ -464,6 +464,39 @@ func TestPushGuardExistingBranchMergeOfRemoteDevSkipsMergedFiles(t *testing.T) {
 	}
 }
 
+func TestPushGuardCorruptOtherBranchRegistryKeepsPathUncovered(t *testing.T) {
+	dir, _ := newRemoteRepo(t, map[string]string{
+		"a.go": newBranchA1,
+	})
+	command(t, dir, "git", "checkout", "-q", "-b", "old-name", "main")
+	put(t, dir, "a.go", newBranchA2)
+	put(t, dir, "a_test.go", "package cov\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) { if A() != 2 { t.Fatal(A()) } }\n")
+	covCommitAll(t, dir, "covered a2")
+	if msg, rc := findings.Record(dir, "go test ./...", "", time.Minute); rc != 0 {
+		t.Fatalf("record old-name failed (%d): %s", rc, msg)
+	}
+	regPath := ""
+	if err := filepath.WalkDir(os.Getenv("TSP_HOME"), func(path string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && strings.HasSuffix(filepath.Base(path), "old-name.json") {
+			regPath = path
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if regPath == "" {
+		t.Fatal("old-name registry file not found")
+	}
+	if err := os.WriteFile(regPath, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	command(t, dir, "git", "checkout", "-q", "-b", "new-name")
+	out, code := findings.PushGuard([]string{"-C", dir, "push", "origin", "new-name"})
+	if code != findings.ExitPushBlock || !strings.Contains(out, "a.go") {
+		t.Fatalf("push with corrupt other-branch registry = (%q, %d), want block naming a.go", out, code)
+	}
+}
+
 func TestPushGuardManyRemoteBranchesMeetsDeadline(t *testing.T) {
 	dir, _ := newRemoteRepo(t, map[string]string{
 		"a.go":   newBranchA1,
