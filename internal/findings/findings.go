@@ -82,6 +82,11 @@ func loadWithGit(dir string, gitFn func(dir string, args ...string) (string, err
 	return loadForBranchWithGit(dir, "", gitFn)
 }
 
+func findingsRegistryDir(root, common string) string {
+	sum := sha256.Sum256([]byte(filepath.Clean(common)))
+	return filepath.Join(root, "findings", fmt.Sprintf("%x", sum[:8]))
+}
+
 func loadForBranchWithGit(dir, explicitBranch string, gitFn func(dir string, args ...string) (string, error)) (*registry, string, string, error) {
 	top, e := gitFn(dir, "rev-parse", "--show-toplevel")
 	if e != nil {
@@ -102,13 +107,12 @@ func loadForBranchWithGit(dir, explicitBranch string, gitFn func(dir string, arg
 	if e != nil {
 		return nil, "", "", e
 	}
-	sum := sha256.Sum256([]byte(filepath.Clean(common)))
 	name := url.PathEscape(branch)
 	if len(name) > 200 {
 		hash := sha256.Sum256([]byte(branch))
 		name = name[:175] + "-" + fmt.Sprintf("%x", hash[:12])
 	}
-	path := filepath.Join(root, "findings", fmt.Sprintf("%x", sum[:8]), name+".json")
+	path := filepath.Join(findingsRegistryDir(root, common), name+".json")
 	r := &registry{Version: 2, Repository: top, Branch: branch, NextID: 1}
 	b, e := os.ReadFile(path)
 	if errors.Is(e, os.ErrNotExist) {
