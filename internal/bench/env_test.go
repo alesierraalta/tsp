@@ -352,6 +352,19 @@ func TestPiProductConfigHoldsTheSkillAndTheExtension(t *testing.T) {
 	if err != nil || !bytes.Equal(installed, embedded) {
 		t.Fatalf("the product config must carry the tsp extension at %s: %v", PiExtensionFile(cfg), err)
 	}
+	moduleSource, moduleRel, err := assets.Tree("hosts/pi/tsp/memory.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	embeddedModule, err := fs.ReadFile(moduleSource, moduleRel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	modulePath := filepath.Join(filepath.Dir(PiExtensionFile(cfg)), "tsp", "memory.ts")
+	installedModule, err := os.ReadFile(modulePath)
+	if err != nil || !bytes.Equal(installedModule, embeddedModule) {
+		t.Fatalf("the product config must carry the tsp extension module at %s: %v", modulePath, err)
+	}
 	// No other skill rides along, and no package, extension, prompt or MCP server of the operator's.
 	if _, err := os.Stat(filepath.Join(cfg, "skills", "rag-audit-evaluator")); !os.IsNotExist(err) {
 		t.Fatal("the product config carries only the skill under test, like the bench config")
@@ -396,6 +409,38 @@ func TestPiProductConfigHoldsTheSkillAndTheExtension(t *testing.T) {
 	}
 	if err := VerifyProductExtension(cfg); err == nil {
 		t.Fatal("VerifyProductExtension must refuse an extension that differs from the embedded bytes")
+	}
+}
+
+// Verification covers every extension file, not just the entry: a missing or changed module is refused.
+func TestVerifyProductExtensionChecksEveryModule(t *testing.T) {
+	src := writePiSource(t)
+	for _, tc := range []struct {
+		name   string
+		mutate func(t *testing.T, module string)
+	}{
+		{name: "missing", mutate: func(t *testing.T, module string) {
+			if err := os.Remove(module); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "modified", mutate: func(t *testing.T, module string) {
+			if err := os.WriteFile(module, []byte("// changed\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := filepath.Join(t.TempDir(), "pi")
+			if err := WriteBenchProductPiConfig(cfg, src); err != nil {
+				t.Fatal(err)
+			}
+			module := filepath.Join(filepath.Dir(PiExtensionFile(cfg)), "tsp", "memory.ts")
+			tc.mutate(t, module)
+			if err := VerifyProductExtension(cfg); err == nil {
+				t.Fatalf("VerifyProductExtension accepted a %s module at %s", tc.name, module)
+			}
+		})
 	}
 }
 

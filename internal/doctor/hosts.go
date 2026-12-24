@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/alesierraalta/tsp/internal/assets"
+	"github.com/alesierraalta/tsp/internal/manifest"
 	"github.com/alesierraalta/tsp/internal/sync"
 )
 
@@ -190,8 +192,9 @@ func piHostStatus(home string) (HostStatus, bool) {
 	return status, true
 }
 
-// extensionStatus answers what the file a host loads is, by content: a file that merely exists
-// never reads as installed, and an older copy is told apart from a truncated one.
+// extensionStatus answers what the files a host loads are, by content: a file that merely exists
+// never reads as installed, an older copy is told apart from a truncated one, and a missing or
+// edited module is reported by its own path instead of hiding behind the entry point.
 func extensionStatus(path string) (string, string) {
 	installed, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -203,14 +206,29 @@ func extensionStatus(path string) (string, string) {
 	if !bytes.Contains(installed, []byte("export default")) {
 		return ExtensionBroken, "at " + path + ", does not look like the extension: no default export (run: tsp sync --hosts pi --force)"
 	}
-	shipped, err := fs.ReadFile(assets.Hosts(), "pi/tsp.ts")
+	files, err := manifest.ComponentFiles("tpp")
 	if err != nil {
 		return ExtensionUnreadable, "this build cannot read its own extension: " + err.Error()
 	}
-	if sha256.Sum256(installed) == sha256.Sum256(shipped) {
-		return ExtensionCurrent, "at " + path + ", matches the extension this build ships"
+	dir := filepath.Dir(path)
+	for _, file := range files {
+		installedPath := filepath.Join(dir, filepath.FromSlash(file.Rel))
+		data := installed
+		if file.Rel != "index.ts" {
+			data, err = os.ReadFile(installedPath)
+			if errors.Is(err, fs.ErrNotExist) {
+				return ExtensionStale, "at " + installedPath + ", missing from the extension this build ships (run: tsp sync --hosts pi)"
+			}
+			if err != nil {
+				return ExtensionUnreadable, fmt.Sprintf("cannot read %s: %v", installedPath, err)
+			}
+		}
+		digest := sha256.Sum256(data)
+		if hex.EncodeToString(digest[:]) != file.SHA256 {
+			return ExtensionStale, "at " + installedPath + ", differs from the extension this build ships (run: tsp sync --hosts pi)"
+		}
 	}
-	return ExtensionStale, "at " + path + ", differs from the extension this build ships (run: tsp sync --hosts pi)"
+	return ExtensionCurrent, "at " + path + ", matches the extension this build ships"
 }
 
 // HostProblems names the host states a reader has to act on. An extension that is there and wrong
