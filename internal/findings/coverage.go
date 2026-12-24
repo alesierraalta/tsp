@@ -148,10 +148,6 @@ func resolveBaseWith(top, explicit string, runGit covGitFunc) (string, error) {
 	return "", errors.New("no base branch found (tried origin/HEAD, origin/main, origin/master, main, master); pass --base <ref>")
 }
 
-func resolveBase(top, explicit string) (string, error) {
-	return resolveBaseWith(top, explicit, gitCov)
-}
-
 func mergeBaseOfWith(top, a, b string, runGit covGitFunc) (string, error) {
 	out, err := runGit(top, "merge-base", a, b)
 	if err != nil {
@@ -162,10 +158,6 @@ func mergeBaseOfWith(top, a, b string, runGit covGitFunc) (string, error) {
 		return "", fmt.Errorf("no merge-base between %s and %s", a, b)
 	}
 	return mb, nil
-}
-
-func mergeBaseOf(top, a, b string) (string, error) {
-	return mergeBaseOfWith(top, a, b, gitCov)
 }
 
 func isAncestor(top, anc, desc string) bool {
