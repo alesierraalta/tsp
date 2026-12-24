@@ -522,6 +522,83 @@ func TestUninstallRefusesAnUnrecordedPiExtensionThatDiffers(t *testing.T) {
 	}
 }
 
+// An unrecorded multi-file extension is removed as a set when its files match the shipped copies, including the
+// module tree, while a modified module makes the whole unrecorded extension refuse until --force.
+func TestUninstallHandlesAnUnrecordedPiExtensionSet(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("TPP_HOME", root)
+	home := t.TempDir()
+	host := PiHost(home)
+	entry, module := piExtensionPaths(host)
+	for path, source := range map[string]string{entry: "hosts/pi/tsp.ts", module: "hosts/pi/tsp/memory.ts"} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, embeddedHostFile(t, source), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report, err := Uninstall(UninstallOptions{ConfigDir: filepath.Join(home, ".claude")})
+	if err != nil {
+		t.Fatalf("uninstall: %v", err)
+	}
+	for _, path := range []string{entry, module} {
+		if !contains(report.Removed, path) {
+			t.Fatalf("uninstall did not remove unrecorded %s: %v", path, report.Removed)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("unrecorded extension file %s still on disk: %v", path, err)
+		}
+	}
+	for _, gone := range []string{filepath.Join(host.SkillsDir, "tpp", "tsp"), filepath.Join(host.SkillsDir, "tpp")} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Errorf("uninstall left unrecorded tpp path %s: %v", gone, err)
+		}
+	}
+	for _, kept := range []string{host.SkillsDir, filepath.Join(home, ".pi", "agent"), filepath.Join(home, ".pi")} {
+		if info, err := os.Stat(kept); err != nil || !info.IsDir() {
+			t.Errorf("uninstall removed directory above unrecorded tpp, %s: %v", kept, err)
+		}
+	}
+}
+
+func TestUninstallRefusesAnUnrecordedPiExtensionWithAModifiedModule(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("TPP_HOME", root)
+	home := t.TempDir()
+	host := PiHost(home)
+	entry, module := piExtensionPaths(host)
+	for path, source := range map[string]string{entry: "hosts/pi/tsp.ts", module: "hosts/pi/tsp/memory.ts"} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, embeddedHostFile(t, source), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(module, []byte("// user edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Uninstall(UninstallOptions{ConfigDir: filepath.Join(home, ".claude")}); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("err = %v, want a refusal naming --force", err)
+	}
+	if _, err := os.Stat(module); err != nil {
+		t.Fatalf("refusal must leave the modified module: %v", err)
+	}
+	forced, err := Uninstall(UninstallOptions{ConfigDir: filepath.Join(home, ".claude"), Force: true})
+	if err != nil {
+		t.Fatalf("force: %v", err)
+	}
+	if _, ok := forced.BackedUp[module]; !ok {
+		t.Fatalf("--force did not snapshot the modified module: %+v", forced.BackedUp)
+	}
+	for _, path := range []string{entry, module} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("--force left unrecorded extension file %s: %v", path, err)
+		}
+	}
+}
+
 func TestUninstallRemovesOwnedGitWrapperDirs(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("TSP_HOME", root)

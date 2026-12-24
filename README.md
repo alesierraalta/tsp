@@ -1071,7 +1071,21 @@ that refusal produces one warning in the UI and one commit request to the agent;
 a second dirty refusal stops the loop and names the paths that are still uncommitted. `next` refuses to judge a tree that changed or a commit that
 moved while it ran. Round one records `HEAD` against its parent;
 `tsp findings record --since <rev>` names another base when a round starts elsewhere: that commit
-itself, stored as its id, recording `<rev>..HEAD` as one round. An open round's base is fixed: a
+itself, stored as its id, recording `<rev>..HEAD` as one round. By default a branch is judged by what
+it adds to what other branches of `origin` already hold: a branch cut from `origin/dev` answers only
+for its own commits, its own `origin/<branch>` copy never counts as already held, and a branch that
+`origin/dev` later merges in owes nothing new for those merged commits. Integration branches always
+count: the remote's default branch and `origin`'s `main`, `master`, `dev`, `develop`, `development`
+and `trunk` when present (an integration branch's own remote copy still does not count for itself).
+A non-integration remote branch that merely descends from the branch or from its own remote copy
+never counts (the first push of a new branch still counts a commit already held under another
+remote branch name); a stacked child whose parent is on the remote and still an ancestor owes only
+its own commits. When a parent has advanced past the child's fork, or another remote branch diverges from
+the branch, it is treated conservatively as not holding those commits so the branch owes more rather
+than less. A repository working directly on its default branch keeps the default-branch comparison,
+`tsp findings coverage --base <ref>` still compares against the named ref, and when no other remote
+branch can be read the default base is kept. Nothing-to-cover answers still name the base compared
+with. An open round's base is fixed: a
 `--since` that does not name it is refused before any suite runs, naming that base, and the round is
 recorded without `--since`; a new loop, a closed loop and one whose commits are gone still accept
 `--since`. Every later round is judged against the commit it was asked to attack, so a

@@ -441,7 +441,7 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 		prevRounds = len(r.Loop.Rounds)
 	}
 	r.Loop = advance(r.Loop, base, start, rep.Suite, created, uncollectedLines(rep.Uncollected))
-	recordCoverage(top, start, base, prevRounds, since != "", r.Loop)
+	recordCoverage(top, r.Branch, start, base, prevRounds, since != "", r.Loop)
 	if e = save(r, path); e != nil {
 		return failure(e)
 	}
@@ -551,7 +551,7 @@ type suiteRun struct {
 
 // runSuite runs one suite test by test.
 func runSuite(top, suite string, timeout time.Duration) suiteRun {
-	tests, code, _, err := bench.PerTest(top, suite, timeout)
+	tests, code, out, err := bench.PerTest(top, suite, timeout)
 	_, whole := tests["suite"]
 	// Cargo uses 101 for test failures as well as build errors; only a
 	// parsed per-test report makes that exit code judgeable.
@@ -559,6 +559,12 @@ func runSuite(top, suite string, timeout time.Duration) suiteRun {
 	cargoFailure := code == 101 && len(argv) > 1 && argv[0] == "cargo" && argv[1] == "test"
 	failed := err != nil || whole || len(tests) == 0 || code < 0 || (code > 1 && !cargoFailure)
 	cause := refusalCause(err)
+	// An empty suite runs nothing and also answers -1, so there is no run to have ended.
+	if cause == "" && strings.TrimSpace(suite) != "" {
+		if cause = bench.EarlyEnd(code, out); cause != "" {
+			failed = true
+		}
+	}
 	if cause == "" && code != 0 && allNamedTestsPassed(tests) {
 		failed = true
 		cause = fmt.Sprintf("the suite exited %d although every named test passed", code)

@@ -1,7 +1,6 @@
 package doctor
 
 import (
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,17 +14,7 @@ import (
 // that state instead of calling the host healthy.
 func TestPiSkillsMissingOrStaleAreAProblemOnceTheExtensionIsInstalled(t *testing.T) {
 	home := t.TempDir()
-	extension := filepath.Join(home, ".pi", "agent", "extensions", "tpp", "index.ts")
-	shipped, err := fs.ReadFile(assets.Hosts(), "pi/tsp.ts")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Dir(extension), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(extension, shipped, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	installShippedPiExtension(t, home)
 
 	problems := HostProblems(HostInventory(home, ""))
 	if len(problems) != 1 || !strings.Contains(problems[0], "pi skills missing") || !strings.Contains(problems[0], "tsp sync --hosts pi") {

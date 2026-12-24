@@ -155,9 +155,8 @@ func TestComponentFilesAreSorted(t *testing.T) {
 	}
 }
 
-// The Pi extension is an opt-in component whose payload is exactly one embedded file,
-// installed under Pi's entry-point name; the adapter's hook settings and its tests are
-// shipped files, never manifest payload.
+// The Pi extension is an opt-in component whose payload is the embedded entry point plus its
+// module tree; tests, live harness files, and settings are never manifest payload.
 func TestPiExtensionIsOptInAndHashedFromTheEmbeddedFile(t *testing.T) {
 	var ext *Component
 	for _, component := range Components() {
@@ -181,25 +180,34 @@ func TestPiExtensionIsOptInAndHashedFromTheEmbeddedFile(t *testing.T) {
 		t.Fatalf("manifest files: %v", err)
 	}
 	payload := files["tpp"]
-	if len(payload) != 1 {
-		t.Fatalf("tpp payload = %d files, want exactly one: %+v", len(payload), payload)
+	wantFiles := map[string]string{
+		"hosts/pi/tsp.ts":        "index.ts",
+		"hosts/pi/tsp/memory.ts": "tsp/memory.ts",
 	}
-	file := payload[0]
-	if file.Source != "hosts/pi/tsp.ts" || file.Rel != "index.ts" {
-		t.Fatalf("tpp file = source %q rel %q, want hosts/pi/tsp.ts installed as index.ts", file.Source, file.Rel)
+	if len(payload) != len(wantFiles) {
+		t.Fatalf("tpp payload = %d files, want %d: %+v", len(payload), len(wantFiles), payload)
 	}
-	want, err := fs.ReadFile(root.Root, "hosts/pi/tsp.ts")
-	if err != nil {
-		t.Fatalf("hosts/pi/tsp.ts must be embedded: %v", err)
-	}
-	digest := sha256.Sum256(want)
-	if file.SHA256 != hex.EncodeToString(digest[:]) || file.Size != int64(len(want)) {
-		t.Fatalf("tpp digest/size = %s/%d, want sha256:%s/%d", file.SHA256, file.Size, hex.EncodeToString(digest[:]), len(want))
+	for i, file := range payload {
+		wantRel, ok := wantFiles[file.Source]
+		if !ok || file.Rel != wantRel {
+			t.Fatalf("tpp file = source %q rel %q, want one of %v", file.Source, file.Rel, wantFiles)
+		}
+		if i > 0 && payload[i-1].Source > file.Source {
+			t.Fatalf("tpp files are out of order: %q before %q", payload[i-1].Source, file.Source)
+		}
+		want, err := fs.ReadFile(root.Root, file.Source)
+		if err != nil {
+			t.Fatalf("%s must be embedded: %v", file.Source, err)
+		}
+		digest := sha256.Sum256(want)
+		if file.SHA256 != hex.EncodeToString(digest[:]) || file.Size != int64(len(want)) {
+			t.Fatalf("%s digest/size = %s/%d, want sha256:%s/%d", file.Source, file.SHA256, file.Size, hex.EncodeToString(digest[:]), len(want))
+		}
 	}
 	for id, entries := range files {
 		for _, entry := range entries {
-			if strings.Contains(entry.Source, "settings.stop-hook") || strings.Contains(entry.Source, "tpp.test.mjs") {
-				t.Errorf("component %q ships %s; only the extension entry point is installed", id, entry.Source)
+			if strings.Contains(entry.Source, "settings.stop-hook") || strings.Contains(entry.Source, "tpp.test.mjs") || strings.Contains(entry.Source, "hosts/pi/live/") {
+				t.Errorf("component %q ships %s; only the extension files are installed", id, entry.Source)
 			}
 		}
 	}

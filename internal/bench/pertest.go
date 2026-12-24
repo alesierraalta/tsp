@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -715,6 +716,40 @@ func runCut(tests map[string]bool, out string, timedOut bool, timeout time.Durat
 		return fmt.Errorf("%w: the runner ended the run on its own timeout: %s", errSuiteTimedOut, said)
 	}
 	return nil
+}
+
+// EarlyEnd says that a signal ended the run, naming the last test a go test -json report shows started and never
+// finished; "" for a run no signal ended. A timeout and a command that never started report their own errors.
+func EarlyEnd(code int, out string) string {
+	var running []string
+	signalled := code == -1
+	for _, line := range strings.Split(out, "\n") {
+		var ev struct{ Action, Package, Test, Output string }
+		if json.Unmarshal([]byte(line), &ev) != nil {
+			continue
+		}
+		// go test exits 1 when only its test binary is signalled, and reports the signal as a line of output.
+		signalled = signalled || ev.Output == "signal: killed\n"
+		if ev.Test == "" {
+			continue
+		}
+		name := ev.Package + "." + ev.Test
+		switch ev.Action {
+		case "run", "cont":
+			running = append(slices.DeleteFunc(running, func(n string) bool { return n == name }), name)
+		case "pass", "fail", "skip":
+			running = slices.DeleteFunc(running, func(n string) bool { return n == name })
+		}
+	}
+	// Only an unfinished test tells a killed binary apart from a test that printed the same words.
+	if !signalled || (code != -1 && len(running) == 0) {
+		return ""
+	}
+	cause := fmt.Sprintf("the run ended early (killed by a signal, exit code %d)", code)
+	if len(running) > 0 {
+		cause += " while running " + running[len(running)-1]
+	}
+	return cause
 }
 
 // Jest and Vitest share assertionResults. Combined output can include diagnostics.
