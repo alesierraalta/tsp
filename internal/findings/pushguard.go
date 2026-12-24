@@ -562,10 +562,23 @@ func coverageOptionsForTarget(ctx context.Context, top string, t pushTarget, run
 	if len(refs) == 0 {
 		return &coverageOptions{compareNote: fmt.Sprintf("no remote-tracking refs for remote %s", t.remote)}, nil
 	}
-	if destinationTrackingRefExists(refs, trackingRefFor(t.remote, t.dstBranch)) {
-		return &coverageOptions{remote: t.remote, mergeRemote: t.remote}, nil
+	destRef := trackingRefFor(t.remote, t.dstBranch)
+	destExists := destinationTrackingRefExists(refs, destRef)
+	// A repository working directly on its default branch keeps the default-base answer unchanged.
+	if isDefaultBranchWith(top, t.dstBranch, runGit) {
+		if destExists {
+			return &coverageOptions{remote: t.remote, mergeRemote: t.remote}, nil
+		}
+		return &coverageOptions{remote: t.remote}, nil
 	}
-	return &coverageOptions{newRemoteBranch: true, remote: t.remote, remoteRefs: refs}, nil
+	if len(remoteRefsExcept(refs, destRef)) == 0 {
+		// Only this branch's own remote copy exists: keep today's answer rather than calling it covered.
+		if destExists {
+			return &coverageOptions{remote: t.remote, mergeRemote: t.remote}, nil
+		}
+		return &coverageOptions{compareNote: fmt.Sprintf("no other remote branches on %s", t.remote)}, nil
+	}
+	return &coverageOptions{remoteHeld: true, newRemoteBranch: !destExists, remote: t.remote, remoteRefs: refs, remoteBranch: t.dstBranch}, nil
 }
 
 // PushGuard decides whether a git invocation may proceed based on tsp findings coverage and the

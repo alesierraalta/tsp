@@ -379,6 +379,7 @@ func Next(dir string, timeout time.Duration) (Answer, int) {
 	if e != nil {
 		return failed(e)
 	}
+	changed = remoteHeldOwedPathsWith(context.Background(), top, r.Branch, snap, changed, gitCov)
 	// A round is open at the commit its record judged: until a new commit lands there is nothing new to attack.
 	keep := r.Loop.Pending != "" && r.Loop.Pending == snap
 	secondPass, _ := feature.EnabledReadOnly(feature.SecondPassID)
@@ -430,7 +431,7 @@ func Next(dir string, timeout time.Duration) (Answer, int) {
 	if a.Next == "" {
 		// Nothing is unsettled and the last round attacked this very code: the gates over the loop's whole change
 		// decide whether it converged. They run outside the registry's lock, because they run work of their own.
-		g := runGates(top, r.Loop.Rounds[0].Base, snap)
+		g := runGates(top, r.Branch, r.Loop.Rounds[0].Base, snap)
 		e = saveAmended(dir, path, func(latest *registry) error {
 			if now, _ := json.Marshal(latest.Loop); !bytes.Equal(now, settled) {
 				return errMoved
@@ -678,12 +679,15 @@ type gateReport struct {
 // runGates holds the loop's whole change, from round 1's base to the current tree, to the repository's own
 // standards: the test the check owes changed source, the complexity and duplication the quality probe measures,
 // and the import edges the architecture declaration refuses. A gate that cannot measure is named, never passed.
-func runGates(top, base, snap string) gateReport {
+func runGates(top, branch, base, snap string) gateReport {
 	var g gateReport
 	notMeasured := func(gate string, e error) {
 		g.notes = append(g.notes, fmt.Sprintf("not measured: %s: %v", gate, e))
 	}
 	paths, e := changedSource(top, base, snap)
+	if e == nil {
+		paths = remoteHeldOwedPathsWith(context.Background(), top, branch, snap, paths, gitCov)
+	}
 	switch {
 	case e != nil:
 		notMeasured("tsp check", e)
