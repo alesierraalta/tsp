@@ -11257,8 +11257,8 @@ test("#830: a git-ignored test this session did not change is left out of the su
     g.write(g.repo, "src/a.js", "export const a = 1;\n");
     await h.run("change a", [["edit", "src/a.js"]]);
     assert.equal(h.sent.length, 1);
-    assert.match(h.sent[0], /^TSP summary \(verified for this change\)/);
-    assert.match(h.sent[0], /^- 1 local test ignored by git was not judged$/m);
+    assert.match(h.sent[0], /^TSP summary \(verified\)/);
+    assert.match(h.sent[0], /^- 2 local tests ignored by git were left out, 1 of them not judged$/m);
     assert.match(h.sent[0], /^- tests added: local\/test_new\.py$/m);
     assert.doesNotMatch(h.sent[0], /test_old|test_stale/);
   } finally {
@@ -11341,7 +11341,7 @@ test("#833: a `tsp findings coverage` failure is not an old version, is not kept
 // The defects found after #830 and #833.
 // A file's change time cannot be set back: waiting puts what was just written before the session that follows.
 const afterWrites = () => new Promise((resolve) => setTimeout(resolve, 80));
-const ignoredRun = async ({ before = [], during = () => {}, reply, start = "startup", entries, runs = 1, replies }) => {
+const ignoredRun = async ({ before = [], during = () => {}, reply, start = "startup", entries, runs = 1, replies, seen }) => {
   const g = tempGitRepo("tsp-ignored-");
   try {
     g.write(g.repo, ".gitignore", "local/\n");
@@ -11359,7 +11359,10 @@ const ignoredRun = async ({ before = [], during = () => {}, reply, start = "star
       // The turn's own check names the paths it changed; the one after the isolated run does not.
       check: (n, argv) => (argv.includes("--paths") ? askVerdict(`needs test ${n}`) : tspReply({ decision: "none", debt: "", reason: "nothing owed", exit: 0 })),
       head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
-      redcheck: () => redReply(replies ? replies[turn] : reply, (replies ? replies[turn] : reply).exit ?? 0),
+      redcheck: () => {
+        const answer = replies ? replies[turn] : reply;
+        return answer.error === undefined ? redReply(answer, answer.exit ?? 0) : tspReply(answer, answer.exit);
+      },
       ...(entries ? { entries } : {}),
     });
     await h.start(start);
@@ -11370,6 +11373,7 @@ const ignoredRun = async ({ before = [], during = () => {}, reply, start = "star
       g.write(g.repo, `src/a${turn}.js`, `export const a = ${turn};\n`);
       await h.run(`change ${turn}`, [["edit", `src/a${turn}.js`]]);
     }
+    seen?.(h);
     // A run that left no test behind is only notified; every other summary is also sent into the chat.
     return (h.sent.length > 0 ? h.sent : h.notes.map((n) => n.message)).filter((m) => m.startsWith("TSP summary"));
   } finally {
@@ -11401,7 +11405,7 @@ test("ignored tests of an earlier session are counted once, and again only when 
   const reply = (files) => ({ test_files: ["src/a.test.ts", ...files], red: ["TestA"], uncollected: files.map((file) => ({ file, reason: "boom" })) });
   const summaries = await ignoredRun({ before: old, runs: 3, replies: [reply(old), reply(old), reply(old.slice(1))] });
   assert.equal(summaries.length, 3);
-  for (const summary of summaries) assert.match(summary, /^TSP summary \(verified for this change\)/);
+  for (const summary of summaries) assert.match(summary, /^TSP summary \(verified\)/);
   assert.match(summaries[0], /^- 3 local tests ignored by git were not judged$/m);
   assert.doesNotMatch(summaries[1], /ignored by git/);
   assert.match(summaries[2], /^- 2 local tests ignored by git were not judged$/m);
@@ -11414,7 +11418,8 @@ test("an old ignored red witness is not shown as added by this change", async ()
   assert.doesNotMatch(first, /test_x/);
   assert.doesNotMatch(second, /test_x|ignored by git/);
   const [alone] = await ignoredRun({ before: [LOCAL], reply: { test_files: [LOCAL], red: [`${LOCAL}::test_old`] } });
-  assert.match(alone, /^TSP summary: not verified: .*only local tests ignored by git/);
+  assert.match(alone, /^TSP summary \(verified\)/);
+  assert.match(alone, /^- tests added: none$/m);
 });
 
 const MAIN_USAGE = "usage: tsp <command> [flags]\n\ncommands:\n  gate     Stop hook\n";
@@ -11503,7 +11508,7 @@ test("an uncollected path relative to a rootdir unverifies every test file it is
   assert.match(one, /^- not verified by redcheck: backend\/tests\/test_b\.py \(boom\)$/m);
   const two = await run(["api/tests/test_b.py", "backend/tests/test_b.py", "src/a.test.ts"], "./tests/test_b.py");
   assert.match(two, /^- tests added: src\/a\.test\.ts$/m);
-  assert.match(two, /^- not verified by redcheck: api\/tests\/test_b\.py \(boom\), backend\/tests\/test_b\.py \(boom\)$/m);
+  assert.match(two, /^- not verified by redcheck: \.\/tests\/test_b\.py \(could be api\/tests\/test_b\.py or backend\/tests\/test_b\.py\): boom$/m);
   const none = await run(["backend/xtests/test_b.py"], "tests/test_b.py");
   assert.match(none, /^TSP summary \(partly verified\)/);
   assert.match(none, /^- not verified by redcheck: tests\/test_b\.py \(boom\)$/m);
@@ -11519,4 +11524,60 @@ test("an uncollected field that names no file is said, never ignored", async () 
   assert.match(empty.sent[0], /^TSP summary \(verified\)/);
   const { summary } = await unjudgedRun({ redcheck: redReply({ test_files: [], red: [], uncollected: "t/b.py" }, 1) });
   assert.match(summary, /^TSP summary: not verified: .*redcheck named 1 file\(s\) it could not judge/);
+});
+
+test("an older ignored test changes nothing but one count line", async () => {
+  // What `tsp redcheck --json` answers for a change to source alone.
+  const nothing = { test_files: [], red: [], uncollected: [], exit: 1 };
+  const own = { test_files: ["src/a.test.ts"], red: ["TestA"] };
+  const go = "local/x_test.go";
+  const cases = [
+    [LOCAL, nothing, { test_files: [LOCAL], red: [], pins_nothing: [`${LOCAL}::test_old`], exit: 1 }],
+    [go, nothing, { test_files: [go], red: ["m/local.TestOld"], exit: 0 }],
+    [go, own, { test_files: ["src/a.test.ts", go], red: ["TestA", "m/local.TestOld/sub.case"] }],
+    [LOCAL, nothing, { test_files: [LOCAL], red: [], uncollected: [{ file: LOCAL, reason: "boom" }], exit: 1 }],
+    [LOCAL, nothing, { error: `could not be run: could not collect: ${LOCAL} (boom); select the project environment`, exit: 2 }],
+  ];
+  for (const [file, without, withIt] of cases) {
+    const outcome = async (before, reply) => {
+      let h;
+      const summaries = await ignoredRun({ before, reply, runs: 3, seen: (seen) => { h = seen; } });
+      return {
+        summaries: summaries.map((m) => m.split("\n").filter((line) => !/ignored by git/.test(line)).join("\n").replace(/needs test \d+/g, "")),
+        records: h.calls.filter((c) => c.argv[1] === "record").length,
+        warnings: h.notes.filter((n) => n.type === "warning").map((n) => n.message),
+        lines: summaries.join("\n").split("\n").filter((line) => /ignored by git/.test(line)).length,
+      };
+    };
+    const base = await outcome([], without);
+    const found = await outcome([file], withIt);
+    assert.equal(found.lines, 1, JSON.stringify(withIt));
+    assert.deepEqual({ ...found, lines: 0 }, base, JSON.stringify(withIt));
+  }
+});
+
+test("an error that also names this change's own test is not set aside", async () => {
+  const error = `could not collect: ${LOCAL} (boom); could not collect: src/test_new.py (boom)`;
+  const [summary] = await ignoredRun({ before: [LOCAL], during: (g) => g.write(g.repo, "src/test_new.py", "x\n"), reply: { error, exit: 2 } });
+  assert.match(summary, /^TSP summary: not verified/);
+});
+
+test("an old redcheck says to update", async () => {
+  const { summary } = await unjudgedRun({ redcheck: { stdout: "", stderr: MAIN_USAGE, code: 2 } });
+  assert.match(summary, /^TSP summary: not verified: This tsp is too old for "redcheck": run tsp update$/m);
+});
+
+test("unreadable answers are one failure only when their cause is the same", async () => {
+  const said = (first, second) => twoRuns((n) => ({ stdout: `${n === 1 ? first : second}\n`, stderr: "", code: 0 }));
+  assert.deepEqual(await said("disk full", "permission denied"), ['tsp check gave an unreadable answer: "disk full"', 'tsp check gave an unreadable answer: "permission denied"']);
+  assert.equal((await said("12:03:01 cannot open /tmp/a/1 after 40ms", "12:04:59 cannot open /var/b/2 after 7ms")).length, 1);
+  const failed = (first, second) => twoRuns((n) => ({ stdout: "", stderr: `${n === 1 ? first : second}\n`, code: 2 }));
+  assert.equal((await failed("cannot open /tmp/a/1", "cannot open /tmp/b/2")).length, 1);
+});
+
+test("an uncollected path that two test files end with is one line that says so", async () => {
+  const h = await isolatedRun({ redcheck: redReply({ test_files: ["a/tests/test_x.py", "b/tests/test_x.py", "src/a.test.ts"], uncollected: [{ file: "tests/test_x.py", reason: "boom" }] }) });
+  assert.match(h.sent[0], /^TSP summary \(partly verified\)/);
+  assert.match(h.sent[0], /^- tests added: src\/a\.test\.ts$/m);
+  assert.match(h.sent[0], /^- not verified by redcheck: tests\/test_x\.py \(could be a\/tests\/test_x\.py or b\/tests\/test_x\.py\): boom$/m);
 });

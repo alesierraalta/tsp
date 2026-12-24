@@ -1115,7 +1115,10 @@ async function checkVerdict(cwd: string, env: Readonly<Record<string, string | u
 /** A `tsp` command that gave no answer: `text` is the sentence, `cause` its tail, `kind` what is said once. */
 interface Failure { kind: string; text: string; cause: string }
 
-const failure = (command: string, text: string, cause = text, kind = text): Failure => ({ kind: `${command}|${kind}`, text: `${command} ${text}`, cause });
+/** A cause without the paths, numbers and times that differ between two sightings of it. */
+const stableCause = (text: string): string => text.replace(/[^\s"':]*[\/\\][^\s"':]*/g, "<path>").replace(/\b[0-9a-f]{7,}\b|\d+/g, "#");
+
+const failure = (command: string, text: string, cause = text, kind = stableCause(text)): Failure => ({ kind: `${command}|${kind}`, text: `${command} ${text}`, cause });
 
 // Never the error's message for a process that ran: it holds the whole command line, which differs on every turn.
 function thrownFailure(command: string, error: unknown): Failure {
@@ -1142,11 +1145,11 @@ function resultFailure(command: string, result: ExecResult): Failure {
   const plain = /^\s*[[{]/.test(result.stdout) ? "" : causeLine(result.stdout);
   if (result.code !== 0) {
     const line = causeLine(result.stderr) || plain;
-    return failure(command, `failed (exit ${result.code})${line === "" ? "" : `: ${line}`}`, line || `exit ${result.code}`);
+    return failure(command, `failed (exit ${result.code})${line === "" ? "" : `: ${line}`}`, line || `exit ${result.code}`, `exit ${result.code}|${stableCause(line)}`);
   }
   if (result.stdout.trim() === "") return failure(command, "gave no answer");
   if (plain === "") return failure(command, "gave an unexpected answer");
-  return failure(command, `gave an unreadable answer: "${plain}"`, "an unreadable answer", "unreadable");
+  return failure(command, `gave an unreadable answer: "${plain}"`, "an unreadable answer");
 }
 
 /** Why a `tsp check --json` reply is not a verdict: its own reason, or how the command failed. */
@@ -1155,7 +1158,7 @@ function checkFailure(result: ExecResult): Failure {
   try { reply = (JSON.parse(result.stdout.trim()) ?? {}) as typeof reply; } catch { /* not JSON: the exit says it */ }
   if (reply?.decision === DECISION_ERROR) {
     const why = typeof reply.reason === "string" ? reasonOf(reply.reason) : "";
-    return { kind: `tsp check|${why}`, text: `tsp check: ${why || "the repository could not say whether TSP is required"}`, cause: why };
+    return { kind: `tsp check|${stableCause(why)}`, text: `tsp check: ${why || "the repository could not say whether TSP is required"}`, cause: why };
   }
   if (typeof reply?.decision === "string") return failure("tsp check", `gave an unknown decision "${formatCauseLine(reply.decision)}"`);
   if (reply !== undefined && result.code === 0) return failure("tsp check", "gave an answer without a decision");
@@ -1820,7 +1823,10 @@ interface RedcheckFacts {
   unnamed: number; // uncollected entries that name no file
 }
 
-interface Uncollected { file: string; reason: string }
+interface Uncollected { file: string; reason: string; couldBe?: string[] }
+
+/** The test files an entry may stand for: itself, unless its path is the end of several. */
+const filesOf = ({ file, couldBe }: Uncollected): string[] => couldBe ?? [file];
 
 function uncollectedList(value: unknown): { uncollected: Uncollected[]; unnamed: number } {
   const items: unknown[] = value === undefined || value === null ? [] : Array.isArray(value) ? value : [value];
@@ -1834,7 +1840,10 @@ function uncollectedList(value: unknown): { uncollected: Uncollected[]; unnamed:
 const unnamedText = (count: number): string => `redcheck named ${count} file(s) it could not judge, without saying which`;
 
 function uncollectedNames(uncollected: readonly Uncollected[]): string {
-  return formatSummaryList(uncollected.map(({ file, reason }) => (reason === "" ? file : `${file} (${reason})`)), "");
+  return formatSummaryList(uncollected.map(({ file, reason, couldBe }) => {
+    if (couldBe !== undefined) return `${file} (could be ${couldBe.slice(0, -1).join(", ")} or ${couldBe.at(-1)})${reason === "" ? "" : `: ${reason}`}`;
+    return reason === "" ? file : `${file} (${reason})`;
+  }), "");
 }
 
 /**
@@ -1853,9 +1862,25 @@ function foreignIgnored(worktree: string, keys: readonly string[], written: Read
   return new Set((out ?? "").split("\n").filter((line) => line !== ""));
 }
 
+/**
+ * The red entries that name no file of `foreign`. A Go test is named by its package (`module/dir.TestName`), so it is
+ * foreign when every test file redcheck listed in that directory is.
+ */
+function ownWitnesses(entries: readonly string[], tests: readonly string[], foreign: ReadonlySet<string>, key: (entry: string) => string): string[] {
+  const own = new Set(tests.map(key).filter((file) => !foreign.has(file)).map((file) => dirname(file)));
+  const dirs = [...foreign].map((file) => dirname(file)).filter((dir) => dir !== "." && !own.has(dir));
+  return entries.filter((entry) => {
+    if (foreign.has(key(entry))) return false;
+    const pkg = /^(.*?)\.(?:Test|Example|Fuzz)/.exec(entry)?.[1];
+    return pkg === undefined || !dirs.some((dir) => pkg === dir || pkg.endsWith(`/${dir}`));
+  });
+}
+
 /** Every file of an `error` answer that could not be collected is inside its text: the first one, and the count. */
+const collectFailures = (error: string) => [...error.matchAll(/could not collect: ([\s\S]+?) \(([\s\S]*?)\)(?=;|$)/g)];
+
 function collectCause(error: string): string {
-  const missed = [...error.matchAll(/could not collect: ([\s\S]+?) \(([\s\S]*?)\)(?=;|$)/g)];
+  const missed = collectFailures(error);
   if (missed.length === 0) return formatCauseLine(error);
   const [, file, reason] = missed[0];
   const more = missed.length === 1 ? "" : ` (+${missed.length - 1} more)`;
@@ -1905,17 +1930,18 @@ function parseRedcheckReply(stdout: string, worktree = "/"): RedcheckReply {
   // A runner may name a file from its own rootdir: it then stands for every test file that ends with that path.
   const tests = stringList(obj.test_files);
   const testKeys = tests.map((test) => fileKey(test, worktree));
-  const uncollected = given.flatMap((entry) => {
+  const uncollected = given.map((entry) => {
     const key = fileKey(entry.file, worktree);
     const ends = testKeys.includes(key) ? [] : tests.filter((_, i) => testKeys[i].endsWith(`/${key}`));
-    return ends.length === 0 ? [entry] : ends.map((file) => ({ ...entry, file }));
+    if (ends.length === 0) return entry;
+    return ends.length === 1 ? { ...entry, file: ends[0] } : { ...entry, couldBe: ends };
   });
   const unjudged = { ...(exit === undefined ? {} : { exit }), uncollected, unnamed };
   if (typeof obj.error === "string") return { error: obj.error, ...unjudged };
   if (exit === 2) return unjudged;
   if (!Array.isArray(obj.test_files)) return unjudged;
   // An uncollected file has no verdict, so it is taken out of every list that reads as one.
-  const missed = new Set([...given, ...uncollected].map(({ file }) => fileKey(file, worktree)));
+  const missed = new Set([...given.map(({ file }) => file), ...uncollected.flatMap(filesOf)].map((file) => fileKey(file, worktree)));
   const judged = (value: unknown) => stringList(value).filter((item) => !missed.has(fileKey(item, worktree)));
   const facts = { testFiles: judged(obj.test_files), red: judged(obj.red), pinsNothing: judged(obj.pins_nothing), newCode: judged(obj.new_code), uncollected, unnamed };
   if (missed.size + unnamed > 0 && facts.testFiles.length + facts.red.length + facts.pinsNothing.length + facts.newCode.length === 0) return unjudged;
@@ -2415,7 +2441,7 @@ const DEBT_CLOSING = [
   "- do not run the test-strategy skill in this chat for this debt",
 ];
 
-function formatVerifiedSummary(redcheck: RedcheckFacts, check: CheckFacts, unrecorded: string, elsewhere: boolean, ignored: readonly string[]): string {
+function formatVerifiedSummary(redcheck: RedcheckFacts, check: CheckFacts, unrecorded: string, ignored: readonly string[]): string {
   const testsAdded = formatSummaryList(redcheck.testFiles, "none");
   const witnesses = formatSummaryList(redcheck.red, "none");
   // An unjudgeable suite names its cause, and that cause is what the reader needs: the debt alone presents a plain
@@ -2440,8 +2466,7 @@ function formatVerifiedSummary(redcheck: RedcheckFacts, check: CheckFacts, unrec
     ? []
     : [`- witnesses on new code: ${formatSummaryList(redcheck.newCode, "none")}`];
   const partly = redcheck.uncollected.length + redcheck.unnamed > 0;
-  const whole = elsewhere ? "verified for this change" : unrecorded === "" ? "verified" : "tests verified";
-  const state = `${partly ? "partly verified" : whole}${unrecorded === "" ? "" : ", round not recorded"}`;
+  const state = `${partly ? "partly verified" : unrecorded === "" ? "verified" : "tests verified"}${unrecorded === "" ? "" : ", round not recorded"}`;
   const facts = [
     `TSP summary (${state})`,
     ...(redcheck.uncollected.length > 0 ? [`- not verified by redcheck: ${uncollectedNames(redcheck.uncollected)}`] : []),
@@ -5070,34 +5095,46 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
 
     let redcheck: RedcheckFacts | undefined;
     let redcheckCause = "";
-    let elsewhere = false;
     const ignored: string[] = [];
     try {
       const rc = await exec(["redcheck", "--cwd", worktree, "--json", ...(since === "" ? [] : ["--since", since])], { cwd: worktree, env: checkEnv() });
       const reply = parseRedcheckReply(rc.stdout, worktree);
       const key = (entry: string) => fileKey(entry, worktree);
       const listed = reply.facts === undefined ? [] : [...reply.facts.testFiles, ...reply.facts.red, ...reply.facts.pinsNothing, ...reply.facts.newCode];
+      const missedFiles = [...reply.uncollected.flatMap(filesOf), ...collectFailures(reply.error ?? "").map(([, file]) => file)];
       // A resume, fork, reload or `--continue` leaves the earlier edits unseen, so every file counts as this session's.
-      const foreign = foreignIgnored(worktree, [...listed, ...reply.uncollected.map(({ file }) => file)].map(key), sessionWritten,
+      const foreign = foreignIgnored(worktree, [...listed, ...missedFiles].map(key), sessionWritten,
         sessionStartKnown && writesKnown ? sessionStartMs : undefined);
       const own = (entry: string) => !foreign.has(key(entry));
-      redcheck = reply.facts && {
-        testFiles: reply.facts.testFiles.filter(own), red: reply.facts.red.filter(own), pinsNothing: reply.facts.pinsNothing.filter(own),
-        newCode: reply.facts.newCode.filter(own), uncollected: reply.uncollected.filter(({ file }) => own(file)), unnamed: reply.unnamed,
-      };
-      const missed = new Set(reply.uncollected.map(({ file }) => key(file)).filter((file) => foreign.has(file)));
-      const leftOut = new Set(listed.map(key).filter((file) => foreign.has(file) && !missed.has(file)));
-      elsewhere = missed.size > 0;
-      if (redcheck !== undefined && foreign.size > 0 && redcheck.testFiles.length + redcheck.red.length + redcheck.pinsNothing.length + redcheck.newCode.length === 0) {
-        redcheckCause = uncollectedNames(redcheck.uncollected) || "only local tests ignored by git were judged, none from this change";
+      const ownEntry = (entry: Uncollected) => filesOf(entry).some(own);
+      let facts = reply.facts;
+      // Nothing was judged, but only files this session never wrote, and it changed no test of its own: without
+      // those files redcheck answers with an empty report, so that is the answer here too.
+      if (facts === undefined && missedFiles.length > 0 && reply.unnamed === 0 && missedFiles.every((file) => !own(file))
+        && ![...changedPaths, ...unverifiedTestFiles(worktree, probe, testsBefore)].some((path) => TEST_PATH.test(path) && own(path))) {
+        facts = { testFiles: [], red: [], pinsNothing: [], newCode: [], uncollected: [], unnamed: 0 };
+      }
+      if (facts !== undefined) {
+        const testFiles = facts.testFiles.filter(own);
+        // With no test file of its own left, nothing redcheck witnessed belongs to this change.
+        const none = testFiles.length === 0 && foreign.size > 0 && !reply.uncollected.some(ownEntry) && reply.unnamed === 0;
+        const witnesses = (entries: readonly string[]) => (none ? [] : ownWitnesses(entries, facts.testFiles, foreign, key));
+        redcheck = { testFiles, red: witnesses(facts.red), pinsNothing: witnesses(facts.pinsNothing), newCode: witnesses(facts.newCode), uncollected: reply.uncollected.filter(ownEntry), unnamed: reply.unnamed };
+        const missed = new Set(missedFiles.map(key).filter((file) => foreign.has(file)));
+        const all = new Set([...missed, ...listed.map(key).filter((file) => foreign.has(file))]);
+        const set = [...all].sort().join("\n");
+        if (all.size > 0 && saidIgnored !== set) {
+          saidIgnored = set;
+          const count = `- ${all.size} local ${all.size === 1 ? "test" : "tests"} ignored by git`;
+          const were = all.size === 1 ? "was" : "were";
+          if (missed.size === all.size) ignored.push(`${count} ${were} not judged`);
+          else if (missed.size === 0) ignored.push(`${count} and not part of this change ${were} left out`);
+          else ignored.push(`${count} ${were} left out, ${missed.size} of them not judged`);
+        }
+      } else {
         redcheck = undefined;
-      } else if (redcheck === undefined) {
-        redcheckCause = redcheckFailureCause(rc.stdout, rc.stderr, rc.code, reply.uncollected);
-      } else if (foreign.size > 0 && saidIgnored !== [...foreign].sort().join("\n")) {
-        saidIgnored = [...foreign].sort().join("\n");
-        const count = (n: number) => `- ${n} local ${n === 1 ? "test" : "tests"} ignored by git`;
-        if (missed.size > 0) ignored.push(`${count(missed.size)} ${missed.size === 1 ? "was" : "were"} not judged`);
-        if (leftOut.size > 0) ignored.push(`${count(leftOut.size)} and not part of this change ${leftOut.size === 1 ? "was" : "were"} left out`);
+        const old = resultFailure("tsp redcheck", rc);
+        redcheckCause = old.kind.endsWith("|old") && reply.exit === undefined ? old.text : redcheckFailureCause(rc.stdout, rc.stderr, rc.code, reply.uncollected);
       }
     } catch (error) {
       redcheck = undefined;
@@ -5107,7 +5144,8 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     // Redcheck is what says the new tests pin something: a reply that judged nothing is not an empty report.
     if (redcheck === undefined) {
       const unverified = unverifiedTestFiles(worktree, probe, testsBefore);
-      const reason = `redcheck could not judge the tests: ${redcheckCause || "no reason given"}`;
+      // The update sentence stands alone: it is about the binary, not about the tests.
+      const reason = redcheckCause.startsWith("This tsp is too old") ? redcheckCause : `redcheck could not judge the tests: ${redcheckCause || "no reason given"}`;
       recordUnjudged(ctx, worktree, branch, contentKey, committedKey, "redcheck", reason, [...changedPaths, ...unverified], false);
       const summary = formatUnverifiedSummary(reason, unverified);
       ctx.ui.notify(notice(summary), "warning");
@@ -5143,7 +5181,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     // isolated run has to do for itself.
     const unbooked = await recordRound(worktree, checkEnv(), exec);
     const postSnap = readState(worktree, undefined, true);
-    const summary = formatVerifiedSummary(redcheck, checkFacts, unbooked?.why.cause ?? "", elsewhere, ignored);
+    const summary = formatVerifiedSummary(redcheck, checkFacts, unbooked?.why.cause ?? "", ignored);
     if (unbooked !== undefined) {
       if (!saidFailures.has(unbooked.why.kind)) {
         saidFailures.add(unbooked.why.kind);
