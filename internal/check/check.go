@@ -270,6 +270,9 @@ func Run(cwd string, d Deps) (res Result) {
 		if isNotGitRepository(cause) {
 			return Result{ReasonCode: ReasonError, Text: "not a git repository: nothing to check"}
 		}
+		if d.Base == "" && isNoWorkingTree(cause) {
+			return Result{ReasonCode: ReasonError, Text: "not a git repository: nothing to check"}
+		}
 		return Result{Exit: 2, ReasonCode: ReasonError, Text: "git could not read this repository: " + cause}
 	}
 	planRelPath := d.PlanPath
@@ -1087,7 +1090,7 @@ func gitAt(dir string, args ...string) (string, error) {
 	cmd.Dir = dir
 	// The repository is the one dir is in: a GIT_DIR a pre-commit hook exported must not make the check answer
 	// about another checkout (#653 review 1, finding 4).
-	cmd.Env = bench.RepoFreeEnv(os.Environ())
+	cmd.Env = fixedLocaleEnv(bench.RepoFreeEnv(os.Environ()))
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -1098,6 +1101,19 @@ func gitAt(dir string, args ...string) (string, error) {
 		return string(out), err
 	}
 	return string(out), nil
+}
+
+// fixedLocaleEnv makes git print its messages in the fixed C locale whose text this package reads, after the
+// inherited environment so it wins, and clears LANGUAGE so a user's translation preference cannot override it.
+func fixedLocaleEnv(env []string) []string {
+	out := make([]string, 0, len(env)+2)
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "LC_ALL=") || strings.HasPrefix(kv, "LANGUAGE=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "LC_ALL=C", "LANGUAGE=")
 }
 
 // firstUsefulLine is git's own statement about a failure: its first non-empty output line.
@@ -1131,6 +1147,11 @@ func gitCause(err error) string {
 // Every other failure — dubious ownership, a corrupt index, a missing git binary — must not read as quiet.
 func isNotGitRepository(cause string) bool {
 	return strings.Contains(strings.ToLower(cause), "not a git repository")
+}
+
+// isNoWorkingTree reports a repository with no work tree, such as a bare repository or a directory inside .git.
+func isNoWorkingTree(cause string) bool {
+	return strings.Contains(strings.ToLower(cause), "must be run in a work tree")
 }
 
 func readFile(path string) (string, error) {
