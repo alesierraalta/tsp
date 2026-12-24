@@ -1876,11 +1876,34 @@ function ownWitnesses(entries: readonly string[], tests: readonly string[], fore
   });
 }
 
-/** Every file of an `error` answer that could not be collected is inside its text: the first one, and the count. */
-const collectFailures = (error: string) => [...error.matchAll(/could not collect: ([\s\S]+?) \(([\s\S]*?)\)(?=;|$)/g)];
+// Named as tests by convention: a helper, a conftest or a data file beside them is not one.
+const NAMED_TEST = /(_test\.(go|py)|\.(test|spec)\.[cm]?[jt]sx?|(^|\/)test_[^/]*\.py)$/;
+// Where redcheck looks for no test.
+const NO_TEST_DIRS = ["node_modules", "vendor", "docs", "testdata", "fixtures", "__fixtures__", ".venv", "venv", "site-packages", ".claude", ".atl"];
 
+/**
+ * The tests this session wrote among what redcheck judges (the changes since `since`, and untracked files, ignored
+ * ones too) that its answer does not name. Evidence is a tool call, the isolated run, or a change time in the session.
+ */
+function unnamedTests(worktree: string, since: string, named: ReadonlySet<string>, written: ReadonlySet<string>, sessionStart: number): string[] {
+  const lines = (args: string[]) => (gitOut(worktree, ["-c", "core.quotePath=false", ...args], WORKTREE_PROBE_TIMEOUT_MS) ?? "").split("\n");
+  const changed = new Set([
+    ...lines(["diff", "--name-only", since || "HEAD"]),
+    ...lines(["ls-files", "--others", "--", ".", ...NO_TEST_DIRS.map((dir) => `:(exclude,glob)**/${dir}/**`)]),
+  ]);
+  return [...changed].filter((file) => {
+    if (!NAMED_TEST.test(file) || named.has(file) || file.split("/").some((part) => NO_TEST_DIRS.includes(part))) return false;
+    try {
+      const path = join(worktree, file);
+      const { ctimeMs } = statSync(path);
+      return written.has(canonicalSpelling(slashPath(path))) || ctimeMs >= sessionStart - 20;
+    } catch { return false; }
+  });
+}
+
+/** Every file of an `error` answer that could not be collected is inside its text: the first one, and the count. */
 function collectCause(error: string): string {
-  const missed = collectFailures(error);
+  const missed = [...error.matchAll(/could not collect: ([\s\S]+?) \(([\s\S]*?)\)(?=;|$)/g)];
   if (missed.length === 0) return formatCauseLine(error);
   const [, file, reason] = missed[0];
   const more = missed.length === 1 ? "" : ` (+${missed.length - 1} more)`;
@@ -1944,7 +1967,6 @@ function parseRedcheckReply(stdout: string, worktree = "/"): RedcheckReply {
   const missed = new Set([...given.map(({ file }) => file), ...uncollected.flatMap(filesOf)].map((file) => fileKey(file, worktree)));
   const judged = (value: unknown) => stringList(value).filter((item) => !missed.has(fileKey(item, worktree)));
   const facts = { testFiles: judged(obj.test_files), red: judged(obj.red), pinsNothing: judged(obj.pins_nothing), newCode: judged(obj.new_code), uncollected, unnamed };
-  if (missed.size + unnamed > 0 && facts.testFiles.length + facts.red.length + facts.pinsNothing.length + facts.newCode.length === 0) return unjudged;
   return { ...unjudged, facts };
 }
 
@@ -5034,6 +5056,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     isolatedRuns += 1;
     syncMemoryWatcher();
     // What the tests looked like before the child touched them: single-pass snapshot (#726 case 6).
+    const childStartMs = Date.now();
     const { states: testsBefore, contents: testsBeforeContents } = captureTestSnapshot(worktree, probe);
 
     let childResult: SpawnPiResult;
@@ -5101,25 +5124,29 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       const reply = parseRedcheckReply(rc.stdout, worktree);
       const key = (entry: string) => fileKey(entry, worktree);
       const listed = reply.facts === undefined ? [] : [...reply.facts.testFiles, ...reply.facts.red, ...reply.facts.pinsNothing, ...reply.facts.newCode];
-      const missedFiles = [...reply.uncollected.flatMap(filesOf), ...collectFailures(reply.error ?? "").map(([, file]) => file)];
+      const missedFiles = reply.uncollected.flatMap(filesOf);
       // A resume, fork, reload or `--continue` leaves the earlier edits unseen, so every file counts as this session's.
       const foreign = foreignIgnored(worktree, [...listed, ...missedFiles].map(key), sessionWritten,
         sessionStartKnown && writesKnown ? sessionStartMs : undefined);
       const own = (entry: string) => !foreign.has(key(entry));
       const ownEntry = (entry: Uncollected) => filesOf(entry).some(own);
-      let facts = reply.facts;
-      // Nothing was judged, but only files this session never wrote, and it changed no test of its own: without
-      // those files redcheck answers with an empty report, so that is the answer here too.
-      if (facts === undefined && missedFiles.length > 0 && reply.unnamed === 0 && missedFiles.every((file) => !own(file))
-        && ![...changedPaths, ...unverifiedTestFiles(worktree, probe, testsBefore)].some((path) => TEST_PATH.test(path) && own(path))) {
-        facts = { testFiles: [], red: [], pinsNothing: [], newCode: [], uncollected: [], unnamed: 0 };
-      }
+      const facts = reply.facts;
       if (facts !== undefined) {
         const testFiles = facts.testFiles.filter(own);
         // With no test file of its own left, nothing redcheck witnessed belongs to this change.
         const none = testFiles.length === 0 && foreign.size > 0 && !reply.uncollected.some(ownEntry) && reply.unnamed === 0;
         const witnesses = (entries: readonly string[]) => (none ? [] : ownWitnesses(entries, facts.testFiles, foreign, key));
         redcheck = { testFiles, red: witnesses(facts.red), pinsNothing: witnesses(facts.pinsNothing), newCode: witnesses(facts.newCode), uncollected: reply.uncollected.filter(ownEntry), unnamed: reply.unnamed };
+        if (redcheck.testFiles.length + redcheck.red.length + redcheck.pinsNothing.length + redcheck.newCode.length === 0 && redcheck.uncollected.length + redcheck.unnamed > 0) {
+          redcheck = undefined;
+          redcheckCause = redcheckFailureCause(rc.stdout, rc.stderr, rc.code, reply.uncollected);
+        } else {
+          const named = new Set([...facts.testFiles, ...missedFiles].map(key));
+          // Without the session's start, the isolated run's own start still dates what that run wrote.
+          for (const file of unnamedTests(worktree, since, named, sessionWritten, sessionStartKnown && writesKnown ? sessionStartMs : childStartMs)) {
+            redcheck.uncollected.push({ file, reason: "redcheck did not name it" });
+          }
+        }
         const missed = new Set(missedFiles.map(key).filter((file) => foreign.has(file)));
         const all = new Set([...missed, ...listed.map(key).filter((file) => foreign.has(file))]);
         const set = [...all].sort().join("\n");

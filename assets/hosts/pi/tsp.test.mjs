@@ -11341,7 +11341,7 @@ test("#833: a `tsp findings coverage` failure is not an old version, is not kept
 // The defects found after #830 and #833.
 // A file's change time cannot be set back: waiting puts what was just written before the session that follows.
 const afterWrites = () => new Promise((resolve) => setTimeout(resolve, 80));
-const ignoredRun = async ({ before = [], during = () => {}, reply, start = "startup", entries, runs = 1, replies, seen }) => {
+const ignoredRun = async ({ before = [], during = () => {}, reply, start = "startup", entries, runs = 1, replies, seen, onTool, edits = [], child, oneBranch = false }) => {
   const g = tempGitRepo("tsp-ignored-");
   try {
     g.write(g.repo, ".gitignore", "local/\n");
@@ -11353,6 +11353,7 @@ const ignoredRun = async ({ before = [], during = () => {}, reply, start = "star
     }
     await afterWrites();
     let turn = 0;
+    let wrote = true;
     const h = offerHarness({
       cwd: g.repo,
       env: g.env,
@@ -11364,14 +11365,18 @@ const ignoredRun = async ({ before = [], during = () => {}, reply, start = "star
         return answer.error === undefined ? redReply(answer, answer.exit ?? 0) : tspReply(answer, answer.exit);
       },
       ...(entries ? { entries } : {}),
+      // Once a run: the first tool call is the write.
+      ...(onTool ? { onToolCall: async () => { if (!wrote) { wrote = true; onTool(g); } } } : {}),
+      ...(child ? { spawnPi: async () => { child(g); return { code: 0, timedOut: false, aborted: false }; } } : {}),
     });
     await h.start(start);
     during(g, past);
+    wrote = false;
     for (turn = 0; turn < runs; turn++) {
       // A new branch each time: a branch that already ran is not asked about uncommitted edits again.
-      g.git(g.repo, "checkout", "-qb", `change-${turn}`);
+      if (!oneBranch) g.git(g.repo, "checkout", "-qb", `change-${turn}`);
       g.write(g.repo, `src/a${turn}.js`, `export const a = ${turn};\n`);
-      await h.run(`change ${turn}`, [["edit", `src/a${turn}.js`]]);
+      await h.run(`change ${turn}`, [...edits, ["edit", `src/a${turn}.js`]]);
     }
     seen?.(h);
     // A run that left no test behind is only notified; every other summary is also sent into the chat.
@@ -11536,7 +11541,6 @@ test("an older ignored test changes nothing but one count line", async () => {
     [go, nothing, { test_files: [go], red: ["m/local.TestOld"], exit: 0 }],
     [go, own, { test_files: ["src/a.test.ts", go], red: ["TestA", "m/local.TestOld/sub.case"] }],
     [LOCAL, nothing, { test_files: [LOCAL], red: [], uncollected: [{ file: LOCAL, reason: "boom" }], exit: 1 }],
-    [LOCAL, nothing, { error: `could not be run: could not collect: ${LOCAL} (boom); select the project environment`, exit: 2 }],
   ];
   for (const [file, without, withIt] of cases) {
     const outcome = async (before, reply) => {
@@ -11556,10 +11560,54 @@ test("an older ignored test changes nothing but one count line", async () => {
   }
 });
 
-test("an error that also names this change's own test is not set aside", async () => {
-  const error = `could not collect: ${LOCAL} (boom); could not collect: src/test_new.py (boom)`;
-  const [summary] = await ignoredRun({ before: [LOCAL], during: (g) => g.write(g.repo, "src/test_new.py", "x\n"), reply: { error, exit: 2 } });
-  assert.match(summary, /^TSP summary: not verified/);
+const OLD_ERROR = { error: `could not be run: could not collect: ${LOCAL} (boom); select the project environment`, exit: 2 };
+// How a turn writes a test: through the edit tools, through bash, committed or not, or by the isolated run itself.
+const writers = (file) => {
+  const write = (g) => g.write(g.repo, file, "def check(): pass\n");
+  const commit = (g) => { g.git(g.repo, "add", "-f", file); g.git(g.repo, "commit", "-qm", "own test"); };
+  return {
+    edit: { onTool: write, edits: [["edit", file]] },
+    bash: { onTool: write, edits: [["bash", `cat > ${file}`]] },
+    committed: { onTool: (g) => { write(g); commit(g); }, edits: [["bash", "git commit"]] },
+    child: { child: write },
+  };
+};
+
+test("a redcheck error is never verified, whatever files it names", async () => {
+  for (const file of ["local/test_new.py", "tests/test_new.py"]) {
+    for (const [by, how] of Object.entries(writers(file))) {
+      const [summary] = await ignoredRun({ before: [LOCAL], reply: OLD_ERROR, ...how });
+      assert.match(summary, /^TSP summary: not verified: redcheck could not judge the tests: could not collect local\/test_x\.py \(boom\)/, `${file} by ${by}`);
+    }
+  }
+  let h;
+  const summaries = await ignoredRun({ before: [LOCAL], reply: OLD_ERROR, runs: 2, oneBranch: true, seen: (seen) => { h = seen; } });
+  assert.match(summaries[0], /^TSP summary: not verified/);
+  assert.equal(h.notes.filter((n) => /stopped after 2 attempts/.test(n.message)).length, 1);
+});
+
+test("a test this session wrote that redcheck does not name makes the run partly verified", async () => {
+  const reply = { test_files: [LOCAL], red: [], uncollected: [{ file: LOCAL, reason: "boom" }], exit: 1 };
+  for (const file of ["local/test_new.py", "tests/test_new.py", "src/new_test.go", "src/new.spec.ts"]) {
+    for (const [by, how] of Object.entries(writers(file))) {
+      // Resumed: the change time proves nothing, so the evidence is the tool call, the commit or the run itself.
+      for (const start of by === "edit" || by === "child" ? ["startup", "resume"] : ["startup"]) {
+        const [summary] = await ignoredRun({ before: start === "resume" ? [] : [LOCAL], start, reply: start === "resume" ? { test_files: [], red: [], exit: 1 } : reply, ...how });
+        assert.match(summary, /^TSP summary \(partly verified\)/, `${file} by ${by} ${start}`);
+        assert.ok(summary.split("\n").includes(`- not verified by redcheck: ${file} (redcheck did not name it)`), summary);
+      }
+    }
+  }
+});
+
+test("helpers, fixtures, data and tests from before the session are not reported as unnamed", async () => {
+  const files = ["tests/conftest.py", "tests/helpers.py", "tests/data.json", "tests/fixtures/test_data.py", "testdata/x_test.go", "node_modules/a/b.test.js", "api.spec.yaml"];
+  const [summary] = await ignoredRun({
+    before: ["tests/test_before.py"],
+    reply: { test_files: [], red: [], exit: 1 },
+    during: (g) => files.forEach((file) => g.write(g.repo, file, "x\n")),
+  });
+  assert.match(summary, /^TSP summary \(verified\)/);
 });
 
 test("an old redcheck says to update", async () => {
