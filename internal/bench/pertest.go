@@ -992,19 +992,26 @@ type Uncollected struct {
 func pytestUncollected(out string) []Uncollected {
 	reasons := map[string]string{}
 	current := ""
+	capture := false
 	for _, raw := range strings.Split(out, "\n") {
 		line := strings.TrimRight(raw, "\r")
+		trimmed := strings.TrimSpace(line)
 		if at := strings.Index(line, "ERROR collecting "); at >= 0 {
 			current = cleanPytestPath(line[at+len("ERROR collecting "):])
+			capture = true
 			continue
 		}
-		if current == "" {
+		if isPytestSectionLine(trimmed) {
+			current = ""
+			capture = false
 			continue
 		}
-		trimmed := strings.TrimLeft(line, " \t")
+		if !capture || current == "" {
+			continue
+		}
 		if strings.HasPrefix(trimmed, "E ") {
 			if reason := strings.TrimSpace(strings.TrimPrefix(trimmed, "E")); reason != "" {
-				reasons[current] = reason
+				reasons[current] = capPytestReason(reason)
 			}
 		}
 	}
@@ -1025,9 +1032,11 @@ func pytestUncollected(out string) []Uncollected {
 			continue
 		}
 		seen[file] = true
+		// The file's own collection section carries the whole exception line; pytest's short-summary line can
+		// be truncated, so it is only the fallback when no section reason was read.
 		reason = strings.TrimSpace(reason)
-		if reason == "" {
-			reason = reasonForPytestFile(file, reasons)
+		if sectionReason := reasonForPytestFile(file, reasons); sectionReason != "" {
+			reason = sectionReason
 		}
 		if reason == "" {
 			reason = "pytest reported a collection error"
@@ -1035,6 +1044,26 @@ func pytestUncollected(out string) []Uncollected {
 		result = append(result, Uncollected{File: file, Reason: reason})
 	}
 	return result
+}
+
+// isPytestSectionLine reports whether a trimmed line is a pytest section banner or subsection heading,
+// which ends the collection block currently being read.
+func isPytestSectionLine(trimmed string) bool {
+	if strings.HasPrefix(trimmed, "===") && strings.HasSuffix(trimmed, "===") {
+		return true
+	}
+	return strings.HasPrefix(trimmed, "___") && strings.HasSuffix(trimmed, "___")
+}
+
+// maxPytestReason caps one exception line while keeping ordinary exception messages whole.
+const maxPytestReason = 1000
+
+func capPytestReason(reason string) string {
+	r := []rune(reason)
+	if len(r) <= maxPytestReason {
+		return reason
+	}
+	return strings.TrimSpace(string(r[:maxPytestReason-3])) + "..."
 }
 
 // cleanPytestPath is a file path pytest printed in a heading or summary, without decoration.

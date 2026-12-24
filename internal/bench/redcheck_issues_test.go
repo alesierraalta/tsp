@@ -341,8 +341,8 @@ func TestPythonImportOfNewNameIsNewCode(t *testing.T) {
 	if want := []string{"_decode_all"}; !reflect.DeepEqual(rep.NewCode, want) {
 		t.Fatalf("new code = %v, want %v (uncollected=%+v)", rep.NewCode, want, rep.Uncollected)
 	}
-	if len(rep.Uncollected) != 0 {
-		t.Fatalf("new-code import stayed uncollected: %+v", rep.Uncollected)
+	if len(rep.Uncollected) != 1 || rep.Uncollected[0].File != "tests/test_pipeline.py" || !strings.HasPrefix(rep.Uncollected[0].Reason, "ImportError: cannot import name '_decode_all'") {
+		t.Fatalf("uncollected = %+v, want the new-import file with its own reason", rep.Uncollected)
 	}
 }
 
@@ -363,8 +363,8 @@ func TestPythonImportOfNewModuleIsNewCode(t *testing.T) {
 	if want := []string{"app.newmod"}; !reflect.DeepEqual(rep.NewCode, want) {
 		t.Fatalf("new code = %v, want %v (uncollected=%+v)", rep.NewCode, want, rep.Uncollected)
 	}
-	if len(rep.Uncollected) != 0 {
-		t.Fatalf("new-code module stayed uncollected: %+v", rep.Uncollected)
+	if len(rep.Uncollected) != 1 || rep.Uncollected[0].File != "tests/test_newmod.py" || !strings.HasPrefix(rep.Uncollected[0].Reason, "ModuleNotFoundError: No module named 'app.newmod'") {
+		t.Fatalf("uncollected = %+v, want the new-module file with its own reason", rep.Uncollected)
 	}
 }
 
@@ -426,5 +426,71 @@ func TestInferredGroupsJudgeEachRunnerAndNameTheRest(t *testing.T) {
 	}
 	if !strings.Contains(rep.Uncollected[0].Reason, ".sh") && !strings.Contains(strings.ToLower(rep.Uncollected[0].Reason), "runner") {
 		t.Fatalf("shell reason = %q, want a useful reason", rep.Uncollected[0].Reason)
+	}
+}
+
+// The real pytest output of the mixed run: the file's reason is its own ImportError from its ERROR collecting
+// section, never assertion text another failing test printed later in the run.
+func TestPytestUncollectedReadsOwnSectionReasonInMixedRun(t *testing.T) {
+	body, err := os.ReadFile(filepath.Join("testdata", "pytest-mixed-collection.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := pytestUncollected(string(body))
+	want := []Uncollected{{
+		File:   "tests/test_pipeline_parallel.py",
+		Reason: "ImportError: cannot import name '_decode_all' from 'app.pipeline' (/repo/app/pipeline.py)",
+	}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("uncollected = %+v, want %+v", got, want)
+	}
+}
+
+// A full exception line from the ERROR collecting section wins over pytest's truncated short-summary line.
+func TestPytestUncollectedKeepsFullSectionReasonOverSummary(t *testing.T) {
+	out := "==================================== ERRORS ====================================\n" +
+		"________________ ERROR collecting tests/test_x.py ________________\n" +
+		"Traceback:\n" +
+		"E   FileNotFoundError: [Errno 2] No such file or directory: '/repo/missing/fixture.json'\n" +
+		"=========================== short test summary info ============================\n" +
+		"ERROR tests/test_x.py - FileNotFoundError: [Errno 2] No su...\n"
+	got := pytestUncollected(out)
+	want := []Uncollected{{
+		File:   "tests/test_x.py",
+		Reason: "FileNotFoundError: [Errno 2] No such file or directory: '/repo/missing/fixture.json'",
+	}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("uncollected = %+v, want %+v", got, want)
+	}
+}
+
+// A new import in the mixed run is classified into new_code while its file stays uncollected with its own
+// reason, so no reader can take the file for judged.
+func TestMixedRunClassifiesNewImportAndKeepsItUncollected(t *testing.T) {
+	dir := redCheckRepo(t)
+	writeFile(t, dir, "app/__init__.py", "")
+	writeFile(t, dir, "app/pipeline.py", "def existing():\n    return 1\n")
+	commitAll(t, dir, "base app")
+	site := filepath.Join(t.TempDir(), "pytest-site")
+	writeFakePytestSite(t, site)
+	t.Setenv("PYTHONPATH", site)
+	writeFile(t, dir, "app/pipeline.py", "def existing():\n    return 1\n\ndef _decode_all():\n    return []\n")
+	writeFile(t, dir, "test_good.py", "def test_red():\n    assert False\n")
+	writeFile(t, dir, "tests/test_pipeline.py", "from app.pipeline import _decode_all\n\ndef test_decode_all():\n    assert _decode_all() == []\n")
+	rep, err := RedCheck(dir, "", 30*time.Second)
+	if err != nil {
+		t.Fatalf("RedCheck: %v", err)
+	}
+	if want := []string{"test_good.py::test_red"}; !reflect.DeepEqual(rep.Red, want) {
+		t.Fatalf("red = %v, want %v", rep.Red, want)
+	}
+	if want := []string{"_decode_all"}; !reflect.DeepEqual(rep.NewCode, want) {
+		t.Fatalf("new code = %v, want %v", rep.NewCode, want)
+	}
+	if len(rep.Uncollected) != 1 || rep.Uncollected[0].File != "tests/test_pipeline.py" {
+		t.Fatalf("uncollected = %+v, want the new-import file", rep.Uncollected)
+	}
+	if !strings.HasPrefix(rep.Uncollected[0].Reason, "ImportError: cannot import name '_decode_all'") {
+		t.Fatalf("reason = %q, want its own ImportError", rep.Uncollected[0].Reason)
 	}
 }

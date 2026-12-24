@@ -124,10 +124,9 @@ func redCheckDetailWithRunner(dir, suite, runner, rev string, agentFiles []strin
 		return rep, before, after, out, err
 	}
 	rep.Uncollected = pytestUncollected(out)
-	if newCode, kept := pythonNewCode(root, rep.Uncollected); len(newCode) > 0 {
+	if newCode := pythonNewCode(root, rep.Uncollected); len(newCode) > 0 {
 		rep.NewCode = append(rep.NewCode, newCode...)
 		sort.Strings(rep.NewCode)
-		rep.Uncollected = kept
 	}
 	// Without one outcome per test name (a build failure, a runner the parser cannot read) nothing is known about
 	// any single test, and a failed build must never read as a red witness.
@@ -167,7 +166,7 @@ func redCheckInferred(rep RedCheckReport, head, root string, files []string, run
 		out = gOut
 		groupRep := RedCheckReport{Suite: group.suite, TestFiles: files}
 		groupRep.Uncollected = pytestUncollected(gOut)
-		groupRep.NewCode, groupRep.Uncollected = pythonNewCode(root, groupRep.Uncollected)
+		groupRep.NewCode = pythonNewCode(root, groupRep.Uncollected)
 		witnessSuite := scopedGoSuite(root, group.suite, group.files)
 		if _, wholeSuite := gAfter["suite"]; len(gAfter) == 0 || (len(gAfter) == 1 && wholeSuite) {
 			if len(groupRep.NewCode) == 0 {
@@ -925,22 +924,19 @@ var (
 	pythonMissingNameRe   = regexp.MustCompile(`cannot import name ['"]([^'"]+)['"] from (?:partially initialized module )?['"]([^'"]+)['"]`)
 )
 
-// pythonNewCode turns the uncollected collection errors that name code the working tree defines into new_code,
-// leaving every other import failure uncollected.
-func pythonNewCode(root string, uncollected []Uncollected) (targets []string, kept []Uncollected) {
+// pythonNewCode names the missing names and modules in uncollected Python collection errors that the
+// working tree defines. The files stay in uncollected with their own reason so no reader can mistake them
+// for tested files, while new_code says why the base tree could not judge them.
+func pythonNewCode(root string, uncollected []Uncollected) (targets []string) {
 	seen := map[string]bool{}
 	for _, u := range uncollected {
-		if target := pythonNewCodeTarget(root, u.Reason); target != "" {
-			if !seen[target] {
-				seen[target] = true
-				targets = append(targets, target)
-			}
-			continue
+		if target := pythonNewCodeTarget(root, u.Reason); target != "" && !seen[target] {
+			seen[target] = true
+			targets = append(targets, target)
 		}
-		kept = append(kept, u)
 	}
 	sort.Strings(targets)
-	return targets, kept
+	return targets
 }
 
 func pythonNewCodeTarget(root, reason string) string {
