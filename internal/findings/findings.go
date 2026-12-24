@@ -319,6 +319,11 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 		if count, e := git(top, "rev-list", "--count", base+".."+start); e == nil && count == "0" {
 			return failure(fmt.Errorf("--since %s has no commits before HEAD", since))
 		}
+		if open(r.Loop) {
+			if openBase := roundBase(r.Loop, start); commit != openBase {
+				return failure(fmt.Errorf("--since %s is not the base of the open TSP round %s: record without --since", since, openBase))
+			}
+		}
 	} else if r.Loop == nil || len(r.Loop.Rounds) == 0 {
 		// The round is the change its commit made: a new loop judges that commit against its parent, and a later
 		// round judges the commits after the one it ended on. Several commits at once would hide all but one.

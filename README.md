@@ -1054,7 +1054,8 @@ on the model's judgement. Run it after `tsp findings record`:
 - exit 2: no round is recorded, the working tree has uncommitted changes (commit them, then record
   or ask `next` again), the commit changed while `next` judged it (ask again), the commits a round
   recorded are gone (amended, rebased or pruned; the next record starts a new loop), a `--since`
-  revision is not a commit, is not an ancestor of `HEAD`, or has no commits before `HEAD`, or a registry cannot be read.
+  revision is not a commit, is not an ancestor of `HEAD`, has no commits before `HEAD`, or does not
+  name the open round's base (record without `--since`), or a registry cannot be read.
 
 `--json` prints the same answer as one object (`next`, `round`, `max_rounds`, `reason`, `review`,
 `items`, `scope`, `rounds`, `message`, `notes`, `tree`, `lines`, and `classes` when a record declared
@@ -1070,7 +1071,10 @@ that refusal produces one warning in the UI and one commit request to the agent;
 a second dirty refusal stops the loop and names the paths that are still uncommitted. `next` refuses to judge a tree that changed or a commit that
 moved while it ran. Round one records `HEAD` against its parent;
 `tsp findings record --since <rev>` names another base when a round starts elsewhere: that commit
-itself, stored as its id, recording `<rev>..HEAD` as one round. Every later round is judged against the commit it was asked to attack, so a
+itself, stored as its id, recording `<rev>..HEAD` as one round. An open round's base is fixed: a
+`--since` that does not name it is refused before any suite runs, naming that base, and the round is
+recorded without `--since`; a new loop, a closed loop and one whose commits are gone still accept
+`--since`. Every later round is judged against the commit it was asked to attack, so a
 fix that was committed is the round, and a source change committed after that round owes another
 focused round. Recording again never moves a round: a fix recorded before `next` was asked still owes
 its focused round, and source committed together with a later round's own tests is source that round
