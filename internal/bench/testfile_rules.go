@@ -98,6 +98,9 @@ func isDefaultPytestFileName(base string) bool {
 // IsTestFile reports whether a repository-relative path is itself a test file.
 func IsTestFile(rel string) bool { return isTestFile(rel) }
 
+// IsTestFileIn applies IsTestFile with the repository's pytest python_files setting.
+func IsTestFileIn(root, rel string) bool { return isTestFileIn(root, rel) }
+
 // isTestFileIn applies the path rule with the repository's pytest configuration: a Python helper under a
 // test directory stays a test when python_files names it, and stays a test when that setting exists in a
 // form we do not parse (keeping a real test is safer than dropping it).
@@ -207,6 +210,10 @@ func underTestDir(rel string) bool {
 	}
 	return false
 }
+
+// IsTestAreaFile reports whether a repository-relative path belongs to a test area and must be staged
+// or refused as tests, including support documents and fixtures that are not themselves tests.
+func IsTestAreaFile(rel string) bool { return isTestAreaFile(rel) }
 
 func realTestFiles(root string, files []string) []string {
 	var out []string

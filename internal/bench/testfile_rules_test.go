@@ -29,6 +29,7 @@ func TestIsTestFileInvertedRule(t *testing.T) {
 		{"tests/test_a.py", true},
 		{"tests/a_test.py", true},
 		{"tests/helpers.py", false},
+		{"tests/conftest.py", false},
 		{"tests/README.md", false},
 		{"tests/fixtures/data.py", false},
 		{"tests/fixtures/run.sh", false},

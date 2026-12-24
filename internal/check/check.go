@@ -606,7 +606,7 @@ func scopedVerdict(cwd, root string, changed, all, deleted []string, d Deps) Res
 	for _, p := range all {
 		// The rule is the bench's, not a copy: this file already depends on internal/bench for
 		// RedCheck, and a second definition would let the two answers drift apart.
-		if bench.IsTestFile(p) && !deletedSet[filepath.ToSlash(filepath.Clean(p))] {
+		if bench.IsTestFileIn(root, p) && !deletedSet[filepath.ToSlash(filepath.Clean(p))] {
 			tests = append(tests, p)
 		}
 	}

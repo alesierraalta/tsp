@@ -537,7 +537,7 @@ func cargoInlineFailure(root, suite string, timeout time.Duration) error {
 		return nil
 	}
 	_, out := runCapture(root, argv, timeout)
-	if name, sawFile := cargoUnsupportedName(out); name != "" {
+	if name, sawFile := cargoUnsupportedName(root, out); name != "" {
 		return fmt.Errorf("%s: inline Rust unit tests are not supported; move the test to tests/", name)
 	} else if sawFile {
 		return nil
@@ -550,7 +550,7 @@ func cargoInlineFailure(root, suite string, timeout time.Duration) error {
 
 // cargoUnsupportedName names the first failing test Cargo ran from a file that is not a file-scoped witness.
 // sawFile reports whether Cargo named any file at all: --quiet hides the headings.
-func cargoUnsupportedName(out string) (name string, sawFile bool) {
+func cargoUnsupportedName(root, out string) (name string, sawFile bool) {
 	unsupported := false
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
@@ -559,7 +559,7 @@ func cargoUnsupportedName(out string) (name string, sawFile bool) {
 			if file == "unittests" {
 				file = fields[2]
 			}
-			unsupported, sawFile = !isTestFile(file), true
+			unsupported, sawFile = !isTestFileIn(root, file), true
 		}
 		if m := cargoLine.FindStringSubmatch(strings.TrimSpace(line)); unsupported && m != nil && m[2] == "FAILED" {
 			return m[1], true
