@@ -553,7 +553,27 @@ func runSuite(top, suite string, timeout time.Duration) suiteRun {
 	// parsed per-test report makes that exit code judgeable.
 	argv, _ := hookcmd.ShellWords(suite)
 	cargoFailure := code == 101 && len(argv) > 1 && argv[0] == "cargo" && argv[1] == "test"
-	return suiteRun{suite: suite, tests: tests, failed: err != nil || whole || len(tests) == 0 || code < 0 || (code > 1 && !cargoFailure), code: code, cause: refusalCause(err)}
+	failed := err != nil || whole || len(tests) == 0 || code < 0 || (code > 1 && !cargoFailure)
+	cause := refusalCause(err)
+	if cause == "" && code != 0 && allNamedTestsPassed(tests) {
+		failed = true
+		cause = fmt.Sprintf("the suite exited %d although every named test passed", code)
+	}
+	return suiteRun{suite: suite, tests: tests, failed: failed, code: code, cause: cause}
+}
+
+// allNamedTestsPassed reports a run whose report named outcomes and every one passed: a non-zero exit then
+// came from outside the tests (TestMain, a hook or teardown), so the run cannot settle them as green.
+func allNamedTestsPassed(tests map[string]bool) bool {
+	if len(tests) == 0 {
+		return false
+	}
+	for _, passed := range tests {
+		if !passed {
+			return false
+		}
+	}
+	return true
 }
 
 // unjudgedSuffix names why a finding could not be judged, and nothing for one that was: a run refused before it

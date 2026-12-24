@@ -312,10 +312,13 @@ func threeWayMatchesHeadCtx(ctx context.Context, top string, rec CoverageEntry, 
 	return merged.String() == curHead
 }
 
-func uncommittedWith(top string, runGit covGitFunc) ([]string, []string) {
+func uncommittedWith(top string, runGit covGitFunc) ([]string, []string, error) {
 	out, err := runGit(top, "-c", "core.quotepath=false", "status", "--porcelain=v2", "-z", "--untracked-files=all", "--no-renames")
-	if err != nil || out == "" {
-		return []string{}, []string{}
+	if err != nil {
+		return []string{}, []string{}, fmt.Errorf("could not read uncommitted changes: %w", err)
+	}
+	if out == "" {
+		return []string{}, []string{}, nil
 	}
 	changes := gate.ParsePorcelainChanges(out)
 	subSet := map[string]bool{}
@@ -330,11 +333,11 @@ func uncommittedWith(top string, runGit covGitFunc) ([]string, []string) {
 			seen[p] = true
 		}
 	}
-	return sortedEntryKeys(seen), sortedEntryKeys(subSet)
+	return sortedEntryKeys(seen), sortedEntryKeys(subSet), nil
 }
 
 func uncommittedProdFilesWith(top string, runGit covGitFunc) []string {
-	files, _ := uncommittedWith(top, runGit)
+	files, _, _ := uncommittedWith(top, runGit)
 	return files
 }
 
@@ -565,8 +568,11 @@ func coverageForRefCtx(ctx context.Context, dir, branch, commitRef, explicitBase
 	}
 	top = strings.TrimSpace(top)
 	if isHead {
-		var uncommittedSubs []string
-		ans.UncommittedFiles, uncommittedSubs = uncommittedWith(top, runGit)
+		files, uncommittedSubs, err := uncommittedWith(top, runGit)
+		if err != nil {
+			return setUnknown(err.Error(), "fix the git error and run `"+coverageCommand(dir)+"` again")
+		}
+		ans.UncommittedFiles = files
 		ans.Submodules = append(ans.Submodules, uncommittedSubs...)
 	}
 
