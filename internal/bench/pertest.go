@@ -858,12 +858,13 @@ func shadowedPytestReport(dir, suite, declared string) string {
 
 // readsPytestReport reports whether a run's output is read as pytest's report from a python that imports pytest from
 // the tree root: the runner the caller declared, or the built-in `-m pytest`, which puts the tree root first on
-// sys.path. The bare `pytest` console script is neither — python puts the script's own directory first — so its
-// output is read as pytest's report without the guard (#660 item 2, R3).
+// sys.path. A bare `pytest` console script takes the guard only when its shebang names the interpreter whose run
+// gets the tree roots on PYTHONPATH; otherwise python puts only the script's own directory first, so its output is
+// read without the guard (#660 item 2, R3, #696).
 func readsPytestReport(suite, declared string) bool {
 	fields, err := hookcmd.ShellWords(suite)
 	if err == nil && len(fields) > 0 && fields[0] == "pytest" {
-		return false
+		return pytestConsoleInterpreter() != ""
 	}
 	if strings.Join(strings.Fields(declared), " ") == "pytest" {
 		return true

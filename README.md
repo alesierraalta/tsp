@@ -1314,13 +1314,23 @@ copy's own import roots first on `PYTHONPATH` — the tree root, every `src` dir
 every `pyproject.toml`, `setup.py` or `setup.cfg` the tree declares, at any depth — and its packages are the names
 the tops of those roots expose: a package with an `__init__.py`, a PEP 420 namespace directory, or a module beside a
 root, never a `types.py` inside one of them, never a test tree, and never a name python already owns as a standard
-module. A src layout installed editable from the checkout
+module. The roots are prepended in path order, so when two subtrees expose the same top-level name the earlier path
+wins; the choice stays inside the judged tree rather than the environment. A src layout installed editable from the
+checkout
 is therefore judged on the copy's code. What no ordering settles is still checked: before the suite runs, each of
 those names is resolved with the interpreter the suite runs, and one that resolves outside the copy — a PEP 660
 finder another distribution installed, a namespace portion another checkout contributes — makes the change
-unjudgeable with the foreign path named. Never a verdict computed from code the tree does not hold. A wrapper suite
-such as `uv run pytest`, or `uv run python -m pytest`, is not probed: the interpreter and the environment it builds
-are the wrapper's. A repository with no environment is judged by `python3`, and an import that interpreter cannot
+unjudgeable with the foreign path named. A PEP 420 namespace directory merges with every same-named directory on the
+interpreter's `sys.path`, so an unrelated same-named directory on an inherited `PYTHONPATH` also appears as an
+outside namespace portion and makes the change unjudgeable, even if that directory holds no code the tree imports.
+The probe makes no claim when it cannot start, exits non-zero, times out, or prints an unparseable answer; the suite
+then runs unprobed rather than being refused, so the check covers only a probe that completes normally. Never a
+verdict computed from code the tree does not hold. A bare `pytest` console script gets the `PYTHONPATH` prepend and
+the probe when the script PATH resolves has a shebang naming a python interpreter (an absolute interpreter path or a
+simple `/usr/bin/env python3`), because the suite and probe then share that interpreter. A `pytest` script without
+such a shebang, or a wrapper suite such as `uv run pytest`, `uv run python -m pytest`, or any other wrapper, is not
+probed and gets no prepend: the interpreter and the environment it builds are the wrapper's. A repository with no
+environment is judged by `python3`, and an import that interpreter cannot
 perform is answered as `the judged copy has no environment of its own` with the remedy (`--suite`, for example
 `uv run pytest`) instead of the bare `ImportError`. A test file pytest cannot import is reported as `could not collect: <file> (<reason>)`
 and is never counted as a witness; the tests that did collect are still judged. When `package.json`'s `scripts.test` starts with
@@ -1356,9 +1366,12 @@ module in place of pytest or its internals, so a tree whose root holds a shadowi
 command runs: `python3 -m pytest` puts the working directory first on `sys.path`, and a wrapper's pytest and the
 tests it collects import from that same root. The guard follows the report rather than the spelling, so every run
 whose output is read as pytest's from that root takes it — the built-in `-m pytest` and a declared
-`--suite-runner pytest` wrapper alike. The bare `pytest` console script is read as the report without the guard:
-python puts the script's own directory, not the tree root, first on `sys.path`, so the tree's module never stands in
-for it, and its own words run as written, a repeated `--suite-runner pytest` included. A `pytest` or `_pytest`
+`--suite-runner pytest` wrapper alike. The bare `pytest` console script whose resolved shebang names a Python
+interpreter also takes the guard when tsp puts the tree's roots on `PYTHONPATH`: the script's own directory is still
+first on `sys.path`, but the tree root follows on `PYTHONPATH` and could stand in for the runner. A bare `pytest`
+script whose interpreter tsp cannot name gets no prepend and is read as the report without the guard: python puts
+only the script's own directory, not the tree root, first on `sys.path`, so the tree's module never stands in for it,
+and its own words run as written, a repeated `--suite-runner pytest` included. A `pytest` or `_pytest`
 entry is refused in every form CPython's finder resolves for that name — the source module (`pytest.py`),
 sourceless bytecode (`pytest.pyc`), an extension module
 (`pytest.so`, `pytest.pyd`, and a build's tagged forms such as `pytest.cpython-314-x86_64-linux-gnu.so` or

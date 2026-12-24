@@ -1,6 +1,7 @@
 package bench
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -233,10 +234,11 @@ func pythonRunEnv(env []string, dir string) []string {
 	return append(out, "PYTHONPATH="+strings.Join(entries, string(os.PathListSeparator)))
 }
 
-// pythonModuleInterpreter is the interpreter of a `python -m pytest` suite: python resolves the module from its own
-// sys.path, so that interpreter's resolution is the run's, and it is the one tsp makes and verifies. A wrapper suits
-// the command as well — `uv run pytest`, and `uv run python -m pytest`, whose python is the wrapper's to choose —
-// and the environment such a wrapper builds is its own business, so no interpreter is claimed for it (#690 review).
+// pythonModuleInterpreter is the interpreter of a `python -m pytest` suite or a bare `pytest` console script:
+// python resolves the module from its own sys.path, so that interpreter's resolution is the run's, and it is the one
+// tsp makes and verifies. A bare `pytest` names its interpreter in the resolved script's shebang when that is a
+// python interpreter; a script with no reliable shebang, or a wrapper such as `uv run pytest`, claims none, because
+// the wrapper chooses the python and the environment it builds (#690 review, #696).
 func pythonModuleInterpreter(suite string) string {
 	words, err := hookcmd.ShellWords(suite)
 	if err != nil {
@@ -247,6 +249,12 @@ func pythonModuleInterpreter(suite string) string {
 
 // pythonModuleInterpreterWords is pythonModuleInterpreter over words already split.
 func pythonModuleInterpreterWords(words []string) string {
+	if len(words) == 0 {
+		return ""
+	}
+	if words[0] == "pytest" {
+		return pytestConsoleInterpreter()
+	}
 	if len(words) < 2 || !pythonProbeInterpreter(words[0]) {
 		return ""
 	}
@@ -261,6 +269,44 @@ func pythonModuleInterpreterWords(words []string) string {
 		return words[0]
 	}
 	return ""
+}
+
+// pytestConsoleInterpreter reads the python interpreter named by the shebang of the `pytest` script PATH resolves.
+// A direct absolute python path or a simple `#!/usr/bin/env python3` is reliable; a script without a shebang or with
+// an interpreter tsp cannot name stays unprobed rather than guessing (#696).
+func pytestConsoleInterpreter() string {
+	path, err := exec.LookPath("pytest")
+	if err != nil {
+		return ""
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	line, err := bufio.NewReader(file).ReadString('\n')
+	if (err != nil && line == "") || !strings.HasPrefix(line, "#!") {
+		return ""
+	}
+	fields := strings.Fields(strings.TrimSpace(line[2:]))
+	if len(fields) == 0 {
+		return ""
+	}
+	interpreter := fields[0]
+	if filepath.Base(interpreter) == "env" {
+		rest := fields[1:]
+		if len(rest) > 0 && rest[0] == "-S" {
+			rest = rest[1:]
+		}
+		if len(rest) == 0 || !pythonInterpreter(rest[0]) {
+			return ""
+		}
+		return rest[0]
+	}
+	if !filepath.IsAbs(interpreter) || !pythonInterpreter(filepath.Base(interpreter)) {
+		return ""
+	}
+	return interpreter
 }
 
 // pythonProbeInterpreter reports whether word names an interpreter a probe may run: its bare name, resolved by PATH
