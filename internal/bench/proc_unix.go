@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -22,6 +23,10 @@ var procRoot = "/proc"
 // inherits the outer mark, and with a shared name the inner one would replace it, so the outer run's kill would
 // miss everything the inner run started.
 const runMarkPrefix = "TSP_RUN_"
+
+// boundRunMarks records the mark boundProcessTree added to a command, so cleanup uses only the run's own mark
+// and never a mark inherited from an enclosing run (#838).
+var boundRunMarks sync.Map // map[*exec.Cmd]string
 
 // runMarkEntry is the environment entry that carries a run's mark.
 func runMarkEntry(mark string) string { return runMarkPrefix + mark + "=1" }
@@ -45,6 +50,7 @@ func boundProcessTree(cmd *exec.Cmd) {
 		cmd.Env = os.Environ()
 	}
 	cmd.Env = append(cmd.Env, runMarkEntry(mark))
+	boundRunMarks.Store(cmd, mark)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		below := append(descendants(cmd.Process.Pid), markedProcesses(mark)...)
@@ -66,12 +72,15 @@ func runBounded(cmd *exec.Cmd) error {
 	return commandOutcome(cmd, err)
 }
 
-// killMarkedProcesses kills every process still carrying the run's mark.
+// killMarkedProcesses kills every process still carrying the run's own mark.
 func killMarkedProcesses(cmd *exec.Cmd) {
-	if mark := runMarkOf(cmd); mark != "" {
-		for _, pid := range markedProcesses(mark) {
-			_ = syscall.Kill(pid, syscall.SIGKILL)
-		}
+	mark := runMarkOf(cmd)
+	boundRunMarks.Delete(cmd)
+	if mark == "" {
+		return
+	}
+	for _, pid := range markedProcesses(mark) {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
 	}
 }
 
@@ -82,6 +91,7 @@ func killMarkedProcesses(cmd *exec.Cmd) {
 // goroutine, and never fails the run.
 func runBoundedMeasured(cmd *exec.Cmd) (RunResources, error) {
 	if err := cmd.Start(); err != nil {
+		boundRunMarks.Delete(cmd)
 		return RunResources{}, commandOutcome(cmd, err)
 	}
 	sampler := startResourceSampler(cmd)
@@ -91,15 +101,14 @@ func runBoundedMeasured(cmd *exec.Cmd) (RunResources, error) {
 	return sampler.resources(cmd), commandOutcome(cmd, err)
 }
 
-// runMarkOf reads the mark boundProcessTree gave the command: the last one, since a run started inside another
-// run inherits the outer mark first and appends its own.
+// runMarkOf reads the mark boundProcessTree gave the command. A command that was never bounded has no mark of
+// its own, even when its environment inherited an enclosing run's mark (#838).
 func runMarkOf(cmd *exec.Cmd) string {
-	for i := len(cmd.Env) - 1; i >= 0; i-- {
-		if name, ok := strings.CutSuffix(cmd.Env[i], "=1"); ok && strings.HasPrefix(name, runMarkPrefix) {
-			return strings.TrimPrefix(name, runMarkPrefix)
-		}
+	mark, _ := boundRunMarks.Load(cmd)
+	if mark == nil {
+		return ""
 	}
-	return ""
+	return mark.(string)
 }
 
 // newRunMark returns a value no other run shares, so concurrent runs never kill each other's processes.
