@@ -308,6 +308,9 @@ func syncHost(host Host, binPath string, opts Options, installationState *state.
 	if err != nil {
 		return report, err
 	}
+	if !opts.Force {
+		actions = withoutBlockedExtensionUpdates(actions, components)
+	}
 	payloads := payloadsForHost(host, components, files)
 	if !opts.DryRun {
 		report.stateChanged = adoptHost(installationState, host, components)
@@ -316,7 +319,35 @@ func syncHost(host Host, binPath string, opts Options, installationState *state.
 			report.stateChanged = true
 		}
 	}
+	extensionComponents := make(map[string]bool)
+	for _, component := range components {
+		if component.Kind == manifest.KindExtension {
+			extensionComponents[component.ID] = true
+		}
+	}
+	extensionGroups := make(map[string][]Action)
 	for _, action := range actions {
+		if extensionComponents[action.Component] {
+			extensionGroups[action.Component] = append(extensionGroups[action.Component], action)
+		}
+	}
+	handledExtensions := make(map[string]bool)
+	for _, action := range actions {
+		if extensionComponents[action.Component] {
+			if handledExtensions[action.Component] {
+				continue
+			}
+			handledExtensions[action.Component] = true
+			group := extensionGroups[action.Component]
+			for _, grouped := range group {
+				report.Actions = append(report.Actions, grouped)
+				report.Counts[grouped.Class]++
+			}
+			if err := executeExtensionActions(group, host, opts, payloads, installationState, backups, &report); err != nil {
+				return report, err
+			}
+			continue
+		}
 		report.Actions = append(report.Actions, action)
 		report.Counts[action.Class]++
 		if err := executeAction(action, host, binPath, opts, settings, raw, payloads, installationState, backups, &report); err != nil {
@@ -324,6 +355,34 @@ func syncHost(host Host, binPath string, opts Options, installationState *state.
 		}
 	}
 	return report, nil
+}
+
+// withoutBlockedExtensionUpdates leaves every file of an extension component on its installed version when one of
+// its files is modified and would be skipped without --force, so a mixed, potentially unloadable set is never written.
+func withoutBlockedExtensionUpdates(actions []Action, components []manifest.Component) []Action {
+	extensions := make(map[string]bool)
+	for _, component := range components {
+		if component.Kind == manifest.KindExtension {
+			extensions[component.ID] = true
+		}
+	}
+	blocked := make(map[string]bool)
+	for _, action := range actions {
+		if action.Class == ActionModified && extensions[action.Component] {
+			blocked[action.Component] = true
+		}
+	}
+	if len(blocked) == 0 {
+		return actions
+	}
+	kept := make([]Action, 0, len(actions))
+	for _, action := range actions {
+		if blocked[action.Component] && (action.Class == ActionCreate || action.Class == ActionUpdate) {
+			continue
+		}
+		kept = append(kept, action)
+	}
+	return kept
 }
 
 func executeAction(action Action, host Host, binPath string, opts Options, settings map[string]any, raw []byte, payloads map[string]manifest.File, installationState *state.State, backups *backupStore, report *HostReport) error {

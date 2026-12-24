@@ -1,10 +1,8 @@
 package sync
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -46,6 +44,9 @@ type UninstallAction struct {
 	// Backup marks a removal that must snapshot the file first because the disk copy
 	// differs from what state recorded.
 	Backup bool
+	// pruneDir is the Pi extension's own tpp directory when this removal may prune
+	// empty directories inside it. Unexported: cleanup metadata, never part of the report.
+	pruneDir string
 }
 
 // UninstallReport says what an uninstall did, or would do under DryRun.
@@ -143,6 +144,9 @@ func planUninstall(st *state.State, components []manifest.Component, files map[s
 				plan.blocked = append(plan.blocked, path)
 			}
 			action.Host = name
+			if action.Class == UninstallRemove {
+				action.pruneDir = piExtensionPruneDir(host, path)
+			}
 			plan.report.Actions = append(plan.report.Actions, action)
 		}
 		if hostState.Hook != nil && hostState.Hook.Wired {
@@ -155,15 +159,13 @@ func planUninstall(st *state.State, components []manifest.Component, files map[s
 	}
 	if home := homeOf(opts.ConfigDir); home != "" {
 		if _, recorded := st.Hosts["pi"]; !recorded {
-			action, blocked, err := classifyUnrecordedExtension(home, opts)
+			actions, blocked, err := classifyUnrecordedExtension(home, opts)
 			if err != nil {
 				return plan, err
 			}
-			if action != nil {
-				if blocked {
-					plan.blocked = append(plan.blocked, action.Path)
-				}
-				plan.report.Actions = append(plan.report.Actions, *action)
+			if len(actions) > 0 {
+				plan.blocked = append(plan.blocked, blocked...)
+				plan.report.Actions = append(plan.report.Actions, actions...)
 			}
 		}
 	}
@@ -263,35 +265,100 @@ func homeOf(configDir string) string {
 	return filepath.Dir(configDir)
 }
 
-// classifyUnrecordedExtension handles the Pi extension state never recorded, as an install from
-// before state tracking leaves: it is TSP's when it matches a shipped copy, and it refuses
-// without --force when it differs, exactly as a recorded modified asset does.
-func classifyUnrecordedExtension(home string, opts UninstallOptions) (*UninstallAction, bool, error) {
-	path := filepath.Join(home, ".pi", "agent", "extensions", "tpp", "index.ts")
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, false, nil
-	}
+// classifyUnrecordedExtension handles a Pi extension state never recorded, as an install from
+// before state tracking leaves: each shipped file present is TSP's when it matches its shipped
+// copy, and it refuses without --force when it differs, exactly as a recorded modified asset does.
+func classifyUnrecordedExtension(home string, opts UninstallOptions) ([]UninstallAction, []string, error) {
+	files, err := manifest.ComponentFiles("tpp")
 	if err != nil {
-		return nil, false, fmt.Errorf("read pi extension %s: %w", path, err)
+		return nil, nil, err
 	}
-	shipped, err := fs.ReadFile(assets.Hosts(), "pi/tsp.ts")
-	if err != nil {
-		return nil, false, err
+	dir := filepath.Join(home, ".pi", "agent", "extensions", "tpp")
+	var actions []UninstallAction
+	var blocked []string
+	for _, file := range files {
+		path := filepath.Join(dir, filepath.FromSlash(file.Rel))
+		data, err := os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("read pi extension %s: %w", path, err)
+		}
+		action := UninstallAction{Class: UninstallRemove, Host: "pi", Path: path, pruneDir: dir}
+		if digestBytes(data) == file.SHA256 {
+			action.Reason = "no state records this pi extension, but it matches the shipped one; removed as a managed asset"
+			actions = append(actions, action)
+			continue
+		}
+		if !opts.Force {
+			action.Class = UninstallModified
+			action.Reason = "no state records this pi extension and it differs from the shipped one; refusing without --force"
+			blocked = append(blocked, path)
+			actions = append(actions, action)
+			continue
+		}
+		action.Backup = true
+		action.Reason = "no state records this pi extension and it differs from the shipped one; --force snapshots it before removal"
+		actions = append(actions, action)
 	}
-	action := &UninstallAction{Class: UninstallRemove, Host: "pi", Path: path}
-	if sha256.Sum256(data) == sha256.Sum256(shipped) {
-		action.Reason = "no state records this pi extension, but it matches the shipped one; removed as a managed asset"
-		return action, false, nil
+	return actions, blocked, nil
+}
+
+// piExtensionPruneDir names the Pi extension's own tpp directory when path is one of its
+// files; every other path, including Pi skills and any other host, never prunes.
+func piExtensionPruneDir(host Host, path string) string {
+	if host.Name != "pi" {
+		return ""
 	}
-	if !opts.Force {
-		action.Class = UninstallModified
-		action.Reason = "no state records this pi extension and it differs from the shipped one; refusing without --force"
-		return action, true, nil
+	dir := filepath.Join(host.SkillsDir, "tpp")
+	rel, err := filepath.Rel(dir, path)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return ""
 	}
-	action.Backup = true
-	action.Reason = "no state records this pi extension and it differs from the shipped one; --force snapshots it before removal"
-	return action, false, nil
+	return dir
+}
+
+// realDirChain reports whether every directory from extensionDir through dir is a real
+// directory, never a symlink: pruning may remove tpp and empty directories inside it, and
+// must leave a symlinked tpp or child untouched instead of following it.
+func realDirChain(extensionDir, dir string) bool {
+	info, err := os.Lstat(extensionDir)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	rel, err := filepath.Rel(extensionDir, dir)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	current := extensionDir
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if err != nil || !info.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
+// pruneEmptyExtensionDirs removes now-empty directories from dir up to and including the Pi
+// extension's tpp directory, never its parent extensions directory. Anything else in a
+// directory, or a symlink anywhere in the chain, stops the walk.
+func pruneEmptyExtensionDirs(dir, extensionDir string) {
+	if extensionDir == "" || !realDirChain(extensionDir, dir) {
+		return
+	}
+	stop := filepath.Dir(extensionDir)
+	for dir != stop {
+		if err := os.Remove(dir); err != nil {
+			return
+		}
+		dir = filepath.Dir(dir)
+	}
 }
 
 // foreignSkillDirs names the skill directories under a host's skill root whose SKILL.md carries an
@@ -421,6 +488,7 @@ func applyUninstall(plan *uninstallPlan, st *state.State) (bool, error) {
 		return cleanups[host]
 	}
 	var backups *backupStore
+	removals := make([]UninstallAction, 0)
 
 	for _, action := range plan.report.Actions {
 		switch action.Class {
@@ -442,6 +510,7 @@ func applyUninstall(plan *uninstallPlan, st *state.State) (bool, error) {
 				return false, fmt.Errorf("remove %s: %w", action.Path, err)
 			}
 			plan.report.Removed = append(plan.report.Removed, action.Path)
+			removals = append(removals, action)
 			cleanupFor(action.Host).dropped[action.Path] = true
 		case UninstallHook:
 			plan.report.hookDone = true
@@ -485,6 +554,11 @@ func applyUninstall(plan *uninstallPlan, st *state.State) (bool, error) {
 		st.Hosts[name] = hostState
 	}
 	removeEmptyWrapperDirs(plan.report.Removed)
+	for _, action := range removals {
+		if action.pruneDir != "" {
+			pruneEmptyExtensionDirs(filepath.Dir(action.Path), action.pruneDir)
+		}
+	}
 	return stateDirty, nil
 }
 

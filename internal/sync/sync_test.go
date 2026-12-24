@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -818,8 +819,8 @@ func TestSyncPiHostDryRunIdempotenceAndBackup(t *testing.T) {
 	if !errors.Is(mustStat(t, entry), os.ErrNotExist) {
 		t.Fatal("dry-run wrote the pi extension")
 	}
-	if got := hostReport(t, dry, "pi").Counts[ActionCreate]; got != 1+skillFiles {
-		t.Fatalf("dry-run planned %d creates, want the extension and %d skill files", got, skillFiles)
+	if got := hostReport(t, dry, "pi").Counts[ActionCreate]; got != 2+skillFiles {
+		t.Fatalf("dry-run planned %d creates, want the extension's two files and %d skill files", got, skillFiles)
 	}
 
 	if _, err := SyncHosts([]Host{host}, bin, Options{}); err != nil {
@@ -871,6 +872,515 @@ func mustStat(t *testing.T, path string) error {
 	t.Helper()
 	_, err := os.Stat(path)
 	return err
+}
+
+func embeddedHostFile(t *testing.T, source string) []byte {
+	t.Helper()
+	fsys, rel, err := assets.Tree(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := fs.ReadFile(fsys, rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func piExtensionPaths(host Host) (entry, module string) {
+	return filepath.Join(host.SkillsDir, "tpp", "index.ts"), filepath.Join(host.SkillsDir, "tpp", "tsp", "memory.ts")
+}
+
+// A fresh pi sync installs every extension file, never the tests or live harness, and uninstall removes every
+// managed file and the tpp directory it owns, while extensions, agent and .pi above it stay.
+func TestSyncPiInstallsEveryExtensionFileAndUninstallRemovesCreatedDirs(t *testing.T) {
+	t.Setenv("TPP_HOME", t.TempDir())
+	home := t.TempDir()
+	host := PiHost(home)
+	for _, dir := range []string{filepath.Join(home, ".pi", "agent", "extensions")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := SyncHosts([]Host{host}, bin, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	entry, module := piExtensionPaths(host)
+	for path, source := range map[string]string{entry: "hosts/pi/tsp.ts", module: "hosts/pi/tsp/memory.ts"} {
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("pi extension file not installed at %s: %v", path, err)
+		}
+		if want := embeddedHostFile(t, source); !bytes.Equal(got, want) {
+			t.Fatalf("%s is %d bytes, want embedded %s (%d bytes)", path, len(got), source, len(want))
+		}
+	}
+	for _, unwanted := range []string{
+		filepath.Join(host.SkillsDir, "tpp", "tsp.test.mjs"),
+		filepath.Join(host.SkillsDir, "tpp", "live"),
+	} {
+		if _, err := os.Stat(unwanted); !os.IsNotExist(err) {
+			t.Fatalf("tests or live files must never be installed at %s: %v", unwanted, err)
+		}
+	}
+
+	report, err := Uninstall(UninstallOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{entry, module} {
+		if !contains(report.Removed, path) {
+			t.Fatalf("uninstall did not remove %s: %v", path, report.Removed)
+		}
+	}
+	for _, gone := range []string{
+		entry,
+		module,
+		filepath.Join(host.SkillsDir, "tpp", "tsp"),
+		filepath.Join(host.SkillsDir, "tpp"),
+	} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Errorf("uninstall left tpp path %s: %v", gone, err)
+		}
+	}
+	for _, kept := range []string{
+		host.SkillsDir,
+		filepath.Join(home, ".pi", "agent"),
+		filepath.Join(home, ".pi"),
+	} {
+		if info, err := os.Stat(kept); err != nil || !info.IsDir() {
+			t.Errorf("uninstall removed existing directory %s: %v", kept, err)
+		}
+	}
+	if _, err := os.Stat(home); err != nil {
+		t.Fatalf("uninstall removed the home directory: %v", err)
+	}
+}
+
+// Skills keep their directories exactly as 1.1.7 left them, for Pi and for another host.
+func TestUninstallLeavesSkillDirectoriesForPiAndOtherHosts(t *testing.T) {
+	t.Setenv("TPP_HOME", t.TempDir())
+	home := t.TempDir()
+	pi := PiHost(home)
+	claude := Host{Name: "claude", ConfigDir: filepath.Join(home, ".claude"), SkillsDir: filepath.Join(home, ".claude", "skills")}
+	if _, err := SyncHosts([]Host{pi, claude}, bin, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Uninstall(UninstallOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	skill := assets.SkillNames()[0]
+	for _, dir := range []string{
+		filepath.Join(pi.SkillRoot, skill),
+		pi.SkillRoot,
+		filepath.Join(claude.SkillsDir, skill),
+		claude.SkillsDir,
+	} {
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			t.Errorf("uninstall removed skill directory %s: %v", dir, err)
+		}
+	}
+}
+
+// Uninstall removes only empty directories inside tpp: a user file inside tpp/tsp survives with its directories.
+func TestUninstallPiKeepsUserFilesInExtensionDirs(t *testing.T) {
+	t.Setenv("TPP_HOME", t.TempDir())
+	home := t.TempDir()
+	host := PiHost(home)
+	if _, err := SyncHosts([]Host{host}, bin, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	entry, module := piExtensionPaths(host)
+	userFile := filepath.Join(host.SkillsDir, "tpp", "tsp", "notes.txt")
+	if err := os.WriteFile(userFile, []byte("my notes\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Uninstall(UninstallOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(userFile); err != nil || string(data) != "my notes\n" {
+		t.Fatalf("uninstall touched the user's file %s: %q, %v", userFile, data, err)
+	}
+	for _, gone := range []string{entry, module} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Errorf("uninstall left managed file %s: %v", gone, err)
+		}
+	}
+	for _, kept := range []string{filepath.Join(host.SkillsDir, "tpp", "tsp"), filepath.Join(host.SkillsDir, "tpp")} {
+		if info, err := os.Stat(kept); err != nil || !info.IsDir() {
+			t.Errorf("uninstall removed directory holding the user file %s: %v", kept, err)
+		}
+	}
+}
+
+// A symlinked tpp directory is never followed or removed, and nothing inside its target is touched.
+func TestUninstallPiLeavesSymlinkedTpp(t *testing.T) {
+	t.Setenv("TPP_HOME", t.TempDir())
+	home := t.TempDir()
+	host := PiHost(home)
+	if _, err := SyncHosts([]Host{host}, bin, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	tpp := filepath.Join(host.SkillsDir, "tpp")
+	target := filepath.Join(home, "user-target")
+	if err := os.MkdirAll(filepath.Join(target, "tsp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(target, "keep.txt")
+	if err := os.WriteFile(sentinel, []byte("user\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(tpp); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, tpp); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Uninstall(UninstallOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(tpp)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("uninstall removed or replaced the symlink %s: %v, %v", tpp, info, err)
+	}
+	if info, err := os.Stat(filepath.Join(target, "tsp")); err != nil || !info.IsDir() {
+		t.Errorf("uninstall followed the symlink and removed its target directory: %v", err)
+	}
+	if data, err := os.ReadFile(sentinel); err != nil || string(data) != "user\n" {
+		t.Errorf("uninstall touched the symlink target's file %s: %q, %v", sentinel, data, err)
+	}
+}
+
+// Upgrading an installation that has only index.ts (as 1.1.7 left it) works without --force and installs the
+// module beside the updated entry.
+func TestSyncPiUpgradesAnIndexOnlyInstallWithoutForce(t *testing.T) {
+	t.Setenv("TPP_HOME", t.TempDir())
+	home := t.TempDir()
+	host := PiHost(home)
+	entry, module := piExtensionPaths(host)
+	old := []byte("// 1.1.7 entry\nexport default function () {}\n")
+	if err := os.MkdirAll(filepath.Dir(entry), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(entry, old, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := &state.State{SchemaVersion: 1, Hosts: map[string]state.HostState{"pi": {
+		ConfigDir:  host.ConfigDir,
+		Components: []string{"tpp"},
+		Assets: map[string]state.AssetRecord{entry: {
+			SHA256: digestBytes(old), Mode: 0o644, FromVersion: "1.1.7",
+		}},
+	}}}
+	if _, err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := SyncHosts([]Host{host}, bin, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hostReport(t, report, "pi"); contains(got.Modified, entry) || contains(got.Modified, module) {
+		t.Fatalf("upgrade refused or skipped files without --force: modified=%v", got.Modified)
+	}
+	for path, source := range map[string]string{entry: "hosts/pi/tsp.ts", module: "hosts/pi/tsp/memory.ts"} {
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("upgrade did not install %s: %v", path, err)
+		}
+		if want := embeddedHostFile(t, source); !bytes.Equal(got, want) {
+			t.Fatalf("%s differs from embedded %s after upgrade", path, source)
+		}
+	}
+	if err := filepath.WalkDir(filepath.Join(host.SkillsDir, "tpp"), func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		if d.Name() != "index.ts" && d.Name() != "memory.ts" {
+			t.Errorf("normal upgrade left unexpected or temporary file %s", path)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := state.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{entry, module} {
+		if _, recorded := after.Hosts["pi"].Assets[path]; !recorded {
+			t.Errorf("upgrade did not record %s in state", path)
+		}
+	}
+}
+
+// A failed upgrade must not leave the new index.ts beside a missing module: a staging failure restores nothing
+// because nothing was renamed, removes temporaries, leaves state untouched, and a later sync succeeds without --force.
+func TestSyncPiRollsBackWhenModuleDirUnwritable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes in unwritable directories")
+	}
+	t.Setenv("TPP_HOME", t.TempDir())
+	home := t.TempDir()
+	host := PiHost(home)
+	entry, module := piExtensionPaths(host)
+	old := []byte("// 1.1.7 entry\nexport default function () {}\n")
+	if err := os.MkdirAll(filepath.Dir(entry), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(entry, old, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := &state.State{SchemaVersion: 1, Hosts: map[string]state.HostState{"pi": {
+		ConfigDir:  host.ConfigDir,
+		Components: []string{"tpp"},
+		Assets: map[string]state.AssetRecord{entry: {
+			SHA256: digestBytes(old), Mode: 0o644, FromVersion: "1.1.7",
+		}},
+	}}}
+	if _, err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	statePath, err := state.Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateBefore, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tspDir := filepath.Dir(module)
+	if err := os.MkdirAll(tspDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(tspDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(tspDir, 0o755) })
+
+	if _, err := SyncHosts([]Host{host}, bin, Options{}); err == nil {
+		t.Fatalf("sync succeeded with unwritable module directory %s", tspDir)
+	}
+	if got, err := os.ReadFile(entry); err != nil || !bytes.Equal(got, old) {
+		t.Fatalf("failed sync changed index.ts: %q, %v", got, err)
+	}
+	if _, err := os.Stat(module); !os.IsNotExist(err) {
+		t.Fatalf("failed sync left the new module %s: %v", module, err)
+	}
+	entries, err := os.ReadDir(filepath.Join(host.SkillsDir, "tpp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.Name() != "index.ts" && entry.Name() != "tsp" {
+			t.Errorf("failed sync left temporary or new file %s", filepath.Join(host.SkillsDir, "tpp", entry.Name()))
+		}
+	}
+	if entries, err := os.ReadDir(tspDir); err != nil || len(entries) != 0 {
+		t.Fatalf("failed sync left files in %s: %v, %v", tspDir, entries, err)
+	}
+	stateAfter, err := os.ReadFile(statePath)
+	if err != nil || !bytes.Equal(stateBefore, stateAfter) {
+		t.Fatalf("failed sync changed state.json: %v", err)
+	}
+
+	if err := os.Chmod(tspDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SyncHosts([]Host{host}, bin, Options{}); err != nil {
+		t.Fatalf("sync after restoring permissions failed without --force: %v", err)
+	}
+	for path, source := range map[string]string{entry: "hosts/pi/tsp.ts", module: "hosts/pi/tsp/memory.ts"} {
+		got, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(got, embeddedHostFile(t, source)) {
+			t.Fatalf("sync after restoring permissions did not install %s: %v", path, err)
+		}
+	}
+}
+
+// The same protection holds when the extension directory itself is unwritable.
+func TestSyncPiRollsBackWhenExtensionDirUnwritable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes in unwritable directories")
+	}
+	t.Setenv("TPP_HOME", t.TempDir())
+	home := t.TempDir()
+	host := PiHost(home)
+	entry, module := piExtensionPaths(host)
+	old := []byte("// 1.1.7 entry\nexport default function () {}\n")
+	tppDir := filepath.Dir(entry)
+	if err := os.MkdirAll(tppDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(entry, old, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := &state.State{SchemaVersion: 1, Hosts: map[string]state.HostState{"pi": {
+		ConfigDir:  host.ConfigDir,
+		Components: []string{"tpp"},
+		Assets:     map[string]state.AssetRecord{entry: {SHA256: digestBytes(old), Mode: 0o644, FromVersion: "1.1.7"}},
+	}}}
+	if _, err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	statePath, err := state.Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateBefore, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(tppDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(tppDir, 0o755) })
+
+	if _, err := SyncHosts([]Host{host}, bin, Options{}); err == nil {
+		t.Fatalf("sync succeeded with unwritable extension directory %s", tppDir)
+	}
+	if got, err := os.ReadFile(entry); err != nil || !bytes.Equal(got, old) {
+		t.Fatalf("failed sync changed index.ts: %q, %v", got, err)
+	}
+	if _, err := os.Stat(module); !os.IsNotExist(err) {
+		t.Fatalf("failed sync left the new module %s: %v", module, err)
+	}
+	if _, err := os.Stat(filepath.Dir(module)); !os.IsNotExist(err) {
+		t.Fatalf("failed sync created the module directory: %v", err)
+	}
+	entries, err := os.ReadDir(tppDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.Name() != "index.ts" {
+			t.Errorf("failed sync left temporary or new file %s", filepath.Join(tppDir, entry.Name()))
+		}
+	}
+	stateAfter, err := os.ReadFile(statePath)
+	if err != nil || !bytes.Equal(stateBefore, stateAfter) {
+		t.Fatalf("failed sync changed state.json: %v", err)
+	}
+
+	if err := os.Chmod(tppDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SyncHosts([]Host{host}, bin, Options{}); err != nil {
+		t.Fatalf("sync after restoring permissions failed without --force: %v", err)
+	}
+	for path, source := range map[string]string{entry: "hosts/pi/tsp.ts", module: "hosts/pi/tsp/memory.ts"} {
+		got, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(got, embeddedHostFile(t, source)) {
+			t.Fatalf("sync after restoring permissions did not install %s: %v", path, err)
+		}
+	}
+}
+
+// A user-edited module is not overwritten without --force, and the rest of the extension is left on its old
+// version instead of becoming a mixed, potentially unloadable set; --force restores the whole set.
+func TestSyncPiKeepsExtensionCoherentWhenAModuleIsModified(t *testing.T) {
+	t.Setenv("TPP_HOME", t.TempDir())
+	home := t.TempDir()
+	host := PiHost(home)
+	entry, module := piExtensionPaths(host)
+	oldEntry := []byte("// previous entry\nexport default function () {}\n")
+	oldModule := []byte("// previous module\nexport const previous = true;\n")
+	for path, body := range map[string][]byte{entry: oldEntry, module: oldModule} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st := &state.State{SchemaVersion: 1, Hosts: map[string]state.HostState{"pi": {
+		ConfigDir:  host.ConfigDir,
+		Components: []string{"tpp"},
+		Assets: map[string]state.AssetRecord{
+			entry:  {SHA256: digestBytes(oldEntry), Mode: 0o644, FromVersion: "1.1.7"},
+			module: {SHA256: digestBytes(oldModule), Mode: 0o644, FromVersion: "1.1.7"},
+		},
+	}}}
+	if _, err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	userEdit := []byte("// user edited module\nexport const custom = true;\n")
+	if err := os.WriteFile(module, userEdit, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := SyncHosts([]Host{host}, bin, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hostReport(t, report, "pi"); !contains(got.Modified, module) {
+		t.Fatalf("modified module %s not reported: modified=%v", module, got.Modified)
+	}
+	if got, err := os.ReadFile(module); err != nil || !bytes.Equal(got, userEdit) {
+		t.Fatalf("sync without --force overwrote the user-edited module: %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(entry); err != nil || !bytes.Equal(got, oldEntry) {
+		t.Fatalf("sync updated the entry while skipping a modified module, leaving a mixed version: %q, %v", got, err)
+	}
+	after, err := state.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := after.Hosts["pi"].Assets[entry].SHA256; got != digestBytes(oldEntry) {
+		t.Fatalf("state recorded the entry as updated while the extension was skipped: %s", got)
+	}
+
+	if _, err := SyncHosts([]Host{host}, bin, Options{Force: true}); err != nil {
+		t.Fatal(err)
+	}
+	for path, source := range map[string]string{entry: "hosts/pi/tsp.ts", module: "hosts/pi/tsp/memory.ts"} {
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("--force did not write %s: %v", path, err)
+		}
+		if want := embeddedHostFile(t, source); !bytes.Equal(got, want) {
+			t.Fatalf("--force did not restore %s from embedded %s", path, source)
+		}
+	}
+}
+
+// The installed copy is not merely the right bytes: node can import index.ts from the temporary home and resolve
+// its module import, the same way the tests import ./tsp.ts.
+func TestInstalledPiExtensionLoadsFromTemporaryHome(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not on PATH")
+	}
+	t.Setenv("TPP_HOME", t.TempDir())
+	home := t.TempDir()
+	host := PiHost(home)
+	if _, err := SyncHosts([]Host{host}, bin, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	entry, module := piExtensionPaths(host)
+	if _, err := os.Stat(module); err != nil {
+		t.Fatalf("module was not installed beside the entry: %v", err)
+	}
+	script := filepath.Join(t.TempDir(), "load-installed.mjs")
+	body := `import { registerHooks } from "node:module";
+import { pathToFileURL } from "node:url";
+const stub = "data:text/javascript," + encodeURIComponent("export const truncateToWidth = (text) => text; export const visibleWidth = () => 0;");
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "@earendil-works/pi-tui") return { url: stub, shortCircuit: true, format: "module" };
+    return nextResolve(specifier, context);
+  },
+});
+const mod = await import(pathToFileURL(process.argv[2]).href);
+if (typeof mod.default !== "function") throw new Error("installed extension has no default export");
+if (typeof mod.createMemoryWatcher !== "function") throw new Error("installed extension did not load its memory module");
+`
+	if err := os.WriteFile(script, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(node, script, entry).CombinedOutput(); err != nil {
+		t.Fatalf("node could not load the installed extension %s: %v\n%s", entry, err, out)
+	}
 }
 
 // The Gemini CLI fires AfterAgent where Claude Code fires Stop, and the payload shape is the same, so the

@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/alesierraalta/tsp/internal/assets"
+	"github.com/alesierraalta/tsp/internal/manifest"
 	"github.com/alesierraalta/tsp/internal/sync"
 	"io/fs"
 	"os"
@@ -209,7 +210,7 @@ func TestHostInventoryReportsAPiExtensionThatIsNotInstalled(t *testing.T) {
 // installed, and it is decided by content, not by the file's presence.
 func TestHostInventoryReportsAPiExtensionThatMatchesTheBuild(t *testing.T) {
 	home := t.TempDir()
-	installExtension(t, home, shippedExtension(t))
+	installShippedPiExtension(t, home)
 
 	pi := piOf(t, home)
 	if pi.ExtensionState != ExtensionCurrent {
@@ -217,6 +218,60 @@ func TestHostInventoryReportsAPiExtensionThatMatchesTheBuild(t *testing.T) {
 	}
 	if pi.Transport != TransportExtension {
 		t.Fatalf("transport = %q, want %q", pi.Transport, TransportExtension)
+	}
+}
+
+// A missing or modified module is not hidden behind an entry that matches: doctor fails and names the module path.
+func TestHostInventoryReportsAMissingOrModifiedPiModule(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(t *testing.T, module string)
+	}{
+		{name: "missing", mutate: func(t *testing.T, module string) {
+			if err := os.Remove(module); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "modified", mutate: func(t *testing.T, module string) {
+			if err := os.WriteFile(module, []byte("// user edit\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			installShippedPiExtension(t, home)
+			module := filepath.Join(home, ".pi", "agent", "extensions", "tpp", "tsp", "memory.ts")
+			tc.mutate(t, module)
+
+			pi := piOf(t, home)
+			if pi.ExtensionState == ExtensionCurrent || pi.ExtensionState == ExtensionAbsent {
+				t.Fatalf("extension state = %q with %s module, want unhealthy", pi.ExtensionState, tc.name)
+			}
+			if !strings.Contains(pi.ExtensionNote, module) {
+				t.Fatalf("extension note = %q, want it to name %s", pi.ExtensionNote, module)
+			}
+			problems := HostProblems(HostInventory(home, filepath.Join(home, ".claude")))
+			if len(problems) == 0 || !strings.Contains(strings.Join(problems, "\n"), module) {
+				t.Fatalf("problems = %q, want one naming %s", problems, module)
+			}
+		})
+	}
+}
+
+// After an actual one-step pi sync, doctor is healthy and the extension reads as up to date.
+func TestHostInventoryIsHealthyAfterPiSync(t *testing.T) {
+	t.Setenv("TPP_HOME", t.TempDir())
+	home := t.TempDir()
+	if _, err := sync.SyncHosts([]sync.Host{sync.PiHost(home)}, "/opt/tools/tsp", sync.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	pi := piOf(t, home)
+	if pi.ExtensionState != ExtensionCurrent {
+		t.Fatalf("extension state after sync = %q, want %q", pi.ExtensionState, ExtensionCurrent)
+	}
+	if problems := HostProblems(HostInventory(home, filepath.Join(home, ".claude"))); len(problems) != 0 {
+		t.Fatalf("problems after a fresh pi sync = %q, want none", problems)
 	}
 }
 
@@ -293,6 +348,32 @@ func shippedExtension(t *testing.T) []byte {
 		t.Fatalf("read the shipped extension: %v", err)
 	}
 	return data
+}
+
+// installShippedPiExtension writes every file the extension component ships where sync puts them.
+func installShippedPiExtension(t *testing.T, home string) {
+	t.Helper()
+	files, err := manifest.ComponentFiles("tpp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		fsys, rel, err := assets.Tree(file.Source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := fs.ReadFile(fsys, rel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(home, ".pi", "agent", "extensions", "tpp", filepath.FromSlash(file.Rel))
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func piOf(t *testing.T, home string) HostStatus {
