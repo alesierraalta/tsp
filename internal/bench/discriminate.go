@@ -358,12 +358,16 @@ func testsOn(fixture, overlay, ws string, tests []string, suite string, timeout 
 
 // testsOnWithRunner is testsOn with the runner a wrapper executes declared, so its output is read test by test.
 func testsOnWithRunner(fixture, overlay, ws string, tests []string, suite, runner string, timeout time.Duration) (map[string]bool, int, string, error) {
+	return testsOnWithRunnerMode(fixture, overlay, ws, tests, suite, runner, timeout, false)
+}
+
+func testsOnWithRunnerMode(fixture, overlay, ws string, tests []string, suite, runner string, timeout time.Duration, inferred bool) (map[string]bool, int, string, error) {
 	dir, err := stage(fixture, overlay, ws, tests)
 	if err != nil {
 		return nil, -1, "", err
 	}
 	defer os.RemoveAll(dir)
-	return perTestWithRunner(dir, suite, runner, timeout, tests...)
+	return perTestWithRunnerMode(dir, suite, runner, timeout, inferred, tests...)
 }
 
 // linkDependencies gives an extracted tree the dependency directory the worktree installed. A base tree

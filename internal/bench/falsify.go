@@ -108,7 +108,7 @@ func Falsify(dir, suite string, timeout time.Duration) (FalsifyReport, error) {
 		if redErr != nil {
 			judgeErr = redErr
 		} else {
-			verdicts, notes, judgeErr = falsifyVerdicts(root, change.testFiles, red, before, timeout)
+			verdicts, notes, judgeErr = falsifyVerdicts(root, change.testFiles, red, before, timeout, suite == "")
 		}
 	}
 	rep.Notes, rep.Verdicts = notes, verdicts
@@ -408,8 +408,8 @@ func discard(path string) {
 
 // falsifyVerdicts runs the same changed tests on the working tree, which carries the candidate fix, and
 // compares each outcome with the one HEAD's code gave.
-func falsifyVerdicts(root string, testFiles []string, red RedCheckReport, before map[string]bool, timeout time.Duration) ([]FalsifyVerdict, []string, error) {
-	green, _, out, err := perTest(root, red.Suite, timeout, testFiles...)
+func falsifyVerdicts(root string, testFiles []string, red RedCheckReport, before map[string]bool, timeout time.Duration, inferred bool) ([]FalsifyVerdict, []string, error) {
+	green, out, err := falsifyGreenOutcomes(root, testFiles, red, timeout, inferred)
 	if err != nil {
 		return nil, nil, fmt.Errorf("run the changed tests with the candidate fix: %v", err)
 	}
@@ -472,6 +472,37 @@ func packageTestCovers(pkg, name string) bool {
 		return true
 	}
 	return strings.Contains(name, "/"+pkg+".") || strings.HasPrefix(name, pkg+".")
+}
+
+// falsifyGreenOutcomes runs every inferred runner group on the working tree, merging their per-test outcomes;
+// an explicit suite stays one run exactly as before.
+func falsifyGreenOutcomes(root string, testFiles []string, red RedCheckReport, timeout time.Duration, inferred bool) (map[string]bool, string, error) {
+	if !inferred {
+		green, _, out, err := perTest(root, red.Suite, timeout, testFiles...)
+		return green, out, err
+	}
+	groups, _ := inferRedCheckGroups(root, testFiles)
+	if len(groups) == 0 {
+		green, _, out, err := perTest(root, red.Suite, timeout, testFiles...)
+		return green, out, err
+	}
+	merged := map[string]bool{}
+	var out strings.Builder
+	for _, group := range groups {
+		outcomes, _, runOut, err := perTestWithRunnerMode(root, group.suite, "", timeout, true, testFiles...)
+		out.WriteString(runOut)
+		out.WriteByte('\n')
+		if err != nil {
+			return nil, out.String(), err
+		}
+		if _, whole := outcomes["suite"]; len(outcomes) == 0 || (len(outcomes) == 1 && whole) {
+			return nil, out.String(), fmt.Errorf("group %q named no per-test outcome: %s", group.suite, tail(runOut, 600))
+		}
+		for name, passed := range outcomes {
+			merged[name] = passed
+		}
+	}
+	return merged, out.String(), nil
 }
 
 // falsifyRestore puts exactly the saved source files back at HEAD: tracked ones through git, new ones by

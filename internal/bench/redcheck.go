@@ -107,11 +107,8 @@ func redCheckDetailWithRunner(dir, suite, runner, rev string, agentFiles []strin
 	if len(files) == 0 {
 		return rep, nil, nil, "", nil
 	}
-	inferred := suite == ""
-	if inferred {
-		if suite, err = inferRedCheckSuite(root, files); err != nil {
-			return rep, nil, nil, "", err
-		}
+	if suite == "" {
+		return redCheckInferred(rep, head, root, files, runner, timeout)
 	}
 	rep.Suite = suite
 	// A python run that would import the tree's own packages from another checkout judges that tree, never this
@@ -122,24 +119,212 @@ func redCheckDetailWithRunner(dir, suite, runner, rev string, agentFiles []strin
 			"change in this tree", head, leaked))
 	}
 	run := runFiles(root, files)
-	witnessSuite := suite
-	if inferred {
-		witnessSuite = scopedGoSuite(root, suite, files)
-	}
-	before, after, out, err = runSuites(head, root, run, suite, runner, timeout, inferred)
+	before, after, out, err = runSuites(head, root, run, suite, runner, timeout, false)
 	if err != nil {
 		return rep, before, after, out, err
 	}
 	rep.Uncollected = pytestUncollected(out)
+	if newCode, kept := pythonNewCode(root, rep.Uncollected); len(newCode) > 0 {
+		rep.NewCode = append(rep.NewCode, newCode...)
+		sort.Strings(rep.NewCode)
+		rep.Uncollected = kept
+	}
 	// Without one outcome per test name (a build failure, a runner the parser cannot read) nothing is known about
 	// any single test, and a failed build must never read as a red witness.
 	if _, wholeSuite := after["suite"]; len(after) == 0 || (len(after) == 1 && wholeSuite) {
-		return rep, before, after, out, suiteCause(noOutcomes(&rep, root, witnessSuite, runner, files, timeout, out), inferred, suite, out)
+		return rep, before, after, out, suiteCause(noOutcomes(&rep, root, suite, runner, files, timeout, out), false, suite, out)
 	}
-	if err = judgeReport(&rep, root, head, witnessSuite, runner, declaredWrapper(suite, runner), files, before, after, out, timeout); err != nil {
+	if err = judgeReport(&rep, root, head, suite, runner, declaredWrapper(suite, runner), files, before, after, out, timeout); err != nil {
 		return rep, before, after, out, err
 	}
 	return rep, before, after, out, nil
+}
+
+// redCheckInferred runs one suite per runner group the change's files need, merging the outcomes of every group
+// that can be judged and naming the files whose runner is unknown (#825).
+func redCheckInferred(rep RedCheckReport, head, root string, files []string, runner string, timeout time.Duration) (outRep RedCheckReport, before, after map[string]bool, out string, err error) {
+	groups, unsupported := inferRedCheckGroups(root, files)
+	if len(groups) == 0 {
+		rep.Uncollected = unsupported
+		if len(unsupported) > 0 {
+			return rep, nil, nil, "", unjudgeable("inferred suite", "", unsupported)
+		}
+		return rep, nil, nil, "", errCannotInferSuite
+	}
+	var suites, allRed, allPins, allNew []string
+	allUncollected := append([]Uncollected{}, unsupported...)
+	anyJudged := false
+	for _, group := range groups {
+		if leaked := foreignPythonImport(head, group.suite); leaked != "" {
+			return rep, nil, nil, "", NoOutcome(fmt.Sprintf("the judged tree at %s would import %s, which is outside it: "+
+				"the interpreter that runs the suite reads another checkout's packages, so its report cannot settle a "+
+				"change in this tree", head, leaked))
+		}
+		gBefore, gAfter, gOut, gErr := runSuites(head, root, runFiles(root, group.files), group.suite, runner, timeout, true)
+		if gErr != nil {
+			return rep, gBefore, gAfter, gOut, gErr
+		}
+		out = gOut
+		groupRep := RedCheckReport{Suite: group.suite, TestFiles: files}
+		groupRep.Uncollected = pytestUncollected(gOut)
+		groupRep.NewCode, groupRep.Uncollected = pythonNewCode(root, groupRep.Uncollected)
+		witnessSuite := scopedGoSuite(root, group.suite, group.files)
+		if _, wholeSuite := gAfter["suite"]; len(gAfter) == 0 || (len(gAfter) == 1 && wholeSuite) {
+			if len(groupRep.NewCode) == 0 {
+				packages, werr := witness(root, witnessSuite, runner, group.files, timeout, gOut)
+				if werr != nil {
+					return rep, gBefore, gAfter, gOut, werr
+				}
+				groupRep.NewCode = packages
+			}
+			if len(groupRep.NewCode) == 0 {
+				if len(groupRep.Uncollected) > 0 {
+					allUncollected = append(allUncollected, groupRep.Uncollected...)
+					continue
+				}
+				return rep, gBefore, gAfter, gOut, suiteCause(unjudgeable(group.suite, gOut, groupRep.Uncollected), true, group.suite, gOut)
+			}
+			allNew = append(allNew, groupRep.NewCode...)
+			allUncollected = append(allUncollected, groupRep.Uncollected...)
+			anyJudged = true
+			suites = append(suites, group.suite)
+			continue
+		}
+		if err := judgeReport(&groupRep, root, head, witnessSuite, runner, declaredWrapper(group.suite, runner), group.files, gBefore, gAfter, gOut, timeout); err != nil {
+			return rep, gBefore, gAfter, gOut, err
+		}
+		allRed = append(allRed, groupRep.Red...)
+		allPins = append(allPins, groupRep.PinsNothing...)
+		allNew = append(allNew, groupRep.NewCode...)
+		allUncollected = append(allUncollected, groupRep.Uncollected...)
+		anyJudged = true
+		suites = append(suites, group.suite)
+		if before == nil {
+			before = map[string]bool{}
+		}
+		if after == nil {
+			after = map[string]bool{}
+		}
+		for name, passed := range gBefore {
+			before[name] = passed
+		}
+		for name, passed := range gAfter {
+			after[name] = passed
+		}
+	}
+	if len(suites) == 0 {
+		rep.Uncollected = allUncollected
+		err := unjudgeable("inferred suite", "", allUncollected)
+		if len(groups) == 1 {
+			err = suiteCause(unjudgeable(groups[0].suite, out, allUncollected), true, groups[0].suite, out)
+		}
+		return rep, before, after, out, err
+	}
+	rep.Suite = strings.Join(suites, "; ")
+	rep.Uncollected = allUncollected
+	if !anyJudged {
+		return rep, before, after, out, unjudgeable(rep.Suite, "", allUncollected)
+	}
+	rep.Red = uniqueSorted(allRed)
+	rep.PinsNothing = uniqueSorted(allPins)
+	rep.NewCode = uniqueSorted(allNew)
+	return rep, before, after, out, nil
+}
+
+var errCannotInferSuite = errors.New("cannot infer how to run the changed tests: pass --suite")
+
+func uniqueSorted(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if !seen[item] {
+			seen[item] = true
+			out = append(out, item)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// redCheckGroup is one inferred runner and the files it runs.
+type redCheckGroup struct {
+	suite string
+	files []string
+}
+
+// inferRedCheckGroups groups the changed test files by the runner each one needs, and names every file whose
+// runner is unknown with the reason it cannot be judged (#825).
+func inferRedCheckGroups(root string, files []string) (groups []redCheckGroup, uncollected []Uncollected) {
+	var goFiles, pyFiles, nodeFiles, otherFiles []string
+	for _, file := range files {
+		switch {
+		case strings.HasSuffix(file, "_test.go"):
+			goFiles = append(goFiles, file)
+		case strings.HasSuffix(file, ".py"):
+			pyFiles = append(pyFiles, file)
+		case isNodeTestPath(file):
+			nodeFiles = append(nodeFiles, file)
+		default:
+			otherFiles = append(otherFiles, file)
+		}
+	}
+	if len(goFiles) > 0 {
+		if _, err := os.Stat(filepath.Join(root, "go.mod")); err == nil {
+			if suite, ok := goSuite(root, goFiles); ok {
+				groups = append(groups, redCheckGroup{suite: suite, files: goFiles})
+			}
+		} else {
+			for _, file := range goFiles {
+				uncollected = append(uncollected, Uncollected{File: file, Reason: "no go.mod found for Go test"})
+			}
+		}
+	}
+	if len(pyFiles) > 0 {
+		suite := pytestInterpreter(root, pyFiles) + " -m pytest " + strings.Join(pyFiles, " ")
+		groups = append(groups, redCheckGroup{suite: suite, files: pyFiles})
+	}
+	if len(nodeFiles) > 0 {
+		if _, err := os.Stat(filepath.Join(root, "package.json")); err == nil {
+			if suite, ok := nodeSuite(root, nodeFiles); ok {
+				groups = append(groups, redCheckGroup{suite: suite, files: nodeFiles})
+			}
+		} else {
+			var plain, typed []string
+			for _, file := range nodeFiles {
+				switch path.Ext(file) {
+				case ".js", ".mjs", ".cjs":
+					plain = append(plain, file)
+				default:
+					typed = append(typed, file)
+				}
+			}
+			if len(plain) > 0 {
+				groups = append(groups, redCheckGroup{suite: "node --test " + strings.Join(plain, " "), files: plain})
+			}
+			for _, file := range typed {
+				uncollected = append(uncollected, Uncollected{File: file, Reason: "no known test runner for " + path.Ext(file) + " without a package.json"})
+			}
+		}
+	}
+	for _, file := range otherFiles {
+		ext := path.Ext(file)
+		if ext == "" {
+			ext = "file"
+		}
+		uncollected = append(uncollected, Uncollected{File: file, Reason: "no known test runner for " + ext})
+	}
+	return groups, uncollected
+}
+
+func isNodeTestPath(file string) bool {
+	switch strings.ToLower(path.Ext(file)) {
+	case ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts":
+		return true
+	}
+	return false
 }
 
 // judgeReport names what the change's run at base settled: the new-code packages a build failure hides, or the
@@ -154,7 +339,8 @@ func judgeReport(rep *RedCheckReport, root, head, suite, runner string, wrapper 
 			return err
 		}
 		if len(packages) > 0 {
-			rep.NewCode = packages
+			rep.NewCode = append(rep.NewCode, packages...)
+			sort.Strings(rep.NewCode)
 			return nil
 		}
 	}
@@ -256,11 +442,11 @@ func runSuites(head, root string, files []string, suite, runner string, timeout 
 	if inferred {
 		run = scopedGoSuite(root, suite, files)
 	}
-	before, _, out, err = perTestWithRunner(head, run, runner, timeout)
+	before, _, out, err = perTestWithRunnerMode(head, run, runner, timeout, inferred)
 	if err != nil {
 		return nil, nil, out, shadowedTreeCause(err, "base")
 	}
-	after, _, out, err = testsOnWithRunner(head, "", root, files, run, runner, timeout)
+	after, _, out, err = testsOnWithRunnerMode(head, "", root, files, run, runner, timeout, inferred)
 	if err != nil {
 		return nil, nil, out, shadowedTreeCause(err, "base")
 	}
@@ -295,7 +481,11 @@ func noOutcomes(rep *RedCheckReport, root, suite, runner string, files []string,
 		return err
 	}
 	if len(packages) > 0 {
-		rep.NewCode = packages
+		rep.NewCode = append(rep.NewCode, packages...)
+		sort.Strings(rep.NewCode)
+		return nil
+	}
+	if len(rep.NewCode) > 0 {
 		return nil
 	}
 	return unjudgeable(suite, out, rep.Uncollected)
@@ -604,6 +794,10 @@ func inlineNameInFile(root, p string, failures map[string]bool) string {
 // needs the change's own code to compile and pass those same tests, so a test that is broken against the change
 // too stays unjudgeable instead of being excused.
 func newCodeWitness(root, suite, runner string, files []string, timeout time.Duration, baseOut string) ([]string, error) {
+	if allPythonFiles(files) {
+		// Python imports are classified by definition in the working tree, not by a Go package name.
+		return nil, nil
+	}
 	own, _, _, err := perTestWithRunner(root, suite, runner, timeout, files...)
 	if errors.Is(err, errSuiteTimedOut) {
 		return nil, err
@@ -712,6 +906,139 @@ func allPlainJavaScript(files []string) bool {
 		}
 	}
 	return true
+}
+
+func allPythonFiles(files []string) bool {
+	if len(files) == 0 {
+		return false
+	}
+	for _, f := range files {
+		if !strings.HasSuffix(f, ".py") {
+			return false
+		}
+	}
+	return true
+}
+
+var (
+	pythonMissingModuleRe = regexp.MustCompile(`No module named ['"]([^'"]+)['"]`)
+	pythonMissingNameRe   = regexp.MustCompile(`cannot import name ['"]([^'"]+)['"] from (?:partially initialized module )?['"]([^'"]+)['"]`)
+)
+
+// pythonNewCode turns the uncollected collection errors that name code the working tree defines into new_code,
+// leaving every other import failure uncollected.
+func pythonNewCode(root string, uncollected []Uncollected) (targets []string, kept []Uncollected) {
+	seen := map[string]bool{}
+	for _, u := range uncollected {
+		if target := pythonNewCodeTarget(root, u.Reason); target != "" {
+			if !seen[target] {
+				seen[target] = true
+				targets = append(targets, target)
+			}
+			continue
+		}
+		kept = append(kept, u)
+	}
+	sort.Strings(targets)
+	return targets, kept
+}
+
+func pythonNewCodeTarget(root, reason string) string {
+	if m := pythonMissingNameRe.FindStringSubmatch(reason); m != nil {
+		if pythonModuleDefinesName(root, m[2], m[1]) {
+			return m[1]
+		}
+		return ""
+	}
+	if m := pythonMissingModuleRe.FindStringSubmatch(reason); m != nil {
+		if pythonDefinesModule(root, m[1]) {
+			return m[1]
+		}
+		return ""
+	}
+	return ""
+}
+
+// pythonModulePaths locates a module in the working tree's import roots: its source file, or its package
+// directory and __init__.py. A module name that names something outside the roots resolves to nothing.
+func pythonModulePaths(root, module string) (files, dirs []string) {
+	parts := strings.Split(module, ".")
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, `/\`) {
+			return nil, nil
+		}
+	}
+	for _, importRoot := range pythonImportRoots(root) {
+		base := filepath.Join(append([]string{importRoot}, parts...)...)
+		if st, err := os.Stat(base + ".py"); err == nil && !st.IsDir() {
+			files = append(files, base+".py")
+		}
+		if st, err := os.Stat(base); err == nil && st.IsDir() {
+			dirs = append(dirs, base)
+			if init := filepath.Join(base, "__init__.py"); fileExists(init) {
+				files = append(files, init)
+			}
+		}
+	}
+	return files, dirs
+}
+
+func fileExists(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir()
+}
+
+func pythonDefinesModule(root, module string) bool {
+	files, dirs := pythonModulePaths(root, module)
+	if len(files) > 0 {
+		return true
+	}
+	for _, dir := range dirs {
+		if pythonPackageDir(dir) {
+			return true
+		}
+	}
+	return false
+}
+
+func pythonModuleDefinesName(root, module, name string) bool {
+	if name == "" || strings.ContainsAny(name, `/\
+`) {
+		return false
+	}
+	files, dirs := pythonModulePaths(root, module)
+	for _, file := range files {
+		body, err := os.ReadFile(file)
+		if err != nil {
+			continue
+		}
+		if pythonSourceDefinesName(string(body), name) {
+			return true
+		}
+	}
+	for _, dir := range dirs {
+		sub := filepath.Join(dir, name)
+		if fileExists(sub + ".py") {
+			return true
+		}
+		if st, err := os.Stat(sub); err == nil && st.IsDir() && pythonPackageDir(sub) {
+			return true
+		}
+		if fileExists(filepath.Join(sub, "__init__.py")) {
+			return true
+		}
+	}
+	return false
+}
+
+func pythonSourceDefinesName(body, name string) bool {
+	q := regexp.QuoteMeta(name)
+	pattern := `(?m)^[ \t]*(?:(?:async[ \t]+)?def|class)[ \t]+` + q + `\b` +
+		`|^[ \t]*` + q + `[ \t]*(?::[^=\n]*)?=` +
+		`|^[ \t]*` + q + `[ \t]*:` +
+		`|^[ \t]*from[ \t]+\S+[ \t]+import[ \t]+.*\bas[ \t]+` + q + `\b` +
+		`|^[ \t]*import[ \t]+.*\bas[ \t]+` + q + `\b`
+	return regexp.MustCompile(pattern).MatchString(body)
 }
 
 // inferRedCheckSuite picks the command that runs the changed tests: their Go packages, the Python files under
@@ -881,8 +1208,18 @@ func nodeRunner(data []byte) (string, bool) {
 func pytestInterpreter(root string, files []string) string {
 	best, bestDistance := "", int(^uint(0)>>1)
 	_ = filepath.WalkDir(root, func(p string, entry os.DirEntry, err error) error {
-		if err != nil || !entry.IsDir() {
+		if err != nil {
 			return nil
+		}
+		// A linked worktree's environment is often a symlink to the main checkout's: it is still the
+		// repository's environment when it resolves to a real virtual environment directory.
+		if !entry.IsDir() {
+			if entry.Type()&os.ModeSymlink == 0 {
+				return nil
+			}
+			if st, err := os.Stat(p); err != nil || !st.IsDir() {
+				return nil
+			}
 		}
 		rel, _ := filepath.Rel(root, p)
 		depth := 0
@@ -890,7 +1227,10 @@ func pytestInterpreter(root string, files []string) string {
 			depth = len(strings.Split(rel, string(filepath.Separator)))
 		}
 		if entry.Name() == ".git" || entry.Name() == "node_modules" || depth > 3 {
-			return filepath.SkipDir
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		if _, err := os.Stat(filepath.Join(p, "pyvenv.cfg")); err != nil {
 			return nil
@@ -918,7 +1258,10 @@ func pytestInterpreter(root string, files []string) string {
 				best, bestDistance = candidate, distance
 			}
 		}
-		return filepath.SkipDir
+		if entry.IsDir() {
+			return filepath.SkipDir
+		}
+		return nil
 	})
 	if best == "" {
 		return "python3"

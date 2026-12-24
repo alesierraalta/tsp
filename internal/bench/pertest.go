@@ -58,6 +58,13 @@ func SuiteRunners() []string {
 // runner's reporter flags are not added: they are the runner's flags, and the wrapper need not accept them,
 // so a wrapper must already print the per-test report (go test -v or -json, pytest -rA or -v, and so on).
 func perTestCommandWithRunner(suite, declared string) (argv []string, parser func(string) map[string]bool, err error) {
+	return perTestCommandMode(suite, declared, false)
+}
+
+// perTestCommandMode is perTestCommandWithRunner with inferred saying whether tsp generated the suite
+// itself: an inferred suite may name a repository Python interpreter by absolute path, while a caller-supplied
+// path stays a wrapper a change can rewrite (#657).
+func perTestCommandMode(suite, declared string, inferred bool) (argv []string, parser func(string) map[string]bool, err error) {
 	fields, err := hookcmd.ShellWords(suite)
 	if err != nil {
 		return nil, nil, err
@@ -73,12 +80,12 @@ func perTestCommandWithRunner(suite, declared string) (argv []string, parser fun
 		// The command's own words may already be that runner: declaring it then says what the command is, not how
 		// to read a wrapper, so the built-in path keeps its reporter flag and the verdict cannot change (#653
 		// review 1, finding 3).
-		if builtin, _, names := builtinSuiteCommand(fields); contains(names, declared) && builtin != nil {
+		if builtin, _, names := builtinSuiteCommandMode(fields, inferred); contains(names, declared) && builtin != nil {
 			return builtin, parser, nil
 		}
 		return fields, parser, nil
 	}
-	argv, parser, _ = builtinSuiteCommand(fields)
+	argv, parser, _ = builtinSuiteCommandMode(fields, inferred)
 	return argv, parser, nil
 }
 
@@ -135,6 +142,10 @@ func contains(names []string, want string) bool {
 // its output as the runner's own would let it name an untouched test as a witness (#657). The one guard a bare word
 // cannot fake is a `-m pytest` command's first word, which must be a Python interpreter (#656).
 func builtinSuiteCommand(fields []string) (argv []string, parser func(string) map[string]bool, names []string) {
+	return builtinSuiteCommandMode(fields, false)
+}
+
+func builtinSuiteCommandMode(fields []string, inferred bool) (argv []string, parser func(string) map[string]bool, names []string) {
 	runner := fields
 	if fields[0] == "npx" && len(fields) > 1 {
 		runner = fields[1:]
@@ -160,7 +171,7 @@ func builtinSuiteCommand(fields []string) (argv []string, parser func(string) ma
 		return append(fields[:2:2], append([]string{"-json"}, fields[2:]...)...), parseGoJSON, []string{"go test"}
 	case fields[0] == "pytest":
 		return append(fields[:1:1], append(pytestFlags(), fields[1:]...)...), parsePytest, []string{"pytest"}
-	case len(fields) > 2 && pythonInterpreter(fields[0]) && fields[1] == "-m" && fields[2] == "pytest":
+	case len(fields) > 2 && fields[1] == "-m" && fields[2] == "pytest" && (pythonInterpreter(fields[0]) || (inferred && pythonProbeInterpreter(fields[0]))):
 		return append(fields[:3:3], append(pytestFlags(), fields[3:]...)...), parsePytest, []string{"pytest"}
 	}
 	return fields, nil, nil
@@ -560,7 +571,13 @@ func perTest(dir, suite string, timeout time.Duration, testFiles ...string) (map
 
 // perTestWithRunner is perTest with the runner a wrapper executes declared, so its output is read test by test.
 func perTestWithRunner(dir, suite, runner string, timeout time.Duration, testFiles ...string) (map[string]bool, int, string, error) {
-	argv, parser, err := suiteCommand(dir, suite, runner)
+	return perTestWithRunnerMode(dir, suite, runner, timeout, false, testFiles...)
+}
+
+// perTestWithRunnerMode is perTestWithRunner with inferred saying whether tsp generated the suite itself:
+// an inferred suite may name a repository Python interpreter by absolute path.
+func perTestWithRunnerMode(dir, suite, runner string, timeout time.Duration, inferred bool, testFiles ...string) (map[string]bool, int, string, error) {
+	argv, parser, err := suiteCommandMode(dir, suite, runner, inferred)
 	if err != nil || argv == nil {
 		return nil, -1, "", err
 	}
@@ -579,7 +596,11 @@ func perTestWithRunner(dir, suite, runner string, timeout time.Duration, testFil
 // and a tree that would be imported in place of the runner is refused before it starts, so that text never reaches a
 // witness path and the caller names the tree as the reason the change is unjudgeable (#658).
 func suiteCommand(dir, suite, runner string) ([]string, func(string) map[string]bool, error) {
-	argv, parser, err := perTestCommandWithRunner(suite, runner)
+	return suiteCommandMode(dir, suite, runner, false)
+}
+
+func suiteCommandMode(dir, suite, runner string, inferred bool) ([]string, func(string) map[string]bool, error) {
+	argv, parser, err := perTestCommandMode(suite, runner, inferred)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -969,34 +990,79 @@ type Uncollected struct {
 }
 
 func pytestUncollected(out string) []Uncollected {
-	var result []Uncollected
-	seen := map[string]bool{}
 	reasons := map[string]string{}
 	current := ""
-	for _, line := range strings.Split(out, "\n") {
+	for _, raw := range strings.Split(out, "\n") {
+		line := strings.TrimRight(raw, "\r")
 		if at := strings.Index(line, "ERROR collecting "); at >= 0 {
-			current = strings.Trim(strings.TrimSpace(line[at+len("ERROR collecting "):]), "_ ")
+			current = cleanPytestPath(line[at+len("ERROR collecting "):])
+			continue
 		}
-		if current != "" && strings.HasPrefix(line, "E   ") && reasons[current] == "" {
-			reasons[current] = strings.TrimSpace(strings.TrimPrefix(line, "E   "))
+		if current == "" {
+			continue
+		}
+		trimmed := strings.TrimLeft(line, " \t")
+		if strings.HasPrefix(trimmed, "E ") {
+			if reason := strings.TrimSpace(strings.TrimPrefix(trimmed, "E")); reason != "" {
+				reasons[current] = reason
+			}
 		}
 	}
-	for _, line := range strings.Split(out, "\n") {
+	var result []Uncollected
+	seen := map[string]bool{}
+	for _, raw := range strings.Split(out, "\n") {
+		line := strings.TrimSpace(strings.TrimRight(raw, "\r"))
 		if !strings.HasPrefix(line, "ERROR ") {
 			continue
 		}
-		file, reason, _ := strings.Cut(strings.TrimPrefix(line, "ERROR "), " - ")
-		file = strings.TrimSpace(file)
+		rest := strings.TrimPrefix(line, "ERROR ")
+		if strings.HasPrefix(rest, "collecting ") || strings.HasPrefix(rest, ":") {
+			continue
+		}
+		file, reason, _ := strings.Cut(rest, " - ")
+		file = cleanPytestPath(file)
 		if !strings.HasSuffix(file, ".py") || strings.Contains(file, "::") || seen[file] {
 			continue
 		}
 		seen[file] = true
+		reason = strings.TrimSpace(reason)
 		if reason == "" {
-			reason = reasons[file]
+			reason = reasonForPytestFile(file, reasons)
 		}
-		result = append(result, Uncollected{File: file, Reason: strings.TrimSpace(reason)})
+		if reason == "" {
+			reason = "pytest reported a collection error"
+		}
+		result = append(result, Uncollected{File: file, Reason: reason})
 	}
 	return result
+}
+
+// cleanPytestPath is a file path pytest printed in a heading or summary, without decoration.
+func cleanPytestPath(p string) string {
+	p = strings.TrimSpace(p)
+	p = strings.Trim(p, `_ `)
+	p = strings.Trim(p, `"'`)
+	p = strings.TrimPrefix(p, "./")
+	return filepath.ToSlash(p)
+}
+
+// reasonForPytestFile matches a summary path to the collection block even when pytest spelled one absolute
+// and the other relative.
+func reasonForPytestFile(file string, reasons map[string]string) string {
+	if reason := reasons[file]; reason != "" {
+		return reason
+	}
+	keys := make([]string, 0, len(reasons))
+	for key := range reasons {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if reason := reasons[key]; reason != "" && (strings.HasSuffix(key, "/"+file) || strings.HasSuffix(file, "/"+key)) {
+			return reason
+		}
+	}
+	return ""
 }
 
 var pytestLine = regexp.MustCompile(`^(PASSED|FAILED) (\S+::\S+)`)
