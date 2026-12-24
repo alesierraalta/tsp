@@ -127,6 +127,7 @@ const { default: tppExtension,
   installGitWrapper,
   readPublishGuardEnabled,
 } = await import("./tsp.ts");
+const tspExports = await import("./tsp.ts");
 
 // Drop inherited tsp git-wrapper directories from PATH so fixtures pushing to temp bare repos are not blocked.
 if (process.env.PATH) {
@@ -504,7 +505,8 @@ test("a repository that requires TSP gets the isolated run without a question an
   assert.equal(h.piSpawns.length, 1, "required spawns the isolated child");
   assert.equal(h.sent.length, 1, "delivers the summary once");
   assert.notEqual(h.sent[0], "haz el TSP");
-  assert.deepEqual(h.notes[0], { message: "TSP required: a verified Gentle session is active: TSP is required", type: "info" });
+  assert.ok(!h.notes.some((n) => /TSP required/.test(n.message)), "a run that starts is not a chat notice (#827)");
+  assert.ok(h.statuses.includes("tsp: required"));
 });
 
 test("a repository that owes nothing, or cannot answer, is left silent", async () => {
@@ -2067,7 +2069,7 @@ test("a TSP run ends by recording its witnesses, then shows the review of every 
       { argv: ["plan", "count", "--json"], cwd: "/repo" },
       { argv: ["feedback", "--template"], cwd: "/repo" },
     ]);
-    assert.deepEqual(h.notes, [{ message: review.trim(), type }], `check exit ${code}`);
+    assert.deepEqual(h.notes, [{ message: short(review), type }], `check exit ${code}`);
     assert.deepEqual(h.asked, []);
   }
 });
@@ -2094,7 +2096,7 @@ test("a next that cannot judge is surfaced instead of read as an old binary", as
   const review = { stdout: "review 3\nF1 open a_test.go TestA\n", stderr: "", code: 0 };
   const failed = offerHarness({ findings: { record: { stdout: "F1 recorded a_test.go TestA\n", stderr: "", code: 0 }, next: { stdout: "", stderr: "tsp findings: the base commit is gone\n", code: 2 }, check: review } });
   await failed.run("haz el TSP", []);
-  assert.deepEqual(failed.notes, [{ message: "tsp findings next: tsp findings: the base commit is gone\nreview 3\nF1 open a_test.go TestA", type: "error" }], "the judgment that failed is named, and the review still shows");
+  assert.deepEqual(failed.notes, [{ message: short("tsp findings next: tsp findings: the base commit is gone\nreview 3\nF1 open a_test.go TestA"), type: "error" }], "the judgment that failed is named, and the review still shows");
   assert.deepEqual(failed.sent, [], "a loop that cannot judge asks the agent for nothing");
 
   const truncated = offerHarness({ findings: { record: { stdout: "F1 recorded a_test.go TestA\n", stderr: "", code: 0 }, next: { stdout: "{\"next\": \"fi", stderr: "", code: 0 }, check: review } });
@@ -2166,7 +2168,7 @@ test("the loop's notes reach the user with a round, so what the loop did not hol
   const tsp = { stdout: JSON.stringify({ next: "tsp", review: "review 4", reason: "round 2 of 5 — the last fix changed 1 source file: a.go", message: "round 2 of 5 of the TSP loop", notes: ["kept failing by the user's wontfix: F3 c_test.go TestC — accepted"] }), stderr: "", code: 1 };
   const h = offerHarness({ findings: { next: tsp } });
   await h.run("haz el TSP", []);
-  assert.deepEqual(h.notes, [{ message: "review 4\nround 2 of 5 — the last fix changed 1 source file: a.go\nkept failing by the user's wontfix: F3 c_test.go TestC — accepted", type: "info" }]);
+  assert.deepEqual(h.notes, [{ message: short("review 4\nround 2 of 5 — the last fix changed 1 source file: a.go\nkept failing by the user's wontfix: F3 c_test.go TestC — accepted"), type: "info" }]);
   assert.deepEqual(h.sent, ["haz el TSP — round 2 of 5 of the TSP loop"]);
 });
 
@@ -2191,12 +2193,12 @@ test("the notice shows every finding's review line, and for an end the whole mes
   const done = { stdout: JSON.stringify({ next: "done", review: "review 5 on feat/x: 0 fixed, 0 open, 0 new, 0 regressed", lines: ["F1 fixed a_test.go TestA — A holds", "F2 rejected b_test.go TestB — not promised"], reason: "converged after 2 rounds: 1 fixed, 1 rejected, 0 wontfix", message: "converged after 2 rounds: 1 fixed, 1 rejected, 0 wontfix\nF2 rejected b_test.go TestB — not promised\nnot measured: probe arch: no rules", notes: ["not measured: probe arch: no rules"] }), stderr: "", code: 0 };
   const h = offerHarness({ findings: { next: done } });
   await h.run("haz el TSP", []);
-  assert.deepEqual(h.notes, [{ message: "review 5 on feat/x: 0 fixed, 0 open, 0 new, 0 regressed\nF1 fixed a_test.go TestA — A holds\nF2 rejected b_test.go TestB — not promised\nconverged after 2 rounds: 1 fixed, 1 rejected, 0 wontfix\nF2 rejected b_test.go TestB — not promised\nnot measured: probe arch: no rules", type: "info" }]);
+  assert.deepEqual(h.notes, [{ message: short("review 5 on feat/x: 0 fixed, 0 open, 0 new, 0 regressed\nF1 fixed a_test.go TestA — A holds\nF2 rejected b_test.go TestB — not promised\nconverged after 2 rounds: 1 fixed, 1 rejected, 0 wontfix\nF2 rejected b_test.go TestB — not promised\nnot measured: probe arch: no rules"), type: "info" }]);
   assert.deepEqual(h.sent, ["The TSP run finished: done. Tell the user what this TSP run found, what it changed, and what remains."]);
   const fix = { stdout: JSON.stringify({ next: "fix", review: "review 2", lines: ["F1 open a_test.go TestA — A holds"], reason: "round 1 of 5 left 1 item unsettled", message: "F1 open a_test.go TestA — A holds\nsettle each item", notes: [] }), stderr: "", code: 1 };
   const f = offerHarness({ findings: { next: fix } });
   await f.run("haz el TSP", []);
-  assert.deepEqual(f.notes, [{ message: "review 2\nF1 open a_test.go TestA — A holds\nround 1 of 5 left 1 item unsettled", type: "info" }]);
+  assert.deepEqual(f.notes, [{ message: short("review 2\nF1 open a_test.go TestA — A holds\nround 1 of 5 left 1 item unsettled"), type: "info" }]);
 });
 
 test("a fix run that changes nothing ends the loop instead of sending the same fix again", async () => {
@@ -2209,7 +2211,7 @@ test("a fix run that changes nothing ends the loop instead of sending the same f
   await h.run(sent, []);
   assert.deepEqual(h.calls.map((c) => c.argv[1]), ["record", "next", "count", "--template", "next", "next"]);
   assert.deepEqual(h.sent, [sent, sent, "The TSP run finished: fix changed nothing. Tell the user what this TSP run found, what it changed, and what remains."], "the same fix over the same tree is never sent again, and sends one closing message");
-  assert.deepEqual(h.notes.at(-1), { message: "the fix run changed nothing tsp findings next can see: the TSP loop stops here and needs your decision", type: "warning" });
+  assert.deepEqual(h.notes.at(-1), { message: short("the fix run changed nothing tsp findings next can see: the TSP loop stops here and needs your decision"), type: "warning" });
   assert.deepEqual(h.asked, []);
 });
 
@@ -2224,7 +2226,7 @@ test("loop verdicts drive the next turn without an offer", async () => {
     const calls = h.calls.length, notes = h.notes.length;
     await h.run(h.sent[0], [["edit", "a.go"]]);
     assert.deepEqual(h.calls.slice(calls).map(c => c.argv), [["findings", "next", "--cwd", "/repo", "--json"]]);
-    assert.deepEqual(h.notes.slice(notes), [{ message: shown, type }], `${next}: an end shows its whole message, a fix or a round its reason`);
+    assert.deepEqual(h.notes.slice(notes), shown === "review\nreason" ? [] : [{ message: short(shown), type }], `${next}: an end shows its message, the same text only once (#827)`);
     assert.deepEqual(h.sent.slice(1), sent ? [sent] : []);
     assert.deepEqual(h.asked, []);
   }
@@ -2252,7 +2254,7 @@ test("a round prompt the loop sent records a new round and a user interruption o
     const feedback = h.sent[2];
     await h.run(interruption === "user" ? "stop" : feedback, [], { aborted: interruption === "abort" });
     assert.deepEqual(h.calls.slice(calls).map(c => c.argv), [["findings", "record", "--cwd", "/repo"], ["findings", "next", "--cwd", "/repo", "--json"], ["plan", "count", "--json"], ["feedback", "--template"]]);
-    assert.deepEqual(h.notes.slice(notes), [{ message: "review\nreason", type: "info" }]);
+    assert.deepEqual(h.notes.slice(notes), [], "the same text is not shown twice (#827)");
     assert.deepEqual(h.sent.slice(2), [feedback]);
     assert.deepEqual(h.asked, []);
   }
@@ -2843,7 +2845,7 @@ test("the status line names the debt, follows the loop, and clears when nothing 
   assert.equal(statusFor("required", { next: "done", round: 3, maxRounds: 3, open: 0 }), "tsp: required", "an ended loop leaves the debt standing");
   const owed = offerHarness({ check: requiredVerdict("no test was added or changed with it") });
   await owed.run("change a", [["edit", "internal/a.go"]]);
-  assert.deepEqual(owed.statuses, [undefined], "the automatic run happened, so the line owes nothing after it");
+  assert.deepEqual(owed.statuses, ["tsp: required", undefined], "the automatic run happened, so the line owes nothing after it");
   const quiet = offerHarness({ check: noneVerdict() });
   await quiet.run("change a", [["edit", "internal/a.go"]]);
   assert.equal(quiet.statuses.at(-1), undefined, "nothing owed clears the line");
@@ -2966,7 +2968,7 @@ test("with the automatic run switched off a required verdict asks, and the quest
   assert.equal(h.asked.length, 1, "the debt is still owed: switching the toggle off moves the decision, not the debt");
   assert.deepEqual(h.asked[0].options, ["Sí", "No"]);
   assert.match(h.asked[0].title, /no test was added or changed with it/);
-  assert.equal(h.notes[0].message, "TSP required: a verified Gentle session is active: TSP is required · automatic run disabled (tsp feature enable auto-run)");
+  assert.equal(h.notes[0].message, "TSP required: a verified Gentle session is active: TSP is required\nautomatic run disabled (tsp feature enable auto-run) · full text in panel");
   assert.equal(h.notes[0].type, "warning");
   assert.equal(h.piSpawns.length, 1, "Sí still runs it in isolation: only the automatic send is off");
   assert.equal(h.sent.length, 1);
@@ -3178,7 +3180,7 @@ test("headless: a dirty-tree answer from next is not kept as the loop's answer",
 test("with a UI the uncommitted tree is one warning and one commit request, never an error notice", async () => {
   const h = offerHarness({ findings: { record: { stdout: UNCOMMITTED_RECORD + "\n", stderr: "", code: 3 } } });
   await h.run("haz el TSP", []);
-  assert.deepEqual(h.notes, [{ message: UNCOMMITTED_RECORD, type: "warning" }], "the refusal is a step somebody has to take, not a judgment that failed");
+  assert.deepEqual(h.notes, [{ message: short(UNCOMMITTED_RECORD), type: "warning" }], "the refusal is a step somebody has to take, not a judgment that failed");
   assert.equal(h.sent.length, 1, "the agent is told once what unblocks the loop");
   assert.ok(h.sent[0].startsWith(COMMIT_LEAD), h.sent[0]);
   assert.ok(h.sent[0].includes(UNCOMMITTED_RECORD), "and exactly what tsp answered");
@@ -3187,7 +3189,7 @@ test("with a UI the uncommitted tree is one warning and one commit request, neve
   assert.deepEqual(h.asked, []);
   await h.run(h.sent[0], []);
   assert.equal(h.sent.length, 2, "the request is not repeated per turn, and ends with one closing message");
-  assert.deepEqual(h.notes, [{ message: UNCOMMITTED_RECORD, type: "warning" }], "the warning is not repeated either");
+  assert.deepEqual(h.notes, [{ message: short(UNCOMMITTED_RECORD), type: "warning" }], "the warning is not repeated either");
   const [end] = h.entries.filter((e) => e.customType === "tsp-loop-error").map((e) => e.data);
   assert.ok(end && end.command === "commit-request-unanswered", "an unanswered request ends the loop instead of asking forever");
 });
@@ -6332,7 +6334,7 @@ test("a run that was not verified retries at most twice for the same code; Sí s
   assert.equal(h.statuses.at(-1), "tsp: owed");
   await h.run("change a retry", [["edit", "src/a.ts"]]);
   assert.equal(h.piSpawns.length, 2, "retries once automatically for the same code (attempt 2 of 2)");
-  assert.equal(childNotices().length, 2);
+  assert.equal(childNotices().length, 1, "the same text is shown once per session (#827)");
   const said = h.notes.length;
   await h.run("change a third", [["edit", "src/a.ts"]]);
   assert.equal(h.piSpawns.length, 2, "does not auto-retry past two attempts for the same code");
@@ -6342,7 +6344,7 @@ test("a run that was not verified retries at most twice for the same code; Sí s
   await h.run("change d", [["edit", "src/d.ts"]]);
   assert.equal(h.asked.length, 1, "the ask verdict still shows the question");
   assert.equal(h.piSpawns.length, 3, "an explicit Sí runs the isolated child again");
-  assert.equal(childNotices().length, 3);
+  assert.equal(childNotices().length, 1, "the same text is not printed again, even after Sí (#827); the status line keeps the debt");
   assert.equal(h.sent.length, 0);
 });
 
@@ -8935,12 +8937,11 @@ test("#757: a worktree skipped by the time limit is reported once and retried on
   await h.start("startup");
   turnNum = 1; await h.run("turn 1", []);
   turnNum = 2; await h.run("turn 2", []);
-  const skipNotes = h.notes.filter((n) => /skipped/i.test(n.message) && /worktree/i.test(n.message));
-  assert.equal(skipNotes.length, 1, "skipped worktree is reported once");
-  assert.equal(skipNotes[0].type, "info", "skipped notice uses info level");
-  assert.match(skipNotes[0].message, /\b1 worktree\b/, "reports count without path list");
-  assert.match(skipNotes[0].message, /time budget/i, "names time budget as reason");
-  assert.ok(!skipNotes[0].message.includes(slow), "does not include worktree path");
+  assert.deepEqual(h.notes.filter((n) => /worktree/i.test(n.message)), [], "a waiting worktree is not a chat notice (#827)");
+  const waiting = h.statuses.filter((t) => /left for the next turn/.test(t ?? ""));
+  assert.ok(waiting.length > 0, "the status line says what waits");
+  assert.match(waiting[0], /\b1 worktree\b.*time budget/, "count and reason, no path list");
+  assert.ok(!waiting[0].includes(slow), "does not include worktree path");
 
   // Turn 3: slow responds with initial baseline; turn 4: slow changes -> detected!
   turnNum = 3; await h.run("turn 3", []);
@@ -8964,16 +8965,11 @@ test("#793 (a): more worktrees than the cap gives one info notice with count and
   const h = offerHarness({ cwd, probe, answer: "No", entries: claimedEntries });
   await h.start("startup");
   await h.run("turn 1", []);
-  const skipNotes1 = h.notes.filter((n) => /skipped/i.test(n.message) && /worktree/i.test(n.message));
-  assert.equal(skipNotes1.length, 1, "exactly one notice for all capped worktrees");
-  assert.equal(skipNotes1[0].type, "info", "notice uses info level");
-  assert.match(skipNotes1[0].message, /\b5\b/, "notice reports the exact skipped count");
-  assert.match(skipNotes1[0].message, /cap/i, "notice names the per-turn cap as reason");
-  assert.ok(!skipNotes1[0].message.includes("/repo-worktrees/"), "notice does not list worktree paths");
-
+  const waiting = h.statuses.find((t) => /left for the next turn/.test(t ?? ""));
+  assert.match(waiting, /\b5 worktrees\b.*per-turn cap/, "exact count and reason on the status line");
+  assert.ok(!waiting.includes("/repo-worktrees/"), "no worktree paths");
   await h.run("turn 2", []);
-  const skipNotes2 = h.notes.filter((n) => /skipped/i.test(n.message) && /worktree/i.test(n.message));
-  assert.equal(skipNotes2.length, 1, "second turn adds no additional notice");
+  assert.deepEqual(h.notes.filter((n) => /worktree/i.test(n.message)), [], "never a chat notice (#827)");
 });
 
 test("#793 (b): worktrees skipped by the time budget give one notice naming the time budget", async (t) => {
@@ -8994,13 +8990,10 @@ test("#793 (b): worktrees skipped by the time budget give one notice naming the 
   const h = offerHarness({ cwd, probe, answer: "No", entries: claimedEntries });
   await h.start("startup");
   await h.run("turn 1", []);
-  const skipNotes = h.notes.filter((n) => /skipped/i.test(n.message) && /worktree/i.test(n.message));
-  assert.equal(skipNotes.length, 1, "exactly one notice for budget-skipped worktrees");
-  assert.equal(skipNotes[0].type, "info", "notice uses info level");
-  assert.match(skipNotes[0].message, /\b3\b/, "notice reports the exact skipped count");
-  assert.match(skipNotes[0].message, /time budget/i, "notice names the time budget as reason");
-  assert.doesNotMatch(skipNotes[0].message, /\bcap\b/i, "notice does not blame the cap when only budget skipped them");
-  assert.ok(!skipNotes[0].message.includes("/repo-worktrees/"), "notice does not list worktree paths");
+  assert.deepEqual(h.notes.filter((n) => /worktree/i.test(n.message)), [], "never a chat notice (#827)");
+  const waiting = h.statuses.find((t) => /left for the next turn/.test(t ?? ""));
+  assert.match(waiting, /\b3 worktrees\b.*time budget/, "exact count and reason");
+  assert.doesNotMatch(waiting, /\bcap\b/i, "does not blame the cap");
 });
 
 test("#793 (c): a change in the last of 2*cap+5 worktrees is offered within 3 turns under budget rotation", async (t) => {
@@ -9113,7 +9106,7 @@ test("#759: unjudgeable redcheck leaves change owed, survives resume, and stops 
   await resumed.run("retry after resume", [["edit", "src/a.js"]]);
   assert.equal(spawns, 2, "second automatic attempt fires after resume");
   assert.equal(resumed.statuses.at(-1), "tsp: owed", "remains owed after limit reached");
-  const exhausted = [...resumed.notes.map((n) => n.message), ...resumed.sent].find((m) => /2 attempts/i.test(m));
+  const exhausted = [...resumed.notes.map((n) => oneSentence(n.message)), ...resumed.sent].find((m) => /2 attempts/i.test(m));
   assert.ok(exhausted, "must emit a message when retry limit is reached");
   assert.match(exhausted, /redcheck could not judge the tests/i, "names the cause");
   assert.match(exhausted, /src\/a\.js/, "names the file left unjudged");
@@ -10637,7 +10630,7 @@ test("#803 (a): an unjudged redcheck with nothing to act on is only a notice, ke
   assert.equal(notices.length, 1, "the unjudged summary is shown once through ui.notify");
   assert.equal(notices[0].type, "warning");
   assert.match(notices[0].message, /redcheck could not judge the tests/);
-  assert.match(notices[0].message, /test files left unverified: none/);
+  assert.match(panelText(h), /test files left unverified: none/);
   const saved = h.entries.filter((e) => e.type === "custom" && e.customType === "tsp-state").at(-1);
   assert.equal(saved.data.decision, "owed", "the debt stays recorded as owed");
   const branches = Object.values(Object.values(saved.data.worktrees ?? {})[0]?.branches ?? {});
@@ -10729,7 +10722,7 @@ test("#803 (d1): two failed runs of the same kind stop automatic runs in that wo
   await h.run("change a", [["edit", "/repo/src/a.js"]]);
   await h.run("change b", [["edit", "/repo/src/b.js"]]);
   assert.equal(spawns, 2, "two unjudged runs of the same kind used up MAX_AUTO_ATTEMPTS");
-  const stops = () => h.notes.filter((n) => /stopped after 2 attempts/i.test(n.message));
+  const stops = () => h.notes.filter((n) => /stopped after 2 attempts/i.test(n.message)).map((n) => ({ ...n, message: oneSentence(n.message) }));
   assert.equal(stops().length, 1, "one stop notice, naming the cause and /tsp run");
   assert.match(stops()[0].message, /cannot judge/);
   assert.match(stops()[0].message, /\/tsp run/);
@@ -11059,7 +11052,7 @@ test("a changed submodule is notified once per session and state without offerin
   assert.equal(notes().length, 1, "the same submodule state is not notified again");
   subState = new Map([["vendor/lib", "state-2"]]);
   await h.run("move the submodule", [["bash", "make sub2"]]);
-  assert.equal(notes().length, 2, "a new submodule state is notified once");
+  assert.equal(notes().length, 1, "the same text is shown once per session, whatever state it is about (#827)");
   assert.equal(h.asked.length, 0);
   assert.equal(h.piSpawns.length, 0);
 });
@@ -11186,13 +11179,19 @@ const isolatedRun = async (opts) => {
   return h;
 };
 // A run that judged nothing and left no test behind is only notified, never sent into the chat.
+// A notice too long for two lines is shown as this; the panel holds the whole.
+const short = (full) => tspExports.fitNotice(full).text;
+// A short notice wraps its sentence over two lines; a notice that was not cut keeps its own lines.
+const oneSentence = (message) => message.endsWith("full text in panel")
+  ? message.replace(/(?: · |\n)full text in panel$/, "").replaceAll("\n", " ")
+  : message;
 const unjudgedRun = async (opts) => {
   const h = offerHarness({ check: askThenNone, ...opts });
   await h.run("change a", [["edit", "src/a.ts"]]);
   const summaries = h.notes.filter((n) => n.message.startsWith("TSP summary"));
   assert.equal(summaries.length, 1);
   assert.equal(h.sent.length, 0);
-  return { h, summary: summaries[0].message };
+  return { h, summary: oneSentence(summaries[0].message) };
 };
 
 test("#830: a mixed redcheck answer says what was judged and what was not, with the reason", async () => {
@@ -11380,7 +11379,7 @@ const ignoredRun = async ({ before = [], during = () => {}, reply, start = "star
     }
     seen?.(h);
     // A run that left no test behind is only notified; every other summary is also sent into the chat.
-    return (h.sent.length > 0 ? h.sent : h.notes.map((n) => n.message)).filter((m) => m.startsWith("TSP summary"));
+    return (h.sent.length > 0 ? h.sent : h.notes.map((n) => oneSentence(n.message))).filter((m) => m.startsWith("TSP summary"));
   } finally {
     g.cleanup();
   }
@@ -11484,15 +11483,16 @@ test("the two-attempts stop keeps the name of the command that failed", async ()
   await h.run("x", [["edit", "src/a.ts"]]);
   await h.run("y", [["edit", "src/b.ts"]]);
   const stop = h.notes.find((n) => /stopped after 2 attempts/.test(n.message));
-  assert.match(stop?.message ?? "", /branch: tsp findings record failed \(exit 2\)\. /);
+  assert.match(oneSentence(stop?.message ?? ""), /branch: tsp findings record failed \(exit 2\) /);
 });
 
 test("an all-uncollected error keeps the first file and its reason readable", async () => {
   const file = (n) => `services/backend/tests/unit/test_billing_${n}.py`;
   const error = `the changed tests could not be run test by test with "/home/u/projects/some-repository/.venv/bin/python -m pytest ${file(1)}": `
     + [1, 2, 3].map((n) => `could not collect: ${file(n)} (ModuleNotFoundError: No module named 'x')`).join("; ") + "; select the project environment";
-  const { summary } = await unjudgedRun({ redcheck: tspReply({ error, exit: 2 }, 2) });
-  assert.match(summary, /could not collect services\/backend\/tests\/unit\/test_billing_1\.py \(ModuleNotFoundError: No module named 'x'\) \(\+2 more\)/);
+  const { h, summary } = await unjudgedRun({ redcheck: tspReply({ error, exit: 2 }, 2) });
+  assert.match(summary, /could not collect services\/backend\/tests\/unit\/test_billing_1\.py .*\(\+2 more\)/);
+  assert.match(panelText(h), /could not collect services\/backend\/tests\/unit\/test_billing_1\.py \(ModuleNotFoundError: No module named 'x'\) \(\+2 more\)/);
 });
 
 test("one file written as ./a, a or an absolute path is one file", async () => {
@@ -11665,5 +11665,152 @@ test("git failing to list tests is said, and known edits are still named", async
   } finally {
     process.env.PATH = path;
     rmSync(bin, { recursive: true, force: true });
+  }
+});
+
+// #827: what the extension says on its own takes at most two lines of a 100-column terminal.
+// Pi pads a notification by one column each side and prefixes warnings and errors (interactive-mode showWarning).
+const printedLines = (message, type) => {
+  const prefix = type === "warning" ? "Warning: " : type === "error" ? "Error: " : "";
+  let count = 0;
+  for (const paragraph of `${prefix}${message}`.split("\n")) {
+    let width = 0;
+    count += 1;
+    for (const word of paragraph.split(" ")) {
+      let size = standInVisibleWidth(word);
+      if (width > 0 && width + 1 + size > 98) { count += 1; width = 0; } else if (width > 0) size += 1;
+      width += size;
+      while (width > 98) { count += 1; width -= 98; }
+    }
+  }
+  return count;
+};
+const shortEnough = (note) => assert.ok(printedLines(note.message, note.type) <= 2, `more than two lines at 100 columns: ${note.message}`);
+const longName = (i) => `packages/payments/settlement/reconciliation/ledger_entry_rounding_${String(i).padStart(2, "0")}.test.ts`;
+const redcheckOf = (files) => ({ stdout: JSON.stringify({ test_files: files, red: files, pins_nothing: [] }), stderr: "", code: 0 });
+const panelText = (h) => h.widgets.filter(({ lines }) => lines !== undefined).map(({ lines }) => lines.join("\n")).at(-1) ?? "";
+
+test("#827: 45 worktrees over several turns print only short results", async () => {
+  const cwd = "/repo";
+  const siblings = Array.from({ length: 45 }, (_, i) => `/repo-worktrees/w${i}`);
+  const { probe } = cloneProbe({ cwd, wt: siblings[0], extra: siblings.slice(1), states: () => snapshot({}), worktrees: siblings.map((path) => ({ path, prunable: false })) });
+  const entries = [{ type: "custom", customType: "tsp-state", data: { worktrees: {}, claimed: siblings, lastFix: "", pending: "", recordNudged: false } }];
+  let runs = 0;
+  const h = offerHarness({
+    cwd, probe, entries,
+    check: requiredVerdict("the verified Gentle signal is active (TSP_GENTLE_OBSERVATION), so TSP is required for this change before it ships", "the verified Gentle signal is active (TSP_GENTLE_OBSERVATION)"),
+    redcheck: () => { runs += 1; return redcheckOf(Array.from({ length: 12 }, (_, i) => longName(runs * 20 + i))); },
+  });
+  await h.start("startup");
+  for (let turn = 0; turn < 5; turn++) await h.run(`turn ${turn}`, [["edit", `${siblings[turn]}/src/a.js`]]);
+  const total = h.notes.reduce((n, note) => n + printedLines(note.message, note.type), 0);
+  process.stdout.write(`# 45 worktrees, 5 turns: ${total} printed lines in ${h.notes.length} notices, ${h.sent.join("\n").length} chars sent as prompts\n`);
+  h.notes.forEach(shortEnough);
+  assert.ok(total <= 10, `${total} lines`);
+  assert.ok(!h.notes.some((n) => /TSP required|worktree/i.test(n.message)), "what asks nothing stays out of the chat");
+  assert.ok(h.statuses.some((s) => /worktrees? left for the next turn/.test(s ?? "")), "the status line says what waits");
+});
+
+test("#827: a cut not-verified summary with 30 files still says not verified and how many", async () => {
+  const files = Array.from({ length: 30 }, (_, i) => longName(i));
+  let state = { "src/a.js": "1" };
+  const h = offerHarness({
+    probe: { state: () => snapshot(state), committed: () => [] },
+    spawnPi: async () => { state = { ...state, ...Object.fromEntries(files.map((f) => [f, "2"])) }; return { code: 0, timedOut: false, aborted: false }; },
+    redcheck: new Error("the suite could not be collected: 測試框架 exited with status 2 before any test ran, see the runner log for why"),
+  });
+  await h.run("change a", [["edit", "src/a.js"]]);
+  const note = h.notes.find((n) => /not verified/.test(n.message));
+  assert.ok(note, JSON.stringify(h.notes));
+  shortEnough(note);
+  assert.match(note.message, /30 test files unverified/);
+  assert.match(note.message, /redcheck could not judge/);
+  assert.match(note.message, /full text in panel/);
+  assert.match(panelText(h), /test files left unverified: /);
+});
+
+test("#827: the same notice is shown once per session and a different failure is still shown", async () => {
+  let why = "boom one";
+  const h = offerHarness({ redcheck: () => ({ stdout: "", stderr: why, code: 3 }) });
+  await h.run("change a", [["edit", "src/a.js"]]);
+  await h.run("change b", [["edit", "src/b.js"]]);
+  assert.equal(h.notes.filter((n) => /not verified/.test(n.message)).length, 1, JSON.stringify(h.notes));
+  why = "boom two";
+  await h.run("change c", [["edit", "src/c.js"]]);
+  assert.equal(h.notes.filter((n) => /not verified/.test(n.message)).length, 2, JSON.stringify(h.notes));
+});
+
+test("#827: every kind of automatic notice fits two lines at its longest, keeping its action", () => {
+  const cause = "漢字テスト ".repeat(40) + "exited with status 2";
+  const list = `${longName(0)}, ${longName(1)}, (+28 more)`;
+  const undo = "/home/somebody/.tsp/backups/tsp-timeout-backup-Ab12Cd/undo.sh";
+  const fit = (full, lines, ...want) => {
+    const shown = tspExports.fitNotice(full, lines);
+    shortEnough({ message: shown.text, type: "warning" });
+    for (const pattern of want) assert.match(shown.text, pattern);
+  };
+  fit(`TSP summary: not verified: ${cause}\n- test files left unverified: ${list}\n- not restored, left as the child left it: ${list}\n- undo script: ${undo}`, undefined,
+    /not verified/, /30 test files unverified/, /sh \/home\/somebody\/.*undo\.sh/);
+  fit(`TSP summary: not verified: timeout after 600000ms\n- test files left unverified: ${list}\n- could not restore: ${list}; undo with: git -C '/w' checkout HEAD -- 'a'`, undefined,
+    /not verified/, /30 test files unverified/, /undo commands/);
+  fit(`TSP summary (partly verified, round not recorded)\n- not verified by redcheck: ${list}\n- 3 local tests ignored by git were not judged\n- tsp findings record failed, so this round was not recorded: ${cause}\n- tests added: ${list}\n- check verdict: required — "${cause}"\n- the isolated run already ran in its own worktree: this debt is not work left in this chat`, undefined,
+    /partly verified/, /not verified/, /ignored.*not judged/, /tsp run/);
+  fit(`TSP summary (verified)\n- tests added: ${list}\n- witnesses (redcheck): ${list}\n- check verdict: none`, undefined, /verified/, /30 tests added/);
+  fit(`tsp findings record failed, so this round was not recorded: ${cause}`, undefined, /not recorded/);
+  fit(`TSP summary (partly verified)\n- redcheck named 2 file(s) it could not judge, without saying which\n- tests added: ${list}\n- check verdict: none`, undefined, /partly verified/, /2 file\(s\) it could not judge/);
+  fit(`TSP summary: not verified: timeout\n- test files left unverified: ${list}`, undefined, /not verified/, /30 test files unverified: packages/, /\(\+29 more\)/);
+});
+
+test("#827: every automatic notice goes through the one shared function", () => {
+  const source = readFileSync(new URL("./tsp.ts", import.meta.url), "utf8");
+  assert.equal((source.match(/ui\.notify\(/g) ?? []).length, 2, "one in the shared function, one for /tsp command answers");
+});
+
+// #747
+const UNDO = "/home/u/.tsp/backups/tsp-timeout-backup-x/undo.sh";
+test("#747 (1): the whole-names list drops repeats and control characters", () => {
+  const names = Array.from({ length: 12 }, (_, i) => `pkg/t${i}.test.js`).flatMap((n) => [n, n]);
+  const text = tspExports.formatUnverifiedSummary("r".repeat(1750), ["b\u001b[31m.test.js", ...names], [], { undoScript: UNDO });
+  const line = text.split("\n").find((l) => l.startsWith("- test files left unverified: "));
+  const shown = line.slice("- test files left unverified: ".length).split(", ");
+  const missing = Number(/^\(\+(\d+) more\)$/.exec(shown.pop())[1]);
+  assert.ok(!line.includes("\u001b"), "no control character");
+  assert.equal(new Set(shown).size, shown.length, line);
+  assert.equal(shown.length + missing, 13, "each file counted once");
+});
+
+test("#747 (2): a list clipped by one long name still says how many are missing and where", () => {
+  const text = tspExports.formatUnverifiedSummary("timeout", ["n".repeat(600), "b.test.js", "c.test.js"], [], { undoScript: UNDO });
+  assert.match(text, /\(\+2 more\)$/m);
+  assert.match(text, /unlisted files are in undo\.sh/);
+});
+
+test("#747 (3): a truncated list never loses where the rest are", () => {
+  const names = Array.from({ length: 80 }, (_, i) => longName(i));
+  for (let size = 1750; size < 2000; size += 7) {
+    const text = tspExports.formatUnverifiedSummary("r".repeat(size), names, [], { undoScript: UNDO });
+    if (/more\)/.test(text)) assert.match(text, /unlisted files are in undo\.sh/, `header ${size}: ${text.slice(-300)}`);
+  }
+});
+
+test("#747 (4): a long header is shortened before the unverified files and the undo line", () => {
+  const text = tspExports.formatUnverifiedSummary("r".repeat(5000), ["a.test.js"], [], { undoScript: UNDO });
+  assert.ok(text.length <= MAX_SUMMARY_CHARS);
+  assert.match(text, /- test files left unverified: a\.test\.js/);
+  assert.match(text, /- undo script: .*undo\.sh/);
+});
+
+test("#747 (5): a backup dir failure for a held-before file is reported once with its reason", () => {
+  const { HOME: home, TMPDIR: tmp } = process.env;
+  process.env.HOME = "relative";
+  process.env.TMPDIR = `/${"long/".repeat(250)}`;
+  try {
+    const before = new Map([["a.test.js", "1"]]);
+    const result = tspExports.cleanUpChildTests("/w", { state: () => undefined, committed: () => [] }, before, ["a.test.js"], new Map([["a.test.js", Buffer.from("mine")]]));
+    const said = result.lines.filter((l) => /no backup dir: HOME is empty or not absolute/.test(l));
+    assert.equal(said.length, 1, result.lines.join("\n"));
+  } finally {
+    process.env.HOME = home;
+    process.env.TMPDIR = tmp;
   }
 });

@@ -20,7 +20,7 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@e
 // pi maps this import to its own bundled copy for extensions (docs/extensions.md, Available Imports), and
 // docs/tui.md:26-28 requires its column-aware helpers for every rendered line: a themed line carries SGR
 // sequences that string length counts as columns and a plain slice can cut straight through.
-import { truncateToWidth } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { MEMORY_CEILING_ENV, createMemoryWatcher, defaultMemoryCeilingMb, formatMemoryKillMessage, memoryCeilingMbFromEnv } from "./tsp/memory.ts";
 import type { MemoryKillEvent, MemoryWatcherDeps } from "./tsp/memory.ts";
 export * from "./tsp/memory.ts";
@@ -220,6 +220,130 @@ export interface TppDeps {
 
 const MAX_NOTICE = 1200; // a notification is a toast, not a terminal
 const notice = (text: string): string => (text.trim().length <= MAX_NOTICE ? text.trim() : text.trim().slice(0, MAX_NOTICE) + "…");
+
+// #827: a 100-column terminal less Pi's padding and its "Warning: " prefix.
+const NOTICE_COLUMNS = 89;
+const PANEL_HINT = " · full text in panel";
+
+/** One of the two lines of a short notice: `text` gives way when it does not fit, `keep` does not. */
+export interface NoticeLine { text: string; keep?: string }
+
+const cutColumns = (text: string, max: number): string => {
+  if (visibleWidth(text) <= max) return text;
+  let out = "";
+  let width = 1;
+  for (const ch of text) {
+    width += visibleWidth(ch);
+    if (width > max) break;
+    out += ch;
+  }
+  return `${out.trimEnd()}…`;
+};
+
+/** One sentence over both lines, cut from its end; `keep` closes the second line whatever is cut. */
+const wrapTwo = (text: string, keep: string): string => {
+  if (visibleWidth(`${text}${keep}`) <= NOTICE_COLUMNS) return `${text}${keep}${PANEL_HINT}`;
+  let first = cutColumns(text, NOTICE_COLUMNS + 1).replace(/…$/, "");
+  const space = first.lastIndexOf(" ");
+  if (first.length < text.length && space > first.length / 2) first = first.slice(0, space);
+  const rest = text.slice(first.length).trim();
+  const room = NOTICE_COLUMNS - visibleWidth(PANEL_HINT) - visibleWidth(keep);
+  return `${first}\n${`${rest === "" ? "" : cutColumns(rest, room)}${keep}${PANEL_HINT}`.replace(/^ · /, "")}`;
+};
+
+/** The two lines of a run summary: conclusion and cause first, then what is unverified and what there is to do. */
+function summaryLines(rows: readonly string[]): NoticeLine[] {
+  const header = rows[0] ?? "";
+  const after = (prefix: string): string | undefined => rows.find((row) => row.startsWith(prefix))?.slice(prefix.length);
+  const listed = (body: string): { first: string; count: number } => {
+    const names = body.split(", ");
+    const more = /^\(\+(\d+) more\)$/.exec(names[names.length - 1] ?? "");
+    if (more !== null) names.pop();
+    return { first: names[0] ?? "", count: names.length + Number(more?.[1] ?? 0) };
+  };
+  const others = (count: number): string => (count > 1 ? ` (+${count - 1} more)` : "");
+
+  if (header.startsWith("TSP summary: not verified")) {
+    const body = after("- test files left unverified: ");
+    const files = body === undefined || body === "none" ? undefined : listed(body);
+    const undo = after("- undo script: ");
+    const actions: string[] = [];
+    if (undo !== undefined) actions.push(`undo: sh ${undo}`);
+    else if (rows.some((row) => row.includes("; undo with: "))) actions.push("undo commands in panel");
+    if (rows.some((row) => row.startsWith("- not restored") || row.startsWith("- could not restore"))) actions.push("files left modified");
+    if (rows.some((row) => row.startsWith("- moved "))) actions.push("files moved to backup");
+    const noBackup = after("- no backup dir: ");
+    if (noBackup !== undefined) actions.push(`no backup: ${cutColumns(noBackup.split(";")[0] ?? "", 30)}`);
+    if (files === undefined && actions.length === 0) return [{ text: header }];
+    const count = files === undefined ? "" : `${files.count} test ${files.count === 1 ? "file" : "files"} unverified`;
+    // An undo script already says that files were left modified or moved.
+    const todo = (undo !== undefined ? actions.slice(0, 1) : actions).join(" · ");
+    // A cause longer than one line takes what it needs of the second; an undo path needs that line whole.
+    if (undo === undefined && visibleWidth(header) > NOTICE_COLUMNS) {
+      return [{ text: header, keep: [count, todo].filter(Boolean).map((part) => ` · ${part}`).join("") }];
+    }
+    if (files === undefined) return [{ text: header }, { text: "", keep: todo }];
+    const keep = [others(files.count), todo === "" ? "" : ` · ${todo}`].join("");
+    const room = NOTICE_COLUMNS - visibleWidth(keep) - visibleWidth(PANEL_HINT) - visibleWidth(count) - 2;
+    if (room >= 8) return [{ text: header }, { text: `${count}: ${cutColumns(files.first, room)}`, keep }];
+    // No room for a name beside the action: the count moves up beside the cause and the action keeps its line.
+    if (todo !== "") return [{ text: header, keep: ` · ${count}` }, { text: "", keep: todo }];
+    return [{ text: header }, { text: count, keep }];
+  }
+
+  const uncollected = after("- not verified by redcheck: ");
+  const unnamed = after("- redcheck named ");
+  const ignored = rows.find((row) => row.includes("ignored by git"));
+  const unrecorded = after("- tsp findings record failed, so this round was not recorded: ");
+  const owes = rows.some((row) => row.startsWith("- the isolated run already ran"));
+  const found: string[] = [];
+  if (uncollected !== undefined) {
+    const list = listed(uncollected);
+    found.push(`not verified: ${cutColumns(list.first, 60)}${others(list.count)}`);
+  }
+  if (unnamed !== undefined) found.push(`redcheck named ${unnamed.replace(", without saying which", "")}`);
+  if (unrecorded !== undefined) found.push(`not recorded: ${unrecorded}`);
+  if (owes) found.push(`check: ${after("- check verdict: ") ?? "debt open"}`);
+  const added = after("- tests added: ");
+  const tests = added === undefined || added === "none" ? "no tests added" : `${listed(added).count} tests added`;
+  const keep = [
+    ignored === undefined ? "" : `${/\d+/.exec(ignored)?.[0] ?? ""} ignored tests${ignored.includes("not judged") ? " not judged" : " left out"}`,
+    owes ? "run /tsp run" : "",
+  ].filter(Boolean).join(" · ");
+  const [first = tests, ...rest] = found;
+  return [
+    { text: `${header}: ${first}` },
+    { text: rest.join(" · "), keep: rest.length > 0 && keep !== "" ? ` · ${keep}` : keep },
+  ];
+}
+
+/** At most two lines of NOTICE_COLUMNS; `cut` says the full text holds more than what is shown. */
+export function fitNotice(full: string, lines?: readonly NoticeLine[]): { text: string; cut: boolean } {
+  const rows = full.split("\n").map((row) => stripControls(row.replace(/\t/g, " ")).trimEnd()).filter((row) => row !== "");
+  if (rows.length <= 2 && rows.every((row) => visibleWidth(row) <= NOTICE_COLUMNS)) return { text: rows.join("\n"), cut: false };
+  const first = rows[0] ?? "";
+  // A longer report opens with what it is about and closes with its verdict: those two are what is shown.
+  const ends = rows.length > 2 && visibleWidth(first) <= NOTICE_COLUMNS
+    ? [{ text: first }, { text: rows[rows.length - 1] ?? "" }]
+    : [{ text: rows.join(" ") }];
+  const parts = lines ?? (first.startsWith("TSP summary") ? summaryLines(rows) : ends);
+  const [head, tail] = parts;
+  if (head === undefined) return { text: "", cut: true };
+  if (tail === undefined || (tail.text === "" && (tail.keep ?? "") === "")) {
+    // A count closing the sentence is how many more there are: it is not cut away.
+    const count = / \(\+\d+ more\)$/.exec(head.text)?.[0] ?? "";
+    return { text: wrapTwo(head.text.slice(0, head.text.length - count.length), `${count}${head.keep ?? ""}`), cut: true };
+  }
+  const fit = (line: NoticeLine, reserved: number): string => {
+    const keep = line.keep ?? "";
+    const room = NOTICE_COLUMNS - reserved - visibleWidth(keep);
+    return room < 1 ? cutColumns(`${line.text}${keep}`, NOTICE_COLUMNS - reserved) : `${cutColumns(line.text, room)}${keep}`;
+  };
+  const hint = visibleWidth(PANEL_HINT);
+  // The second line gives the hint up when the action needs the whole of it.
+  const below = visibleWidth(tail.keep ?? "") + hint <= NOTICE_COLUMNS;
+  return { text: `${fit(head, below ? 0 : hint)}${below ? "" : PANEL_HINT}\n${fit(tail, below ? hint : 0)}${below ? PANEL_HINT : ""}`, cut: true };
+}
 
 /** Runs one invocation; every render is guarded by hasUI so headless sessions still get the child process. */
 export async function runTppCommand(rawArgs: string, deps: TppDeps): Promise<void> {
@@ -1789,7 +1913,7 @@ function capChars(text: string, maxChars: number): string {
   return `${chars.slice(0, end).join("")}…`;
 }
 
-function formatSummaryList(items: readonly string[], emptyLabel: string): string {
+function cleanNames(items: readonly string[]): string[] {
   const unique: string[] = [];
   const seen = new Set<string>();
   for (const raw of items) {
@@ -1798,11 +1922,16 @@ function formatSummaryList(items: readonly string[], emptyLabel: string): string
     seen.add(cleaned);
     unique.push(cleaned);
   }
+  return unique;
+}
+
+function formatSummaryList(items: readonly string[], emptyLabel: string): string {
+  const unique = cleanNames(items);
   if (unique.length === 0) return emptyLabel;
   const parts: string[] = [];
   let len = 0;
   for (let i = 0; i < unique.length; i++) {
-    const item = capChars(unique[i], MAX_SUMMARY_FIELD_CHARS);
+    const item = capChars(unique[i], MAX_SUMMARY_FIELD_CHARS - 20); // room for "(+N more)"
     const sep = i === 0 ? 0 : 2;
     if (len + sep + item.length > MAX_SUMMARY_FIELD_CHARS - 20 && i > 0) {
       parts.push(`(+${unique.length - i} more)`);
@@ -2314,7 +2443,7 @@ interface RestoreMovedEntry { path: string; dest: string; backupDir: string }
 interface RestoreResult { restored: readonly string[]; moved: readonly RestoreMovedEntry[] }
 interface CleanupResult { lines: string[]; moved: RestoreMovedEntry[]; undoScript?: string }
 
-function cleanUpChildTests(
+export function cleanUpChildTests(
   worktree: string,
   probe: RepoProbe,
   before: ReadonlyMap<string, string> | undefined,
@@ -2327,6 +2456,8 @@ function cleanUpChildTests(
   const lines: string[] = [];
   const backupDirRef: BackupDirRef = { dir: undefined };
   const unbacked: string[] = [];
+  const noBackupLine = (): string =>
+    `- no backup dir: ${stripControls(backupDirRef.reason ?? "unavailable").trim() || "unavailable"}; files were left as the child left them`;
 
   for (const path of heldBefore) {
     const saved = beforeContents?.get(path);
@@ -2420,8 +2551,6 @@ function cleanUpChildTests(
         }
         undoCmds.push(`git -C ${shellQuote(worktree)} checkout HEAD -- ${shellQuote(path)}`);
       }
-      const noBackupLine = (): string =>
-        `- no backup dir: ${stripControls(backupDirRef.reason ?? "unavailable").trim() || "unavailable"}; files were left as the child left them`;
       if (undoCmds.length === 0 && backupDirFailed) {
         lines.push(`- could not restore: ${formatSummaryList(left, "none")}`);
         lines.push(noBackupLine());
@@ -2451,6 +2580,8 @@ function cleanUpChildTests(
   } else if (safeChildOwn.length > 0) {
     lines.push(`- not restored, left as the child left it: ${formatSummaryList(safeChildOwn, "none")}`);
   }
+  // A held-before backup, a move and the undo script all need the dir: whichever failed, the reason is said once.
+  if (backupDirRef.reason !== undefined && !lines.includes(noBackupLine())) lines.push(noBackupLine());
   return { lines, moved, ...(undoScript === undefined ? {} : { undoScript }) };
 }
 
@@ -2510,7 +2641,8 @@ function formatVerifiedSummary(redcheck: RedcheckFacts, check: CheckFacts, unrec
   return capChars([...facts, ...openFindingsLines(check, room)].join("\n"), MAX_SUMMARY_CHARS);
 }
 
-function fitWholeNamesLine(prefix: string, items: readonly string[], budget: number): string {
+function fitWholeNamesLine(prefix: string, listed: readonly string[], budget: number): string {
+  const items = cleanNames(listed);
   if (items.length === 0) return `${prefix}none`;
   const full = `${prefix}${items.join(", ")}`;
   if (full.length <= budget) return full;
@@ -2521,13 +2653,13 @@ function fitWholeNamesLine(prefix: string, items: readonly string[], budget: num
   return `${prefix}(+${items.length} more)`;
 }
 
-function formatUnverifiedSummary(
+export function formatUnverifiedSummary(
   reason: string,
   unverifiedTests: readonly string[],
   extra: readonly string[] = [],
   structured?: { moved?: readonly RestoreMovedEntry[]; undoScript?: string },
 ): string {
-  const header = `TSP summary: not verified: ${stripControls(reason).trim() || "incomplete run"}`;
+  let header = `TSP summary: not verified: ${stripControls(reason).trim() || "incomplete run"}`;
   const unverifiedPrefix = "- test files left unverified: ";
   const unverifiedLine = `${unverifiedPrefix}${formatSummaryList(unverifiedTests, "none")}`;
   const moved = structured?.moved ?? [];
@@ -2551,6 +2683,8 @@ function formatUnverifiedSummary(
   const mandatory = [header, unverifiedLine, ...extraHint, ...(undoLine === undefined ? [] : [undoLine])];
   const mandatoryText = mandatory.join("\n");
   if (mandatoryText.length > MAX_SUMMARY_CHARS) {
+    // The header gives way first, so it never pushes out the unverified files or the undo line (#747).
+    header = capChars(header, Math.max(MAX_SUMMARY_CHARS - (mandatoryText.length - header.length), MAX_SUMMARY_CHARS / 2));
     const tailCandidates = undoLine === undefined
       ? [""]
       : [
@@ -2560,10 +2694,12 @@ function formatUnverifiedSummary(
         ];
     for (const tail of tailCandidates) {
       const budget = MAX_SUMMARY_CHARS - header.length - 1 - tail.length;
-      if (budget >= unverifiedPrefix.length + 10) {
+      if (budget >= Math.min(unverifiedPrefix.length + 10, unverifiedLine.length)) {
         const fitted = fitWholeNamesLine(unverifiedPrefix, unverifiedTests, budget);
         const result = `${header}\n${fitted}${tail}`;
-        if (result.length <= MAX_SUMMARY_CHARS) return result;
+        // A cut list must still say where the rest are.
+        const lost = fitted.endsWith(" more)") && unlistedHint !== undefined && !tail.includes("undo.sh\n") && !tail.endsWith("undo.sh");
+        if (!lost && result.length <= MAX_SUMMARY_CHARS) return result;
       }
     }
     return capChars(header, MAX_SUMMARY_CHARS);
@@ -3559,7 +3695,10 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   const activeBashCalls = new Set<string>();
   const pendingMemoryKills: MemoryKillEvent[] = [];
   const notifyMemoryKill = (event: MemoryKillEvent) => {
-    if (activeCtx?.hasUI) activeCtx.ui.notify(notice(formatMemoryKillMessage(event)), "warning");
+    if (!activeCtx?.hasUI) return;
+    announce(activeCtx, formatMemoryKillMessage(event), "warning", [
+      { text: `TSP stopped process ${event.pid} (${event.name}): ${event.usedMb} MB, over the ${event.ceilingMb} MB ceiling`, keep: ` · fix the comparison or raise ${MEMORY_CEILING_ENV}` },
+    ]);
   };
   const flushPendingMemoryKills = () => {
     for (const event of pendingMemoryKills.splice(0)) notifyMemoryKill(event);
@@ -3693,7 +3832,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
   const knownSiblingPaths = new Map<string, string>(); // canonical root -> listed path, refreshed only on listings
   let ownActive = false; // own checkout counts once a write-capable tool call succeeds or claimed state is restored (#801)
   type SkipReason = "cap" | "budget";
-  let skippedNoticeSent = false; // at most one session notice about unread worktrees (#793)
+  let worktreesWaiting = false; // the status line currently says that worktrees wait
   const submoduleNotified = new Set<string>(); // changed submodule + state already reported this session
   const skippedPreexisting = new Set<string>(); // canonical paths that existed at baseline time but could not be read yet
   const skippedAtLimit = new Map<string, Set<SkipReason>>(); // canonical paths skipped by cap/budget/timeout during openTurn
@@ -3994,9 +4133,33 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     if (guard.installed || guard.skipped) lastGentleObserved = observed;
     if (guard.error !== undefined && !guardNotified && ctx.hasUI) {
       guardNotified = true;
-      ctx.ui.notify(notice(guard.error), "warning");
+      announce(ctx, guard.error, "warning");
     }
   };
+  const announced = new Set<string>(); // every automatic notice of this session, so none is printed twice
+  let panelNotices: string[] = []; // the full text of what was cut since the user last typed
+  let answeringCommand = false; // `/tsp run` is an answer the user asked for: it keeps its full text
+  /** Every automatic notice goes through here: at most two lines, once per session, the rest in the panel. */
+  const announce = (ctx: ExtensionContext, full: string, type: "info" | "warning" | "error", lines?: readonly NoticeLine[]) => {
+    let shown = notice(full);
+    if (!answeringCommand) {
+      if (announced.has(full.trim())) return;
+      announced.add(full.trim());
+      const fitted = fitNotice(full, lines);
+      shown = fitted.text;
+      if (fitted.cut && ctx.hasUI) {
+        panelNotices.push(full.trim());
+        // One widget entry, because Pi cuts a widget after ten entries, not after ten lines.
+        try { ctx.ui.setWidget("tsp-notice", [panelNotices.join("\n\n")]); } catch { /* a host without widgets */ }
+      }
+    }
+    ctx.ui.notify(shown, type);
+  };
+  pi.on("input", (event, ctx) => {
+    if ((event as { source?: unknown }).source === "extension" || panelNotices.length === 0) return;
+    panelNotices = [];
+    try { ctx.ui.setWidget("tsp-notice", undefined); } catch { /* a host without widgets */ }
+  });
   /** Writes the status line; a status write never fails a turn, and a host without one simply has no line. */
   const paint = (ctx: ExtensionContext) => {
     try { ctx.ui.setStatus("tsp", statusFor(effectiveDecision(), loop)); } catch { /* a status write never fails a turn */ }
@@ -4020,10 +4183,11 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     return "the time budget";
   };
   const notifySkippedSummary = (ctx: ExtensionContext, count: number, byCap: boolean, byBudget: boolean) => {
-    if (skippedNoticeSent || count <= 0 || !ctx.hasUI) return;
-    skippedNoticeSent = true;
+    if (!ctx.hasUI || (count <= 0 && !worktreesWaiting)) return;
+    worktreesWaiting = count > 0;
     const noun = count === 1 ? "worktree" : "worktrees";
-    ctx.ui.notify(notice(`tsp: skipped ${count} ${noun} due to ${formatSkippedReason(byCap, byBudget)}; will check again on the next turn`), "info");
+    const text = count <= 0 ? undefined : `tsp: ${count} ${noun} left for the next turn (${formatSkippedReason(byCap, byBudget)})`;
+    try { ctx.ui.setStatus("tsp-worktrees", text); } catch { /* a status write never fails a turn */ }
   };
   const snapshotToObj = (files: ReadonlyMap<string, string>): Record<string, string> => Object.fromEntries(files);
   const setBaselineSubmodules = (bs: BranchState, snap: RepoSnapshot) => {
@@ -4193,7 +4357,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       const message = cov.failed;
       if (!saidFailures.has(message.kind) && ctx.hasUI) {
         saidFailures.add(message.kind);
-        ctx.ui.notify(notice(message.text), "warning");
+        announce(ctx, message.text, "warning");
       }
       return "unavailable";
     }
@@ -4201,7 +4365,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       coverageUnavailable = true;
       if (!coverageUnavailableSaid && ctx.hasUI) {
         coverageUnavailableSaid = true;
-        ctx.ui.notify(notice('This tsp is too old for "findings coverage": run tsp update'), "warning");
+        announce(ctx, 'This tsp is too old for "findings coverage": run tsp update', "warning");
       }
     }
     return cov;
@@ -4303,6 +4467,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     writesKnown = reason === "new" || ((reason === "startup" || reason === undefined)
       && !(ctx.sessionManager?.getBranch?.() ?? []).some((entry) => (entry as { type?: unknown }).type === "message"));
     if (reason === "new") { sessionWritten.clear(); saidIgnored = ""; }
+    if (reason === "new" || reason === "resume") announced.clear();
     if (reason === "new" || reason === "startup") {
       sessionStartMs = Date.now();
       sessionStartKnown = true;
@@ -4787,7 +4952,8 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         const key = `${canonicalRoot(root)}\0${path}\0${state}`;
         if (submoduleNotified.has(key)) continue;
         submoduleNotified.add(key);
-        ctx.ui.notify(notice(`tsp: submodule ${path} changed and is not covered in this repository: TSP must run inside it`), "warning");
+        announce(ctx, `tsp: submodule ${path} changed and is not covered in this repository: TSP must run inside it`, "warning",
+          [{ text: `tsp: submodule ${path} changed and is not covered here`, keep: " · TSP must run inside it" }]);
       }
     }
   };
@@ -5004,7 +5170,9 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     persist();
     if (exhausted && ctx.hasUI && (attempts === MAX_AUTO_ATTEMPTS || kindAttempts === MAX_AUTO_ATTEMPTS)) {
       const fileList = files.length > 0 ? files.join(", ") : "none";
-      ctx.ui.notify(notice(`TSP automatic run stopped after ${MAX_AUTO_ATTEMPTS} attempts for this branch: ${cause}. Files left unjudged: ${fileList}. Run /tsp run manually.`), "warning");
+      announce(ctx, `TSP automatic run stopped after ${MAX_AUTO_ATTEMPTS} attempts for this branch: ${cause}. Files left unjudged: ${fileList}. Run /tsp run manually.`, "warning", [
+        { text: `TSP automatic run stopped after ${MAX_AUTO_ATTEMPTS} attempts for this branch: ${cause}`, keep: ` · unjudged: ${cutColumns(files[0] ?? "none", 30)}${files.length > 1 ? ` (+${files.length - 1} more)` : ""} · run /tsp run` },
+      ]);
     }
   };
   const markWorktreeJudged = (worktree: string, branch: string, contentKey: string, committedKey: string, snap?: RepoSnapshot) => {
@@ -5042,7 +5210,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       if (!skillMissingSaid) {
         skillMissingSaid = true;
         const summary = formatUnverifiedSummary(`${SKILL_NAME} skill not installed: run \`tsp sync --hosts pi\``, []);
-        ctx.ui.notify(notice(summary), "warning");
+        announce(ctx, summary, "warning");
         deliverSummary(ctx, summary, q, unverifiedNeedsAttention([], [], undefined, q));
       }
       return;
@@ -5089,7 +5257,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       const unverified = unverifiedTestFiles(worktree, probe, testsBefore);
       recordUnjudged(ctx, worktree, branch, contentKey, committedKey, "pi", "pi unavailable", [...changedPaths, ...unverified], false, true);
       const summary = formatUnverifiedSummary("pi unavailable", unverified);
-      ctx.ui.notify(notice(summary), "warning");
+      announce(ctx, summary, "warning");
       deliverSummary(ctx, summary, q, unverifiedNeedsAttention(unverified, [], undefined, q));
       return;
     }
@@ -5115,7 +5283,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         ...(cleanup.undoScript === undefined ? {} : { undoScript: cleanup.undoScript }),
       };
       const summary = formatUnverifiedSummary(failReason, unverified, cleanup.lines, structured);
-      ctx.ui.notify(notice(summary), "warning");
+      announce(ctx, summary, "warning");
       deliverSummary(ctx, summary, q, unverifiedNeedsAttention(unverified, cleanup.lines, structured, q));
       return;
     }
@@ -5177,7 +5345,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       const reason = redcheckCause.startsWith("This tsp is too old") ? redcheckCause : `redcheck could not judge the tests: ${redcheckCause || "no reason given"}`;
       recordUnjudged(ctx, worktree, branch, contentKey, committedKey, "redcheck", reason, [...changedPaths, ...unverified], false);
       const summary = formatUnverifiedSummary(reason, unverified);
-      ctx.ui.notify(notice(summary), "warning");
+      announce(ctx, summary, "warning");
       deliverSummary(ctx, summary, q, unverifiedNeedsAttention(unverified, [], undefined, q));
       return;
     }
@@ -5200,7 +5368,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
       const unverified = unverifiedTestFiles(worktree, probe, testsBefore);
       recordUnjudged(ctx, worktree, branch, contentKey, committedKey, "check", reason, [...changedPaths, ...unverified], false);
       const summary = formatUnverifiedSummary(reason, unverified);
-      ctx.ui.notify(notice(summary), "warning");
+      announce(ctx, summary, "warning");
       deliverSummary(ctx, summary, q, unverifiedNeedsAttention(unverified, [], undefined, q));
       return;
     }
@@ -5214,7 +5382,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     if (unbooked !== undefined) {
       if (!saidFailures.has(unbooked.why.kind)) {
         saidFailures.add(unbooked.why.kind);
-        ctx.ui.notify(unrecordedNotice(unbooked.why.cause), "warning");
+        announce(ctx, unrecordedNotice(unbooked.why.cause), "warning");
       }
       if (DIRTY_TREE_REFUSAL.test(unbooked.said)) {
         // The brief forbids the child to commit, so a dirty tree is the one refusal the loop already has an answer
@@ -5232,7 +5400,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     } else {
       markWorktreeJudged(worktree, branch, contentKey, committedKey, postSnap);
     }
-    ctx.ui.notify(notice(summary), "info");
+    announce(ctx, summary, "info");
     deliverSummary(ctx, summary, q);
   };
   const settleRun = async (event: { aborted: boolean }, ctx: ExtensionContext) => {
@@ -5279,7 +5447,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     }
     // A notification is a UI write, so a headless loop sends the same continuation and renders nothing: there is no
     // chat to toast into and no panel to hold a review. Every continuation is the interactive loop's own message.
-    const notify: Notify = (message, type) => { if (ctx.hasUI) ctx.ui.notify(message, type); };
+    const notify: Notify = (message, type) => { if (ctx.hasUI) announce(ctx, message, type ?? "info"); };
     let showReview: ((text: string | undefined) => void) | undefined;
     if (ctx.hasUI) showReview = (text) => ctx.ui.setWidget("tsp-review", text === undefined ? undefined : text.split("\n"));
     // A review that fails has nobody to read its notice without a UI, so the session keeps it as an entry: the
@@ -5640,13 +5808,13 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     for (const { kind, text } of errors) {
       if (saidFailures.has(kind)) continue;
       saidFailures.add(kind);
-      ctx.ui.notify(notice(text), "warning");
+      announce(ctx, text, "warning");
     }
     const chosen = bestRequired ?? bestAsk;
     if (chosen === undefined) {
       if (stale && !staleNotified) {
         staleNotified = true;
-        ctx.ui.notify(notice('This tsp is too old for "check": run tsp update'), "warning");
+        announce(ctx, 'This tsp is too old for "check": run tsp update', "warning");
       }
       decision = (showOwedOnly || anyOwedInState()) ? "owed" : (sawNone ? DECISION_NONE : undefined);
       return;
@@ -5686,12 +5854,13 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
         if (tasksRunningNow()) return;
         decision = DECISION_REQUIRED;
         persist();
-        ctx.ui.notify(notice(`TSP required: ${why}`), "info");
+        paint(ctx); // a run that starts asks nothing: the status line says it
         await runIsolatedTsp(ctx, worktree, worktreePaths, worktreeSince, question, false, keyInfo);
         return;
       }
       decision = DECISION_REQUIRED;
-      ctx.ui.notify(notice(`TSP required: ${why} · automatic run disabled (tsp feature enable auto-run)`), "warning");
+      announce(ctx, `TSP required: ${why} · automatic run disabled (tsp feature enable auto-run)`, "warning",
+        [{ text: `TSP required: ${why}`, keep: " · automatic run disabled (tsp feature enable auto-run)" }]);
     }
     if (isContentDeclined(wtBs, wtCommittedKey, wtUncommittedKey, worktreePaths, wtCommittedChanged)) {
       decision = (showOwedOnly || anyOwedInState()) ? "owed" : undefined;
@@ -5775,9 +5944,11 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     const worktree = ownRoot(ctx.cwd);
     const snap = readState(worktree);
     const changedPaths = snap === undefined ? [] : [...snap.files.keys()].filter(isSourcePath).sort();
+    answeringCommand = true;
     try {
       await runIsolatedTsp(ctx, worktree, changedPaths, "", openQuestion(lastAssistantText(undefined, ctx)), false);
     } finally {
+      answeringCommand = false;
       await flushHostRun(false, ctx);
     }
   };
