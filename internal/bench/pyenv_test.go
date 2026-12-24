@@ -230,6 +230,23 @@ func TestBarePytestWithKnownInterpreterRefusesATreeThatShadowsPytest(t *testing.
 	refusedRun(t, outcomes, code, out)
 }
 
+// pytestShebangInterpreter reads the shebang line's interpreter without touching PATH, including env's -S form and
+// lines that name no interpreter or a relative one.
+func TestPytestShebangInterpreter(t *testing.T) {
+	for _, tc := range []struct {
+		line string
+		want string
+	}{
+		{"#!/usr/bin/env -S python3 -E\n", "python3"},
+		{"#!\n", ""},
+		{"#!python3\n", ""},
+	} {
+		if got := pytestShebangInterpreter(tc.line); got != tc.want {
+			t.Errorf("pytestShebangInterpreter(%q) = %q, want %q", tc.line, got, tc.want)
+		}
+	}
+}
+
 // A python suite and its probe read the tree's own roots before anything the caller inherited: an editable install's
 // .pth or a PYTHONPATH naming another checkout keeps its place after them, so the tree's packages resolve inside it
 // (#682).

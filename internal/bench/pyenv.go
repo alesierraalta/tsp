@@ -285,7 +285,15 @@ func pytestConsoleInterpreter() string {
 	}
 	defer file.Close()
 	line, err := bufio.NewReader(file).ReadString('\n')
-	if (err != nil && line == "") || !strings.HasPrefix(line, "#!") {
+	if err != nil && line == "" {
+		return ""
+	}
+	return pytestShebangInterpreter(line)
+}
+
+// pytestShebangInterpreter reads the python interpreter a shebang line names, or "" when it names none reliably.
+func pytestShebangInterpreter(line string) string {
+	if !strings.HasPrefix(line, "#!") {
 		return ""
 	}
 	fields := strings.Fields(strings.TrimSpace(line[2:]))
