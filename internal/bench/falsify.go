@@ -70,20 +70,9 @@ func Falsify(dir, suite string, timeout time.Duration) (FalsifyReport, error) {
 	if err != nil {
 		return rep, err
 	}
-	rep.TestFiles, rep.SourceFiles = change.testFiles, change.sourceFiles
-	if len(change.sourceFiles) == 0 {
-		return rep, errors.New("no source change against HEAD: write the candidate fix in the source first")
-	}
-	// Fail closed on the changes neither the patch nor the restore can hold. A staged version that differs from
-	// the worktree has no copy in the patch, which is the worktree alone, and a submodule is not a file the
-	// restore can put back at HEAD. The fix is the only copy, so nothing is saved or restored either way.
-	if len(change.stagedConflicts) > 0 {
-		return rep, fmt.Errorf("the index holds a different version of %s than the worktree: stage or unstage consistently, then rerun; nothing was saved or restored",
-			strings.Join(change.stagedConflicts, ", "))
-	}
-	if links := change.gitlinks(); len(links) > 0 {
-		return rep, fmt.Errorf("submodule changes are not supported: %s; commit or drop the submodule change, then rerun; nothing was saved or restored",
-			strings.Join(links, ", "))
+	rep.TestFiles, rep.SourceFiles = realTestFiles(root, change.testFiles), change.sourceFiles
+	if err := falsifyValidateChange(change); err != nil {
+		return rep, err
 	}
 	patch, err := falsifyPatch(root, change)
 	if err != nil {
@@ -108,7 +97,7 @@ func Falsify(dir, suite string, timeout time.Duration) (FalsifyReport, error) {
 		if redErr != nil {
 			judgeErr = redErr
 		} else {
-			verdicts, notes, judgeErr = falsifyVerdicts(root, change.testFiles, red, before, timeout, suite == "")
+			verdicts, notes, judgeErr = falsifyVerdicts(root, realTestFiles(root, change.testFiles), red, before, timeout, suite == "")
 		}
 	}
 	rep.Notes, rep.Verdicts = notes, verdicts
@@ -127,6 +116,24 @@ func Falsify(dir, suite string, timeout time.Duration) (FalsifyReport, error) {
 		return rep, fmt.Errorf("no changed test could be judged with the candidate fix; saved candidate fix: %s", rep.Patch)
 	}
 	return rep, nil
+}
+
+func falsifyValidateChange(change falsifyChange) error {
+	if len(change.sourceFiles) == 0 {
+		return errors.New("no source change against HEAD: write the candidate fix in the source first")
+	}
+	// Fail closed on the changes neither the patch nor the restore can hold. A staged version that differs from
+	// the worktree has no copy in the patch, which is the worktree alone, and a submodule is not a file the
+	// restore can put back at HEAD. The fix is the only copy, so nothing is saved or restored either way.
+	if len(change.stagedConflicts) > 0 {
+		return fmt.Errorf("the index holds a different version of %s than the worktree: stage or unstage consistently, then rerun; nothing was saved or restored",
+			strings.Join(change.stagedConflicts, ", "))
+	}
+	if links := change.gitlinks(); len(links) > 0 {
+		return fmt.Errorf("submodule changes are not supported: %s; commit or drop the submodule change, then rerun; nothing was saved or restored",
+			strings.Join(links, ", "))
+	}
+	return nil
 }
 
 // falsifyRestoreAndProve restores the saved source files and proves it against two whole readings of the
@@ -233,7 +240,7 @@ func falsifyRead(root string) (falsifyChange, error) {
 			continue
 		}
 		seen[p] = true
-		if isTestFile(p) {
+		if isTestAreaFile(p) {
 			change.testFiles = append(change.testFiles, p)
 		} else {
 			change.sourceFiles = append(change.sourceFiles, p)
@@ -416,6 +423,20 @@ func falsifyVerdicts(root string, testFiles []string, red RedCheckReport, before
 	if _, whole := green["suite"]; len(green) == 0 || (len(green) == 1 && whole) {
 		return nil, nil, fmt.Errorf("the changed tests could not be judged with the candidate fix: %s", tail(out, 600))
 	}
+	redAtHead, names := falsifyNames(red, before, green)
+	verdicts, missing := falsifyClassify(green, names, redAtHead)
+	var notes []string
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		notes = append(notes, "not run with the candidate fix: "+strings.Join(missing, ", "))
+	}
+	if len(verdicts) == 0 {
+		return nil, notes, fmt.Errorf("no changed test ran with the candidate fix: %s", tail(out, 600))
+	}
+	return verdicts, notes, nil
+}
+
+func falsifyNames(red RedCheckReport, before map[string]bool, green map[string]bool) (map[string]bool, map[string]bool) {
 	redAtHead := map[string]bool{}
 	names := map[string]bool{}
 	for _, name := range red.Red {
@@ -428,13 +449,21 @@ func falsifyVerdicts(root string, testFiles []string, red RedCheckReport, before
 	// A package HEAD cannot build reports no outcome per test, so redcheck calls it a witness before it names
 	// any test. Falsify names the tests: those the fix's run reports, minus the ones that already ran at HEAD.
 	for _, pkg := range red.NewCode {
-		for name := range green {
-			if _, existed := before[name]; !existed && packageTestCovers(pkg, name) {
-				names[name] = true
-				redAtHead[name] = true
-			}
+		addNewCodeTestNames(pkg, before, green, names, redAtHead)
+	}
+	return redAtHead, names
+}
+
+func addNewCodeTestNames(pkg string, before, green, names, redAtHead map[string]bool) {
+	for name := range green {
+		if _, existed := before[name]; !existed && packageTestCovers(pkg, name) {
+			names[name] = true
+			redAtHead[name] = true
 		}
 	}
+}
+
+func falsifyClassify(green, names, redAtHead map[string]bool) ([]FalsifyVerdict, []string) {
 	var verdicts []FalsifyVerdict
 	var missing []string
 	for name := range names {
@@ -443,27 +472,22 @@ func falsifyVerdicts(root string, testFiles []string, red RedCheckReport, before
 			missing = append(missing, name)
 			continue
 		}
-		verdict := FalsifyPinsNothing
-		switch {
-		case redAtHead[name] && passed:
-			verdict = FalsifyWitness
-		case redAtHead[name]:
-			verdict = FalsifyWrongReason
-		case !passed:
-			verdict = FalsifyInverted
-		}
-		verdicts = append(verdicts, FalsifyVerdict{Test: name, Verdict: verdict})
+		verdicts = append(verdicts, FalsifyVerdict{Test: name, Verdict: falsifyVerdict(redAtHead[name], passed)})
 	}
 	sort.Slice(verdicts, func(i, j int) bool { return verdicts[i].Test < verdicts[j].Test })
-	var notes []string
-	if len(missing) > 0 {
-		sort.Strings(missing)
-		notes = append(notes, "not run with the candidate fix: "+strings.Join(missing, ", "))
+	return verdicts, missing
+}
+
+func falsifyVerdict(redAtHead, passed bool) string {
+	switch {
+	case redAtHead && passed:
+		return FalsifyWitness
+	case redAtHead:
+		return FalsifyWrongReason
+	case !passed:
+		return FalsifyInverted
 	}
-	if len(verdicts) == 0 {
-		return nil, notes, fmt.Errorf("no changed test ran with the candidate fix: %s", tail(out, 600))
-	}
-	return verdicts, notes, nil
+	return FalsifyPinsNothing
 }
 
 // packageTestCovers reports whether a test name belongs to a package redcheck named as code HEAD lacks.

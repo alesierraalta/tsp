@@ -13,7 +13,7 @@ import (
 // fakePytest is a small pytest stand-in for tests that run without pytest installed. It reads the flags
 // tsp adds (-rA, --continue-on-collection-errors) and prints the same per-test and collection-error
 // lines real pytest prints, so the red check's parser and runner path are exercised for real.
-const fakePytest = `import importlib.util, os, sys, types
+const fakePytest = `import importlib.util, os, sys, types, unittest
 
 def _collect_default():
     out = []
@@ -94,14 +94,19 @@ def main():
                 continue
             try:
                 fn()
-                outcomes.append((path, fname, True))
+                outcomes.append((path, fname, "passed", ""))
+            except unittest.SkipTest as exc:
+                outcomes.append((path, fname, "skipped", str(exc)))
             except BaseException as exc:
-                outcomes.append((path, fname, False))
-    for path, fname, ok in outcomes:
-        print(("PASSED " if ok else "FAILED ") + path + "::" + fname)
+                outcomes.append((path, fname, "failed", ""))
+    for path, fname, status, reason in outcomes:
+        if status == "skipped":
+            print("SKIPPED [1] " + path + ":1: " + (reason or "skipped"))
+        else:
+            print(("PASSED " if status == "passed" else "FAILED ") + path + "::" + fname)
     if errors:
         sys.exit(2)
-    if any(not ok for _, _, ok in outcomes):
+    if any(status == "failed" for _, _, status, _ in outcomes):
         sys.exit(1)
     if not outcomes:
         print("no tests ran")
@@ -421,11 +426,8 @@ func TestInferredGroupsJudgeEachRunnerAndNameTheRest(t *testing.T) {
 	if !reflect.DeepEqual(rep.Red, wantRed) {
 		t.Fatalf("red = %v, want %v (uncollected=%+v)", rep.Red, wantRed, rep.Uncollected)
 	}
-	if len(rep.Uncollected) != 1 || rep.Uncollected[0].File != "deploy/ec2/tests/run.sh" {
-		t.Fatalf("uncollected = %+v, want the shell file", rep.Uncollected)
-	}
-	if !strings.Contains(rep.Uncollected[0].Reason, ".sh") && !strings.Contains(strings.ToLower(rep.Uncollected[0].Reason), "runner") {
-		t.Fatalf("shell reason = %q, want a useful reason", rep.Uncollected[0].Reason)
+	if len(rep.Uncollected) != 0 {
+		t.Fatalf("uncollected = %+v, want the non-test-like shell helper staged, not judged", rep.Uncollected)
 	}
 }
 

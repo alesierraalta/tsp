@@ -146,35 +146,71 @@ func builtinSuiteCommand(fields []string) (argv []string, parser func(string) ma
 }
 
 func builtinSuiteCommandMode(fields []string, inferred bool) (argv []string, parser func(string) map[string]bool, names []string) {
+	if cmd, p, n, ok := jsSuiteCommand(fields); ok {
+		return cmd, p, n
+	}
+	if cmd, p, n, ok := cargoSuiteCommand(fields); ok {
+		return cmd, p, n
+	}
+	if cmd, p, n, ok := nodeSuiteCommand(fields); ok {
+		return cmd, p, n
+	}
+	if cmd, p, n, ok := goSuiteCommand(fields); ok {
+		return cmd, p, n
+	}
+	if cmd, p, n, ok := pytestSuiteCommand(fields, inferred); ok {
+		return cmd, p, n
+	}
+	return fields, nil, nil
+}
+
+func jsSuiteCommand(fields []string) ([]string, func(string) map[string]bool, []string, bool) {
 	runner := fields
 	if fields[0] == "npx" && len(fields) > 1 {
 		runner = fields[1:]
 	}
 	if runner[0] == "jest" {
-		return append(fields, "--json"), parseJSJSON, []string{"jest", "npx jest"}
+		return append(fields, "--json"), parseJSJSON, []string{"jest", "npx jest"}, true
 	}
 	if runner[0] == "vitest" && len(runner) > 1 && runner[1] == "run" {
-		return append(fields, "--reporter=json"), parseJSJSON, []string{"vitest run", "npx vitest run"}
+		return append(fields, "--reporter=json"), parseJSJSON, []string{"vitest run", "npx vitest run"}, true
 	}
+	return nil, nil, nil, false
+}
+
+func cargoSuiteCommand(fields []string) ([]string, func(string) map[string]bool, []string, bool) {
 	if fields[0] == "cargo" && len(fields) > 1 && fields[1] == "test" {
-		return fields, parseCargo, []string{"cargo test"}
+		return fields, parseCargo, []string{"cargo test"}, true
 	}
-	switch {
-	case fields[0] == "node" && len(fields) > 1 && fields[1] == "--test":
-		// Node refuses a second reporter (ERR_INVALID_ARG_VALUE), so a command that already names one of node's own runs
-		// as written; any other value is a file in the judged tree and keeps main's argv (#657).
-		if namesBuiltinTestReporter(fields) {
-			return fields, parseTAP, []string{"node --test"}
-		}
-		return append(fields[:2:2], append([]string{"--test-reporter=tap"}, fields[2:]...)...), parseTAP, []string{"node --test"}
-	case fields[0] == "go" && len(fields) > 1 && fields[1] == "test":
-		return append(fields[:2:2], append([]string{"-json"}, fields[2:]...)...), parseGoJSON, []string{"go test"}
-	case fields[0] == "pytest":
-		return append(fields[:1:1], append(pytestFlags(), fields[1:]...)...), parsePytest, []string{"pytest"}
-	case len(fields) > 2 && fields[1] == "-m" && fields[2] == "pytest" && (pythonInterpreter(fields[0]) || (inferred && pythonProbeInterpreter(fields[0]))):
-		return append(fields[:3:3], append(pytestFlags(), fields[3:]...)...), parsePytest, []string{"pytest"}
+	return nil, nil, nil, false
+}
+
+func nodeSuiteCommand(fields []string) ([]string, func(string) map[string]bool, []string, bool) {
+	if fields[0] != "node" || len(fields) < 2 || fields[1] != "--test" {
+		return nil, nil, nil, false
 	}
-	return fields, nil, nil
+	if namesBuiltinTestReporter(fields) {
+		return fields, parseTAP, []string{"node --test"}, true
+	}
+	return append(fields[:2:2], append([]string{"--test-reporter=tap"}, fields[2:]...)...), parseTAP, []string{"node --test"}, true
+}
+
+func goSuiteCommand(fields []string) ([]string, func(string) map[string]bool, []string, bool) {
+	if fields[0] != "go" || len(fields) < 2 || fields[1] != "test" {
+		return nil, nil, nil, false
+	}
+	return append(fields[:2:2], append([]string{"-json"}, fields[2:]...)...), parseGoJSON, []string{"go test"}, true
+}
+
+func pytestSuiteCommand(fields []string, inferred bool) ([]string, func(string) map[string]bool, []string, bool) {
+	if fields[0] == "pytest" {
+		return append(fields[:1:1], append(pytestFlags(), fields[1:]...)...), parsePytest, []string{"pytest"}, true
+	}
+	bare := len(fields) > 2 && fields[1] == "-m" && fields[2] == "pytest"
+	if bare && (pythonInterpreter(fields[0]) || (inferred && pythonProbeInterpreter(fields[0]))) {
+		return append(fields[:3:3], append(pytestFlags(), fields[3:]...)...), parsePytest, []string{"pytest"}, true
+	}
+	return nil, nil, nil, false
 }
 
 // nodeTestReporters are the reporter names node ships. Only these are the runner's own reporter: every other value is
@@ -419,7 +455,7 @@ func withPythonTestFiles(dir string, argv, testFiles []string, start int) []stri
 	out := append([]string{}, argv...)
 	for _, f := range testFiles {
 		f = path.Clean(filepath.ToSlash(f))
-		if !strings.HasSuffix(f, ".py") || !isTestFile(f) {
+		if !strings.HasSuffix(f, ".py") || !isTestFileIn(dir, f) {
 			continue
 		}
 		covered := false
@@ -595,10 +631,6 @@ func perTestWithRunnerMode(dir, suite, runner string, timeout time.Duration, inf
 // suiteCommand is the command a run executes and the parser that reads its report. An empty suite answers no argv,
 // and a tree that would be imported in place of the runner is refused before it starts, so that text never reaches a
 // witness path and the caller names the tree as the reason the change is unjudgeable (#658).
-func suiteCommand(dir, suite, runner string) ([]string, func(string) map[string]bool, error) {
-	return suiteCommandMode(dir, suite, runner, false)
-}
-
 func suiteCommandMode(dir, suite, runner string, inferred bool) ([]string, func(string) map[string]bool, error) {
 	argv, parser, err := perTestCommandMode(suite, runner, inferred)
 	if err != nil {
@@ -981,117 +1013,6 @@ func (e runnerShadowedError) refusal() string {
 		return fmt.Sprintf("holds %s, which python would import in place of the runner's internals", e.entry)
 	}
 	return fmt.Sprintf("holds %s, which python would import in place of the runner", e.entry)
-}
-
-// Uncollected identifies a pytest file that never produced a test verdict.
-type Uncollected struct {
-	File   string `json:"file"`
-	Reason string `json:"reason"`
-}
-
-func pytestUncollected(out string) []Uncollected {
-	reasons := map[string]string{}
-	current := ""
-	capture := false
-	for _, raw := range strings.Split(out, "\n") {
-		line := strings.TrimRight(raw, "\r")
-		trimmed := strings.TrimSpace(line)
-		if at := strings.Index(line, "ERROR collecting "); at >= 0 {
-			current = cleanPytestPath(line[at+len("ERROR collecting "):])
-			capture = true
-			continue
-		}
-		if isPytestSectionLine(trimmed) {
-			current = ""
-			capture = false
-			continue
-		}
-		if !capture || current == "" {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "E ") {
-			if reason := strings.TrimSpace(strings.TrimPrefix(trimmed, "E")); reason != "" {
-				reasons[current] = capPytestReason(reason)
-			}
-		}
-	}
-	var result []Uncollected
-	seen := map[string]bool{}
-	for _, raw := range strings.Split(out, "\n") {
-		line := strings.TrimSpace(strings.TrimRight(raw, "\r"))
-		if !strings.HasPrefix(line, "ERROR ") {
-			continue
-		}
-		rest := strings.TrimPrefix(line, "ERROR ")
-		if strings.HasPrefix(rest, "collecting ") || strings.HasPrefix(rest, ":") {
-			continue
-		}
-		file, reason, _ := strings.Cut(rest, " - ")
-		file = cleanPytestPath(file)
-		if !strings.HasSuffix(file, ".py") || strings.Contains(file, "::") || seen[file] {
-			continue
-		}
-		seen[file] = true
-		// The file's own collection section carries the whole exception line; pytest's short-summary line can
-		// be truncated, so it is only the fallback when no section reason was read.
-		reason = strings.TrimSpace(reason)
-		if sectionReason := reasonForPytestFile(file, reasons); sectionReason != "" {
-			reason = sectionReason
-		}
-		if reason == "" {
-			reason = "pytest reported a collection error"
-		}
-		result = append(result, Uncollected{File: file, Reason: reason})
-	}
-	return result
-}
-
-// isPytestSectionLine reports whether a trimmed line is a pytest section banner or subsection heading,
-// which ends the collection block currently being read.
-func isPytestSectionLine(trimmed string) bool {
-	if strings.HasPrefix(trimmed, "===") && strings.HasSuffix(trimmed, "===") {
-		return true
-	}
-	return strings.HasPrefix(trimmed, "___") && strings.HasSuffix(trimmed, "___")
-}
-
-// maxPytestReason caps one exception line while keeping ordinary exception messages whole.
-const maxPytestReason = 1000
-
-func capPytestReason(reason string) string {
-	r := []rune(reason)
-	if len(r) <= maxPytestReason {
-		return reason
-	}
-	return strings.TrimSpace(string(r[:maxPytestReason-3])) + "..."
-}
-
-// cleanPytestPath is a file path pytest printed in a heading or summary, without decoration.
-func cleanPytestPath(p string) string {
-	p = strings.TrimSpace(p)
-	p = strings.Trim(p, `_ `)
-	p = strings.Trim(p, `"'`)
-	p = strings.TrimPrefix(p, "./")
-	return filepath.ToSlash(p)
-}
-
-// reasonForPytestFile matches a summary path to the collection block even when pytest spelled one absolute
-// and the other relative.
-func reasonForPytestFile(file string, reasons map[string]string) string {
-	if reason := reasons[file]; reason != "" {
-		return reason
-	}
-	keys := make([]string, 0, len(reasons))
-	for key := range reasons {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		if reason := reasons[key]; reason != "" && (strings.HasSuffix(key, "/"+file) || strings.HasSuffix(file, "/"+key)) {
-			return reason
-		}
-	}
-	return ""
 }
 
 var pytestLine = regexp.MustCompile(`^(PASSED|FAILED) (\S+::\S+)`)

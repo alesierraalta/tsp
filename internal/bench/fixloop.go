@@ -333,7 +333,7 @@ func testFileBytes(ws string) (map[string][]byte, error) {
 			}
 			return nil
 		}
-		if !isTestFile(rel) {
+		if !isTestFileIn(ws, rel) {
 			return nil
 		}
 		data, err := os.ReadFile(p)
@@ -399,7 +399,7 @@ func commitFix(ws string) ([]string, string, error) {
 	}
 	var paths []string
 	for _, path := range changed {
-		if !isTestFile(path) {
+		if !isTestFileIn(ws, path) {
 			paths = append(paths, path)
 		}
 	}
