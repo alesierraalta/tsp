@@ -99,7 +99,8 @@ func TestTheTreeImportRootsAndTopLevelNames(t *testing.T) {
 
 // The interpreter a probe may run is the suite's own first word, and only when it is one: a wrapper such as
 // `uv run python -m pytest` chooses the python and the environment it builds, so tsp claims no interpreter for it and
-// runs no probe on its behalf (#690 review).
+// runs no probe on its behalf (#690 review). The bare `pytest` console script is resolved separately from its own
+// shebang.
 func TestPythonModuleInterpreterNamesOnlyTheRunInterpreter(t *testing.T) {
 	for _, tc := range []struct {
 		suite string
@@ -114,13 +115,134 @@ func TestPythonModuleInterpreterNamesOnlyTheRunInterpreter(t *testing.T) {
 		{"uv run python -m pytest tests/test_change.py", ""},
 		{"uv run pytest tests/test_change.py", ""},
 		{"env python3 -m pytest tests/test_change.py", ""},
-		{"pytest tests/test_change.py", ""},
 		{"./python3 -m pytest tests/test_change.py", ""},
 		{"python3 tests/test_change.py", ""},
 		{"go test ./...", ""},
 	} {
 		if got := pythonModuleInterpreter(tc.suite); got != tc.want {
 			t.Errorf("pythonModuleInterpreter(%q) = %q, want %q", tc.suite, got, tc.want)
+		}
+	}
+}
+
+// A bare pytest run is the console script PATH resolves: when the script's shebang names a python interpreter, the
+// run gets the tree's PYTHONPATH prepend and its probe, and a script whose interpreter cannot be read reliably stays
+// unprobed (#696).
+func TestBarePytestResolvesItsConsoleScriptInterpreter(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 is not on PATH")
+	}
+	envPath, err := exec.LookPath("env")
+	if err != nil {
+		t.Skip("env is not on PATH")
+	}
+	for _, tc := range []struct {
+		name string
+		sheb string
+		want string
+	}{
+		{name: "absolute python", sheb: "#!" + python, want: python},
+		{name: "python with args", sheb: "#!" + python + " -u", want: python},
+		{name: "env python3", sheb: "#!" + envPath + " python3", want: "python3"},
+		{name: "not python", sheb: "#!/bin/sh", want: ""},
+		{name: "no shebang", sheb: "echo hi", want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := t.TempDir()
+			if err := os.WriteFile(filepath.Join(bin, "pytest"), []byte(tc.sheb+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+filepath.Dir(python))
+			if got := pythonModuleInterpreter("pytest tests/test_change.py"); got != tc.want {
+				t.Fatalf("pythonModuleInterpreter(pytest) = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// A bare pytest console script whose shebang names python gets the tree's own import roots first on PYTHONPATH and
+// is probed with that interpreter, so a foreign package is still named (#696).
+func TestBarePytestGetsTheTreeRootsAndTheProbe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("console script shebangs are not used on Windows")
+	}
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 is not on PATH")
+	}
+	tree, other, hooks := t.TempDir(), t.TempDir(), t.TempDir()
+	pyWrite(t, tree, "src/pkg/__init__.py", "def f():\n    return 1\n")
+	pyWrite(t, other, "pkg/__init__.py", "def f():\n    return 2\n")
+	bin := t.TempDir()
+	script := "#!" + python + "\nimport os\nprint(os.environ.get('PYTHONPATH', ''))\n"
+	if err := os.WriteFile(filepath.Join(bin, "pytest"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	t.Setenv("PYTHONPATH", other)
+	code, out, timedOut, startErr := runCaptureDetail(tree, []string{"pytest"}, 10*time.Second)
+	if startErr != nil || timedOut || code != 0 {
+		t.Fatalf("bare pytest run failed: code=%d timedOut=%v startErr=%v out=%q", code, timedOut, startErr, out)
+	}
+	wantEnv := strings.Join([]string{tree, filepath.Join(tree, "src"), other}, string(os.PathListSeparator))
+	if strings.TrimSpace(out) != wantEnv {
+		t.Fatalf("pytest PYTHONPATH = %q, want %q", strings.TrimSpace(out), wantEnv)
+	}
+
+	pyWrite(t, hooks, "sitecustomize.py", "import importlib.util, sys\n\n"+
+		"class Finder:\n    def find_spec(self, name, path=None, target=None):\n"+
+		"        if name != 'pkg':\n            return None\n"+
+		"        return importlib.util.spec_from_file_location('pkg', "+pythonLiteral(t, filepath.Join(other, "pkg", "__init__.py"))+")\n\n"+
+		"sys.meta_path.insert(0, Finder())\n")
+	t.Setenv("PYTHONPATH", hooks)
+	foreign := filepath.Join(other, "pkg", "__init__.py")
+	if leak := foreignPythonImport(tree, "pytest tests/test_change.py"); leak != "pkg from "+foreign {
+		t.Fatalf("the probe must cover bare pytest and name the finder's path, got %q", leak)
+	}
+}
+
+// A bare pytest console script whose shebang names python gets the tree root on PYTHONPATH, so a tree's own
+// pytest.py can shadow the runner there just as it can for `python -m pytest`; the run is refused before it starts
+// (#696).
+func TestBarePytestWithKnownInterpreterRefusesATreeThatShadowsPytest(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("console script shebangs are not used on Windows")
+	}
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 is not on PATH")
+	}
+	tree, bin := t.TempDir(), t.TempDir()
+	pyWrite(t, tree, "pytest.py", "print('FAILED tests/test_a.py::test_a - fake')\n")
+	pyWrite(t, tree, "tests/test_a.py", "def test_a():\n    assert True\n")
+	script := "#!" + python + "\nprint('PASSED tests/test_a.py::test_a')\n"
+	if err := os.WriteFile(filepath.Join(bin, "pytest"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	outcomes, code, out, err := perTest(tree, "pytest tests/test_a.py", time.Minute)
+	var shadow runnerShadowedError
+	if !errors.As(err, &shadow) || shadow.entry != "pytest.py" {
+		t.Fatalf("err = %v, want the root pytest.py named as the refused cause: outcomes=%v code=%d out=%q", err, outcomes, code, out)
+	}
+	refusedRun(t, outcomes, code, out)
+}
+
+// pytestShebangInterpreter reads the shebang line's interpreter without touching PATH, including env's -S form and
+// lines that name no interpreter or a relative one.
+func TestPytestShebangInterpreter(t *testing.T) {
+	for _, tc := range []struct {
+		line string
+		want string
+	}{
+		{"#!/usr/bin/env -S python3 -E\n", "python3"},
+		{"#!\n", ""},
+		{"#!python3\n", ""},
+	} {
+		if got := pytestShebangInterpreter(tc.line); got != tc.want {
+			t.Errorf("pytestShebangInterpreter(%q) = %q, want %q", tc.line, got, tc.want)
 		}
 	}
 }
@@ -266,7 +388,9 @@ func TestTheProbeAnswersAtItsCap(t *testing.T) {
 	if leak != "" {
 		t.Fatalf("a probe that was cut claims nothing, got %q", leak)
 	}
-	if elapsed > 30*time.Second {
+	// The cap is 2s; 10s leaves generous room for startup and process-group cleanup on a loaded machine while
+	// still failing well before the 75s sleep a probe that waited for its child would observe.
+	if elapsed > 10*time.Second {
 		t.Fatalf("the probe outlived its cap: %s", elapsed)
 	}
 }
@@ -279,7 +403,6 @@ func TestTheProbeClaimsNothingForAnInterpreterItCannotName(t *testing.T) {
 	for _, suite := range []string{
 		"uv run pytest tests/test_change.py",
 		"uv run python -m pytest tests/test_change.py",
-		"pytest tests/test_change.py",
 		"./python3 -m pytest tests/test_change.py",
 		"go test ./...",
 	} {
