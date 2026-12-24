@@ -650,3 +650,35 @@ func TestUninstallRemovesOwnedGitWrapperDirs(t *testing.T) {
 		t.Fatalf("uninstall touched foreign file: %q, %v", data, err)
 	}
 }
+
+// The library never reaches for the user's home on its own: with neither Home nor ConfigDir set,
+// an unrecorded extension under HOME is left alone, and Home is what opts the lookup in.
+func TestUninstallLooksForAnUnrecordedPiExtensionOnlyInTheNamedHome(t *testing.T) {
+	t.Setenv("TPP_HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	entry := filepath.Join(home, ".pi", "agent", "extensions", "tpp", "index.ts")
+	shipped, err := fs.ReadFile(assets.Hosts(), "pi/tsp.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(entry), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(entry, shipped, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := Uninstall(UninstallOptions{})
+	if err != nil || contains(report.Removed, entry) {
+		t.Fatalf("uninstall with no home named = %v, %v", report.Removed, err)
+	}
+	if _, err := os.Stat(entry); err != nil {
+		t.Fatalf("extension removed without a named home: %v", err)
+	}
+
+	report, err = Uninstall(UninstallOptions{Home: home})
+	if err != nil || !contains(report.Removed, entry) {
+		t.Fatalf("uninstall with Home = %v, %v", report.Removed, err)
+	}
+}

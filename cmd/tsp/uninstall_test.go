@@ -144,3 +144,113 @@ func TestCLIUninstallRefusesAModifiedSkillWithoutForce(t *testing.T) {
 		t.Fatalf("refusal removed the modified file: %v", err)
 	}
 }
+
+// unrecordedPiInstall leaves the Pi extension a sync installed in a temporary home with no state
+// record of it, and returns that home, the CLI environment and the extension directory.
+func unrecordedPiInstall(t *testing.T, bin string) (home string, env []string, ext string) {
+	t.Helper()
+	home = t.TempDir()
+	tspHome := t.TempDir()
+	env = []string{"HOME=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, ".config"), "TPP_HOME=" + tspHome}
+	if out, code := runCLIEnv(t, bin, env, "sync", "--hosts", "pi"); code != 0 {
+		t.Fatalf("sync --hosts pi = %d\n%s", code, out)
+	}
+	if err := os.Remove(filepath.Join(tspHome, "state.json")); err != nil {
+		t.Fatal(err)
+	}
+	return home, env, filepath.Join(home, ".pi", "agent", "extensions", "tpp")
+}
+
+func piModule(t *testing.T, ext string) string {
+	t.Helper()
+	modules, err := filepath.Glob(filepath.Join(ext, "tsp", "*.ts"))
+	if err != nil || len(modules) == 0 {
+		t.Fatalf("no extension modules under %s: %v", ext, err)
+	}
+	return modules[0]
+}
+
+func TestCLIUninstallRemovesAnUnrecordedPiExtensionWithoutConfigDir(t *testing.T) {
+	bin := buildCLI(t)
+	_, env, ext := unrecordedPiInstall(t, bin)
+	entry, module := filepath.Join(ext, "index.ts"), piModule(t, ext)
+	foreign := filepath.Join(ext, "tsp", "mine.ts")
+	if err := os.WriteFile(foreign, []byte("mine\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, code := runCLIEnv(t, bin, env, "uninstall", "--dry-run")
+	if code != 0 || !strings.Contains(out, entry) || !strings.Contains(out, module) || strings.Contains(out, foreign) {
+		t.Fatalf("uninstall --dry-run = %d, want 0 naming only the shipped files\n%s", code, out)
+	}
+	for _, path := range []string{entry, module, foreign} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("dry run removed %s: %v", path, err)
+		}
+	}
+
+	out, code = runCLIEnv(t, bin, env, "uninstall")
+	if code != 0 {
+		t.Fatalf("uninstall = %d, want 0\n%s", code, out)
+	}
+	for _, path := range []string{entry, module} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("%s still on disk: %v\n%s", path, err, out)
+		}
+	}
+	if data, err := os.ReadFile(foreign); err != nil || string(data) != "mine\n" {
+		t.Fatalf("foreign file = %q, %v", data, err)
+	}
+}
+
+func TestCLIUninstallRefusesAnEditedUnrecordedPiModuleWithoutConfigDir(t *testing.T) {
+	bin := buildCLI(t)
+	home, env, ext := unrecordedPiInstall(t, bin)
+	entry, module := filepath.Join(ext, "index.ts"), piModule(t, ext)
+	edited := []byte("// user edit\n")
+	if err := os.WriteFile(module, edited, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	want, wantCode := runCLIEnv(t, bin, env, "uninstall", "--config-dir", filepath.Join(home, ".claude"))
+	out, code := runCLIEnv(t, bin, env, "uninstall")
+	if wantCode != 1 || code != wantCode || out != want {
+		t.Fatalf("uninstall = %d, want %d as with --config-dir\n%s\nwant:\n%s", code, wantCode, out, want)
+	}
+	if !strings.Contains(out, "--force") || !strings.Contains(out, module) {
+		t.Fatalf("refusal must name the module and --force:\n%s", out)
+	}
+	if data, err := os.ReadFile(module); err != nil || string(data) != string(edited) {
+		t.Fatalf("edited module = %q, %v", data, err)
+	}
+	if _, err := os.Stat(entry); err != nil {
+		t.Fatalf("a refused run removed the entry: %v", err)
+	}
+
+	out, code = runCLIEnv(t, bin, env, "uninstall", "--force")
+	if code != 0 || !strings.Contains(out, "backup") {
+		t.Fatalf("uninstall --force = %d, want 0 reporting a backup\n%s", code, out)
+	}
+	for _, path := range []string{entry, module} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("--force left %s: %v", path, err)
+		}
+	}
+}
+
+func TestCLIUninstallWithoutAPiExtensionHasNothingToDo(t *testing.T) {
+	bin := buildCLI(t)
+	home := t.TempDir()
+	env := []string{"HOME=" + home, "TPP_HOME=" + t.TempDir()}
+	for _, piDir := range []bool{false, true} {
+		if piDir {
+			if err := os.MkdirAll(filepath.Join(home, ".pi", "agent", "extensions"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out, code := runCLIEnv(t, bin, env, "uninstall")
+		if code != 0 || !strings.Contains(out, "nothing to uninstall") {
+			t.Fatalf("uninstall (pi dir %v) = %d\n%s", piDir, code, out)
+		}
+	}
+}
