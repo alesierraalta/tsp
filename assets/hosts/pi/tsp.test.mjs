@@ -665,10 +665,10 @@ test("no question when the run touched no source: tests, docs, config, failed ed
   assert.deepEqual(h.asked, []);
 });
 
-// #769: while a TSP run is active, the extension bounds each bash command's timeout to a ceiling (default 10
-// minutes). Pi's bash tool reads the timeout in SECONDS; a model passing 120000 thinking milliseconds gets ~33
-// hours and a hanging test holds the run forever. The ceiling applies when the timeout is missing or larger;
-// a smaller value is kept. Outside a TSP run nothing changes.
+// #769: while a TSP run or its loop's fix turn is active, the extension bounds each bash command's timeout to a
+// ceiling (default 10 minutes). Pi's bash tool reads the timeout in SECONDS; a model passing 120000 thinking
+// milliseconds gets ~33 hours and a hanging test holds the run forever. The ceiling applies when the timeout is
+// missing or larger; a smaller value is kept. Outside a TSP run and its fix turns nothing changes.
 test("bash timeout ceiling: defaults to 10 minutes, one env var changes it", () => {
   assert.equal(bashTimeoutCeilingFromEnv({}), 600);
   assert.equal(bashTimeoutCeilingFromEnv({ TSP_BASH_TIMEOUT_CEILING_SECONDS: "30" }), 30);
@@ -739,6 +739,84 @@ test("bash timeout ceiling: a command that fails on its own with 'timed out' in 
   const text = result.content.map((c) => c.text ?? "").join("\n");
   assert.doesNotMatch(text, /ceiling/, "the command finished on its own; no ceiling message");
   assert.doesNotMatch(text, /test probably hangs/, "no hang advice for a command that finished");
+});
+
+const fixReply = (message = "F1 open a_test.go TestA") => ({ stdout: JSON.stringify({ next: "fix", review: "review", reason: "reason", message }), stderr: "", code: 1 });
+const doneReply = () => ({ stdout: JSON.stringify({ next: "done", review: "clean", reason: "done", message: "" }), stderr: "", code: 0 });
+
+test("bash timeout ceiling: a fix turn sets a missing timeout to the ceiling", async () => {
+  const findings = { next: fixReply() };
+  const h = offerHarness({ env: { TSP_BASH_TIMEOUT_CEILING_SECONDS: "30" }, findings });
+  await h.run("haz el TSP", []);
+  const fixPrompt = h.sent[0];
+  assert.ok(fixPrompt.startsWith("The TSP loop found defects to settle."), "the loop sent its fix prompt");
+  findings.next = doneReply();
+  h.boundedTimeouts.length = 0;
+  await h.run(fixPrompt, [["bash", "node --test tests/coordinator.test.js"]]);
+  assert.equal(h.boundedTimeouts.length, 1, "the missing timeout in a fix turn was bounded");
+  assert.equal(h.boundedTimeouts[0].before, undefined);
+  assert.equal(h.boundedTimeouts[0].after, 30);
+});
+
+test("bash timeout ceiling: a fix turn lowers a larger timeout to the ceiling", async () => {
+  const findings = { next: fixReply() };
+  const h = offerHarness({ env: { TSP_BASH_TIMEOUT_CEILING_SECONDS: "30" }, findings });
+  await h.run("haz el TSP", []);
+  const fixPrompt = h.sent[0];
+  assert.ok(fixPrompt.startsWith("The TSP loop found defects to settle."), "the loop sent its fix prompt");
+  findings.next = doneReply();
+  h.boundedTimeouts.length = 0;
+  await h.run(fixPrompt, [["bash", "node --test tests/coordinator.test.js", false, "", 120]]);
+  assert.equal(h.boundedTimeouts.length, 1, "the oversized timeout in a fix turn was lowered");
+  assert.equal(h.boundedTimeouts[0].before, 120);
+  assert.equal(h.boundedTimeouts[0].after, 30);
+});
+
+test("bash timeout ceiling: a fix turn keeps a smaller timeout", async () => {
+  const findings = { next: fixReply() };
+  const timeouts = [];
+  const h = offerHarness({ env: { TSP_BASH_TIMEOUT_CEILING_SECONDS: "30" }, findings, onToolCall: (event) => { if (event.toolName === "bash") timeouts.push(event.input?.timeout); } });
+  await h.run("haz el TSP", []);
+  const fixPrompt = h.sent[0];
+  assert.ok(fixPrompt.startsWith("The TSP loop found defects to settle."), "the loop sent its fix prompt");
+  findings.next = doneReply();
+  h.boundedTimeouts.length = 0;
+  await h.run(fixPrompt, [["bash", "sleep 5", false, "", 5]]);
+  assert.equal(h.boundedTimeouts.length, 0, "a smaller timeout in a fix turn is not changed");
+  assert.equal(timeouts.at(-1), 5);
+});
+
+test("bash timeout ceiling: a cut fix-turn command carries the ceiling explanation", async () => {
+  const findings = { next: fixReply() };
+  const h = offerHarness({ env: { TSP_BASH_TIMEOUT_CEILING_SECONDS: "30" }, findings });
+  await h.run("haz el TSP", []);
+  const fixPrompt = h.sent[0];
+  assert.ok(fixPrompt.startsWith("The TSP loop found defects to settle."), "the loop sent its fix prompt");
+  findings.next = doneReply();
+  h.boundedTimeouts.length = 0;
+  h.toolResults.length = 0;
+  await h.run(fixPrompt, [["bash", "node --test tests/coordinator.test.js", true, "Command timed out after 30 seconds"]]);
+  const result = h.toolResults.find((r) => r.toolCallId === "call-0");
+  assert.ok(result, "tool_result was recorded");
+  const text = result.content.map((c) => c.text ?? "").join("\n");
+  assert.match(text, /did not finish within the 30s ceiling/, "the agent is told the command did not finish in the ceiling time");
+  assert.match(text, /test probably hangs/, "the agent is told a test probably hangs");
+  assert.match(text, /fix that test first/, "the agent is told to fix that test first");
+});
+
+test("bash timeout ceiling: an ordinary user turn after a fix turn is not capped", async () => {
+  const findings = { next: fixReply() };
+  const timeouts = [];
+  const h = offerHarness({ env: { TSP_BASH_TIMEOUT_CEILING_SECONDS: "30" }, findings, onToolCall: (event) => { if (event.toolName === "bash") timeouts.push(event.input?.timeout); } });
+  await h.run("haz el TSP", []);
+  const fixPrompt = h.sent[0];
+  assert.ok(fixPrompt.startsWith("The TSP loop found defects to settle."), "the loop sent its fix prompt");
+  findings.next = doneReply();
+  await h.run(fixPrompt, [["bash", "node --test tests/coordinator.test.js", false, "", 120]]);
+  h.boundedTimeouts.length = 0;
+  await h.run("just a normal turn", [["bash", "sleep 120", false, "", 120]]);
+  assert.equal(h.boundedTimeouts.length, 0, "no bounding on the ordinary turn after the fix turn ends");
+  assert.equal(timeouts.at(-1), 120);
 });
 
 // #787: while a TSP run is active, watch descendant processes' resident memory against a per-process ceiling
@@ -1239,7 +1317,8 @@ test("memory ceiling: fix turn keeps watcher live and attaches kill message to i
   h.boundedTimeouts.length = 0;
   await h.run(fixPrompt, [["bash", "node heavy.js", false, "", 1200]]);
   assert.equal(timerDuringFix, 1, "watcher timer must be live during a fix turn");
-  assert.equal(h.boundedTimeouts.length, 0, "timeout ceiling condition stays unchanged on fix turns");
+  assert.equal(h.boundedTimeouts.length, 1, "fix turn bash timeout is bounded like a TSP run");
+  assert.equal(h.boundedTimeouts[0].after, 30);
   assert.deepEqual(kills, [{ pid: 105, sig: "SIGKILL" }]);
   const text = h.toolResults[0].content.map((c) => c.text ?? "").join("\n");
   assert.match(text, /TSP stopped process 105 \(node\)/, "fix turn bash result carries the kill message");
