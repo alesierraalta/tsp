@@ -271,12 +271,8 @@ func mergedMode(recBase, recHead, curBase string) (string, bool) {
 	return "", false
 }
 
-// threeWayMatchesHead checks whether a clean textual three-way merge of recorded base,
+// threeWayMatchesHeadCtx checks whether a clean textual three-way merge of recorded base,
 // recorded head and current base reproduces the current HEAD blob byte-for-byte with matching mode.
-func threeWayMatchesHeadWith(top string, rec CoverageEntry, curBaseMode, curBaseOID, curHeadMode, curHeadOID string, runGit covGitFunc) bool {
-	return threeWayMatchesHeadCtx(context.Background(), top, rec, curBaseMode, curBaseOID, curHeadMode, curHeadOID, runGit)
-}
-
 func threeWayMatchesHeadCtx(ctx context.Context, top string, rec CoverageEntry, curBaseMode, curBaseOID, curHeadMode, curHeadOID string, runGit covGitFunc) bool {
 	if curBaseMode == rec.BaseMode && curBaseOID == rec.BaseOID {
 		return false
@@ -353,21 +349,22 @@ func uncommittedWith(top string, runGit covGitFunc) ([]string, []string) {
 	return sortedEntryKeys(seen), sortedEntryKeys(subSet)
 }
 
-func uncommittedProdFilesWith(top string, runGit covGitFunc) []string {
-	files, _ := uncommittedWith(top, runGit)
-	return files
-}
-
-func captureBranchCoverage(top, commit, explicitBase string) (*CoverageRecord, error) {
-	baseRef, err := resolveBase(top, explicitBase)
+func captureBranchCoverage(top, branch, commit, explicitBase string) (*CoverageRecord, error) {
+	ctx := context.Background()
+	if explicitBase == "" {
+		if rec, ok := remoteHeldCoverageForCommitWith(ctx, top, branch, commit, gitCov); ok {
+			return rec, nil
+		}
+	}
+	baseRef, err := resolveBaseWith(top, explicitBase, gitCov)
 	if err != nil {
 		return nil, err
 	}
-	mb, err := mergeBaseOf(top, baseRef, commit)
+	mb, err := mergeBaseOfWith(top, baseRef, commit, gitCov)
 	if err != nil {
 		return nil, err
 	}
-	entries, err := diffTree(top, mb, commit)
+	entries, err := diffTreeWith(top, mb, commit, gitCov)
 	if err != nil {
 		return nil, err
 	}
@@ -376,12 +373,12 @@ func captureBranchCoverage(top, commit, explicitBase string) (*CoverageRecord, e
 
 // recordCoverage stores the branch's plumbing entries for a newly appended round, or updates
 // the open round's coverage when re-recorded at a new commit (covering only what record judged).
-func recordCoverage(top, start, since string, prevCount int, explicitSince bool, l *Loop) {
+func recordCoverage(top, branch, start, since string, prevCount int, explicitSince bool, l *Loop) {
 	if l == nil || len(l.Rounds) == 0 {
 		return
 	}
 	idx := len(l.Rounds) - 1
-	cov, err := captureBranchCoverage(top, start, "")
+	cov, err := captureBranchCoverage(top, branch, start, "")
 	if err != nil {
 		return
 	}
@@ -427,7 +424,7 @@ func recordCoverage(top, start, since string, prevCount int, explicitSince bool,
 	}
 	roundCov := cov
 	if roundEnd != start {
-		roundCov, err = captureBranchCoverage(top, roundEnd, "")
+		roundCov, err = captureBranchCoverage(top, branch, roundEnd, "")
 		if err != nil {
 			cov.Scoped = true
 			l.Rounds[idx].Coverage = cov
@@ -477,10 +474,6 @@ func sortedEntryKeys[V any](m map[string]V) []string {
 	}
 	sort.Strings(keys)
 	return keys
-}
-
-func uncoveredPathsWith(top string, rec *CoverageRecord, curDiff map[string]CoverageEntry, runGit covGitFunc) ([]string, error) {
-	return uncoveredPathsForRefCtx(context.Background(), top, "HEAD", rec, curDiff, runGit)
 }
 
 func uncoveredPathsForRefCtx(ctx context.Context, top, commitRef string, rec *CoverageRecord, curDiff map[string]CoverageEntry, runGit covGitFunc) ([]string, error) {
@@ -632,7 +625,7 @@ func checkCoverageWaiverWith(top, commitRef string, isHead bool, ans *CoverageAn
 
 func nothingToCoverAnswer(ans *CoverageAnswer, plan coverageDiffPlan) (CoverageAnswer, int) {
 	ans.State, ans.Exit = CoverageNothingToCover, ExitNothingToCover
-	if plan.newBranch {
+	if plan.remoteHeld {
 		ans.Reason = "no production source is published that " + plan.remote + " does not already hold"
 		ans.Message = ans.Reason
 	} else {
@@ -671,7 +664,7 @@ func validateLastCoverageRoundWith(last Round, dir string, ans *CoverageAnswer) 
 }
 
 func uncoveredForRoundWith(ctx context.Context, top, commitRef string, last Round, plan coverageDiffPlan, runGit covGitFunc) ([]string, error) {
-	if plan.newBranch {
+	if plan.remoteHeld {
 		return uncoveredPathsForNeededCtx(ctx, top, commitRef, last.Coverage, plan.curDiff, runGit)
 	}
 	return uncoveredPathsForRefCtx(ctx, top, commitRef, last.Coverage, plan.curDiff, runGit)
@@ -714,7 +707,13 @@ func coverageForRefOptsCtx(ctx context.Context, dir, branch, commitRef, explicit
 		return nextAns, code
 	}
 	ans.Branch = r.Branch
-	plan, failAns, failCode := planCoverageDiffWith(ctx, top, commitRef, dir, explicitBase, opts, &ans, runGit)
+	planOpts := opts
+	if planOpts == nil && strings.TrimSpace(explicitBase) == "" {
+		if o, ok := remoteHeldCoverageOptionsWith(top, r.Branch, "origin", runGit); ok {
+			planOpts = o
+		}
+	}
+	plan, failAns, failCode := planCoverageDiffWith(ctx, top, commitRef, dir, explicitBase, planOpts, &ans, runGit)
 	if failCode != 0 {
 		return failAns, failCode
 	}

@@ -9,11 +9,11 @@ import (
 )
 
 type coverageOptions struct {
-	newRemoteBranch bool
-	remote          string
-	remoteRefs      []remoteTrackingRef
-	compareNote     string
-	mergeRemote     string
+	remoteHeld  bool
+	remote      string
+	remoteRefs  []remoteTrackingRef
+	compareNote string
+	mergeRemote string
 }
 
 type remoteTrackingRef struct {
@@ -63,6 +63,17 @@ func destinationTrackingRefExists(refs []remoteTrackingRef, ref string) bool {
 	return false
 }
 
+func remoteRefsExcept(refs []remoteTrackingRef, excludeRef string) []remoteTrackingRef {
+	out := make([]remoteTrackingRef, 0, len(refs))
+	for _, r := range refs {
+		if excludeRef != "" && r.name == excludeRef {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
 func remoteRefShortForCommit(refs []remoteTrackingRef, sha string) string {
 	best := ""
 	for _, r := range refs {
@@ -81,13 +92,20 @@ type unpublishedCommit struct {
 	parents []string
 }
 
-func listUnpublishedCommitsWith(top, commitRef, remote string, runGit covGitFunc) (string, []unpublishedCommit, error) {
+func listUnpublishedCommitsWith(top, commitRef string, heldRefs []remoteTrackingRef, runGit covGitFunc) (string, []unpublishedCommit, error) {
+	if len(heldRefs) == 0 {
+		return "", nil, errors.New("no remote branches held by the remote")
+	}
 	out, err := runGit(top, "rev-parse", "--verify", "--quiet", strings.TrimSpace(commitRef)+"^{commit}")
 	if err != nil {
 		return "", nil, err
 	}
 	sha := strings.TrimSpace(out)
-	out, err = runGit(top, "rev-list", "--parents", sha, "--not", "--remotes="+remote)
+	args := []string{"rev-list", "--parents", sha, "--not"}
+	for _, r := range heldRefs {
+		args = append(args, r.name)
+	}
+	out, err = runGit(top, args...)
 	if err != nil {
 		return "", nil, err
 	}
@@ -294,17 +312,17 @@ func neededEntriesWith(ctx context.Context, top, sha string, candidates, maximal
 	return needed, nil
 }
 
-// newRemoteBranchNeededWith answers which production paths a push creating a remote branch publishes
-// that no branch of that remote already holds. The new commits are one `rev-list --not --remotes=<remote>`
-// (never a loop over refs); a non-merge commit contributes its changed paths, a merge commit only the
-// paths whose tree entry differs from every parent, and each candidate is then compared by its FINAL
-// content at the pushed commit against the maximal remote-held boundary commits (the parents just
-// outside the unpublished set). Comparing final content, not per-commit diffs, is sound because a file
-// changed and changed back to what the remote base holds publishes no new content; comparing against
-// remote-held boundary commits (not a single guessed default branch) makes a branch cut from origin/dev
-// answer only for its own commits.
-func newRemoteBranchNeededWith(ctx context.Context, top, commitRef, remote string, refs []remoteTrackingRef, runGit covGitFunc) (map[string]CoverageEntry, string, string, error) {
-	sha, commits, err := listUnpublishedCommitsWith(top, commitRef, remote, runGit)
+// remoteHeldNeededWith answers which production paths a commit publishes that no branch of that
+// remote already holds. The new commits are one `rev-list --not <held refs>` (never a loop over refs);
+// a non-merge commit contributes its changed paths, a merge commit only the paths whose tree entry
+// differs from every parent, and each candidate is then compared by its FINAL content at the commit
+// against the maximal remote-held boundary commits (the parents just outside the unpublished set).
+// Comparing final content, not per-commit diffs, is sound because a file changed and changed back to
+// what the remote base holds publishes no new content; comparing against remote-held boundary commits
+// (not a single guessed default branch) makes a branch cut from origin/dev answer only for its own
+// commits.
+func remoteHeldNeededWith(ctx context.Context, top, commitRef string, refs []remoteTrackingRef, runGit covGitFunc) (map[string]CoverageEntry, string, string, error) {
+	sha, commits, err := listUnpublishedCommitsWith(top, commitRef, refs, runGit)
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -325,10 +343,92 @@ func newRemoteBranchNeededWith(ctx context.Context, top, commitRef, remote strin
 	if err != nil {
 		return nil, "", "", err
 	}
-	if len(needed) == 0 {
-		return needed, "", "", nil
-	}
 	return needed, primary, primaryRef, nil
+}
+
+// defaultBranchNameWith names the remote default branch from the same base resolution the rest of
+// coverage uses. A branch working directly on it keeps the default-base answer unchanged.
+func defaultBranchNameWith(top string, runGit covGitFunc) string {
+	ref, err := resolveBaseWith(top, "", runGit)
+	if err != nil {
+		return ""
+	}
+	ref = strings.TrimSpace(ref)
+	switch {
+	case strings.HasPrefix(ref, "refs/remotes/"):
+		rest := strings.TrimPrefix(ref, "refs/remotes/")
+		if _, name, ok := strings.Cut(rest, "/"); ok {
+			return name
+		}
+		return rest
+	case strings.HasPrefix(ref, "origin/"):
+		return strings.TrimPrefix(ref, "origin/")
+	default:
+		return ref
+	}
+}
+
+func isDefaultBranchWith(top, branch string, runGit covGitFunc) bool {
+	if branch == "" {
+		return false
+	}
+	name := defaultBranchNameWith(top, runGit)
+	return name != "" && branch == name
+}
+
+// remoteHeldCoverageOptionsWith builds the options for judging a branch by what other branches of
+// the remote already hold. The branch's own remote copy is excluded so pushing unchecked work once
+// never makes it owe nothing; when no other branch can be read it returns false so callers keep
+// today's default-base answer.
+func remoteHeldCoverageOptionsWith(top, branch, remote string, runGit covGitFunc) (*coverageOptions, bool) {
+	if branch == "" || remote == "" || isDefaultBranchWith(top, branch, runGit) {
+		return nil, false
+	}
+	refs, err := readRemoteTrackingRefsWith(top, remote, runGit)
+	if err != nil || len(refs) == 0 {
+		return nil, false
+	}
+	held := remoteRefsExcept(refs, trackingRefFor(remote, branch))
+	if len(held) == 0 {
+		return nil, false
+	}
+	return &coverageOptions{remoteHeld: true, remote: remote, remoteRefs: held}, true
+}
+
+func remoteHeldCoverageForCommitWith(ctx context.Context, top, branch, commit string, runGit covGitFunc) (*CoverageRecord, bool) {
+	opts, ok := remoteHeldCoverageOptionsWith(top, branch, "origin", runGit)
+	if !ok {
+		return nil, false
+	}
+	needed, primary, primaryRef, err := remoteHeldNeededWith(ctx, top, commit, opts.remoteRefs, runGit)
+	if err != nil || primary == "" {
+		return nil, false
+	}
+	return &CoverageRecord{BaseRef: primaryRef, MergeBase: primary, Entries: needed}, true
+}
+
+// remoteHeldOwedPathsWith keeps only the changed paths this branch still adds to what other branches
+// of origin already hold. It is used by next so merging origin/dev does not ask for a new round over
+// code the remote already holds.
+func remoteHeldOwedPathsWith(ctx context.Context, top, branch, commitRef string, paths []string, runGit covGitFunc) []string {
+	if len(paths) == 0 {
+		return paths
+	}
+	opts, ok := remoteHeldCoverageOptionsWith(top, branch, "origin", runGit)
+	if !ok {
+		return paths
+	}
+	needed, primary, _, err := remoteHeldNeededWith(ctx, top, commitRef, opts.remoteRefs, runGit)
+	if err != nil || primary == "" {
+		return paths
+	}
+	kept := make([]string, 0, len(paths))
+	for _, path := range paths {
+		if _, ok := needed[path]; ok {
+			kept = append(kept, path)
+		}
+	}
+	return kept
 }
 
 func mergeCommitParentsWith(top, commitRef, mergeBase string, runGit covGitFunc) ([][]string, error) {
@@ -439,7 +539,7 @@ type coverageDiffPlan struct {
 	curDiff       map[string]CoverageEntry
 	waiverDiff    map[string]CoverageEntry
 	committedSubs []string
-	newBranch     bool
+	remoteHeld    bool
 	remote        string
 }
 
@@ -457,16 +557,16 @@ func dropCoverageEntries(curDiff map[string]CoverageEntry, drop map[string]bool)
 	}
 }
 
-func newBranchDiffPlanWith(ctx context.Context, top, commitRef string, opts *coverageOptions, ans *CoverageAnswer, runGit covGitFunc) (coverageDiffPlan, *coverageOptions, CoverageAnswer, int) {
-	needed, primary, primaryRef, buildErr := newRemoteBranchNeededWith(ctx, top, commitRef, opts.remote, opts.remoteRefs, runGit)
+func remoteHeldDiffPlanWith(ctx context.Context, top, commitRef string, opts *coverageOptions, ans *CoverageAnswer, runGit covGitFunc) (coverageDiffPlan, *coverageOptions, CoverageAnswer, int) {
+	needed, primary, primaryRef, buildErr := remoteHeldNeededWith(ctx, top, commitRef, opts.remoteRefs, runGit)
 	if buildErr != nil && ctx.Err() != nil {
 		failAns, code := ans.asUnknown("could not read unpublished commits: "+buildErr.Error(), buildErr.Error())
 		return coverageDiffPlan{}, nil, failAns, code
 	}
 	if buildErr != nil {
-		return coverageDiffPlan{}, &coverageOptions{compareNote: fmt.Sprintf("could not compute unpublished commits for %s; compared with default base (git failed: %v)", opts.remote, buildErr)}, CoverageAnswer{}, 0
+		return coverageDiffPlan{}, &coverageOptions{compareNote: fmt.Sprintf("could not compute remote-held commits for %s; compared with default base (git failed: %v)", opts.remote, buildErr)}, CoverageAnswer{}, 0
 	}
-	plan := coverageDiffPlan{baseRef: primaryRef, mb: primary, curDiff: needed, waiverDiff: needed, newBranch: true, remote: opts.remote}
+	plan := coverageDiffPlan{baseRef: primaryRef, mb: primary, curDiff: needed, waiverDiff: needed, remoteHeld: true, remote: opts.remote}
 	return plan, nil, CoverageAnswer{}, 0
 }
 
@@ -527,8 +627,8 @@ func defaultDiffPlanWith(ctx context.Context, top, commitRef, dir, explicitBase 
 }
 
 func planCoverageDiffWith(ctx context.Context, top, commitRef, dir, explicitBase string, opts *coverageOptions, ans *CoverageAnswer, runGit covGitFunc) (coverageDiffPlan, CoverageAnswer, int) {
-	if opts != nil && opts.newRemoteBranch {
-		plan, fallback, failAns, code := newBranchDiffPlanWith(ctx, top, commitRef, opts, ans, runGit)
+	if opts != nil && opts.remoteHeld {
+		plan, fallback, failAns, code := remoteHeldDiffPlanWith(ctx, top, commitRef, opts, ans, runGit)
 		if code != 0 {
 			return coverageDiffPlan{}, failAns, code
 		}
