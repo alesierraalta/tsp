@@ -13,6 +13,7 @@ import (
 
 	"github.com/alesierraalta/tsp/internal/assets"
 	"github.com/alesierraalta/tsp/internal/feature"
+	"github.com/alesierraalta/tsp/internal/manifest"
 	"github.com/alesierraalta/tsp/internal/mode"
 	"github.com/alesierraalta/tsp/internal/state"
 )
@@ -80,13 +81,27 @@ func PiExtensionFile(agentDir string) string {
 	return filepath.Join(agentDir, "extensions", PiExtensionComponent, "index.ts")
 }
 
-// productExtensionSource is the embedded adapter, the same file the manifest installs for the Pi host.
-const productExtensionSource = "hosts/pi/tsp.ts"
+// productExtensionData reads one embedded extension file through the same seam the manifest hashes.
+func productExtensionData(file manifest.File) ([]byte, error) {
+	source, rel, err := assets.Tree(file.Source)
+	if err != nil {
+		return nil, err
+	}
+	data, err := fs.ReadFile(source, rel)
+	if err != nil {
+		return nil, fmt.Errorf("read embedded extension %q: %w", file.Source, err)
+	}
+	return data, nil
+}
+
+func productExtensionPath(dir string, file manifest.File) string {
+	return filepath.Join(dir, "extensions", PiExtensionComponent, filepath.FromSlash(file.Rel))
+}
 
 // WriteBenchProductPiConfig builds the product arm's configuration: the bench config — the skill under test
-// and nothing else the operator keeps — plus the tsp Pi extension installed as `tsp sync --hosts pi` installs
-// it, byte for byte and at the same path. The arm measures the product a user runs, so the extension that
-// enforces the skill's late steps has to be loaded by it.
+// and nothing else the operator keeps — plus every file of the tsp Pi extension installed as `tsp sync
+// --hosts pi` installs it, byte for byte and at the same paths. The arm measures the product a user runs,
+// so the extension that enforces the skill's late steps has to be loaded by it.
 func WriteBenchProductPiConfig(dir, configFrom string) error {
 	if err := writeIsolatedPiConfig(dir, configFrom, BenchSkill); err != nil {
 		return err
@@ -97,41 +112,49 @@ func WriteBenchProductPiConfig(dir, configFrom string) error {
 	return VerifyProductExtension(dir)
 }
 
-// writeProductExtension materializes the embedded adapter at the extension path. The bytes and the destination
-// are the manifest's, so the arm loads what a user's install loads rather than a copy that drifted from it.
+// writeProductExtension materializes every embedded extension file at the paths the manifest installs. The bytes
+// and destinations are the manifest's, so the arm loads what a user's install loads rather than a copy that drifted.
 func writeProductExtension(dir string) error {
-	source, rel, err := assets.Tree(productExtensionSource)
+	files, err := manifest.ComponentFiles(PiExtensionComponent)
 	if err != nil {
 		return err
 	}
-	data, err := fs.ReadFile(source, rel)
-	if err != nil {
-		return fmt.Errorf("read embedded extension %q: %w", productExtensionSource, err)
+	for _, file := range files {
+		data, err := productExtensionData(file)
+		if err != nil {
+			return err
+		}
+		target := productExtensionPath(dir, file)
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(target, data, 0o644); err != nil {
+			return err
+		}
 	}
-	target := PiExtensionFile(dir)
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(target, data, 0o644)
+	return nil
 }
 
-// VerifyProductExtension refuses a product config whose extension is missing or differs from the embedded
-// bytes: an arm that silently dropped the extension would measure the bench config and report the product's name.
+// VerifyProductExtension refuses a product config whose extension files are missing or differ from the embedded
+// bytes: an arm that silently dropped the extension or one of its modules would measure the wrong thing.
 func VerifyProductExtension(dir string) error {
-	source, rel, err := assets.Tree(productExtensionSource)
+	files, err := manifest.ComponentFiles(PiExtensionComponent)
 	if err != nil {
 		return err
 	}
-	want, err := fs.ReadFile(source, rel)
-	if err != nil {
-		return fmt.Errorf("read embedded extension %q: %w", productExtensionSource, err)
-	}
-	got, err := os.ReadFile(PiExtensionFile(dir))
-	if err != nil {
-		return fmt.Errorf("missing tsp extension at %s: %w", PiExtensionFile(dir), err)
-	}
-	if !bytes.Equal(got, want) {
-		return fmt.Errorf("tsp extension at %s differs from the embedded bytes", PiExtensionFile(dir))
+	for _, file := range files {
+		want, err := productExtensionData(file)
+		if err != nil {
+			return err
+		}
+		target := productExtensionPath(dir, file)
+		got, err := os.ReadFile(target)
+		if err != nil {
+			return fmt.Errorf("missing tsp extension at %s: %w", target, err)
+		}
+		if !bytes.Equal(got, want) {
+			return fmt.Errorf("tsp extension at %s differs from the embedded bytes", target)
+		}
 	}
 	return nil
 }

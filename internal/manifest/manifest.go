@@ -6,6 +6,7 @@ package manifest
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 	"slices"
@@ -135,24 +136,7 @@ func ComponentFiles(id string) ([]File, error) {
 
 func filesFor(component Component) ([]File, error) {
 	if component.Kind == KindExtension {
-		// One embedded file, one destination: Pi loads <extension-dir>/index.ts, and the
-		// writer resolves the same bytes through assets.Tree, so the digest spans both roots.
-		fsys, rel, err := assets.Tree(component.Source)
-		if err != nil {
-			return nil, err
-		}
-		data, err := fs.ReadFile(fsys, rel)
-		if err != nil {
-			return nil, fmt.Errorf("read embedded extension %q: %w", component.Source, err)
-		}
-		digest := sha256.Sum256(data)
-		return []File{{
-			Component: component.ID,
-			Source:    component.Source,
-			Rel:       extensionEntry,
-			SHA256:    hex.EncodeToString(digest[:]),
-			Size:      int64(len(data)),
-		}}, nil
+		return extensionFiles(component)
 	}
 	var files []File
 	skills := assets.Skills()
@@ -180,6 +164,69 @@ func filesFor(component Component) ([]File, error) {
 	})
 	if err != nil {
 		return nil, fmt.Errorf("walk embedded component %q: %w", component.ID, err)
+	}
+	slices.SortFunc(files, func(a, b File) int { return strings.Compare(a.Source, b.Source) })
+	return files, nil
+}
+
+// extensionFiles lists the entry point plus every TypeScript module under the sibling module
+// directory (hosts/pi/tsp/<name>.ts), installed as index.ts and tsp/<name>.ts. The writer reads
+// each through assets.Tree, so one manifest spans both the repository and installed layouts.
+func extensionFiles(component Component) ([]File, error) {
+	fsys, entryPath, err := assets.Tree(component.Source)
+	if err != nil {
+		return nil, err
+	}
+	data, err := fs.ReadFile(fsys, entryPath)
+	if err != nil {
+		return nil, fmt.Errorf("read embedded extension %q: %w", component.Source, err)
+	}
+	digest := sha256.Sum256(data)
+	files := []File{{
+		Component: component.ID,
+		Source:    component.Source,
+		Rel:       extensionEntry,
+		SHA256:    hex.EncodeToString(digest[:]),
+		Size:      int64(len(data)),
+	}}
+	moduleDir := strings.TrimSuffix(entryPath, ".ts")
+	info, err := fs.Stat(fsys, moduleDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return files, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("inspect embedded extension modules %q: %w", component.Source, err)
+	}
+	if !info.IsDir() {
+		return files, nil
+	}
+	parent := ""
+	if i := strings.LastIndex(entryPath, "/"); i >= 0 {
+		parent = entryPath[:i+1]
+	}
+	err = fs.WalkDir(fsys, moduleDir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".ts") {
+			return nil
+		}
+		data, err := fs.ReadFile(fsys, path)
+		if err != nil {
+			return err
+		}
+		digest := sha256.Sum256(data)
+		files = append(files, File{
+			Component: component.ID,
+			Source:    "hosts/" + path,
+			Rel:       strings.TrimPrefix(path, parent),
+			SHA256:    hex.EncodeToString(digest[:]),
+			Size:      int64(len(data)),
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("walk embedded extension modules %q: %w", component.Source, err)
 	}
 	slices.SortFunc(files, func(a, b File) int { return strings.Compare(a.Source, b.Source) })
 	return files, nil
