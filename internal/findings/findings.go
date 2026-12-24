@@ -636,7 +636,9 @@ func reviewAll(dir string, timeout time.Duration, extra []string, amend func(lat
 	if e != nil {
 		return judged{}, e
 	}
-	keepComputed(latest, r.Findings, original)
+	if !keepComputed(latest, r.Findings, original) {
+		return judged{}, errFindingChanged
+	}
 	removed := dropWitnesses(latest, p.dropped)
 	r = latest
 	p.announceDropped(removed)
@@ -867,17 +869,25 @@ func unjudgedStatus(result suiteRun, file string, ran bool) string {
 	return ""
 }
 
-// keepComputed writes the computed review into the registry saved under the lock, for every finding nobody changed
-// meanwhile.
-func keepComputed(latest *registry, computed, original []Finding) {
+var errFindingChanged = errors.New("a finding changed while it was judged: run it again")
+
+// keepComputed writes the computed review into the registry saved under the lock, and reports false when a finding
+// changed meanwhile into something else: its computed result cannot be saved, so it must not be answered either.
+func keepComputed(latest *registry, computed, original []Finding) bool {
 	for i := range latest.Findings {
 		for j, c := range computed {
-			if latest.Findings[i].ID == c.ID && reflect.DeepEqual(latest.Findings[i], original[j]) {
-				latest.Findings[i] = c
-				break
+			if latest.Findings[i].ID != c.ID {
+				continue
 			}
+			if reflect.DeepEqual(latest.Findings[i], original[j]) {
+				latest.Findings[i] = c
+			} else if !reflect.DeepEqual(latest.Findings[i], c) {
+				return false
+			}
+			break
 		}
 	}
+	return true
 }
 
 // dropWitnesses removes from the registry every dropped witness it still holds, and returns what it really lost.

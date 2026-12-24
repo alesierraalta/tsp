@@ -33,6 +33,9 @@ type UninstallOptions struct {
 	// ConfigDir, when non-empty, is the explicit Claude config directory for the hook; the
 	// recorded host directory wins when the operator does not name one.
 	ConfigDir string
+	// Home is where to look for an unrecorded Pi extension when ConfigDir names none; empty never
+	// looks at the real home.
+	Home string
 }
 
 // UninstallAction is one planned step; building the plan writes nothing.
@@ -157,7 +160,11 @@ func planUninstall(st *state.State, components []manifest.Component, files map[s
 			plan.report.Actions = append(plan.report.Actions, action)
 		}
 	}
-	if home := homeOf(opts.ConfigDir); home != "" {
+	home := homeOf(opts.ConfigDir)
+	if home == "" {
+		home = opts.Home
+	}
+	if home != "" {
 		if _, recorded := st.Hosts["pi"]; !recorded {
 			actions, blocked, err := classifyUnrecordedExtension(home, opts)
 			if err != nil {
