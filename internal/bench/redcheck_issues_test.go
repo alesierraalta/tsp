@@ -404,9 +404,10 @@ func TestPythonOtherImportFailuresStayUncollected(t *testing.T) {
 	}
 }
 
-// A change mixing Go, Python, Node and a shell test judges each known runner with its own suite, merges the
-// results into one report, and names the shell file uncollected with its reason (#825).
-func TestInferredGroupsJudgeEachRunnerAndNameTheRest(t *testing.T) {
+// A change mixing Go, Python, Node and shell files judges each known runner with its own suite, merges the
+// results into one report, names the shell test uncollected with its reason, and keeps the shell helper out
+// of test_files and uncollected (#825).
+func TestMixedChangeJudgesEachRunnerAndNamesTheShellTest(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node not installed")
 	}
@@ -417,17 +418,25 @@ func TestInferredGroupsJudgeEachRunnerAndNameTheRest(t *testing.T) {
 	writeFile(t, dir, "agent_test.go", "package rc\n\nimport \"testing\"\n\nfunc TestGoRed(t *testing.T) { t.Fatal(\"red\") }\n")
 	writeFile(t, dir, "tests/test_py.py", "def test_py_red():\n    assert False\n")
 	writeFile(t, dir, "web/app.test.js", "const { test } = require('node:test');\nconst assert = require('node:assert');\n\ntest('node red', () => { assert.equal(1, 2); });\n")
+	writeFile(t, dir, "deploy/ec2/tests/test-release.sh", "#!/bin/sh\nexit 1\n")
 	writeFile(t, dir, "deploy/ec2/tests/run.sh", "#!/bin/sh\nexit 1\n")
 	rep, err := RedCheck(dir, "", 30*time.Second)
 	if err != nil {
 		t.Fatalf("RedCheck: %v", err)
 	}
+	wantFiles := []string{"agent_test.go", "deploy/ec2/tests/test-release.sh", "tests/test_py.py", "web/app.test.js"}
+	if !reflect.DeepEqual(rep.TestFiles, wantFiles) {
+		t.Fatalf("test_files = %v, want %v", rep.TestFiles, wantFiles)
+	}
 	wantRed := []string{"example.com/rc.TestGoRed", "node red", "tests/test_py.py::test_py_red"}
 	if !reflect.DeepEqual(rep.Red, wantRed) {
 		t.Fatalf("red = %v, want %v (uncollected=%+v)", rep.Red, wantRed, rep.Uncollected)
 	}
-	if len(rep.Uncollected) != 0 {
-		t.Fatalf("uncollected = %+v, want the non-test-like shell helper staged, not judged", rep.Uncollected)
+	if len(rep.Uncollected) != 1 || rep.Uncollected[0].File != "deploy/ec2/tests/test-release.sh" {
+		t.Fatalf("uncollected = %+v, want only the shell test", rep.Uncollected)
+	}
+	if reason := rep.Uncollected[0].Reason; !strings.Contains(reason, "no known test runner for .sh") {
+		t.Fatalf("shell reason = %q, want no known test runner for .sh", reason)
 	}
 }
 
