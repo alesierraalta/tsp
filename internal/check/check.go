@@ -263,7 +263,17 @@ func Run(cwd string, d Deps) (res Result) {
 	rootOut, err := d.Git(cwd, "rev-parse", "--show-toplevel")
 	root = strings.TrimSpace(rootOut)
 	if err != nil || root == "" {
-		return Result{ReasonCode: ReasonError, Text: "not a git repository: nothing to check"}
+		cause := gitCause(err)
+		if root == "" && err == nil {
+			cause = "git rev-parse --show-toplevel returned no repository root"
+		}
+		if isNotGitRepository(cause) {
+			return Result{ReasonCode: ReasonError, Text: "not a git repository: nothing to check"}
+		}
+		if d.Base == "" && isNoWorkingTree(cause) {
+			return Result{ReasonCode: ReasonError, Text: "not a git repository: nothing to check"}
+		}
+		return Result{Exit: 2, ReasonCode: ReasonError, Text: "git could not read this repository: " + cause}
 	}
 	planRelPath := d.PlanPath
 	// declaredRun scopes the verdict to the run the declaration selected; it stays empty when the
@@ -309,7 +319,7 @@ func Run(cwd string, d Deps) (res Result) {
 	}
 	changes, err := d.changedPaths(root)
 	if err != nil {
-		return Result{ReasonCode: ReasonError, Text: warn + err.Error()}
+		return Result{Exit: 2, ReasonCode: ReasonError, Text: warn + err.Error()}
 	}
 	all, deleted, touchedSubmodules := changes.Paths, changes.Deleted, changes.Submodules
 	scope := ""
@@ -508,13 +518,20 @@ func (d Deps) changedPaths(root string) (gate.ChangeSet, error) {
 	if d.Base != "" {
 		out, diffErr := d.Git(root, "diff", "--raw", "-z", "--no-renames", d.Base+"...HEAD")
 		if diffErr != nil {
-			return gate.ChangeSet{}, errors.New("git diff failed for --base " + d.Base + ": nothing to check")
+			cause := gitCause(diffErr)
+			msg := "git diff failed for --base " + d.Base + ": " + cause
+			_, resolveErr := d.Git(root, "rev-parse", "--verify", "--quiet", d.Base+"^{commit}")
+			lower := strings.ToLower(cause)
+			if resolveErr != nil || strings.Contains(lower, "unknown revision") || strings.Contains(lower, "ambiguous argument") || strings.Contains(lower, "bad revision") {
+				msg += "; --base " + d.Base + " does not resolve to a commit: name a ref that resolves"
+			}
+			return gate.ChangeSet{}, errors.New(msg)
 		}
 		return gate.ParseDiff(out), nil
 	}
 	statusOut, statusErr := d.Git(root, "status", "--porcelain=v2", "-z", "--untracked-files=all", "--no-renames")
 	if statusErr != nil {
-		return gate.ChangeSet{}, errors.New("git status failed: nothing to check")
+		return gate.ChangeSet{}, errors.New("git status failed: " + gitCause(statusErr))
 	}
 	return gate.ParsePorcelainChanges(statusOut), nil
 }
@@ -1073,9 +1090,68 @@ func gitAt(dir string, args ...string) (string, error) {
 	cmd.Dir = dir
 	// The repository is the one dir is in: a GIT_DIR a pre-commit hook exported must not make the check answer
 	// about another checkout (#653 review 1, finding 4).
-	cmd.Env = bench.RepoFreeEnv(os.Environ())
+	cmd.Env = fixedLocaleEnv(bench.RepoFreeEnv(os.Environ()))
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
 	out, err := cmd.Output()
-	return string(out), err
+	if err != nil {
+		if cause := firstUsefulLine(stderr.String()); cause != "" {
+			return string(out), errors.New(cause)
+		}
+		return string(out), err
+	}
+	return string(out), nil
+}
+
+// fixedLocaleEnv makes git print its messages in the fixed C locale whose text this package reads, after the
+// inherited environment so it wins, and clears LANGUAGE so a user's translation preference cannot override it.
+func fixedLocaleEnv(env []string) []string {
+	out := make([]string, 0, len(env)+2)
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "LC_ALL=") || strings.HasPrefix(kv, "LANGUAGE=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "LC_ALL=C", "LANGUAGE=")
+}
+
+// firstUsefulLine is git's own statement about a failure: its first non-empty output line.
+func firstUsefulLine(text string) string {
+	for _, line := range strings.Split(text, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			return line
+		}
+	}
+	return ""
+}
+
+// gitCause names why git failed, preferring its own stderr line over the process exit status.
+func gitCause(err error) string {
+	if err == nil {
+		return ""
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+		if line := firstUsefulLine(string(exitErr.Stderr)); line != "" {
+			return line
+		}
+	}
+	if line := firstUsefulLine(err.Error()); line != "" {
+		return line
+	}
+	return err.Error()
+}
+
+// isNotGitRepository reports the one git failure that is a quiet answer: the directory is not a repository.
+// Every other failure — dubious ownership, a corrupt index, a missing git binary — must not read as quiet.
+func isNotGitRepository(cause string) bool {
+	return strings.Contains(strings.ToLower(cause), "not a git repository")
+}
+
+// isNoWorkingTree reports a repository with no work tree, such as a bare repository or a directory inside .git.
+func isNoWorkingTree(cause string) bool {
+	return strings.Contains(strings.ToLower(cause), "must be run in a work tree")
 }
 
 func readFile(path string) (string, error) {
