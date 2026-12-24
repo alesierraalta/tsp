@@ -11244,6 +11244,7 @@ test("#830: a git-ignored test this session did not change is left out of the su
     const past = new Date(Date.now() - 3_600_000);
     utimesSync(join(g.repo, "local/test_old.py"), past, past);
     utimesSync(join(g.repo, "local/test_stale.py"), past, past);
+    await afterWrites();
     const files = ["local/test_old.py", "local/test_stale.py", "local/test_new.py"];
     const h = offerHarness({
       cwd: g.repo,
@@ -11256,7 +11257,8 @@ test("#830: a git-ignored test this session did not change is left out of the su
     g.write(g.repo, "src/a.js", "export const a = 1;\n");
     await h.run("change a", [["edit", "src/a.js"]]);
     assert.equal(h.sent.length, 1);
-    assert.match(h.sent[0], /^TSP summary \(verified\)/);
+    assert.match(h.sent[0], /^TSP summary \(verified for this change\)/);
+    assert.match(h.sent[0], /^- 1 local test ignored by git was not judged$/m);
     assert.match(h.sent[0], /^- tests added: local\/test_new\.py$/m);
     assert.doesNotMatch(h.sent[0], /test_old|test_stale/);
   } finally {
@@ -11266,10 +11268,10 @@ test("#830: a git-ignored test this session did not change is left out of the su
 
 test("#833: a `tsp check` that cannot answer is said once with its cause and starts nothing", async () => {
   const cases = [
-    [new Error("spawn tsp EACCES"), "tsp check: failed: spawn tsp EACCES"],
-    [{ stdout: "", stderr: "panic: boom\n", code: 2 }, "tsp check: failed: exited 2: panic: boom"],
-    [{ stdout: "segfault", stderr: "", code: 139 }, "tsp check: failed: exited 139: segfault"],
-    [tspReply({ decision: "maybe" }), 'tsp check: failed: unknown decision "maybe"'],
+    [new Error("spawn tsp EACCES"), "tsp check could not start: permission denied"],
+    [{ stdout: "", stderr: "panic: boom\n", code: 2 }, "tsp check failed (exit 2): panic: boom"],
+    [{ stdout: "segfault", stderr: "", code: 139 }, "tsp check failed (exit 139): segfault"],
+    [tspReply({ decision: "maybe" }), 'tsp check gave an unknown decision "maybe"'],
     [tspReply({ decision: "error", reason: "disk full", exit: 2 }, 2), "tsp check: disk full"],
   ];
   for (const [check, message] of cases) {
@@ -11298,15 +11300,15 @@ test("#833: a redcheck that fails on plain stdout names that line", async () => 
 test("#833: a verified run whose round was not recorded says both, with the cause", async () => {
   const h = await isolatedRun({ redcheck: redReply({}), findings: { record: { stdout: "", stderr: "tsp findings: the registry is locked\n", code: 2 } } });
   assert.match(h.sent[0], /^TSP summary \(tests verified, round not recorded\)/);
-  assert.match(h.sent[0], /^- `tsp findings record` failed: tsp findings: the registry is locked$/m);
-  assert.deepEqual(h.notes.filter((n) => n.type === "warning").map((n) => n.message), ["tsp findings record failed, round not recorded: tsp findings: the registry is locked"]);
+  assert.match(h.sent[0], /^- tsp findings record failed, so this round was not recorded: the registry is locked$/m);
+  assert.deepEqual(h.notes.filter((n) => n.type === "warning").map((n) => n.message), ["tsp findings record failed, so this round was not recorded: the registry is locked"]);
 });
 
 test("#833: a `tsp findings coverage` failure is not an old version, is not kept, and is said once", async () => {
   const failures = [
-    [{ stdout: "", stderr: "panic: boom\n", code: 2 }, "tsp findings coverage failed: exited 2: panic: boom"],
-    [new Error("spawn tsp EACCES"), "tsp findings coverage failed: spawn tsp EACCES"],
-    [Object.assign(new Error("Command failed: tsp findings coverage"), { killed: true, signal: "SIGTERM" }), "tsp findings coverage failed: killed by SIGTERM"],
+    [{ stdout: "", stderr: "panic: boom\n", code: 2 }, "tsp findings coverage failed (exit 2): panic: boom"],
+    [new Error("spawn tsp EACCES"), "tsp findings coverage could not start: permission denied"],
+    [Object.assign(new Error("Command failed: tsp findings coverage"), { killed: true, signal: "SIGTERM" }), "tsp findings coverage was killed by SIGTERM"],
   ];
   for (const [coverage, message] of failures) {
     const g = tempGitRepo("tsp-833-cov-");
@@ -11334,4 +11336,187 @@ test("#833: a `tsp findings coverage` failure is not an old version, is not kept
       g.cleanup();
     }
   }
+});
+
+// The defects found after #830 and #833.
+// A file's change time cannot be set back: waiting puts what was just written before the session that follows.
+const afterWrites = () => new Promise((resolve) => setTimeout(resolve, 80));
+const ignoredRun = async ({ before = [], during = () => {}, reply, start = "startup", entries, runs = 1, replies }) => {
+  const g = tempGitRepo("tsp-ignored-");
+  try {
+    g.write(g.repo, ".gitignore", "local/\n");
+    g.commit(g.repo, "ignore local");
+    const past = new Date(Date.now() - 3_600_000);
+    for (const file of before) {
+      g.write(g.repo, file, "x\n");
+      utimesSync(join(g.repo, file), past, past);
+    }
+    await afterWrites();
+    let turn = 0;
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      // The turn's own check names the paths it changed; the one after the isolated run does not.
+      check: (n, argv) => (argv.includes("--paths") ? askVerdict(`needs test ${n}`) : tspReply({ decision: "none", debt: "", reason: "nothing owed", exit: 0 })),
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      redcheck: () => redReply(replies ? replies[turn] : reply, (replies ? replies[turn] : reply).exit ?? 0),
+      ...(entries ? { entries } : {}),
+    });
+    await h.start(start);
+    during(g, past);
+    for (turn = 0; turn < runs; turn++) {
+      // A new branch each time: a branch that already ran is not asked about uncommitted edits again.
+      g.git(g.repo, "checkout", "-qb", `change-${turn}`);
+      g.write(g.repo, `src/a${turn}.js`, `export const a = ${turn};\n`);
+      await h.run(`change ${turn}`, [["edit", `src/a${turn}.js`]]);
+    }
+    // A run that left no test behind is only notified; every other summary is also sent into the chat.
+    return (h.sent.length > 0 ? h.sent : h.notes.map((n) => n.message)).filter((m) => m.startsWith("TSP summary"));
+  } finally {
+    g.cleanup();
+  }
+};
+const LOCAL = "local/test_x.py";
+const mixedLocal = { test_files: ["src/a.test.ts", LOCAL], red: ["TestA"], uncollected: [{ file: LOCAL, reason: "boom" }] };
+
+test("an ignored test the session may have written is its own: partly verified", async () => {
+  const past = (g) => utimesSync(join(g.repo, LOCAL), new Date(0), new Date(0));
+  const cases = [
+    { before: [LOCAL], start: "resume" },
+    { before: [LOCAL], start: "fork" },
+    { before: [LOCAL], start: "reload" },
+    { before: [LOCAL], entries: [{ type: "message", message: { role: "user", content: "write tests" } }] },
+    { during: (g) => { g.write(g.repo, LOCAL, "y\n"); past(g); } },
+    { before: [LOCAL], during: past },
+  ];
+  for (const options of cases) {
+    const [summary] = await ignoredRun({ ...options, reply: mixedLocal });
+    assert.match(summary, /^TSP summary \(partly verified\)/, JSON.stringify(options));
+    assert.match(summary, /^- not verified by redcheck: local\/test_x\.py \(boom\)$/m);
+  }
+});
+
+test("ignored tests of an earlier session are counted once, and again only when the set changes", async () => {
+  const old = ["local/test_x.py", "local/test_y.py", "local/test_z.py"];
+  const reply = (files) => ({ test_files: ["src/a.test.ts", ...files], red: ["TestA"], uncollected: files.map((file) => ({ file, reason: "boom" })) });
+  const summaries = await ignoredRun({ before: old, runs: 3, replies: [reply(old), reply(old), reply(old.slice(1))] });
+  assert.equal(summaries.length, 3);
+  for (const summary of summaries) assert.match(summary, /^TSP summary \(verified for this change\)/);
+  assert.match(summaries[0], /^- 3 local tests ignored by git were not judged$/m);
+  assert.doesNotMatch(summaries[1], /ignored by git/);
+  assert.match(summaries[2], /^- 2 local tests ignored by git were not judged$/m);
+});
+
+test("an old ignored red witness is not shown as added by this change", async () => {
+  const reply = { test_files: ["src/a.test.ts", LOCAL], red: ["src/a.test.ts::t", `${LOCAL}::test_old`] };
+  const [first, second] = await ignoredRun({ before: [LOCAL], runs: 2, reply });
+  assert.match(first, /^- 1 local test ignored by git and not part of this change was left out$/m);
+  assert.doesNotMatch(first, /test_x/);
+  assert.doesNotMatch(second, /test_x|ignored by git/);
+  const [alone] = await ignoredRun({ before: [LOCAL], reply: { test_files: [LOCAL], red: [`${LOCAL}::test_old`] } });
+  assert.match(alone, /^TSP summary: not verified: .*only local tests ignored by git/);
+});
+
+const MAIN_USAGE = "usage: tsp <command> [flags]\n\ncommands:\n  gate     Stop hook\n";
+const died = (signal) => Object.assign(new Error("Command failed: tsp check --cwd /a/long/path --since abc"), { killed: false, signal, code: null });
+const twoRuns = async (check) => {
+  const h = offerHarness({ check });
+  await h.run("one", [["edit", "src/a.ts"]]);
+  await h.run("two", [["edit", "src/b.ts"]]);
+  return h.notes.map((n) => n.message);
+};
+const coverageNotes = async (coverage) => {
+  const g = tempGitRepo("tsp-cov-");
+  try {
+    g.git(g.repo, "checkout", "-qb", "feat");
+    const h = offerHarness({
+      cwd: g.repo,
+      env: g.env,
+      answer: "No",
+      head: (cwd) => g.git(cwd, "rev-parse", "HEAD"),
+      findings: { record: { stdout: "recorded", stderr: "", code: 0 }, coverage },
+    });
+    await h.start("startup");
+    await h.run("warm up", [["bash", "git status"]]);
+    await h.run("haz el TSP", []);
+    g.write(g.repo, "src/one.js", "export const one = 1;\n");
+    g.commit(g.repo, "one");
+    await h.run("one", []);
+    return h.notes.map((n) => n.message).filter((m) => /coverage|too old|tsp update/.test(m));
+  } finally {
+    g.cleanup();
+  }
+};
+
+test("a binary without the command says to update, and git's own words do not", async () => {
+  const usage = { stdout: "", stderr: MAIN_USAGE, code: 2 };
+  assert.deepEqual(await twoRuns(usage), ['This tsp is too old for "check": run tsp update']);
+  assert.deepEqual(await coverageNotes(usage), ['This tsp is too old for "findings coverage": run tsp update']);
+  const git = { stdout: "", stderr: "tsp findings: git diff: error: invalid option: --no-ext\n", code: 2 };
+  assert.deepEqual(await coverageNotes(git), ["tsp findings coverage failed (exit 2): git diff: error: invalid option: --no-ext"]);
+});
+
+test("each failure is one plain sentence, said once per kind of cause", async () => {
+  const cases = [
+    [died("SIGSEGV"), "tsp check was killed by SIGSEGV"],
+    [Object.assign(new Error("spawn tsp ENOENT"), { code: "ENOENT" }), "tsp check could not start: tsp is not installed or not on PATH"],
+    [(n) => ({ stdout: `not json ${n}\n`, stderr: "", code: 0 }), 'tsp check gave an unreadable answer: "not json 1"'],
+    [{ stdout: "", stderr: "", code: 0 }, "tsp check gave no answer"],
+    [tspReply({ exit: 0 }), "tsp check gave an answer without a decision"],
+  ];
+  for (const [check, message] of cases) assert.deepEqual(await twoRuns(check), [message]);
+  const two = await twoRuns((n) => (n === 1 ? died("SIGSEGV") : died("SIGKILL")));
+  assert.deepEqual(two, ["tsp check was killed by SIGSEGV", "tsp check was killed by SIGKILL"]);
+});
+
+test("the two-attempts stop keeps the name of the command that failed", async () => {
+  const h = offerHarness({ check: (n) => askVerdict(`needs test ${n}`), redcheck: redReply({}), findings: { record: { stdout: "", stderr: "", code: 2 } } });
+  await h.run("x", [["edit", "src/a.ts"]]);
+  await h.run("y", [["edit", "src/b.ts"]]);
+  const stop = h.notes.find((n) => /stopped after 2 attempts/.test(n.message));
+  assert.match(stop?.message ?? "", /branch: tsp findings record failed \(exit 2\)\. /);
+});
+
+test("an all-uncollected error keeps the first file and its reason readable", async () => {
+  const file = (n) => `services/backend/tests/unit/test_billing_${n}.py`;
+  const error = `the changed tests could not be run test by test with "/home/u/projects/some-repository/.venv/bin/python -m pytest ${file(1)}": `
+    + [1, 2, 3].map((n) => `could not collect: ${file(n)} (ModuleNotFoundError: No module named 'x')`).join("; ") + "; select the project environment";
+  const { summary } = await unjudgedRun({ redcheck: tspReply({ error, exit: 2 }, 2) });
+  assert.match(summary, /could not collect services\/backend\/tests\/unit\/test_billing_1\.py \(ModuleNotFoundError: No module named 'x'\) \(\+2 more\)/);
+});
+
+test("one file written as ./a, a or an absolute path is one file", async () => {
+  for (const file of ["./t/b.py", "/repo/t/b.py"]) {
+    for (const [listed, named] of [["t/b.py", file], [file, "t/b.py"]]) {
+      const h = await isolatedRun({ redcheck: redReply({ test_files: ["t/a.py", listed], uncollected: [{ file: named, reason: "boom" }] }) });
+      assert.match(h.sent[0], /^- tests added: t\/a\.py$/m, `${listed} vs ${named}`);
+    }
+  }
+});
+
+test("an uncollected path relative to a rootdir unverifies every test file it is the end of", async () => {
+  const run = async (test_files, file) =>
+    (await isolatedRun({ redcheck: redReply({ test_files, uncollected: [{ file, reason: "boom" }] }) })).sent[0];
+  const one = await run(["backend/tests/test_a.py", "backend/tests/test_b.py"], "tests/test_b.py");
+  assert.match(one, /^TSP summary \(partly verified\)/);
+  assert.match(one, /^- tests added: backend\/tests\/test_a\.py$/m);
+  assert.match(one, /^- not verified by redcheck: backend\/tests\/test_b\.py \(boom\)$/m);
+  const two = await run(["api/tests/test_b.py", "backend/tests/test_b.py", "src/a.test.ts"], "./tests/test_b.py");
+  assert.match(two, /^- tests added: src\/a\.test\.ts$/m);
+  assert.match(two, /^- not verified by redcheck: api\/tests\/test_b\.py \(boom\), backend\/tests\/test_b\.py \(boom\)$/m);
+  const none = await run(["backend/xtests/test_b.py"], "tests/test_b.py");
+  assert.match(none, /^TSP summary \(partly verified\)/);
+  assert.match(none, /^- not verified by redcheck: tests\/test_b\.py \(boom\)$/m);
+});
+
+test("an uncollected field that names no file is said, never ignored", async () => {
+  for (const [uncollected, count] of [["t/b.py", 1], [{ file: "t/b.py" }, 1], [["t/b.py", "t/c.py"], 2], [[null, { reason: "boom" }, { file: "" }], 3], [[{ path: "t/b.py" }], 1]]) {
+    const h = await isolatedRun({ redcheck: redReply({ uncollected }) });
+    assert.match(h.sent[0], /^TSP summary \(partly verified\)/, JSON.stringify(uncollected));
+    assert.ok(h.sent[0].split("\n").includes(`- redcheck named ${count} file(s) it could not judge, without saying which`), h.sent[0]);
+  }
+  const empty = await isolatedRun({ redcheck: redReply({ uncollected: null }) });
+  assert.match(empty.sent[0], /^TSP summary \(verified\)/);
+  const { summary } = await unjudgedRun({ redcheck: redReply({ test_files: [], red: [], uncollected: "t/b.py" }, 1) });
+  assert.match(summary, /^TSP summary: not verified: .*redcheck named 1 file\(s\) it could not judge/);
 });
