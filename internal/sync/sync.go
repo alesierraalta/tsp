@@ -319,7 +319,35 @@ func syncHost(host Host, binPath string, opts Options, installationState *state.
 			report.stateChanged = true
 		}
 	}
+	extensionComponents := make(map[string]bool)
+	for _, component := range components {
+		if component.Kind == manifest.KindExtension {
+			extensionComponents[component.ID] = true
+		}
+	}
+	extensionGroups := make(map[string][]Action)
 	for _, action := range actions {
+		if extensionComponents[action.Component] {
+			extensionGroups[action.Component] = append(extensionGroups[action.Component], action)
+		}
+	}
+	handledExtensions := make(map[string]bool)
+	for _, action := range actions {
+		if extensionComponents[action.Component] {
+			if handledExtensions[action.Component] {
+				continue
+			}
+			handledExtensions[action.Component] = true
+			group := extensionGroups[action.Component]
+			for _, grouped := range group {
+				report.Actions = append(report.Actions, grouped)
+				report.Counts[grouped.Class]++
+			}
+			if err := executeExtensionActions(group, host, opts, payloads, installationState, backups, &report); err != nil {
+				return report, err
+			}
+			continue
+		}
 		report.Actions = append(report.Actions, action)
 		report.Counts[action.Class]++
 		if err := executeAction(action, host, binPath, opts, settings, raw, payloads, installationState, backups, &report); err != nil {

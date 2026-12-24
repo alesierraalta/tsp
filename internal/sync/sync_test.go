@@ -1092,6 +1092,17 @@ func TestSyncPiUpgradesAnIndexOnlyInstallWithoutForce(t *testing.T) {
 			t.Fatalf("%s differs from embedded %s after upgrade", path, source)
 		}
 	}
+	if err := filepath.WalkDir(filepath.Join(host.SkillsDir, "tpp"), func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		if d.Name() != "index.ts" && d.Name() != "memory.ts" {
+			t.Errorf("normal upgrade left unexpected or temporary file %s", path)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	after, err := state.Load()
 	if err != nil {
 		t.Fatal(err)
@@ -1099,6 +1110,168 @@ func TestSyncPiUpgradesAnIndexOnlyInstallWithoutForce(t *testing.T) {
 	for _, path := range []string{entry, module} {
 		if _, recorded := after.Hosts["pi"].Assets[path]; !recorded {
 			t.Errorf("upgrade did not record %s in state", path)
+		}
+	}
+}
+
+// A failed upgrade must not leave the new index.ts beside a missing module: a staging failure restores nothing
+// because nothing was renamed, removes temporaries, leaves state untouched, and a later sync succeeds without --force.
+func TestSyncPiRollsBackWhenModuleDirUnwritable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes in unwritable directories")
+	}
+	t.Setenv("TPP_HOME", t.TempDir())
+	home := t.TempDir()
+	host := PiHost(home)
+	entry, module := piExtensionPaths(host)
+	old := []byte("// 1.1.7 entry\nexport default function () {}\n")
+	if err := os.MkdirAll(filepath.Dir(entry), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(entry, old, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := &state.State{SchemaVersion: 1, Hosts: map[string]state.HostState{"pi": {
+		ConfigDir:  host.ConfigDir,
+		Components: []string{"tpp"},
+		Assets: map[string]state.AssetRecord{entry: {
+			SHA256: digestBytes(old), Mode: 0o644, FromVersion: "1.1.7",
+		}},
+	}}}
+	if _, err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	statePath, err := state.Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateBefore, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tspDir := filepath.Dir(module)
+	if err := os.MkdirAll(tspDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(tspDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(tspDir, 0o755) })
+
+	if _, err := SyncHosts([]Host{host}, bin, Options{}); err == nil {
+		t.Fatalf("sync succeeded with unwritable module directory %s", tspDir)
+	}
+	if got, err := os.ReadFile(entry); err != nil || !bytes.Equal(got, old) {
+		t.Fatalf("failed sync changed index.ts: %q, %v", got, err)
+	}
+	if _, err := os.Stat(module); !os.IsNotExist(err) {
+		t.Fatalf("failed sync left the new module %s: %v", module, err)
+	}
+	entries, err := os.ReadDir(filepath.Join(host.SkillsDir, "tpp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.Name() != "index.ts" && entry.Name() != "tsp" {
+			t.Errorf("failed sync left temporary or new file %s", filepath.Join(host.SkillsDir, "tpp", entry.Name()))
+		}
+	}
+	if entries, err := os.ReadDir(tspDir); err != nil || len(entries) != 0 {
+		t.Fatalf("failed sync left files in %s: %v, %v", tspDir, entries, err)
+	}
+	stateAfter, err := os.ReadFile(statePath)
+	if err != nil || !bytes.Equal(stateBefore, stateAfter) {
+		t.Fatalf("failed sync changed state.json: %v", err)
+	}
+
+	if err := os.Chmod(tspDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SyncHosts([]Host{host}, bin, Options{}); err != nil {
+		t.Fatalf("sync after restoring permissions failed without --force: %v", err)
+	}
+	for path, source := range map[string]string{entry: "hosts/pi/tsp.ts", module: "hosts/pi/tsp/memory.ts"} {
+		got, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(got, embeddedHostFile(t, source)) {
+			t.Fatalf("sync after restoring permissions did not install %s: %v", path, err)
+		}
+	}
+}
+
+// The same protection holds when the extension directory itself is unwritable.
+func TestSyncPiRollsBackWhenExtensionDirUnwritable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes in unwritable directories")
+	}
+	t.Setenv("TPP_HOME", t.TempDir())
+	home := t.TempDir()
+	host := PiHost(home)
+	entry, module := piExtensionPaths(host)
+	old := []byte("// 1.1.7 entry\nexport default function () {}\n")
+	tppDir := filepath.Dir(entry)
+	if err := os.MkdirAll(tppDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(entry, old, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := &state.State{SchemaVersion: 1, Hosts: map[string]state.HostState{"pi": {
+		ConfigDir:  host.ConfigDir,
+		Components: []string{"tpp"},
+		Assets:     map[string]state.AssetRecord{entry: {SHA256: digestBytes(old), Mode: 0o644, FromVersion: "1.1.7"}},
+	}}}
+	if _, err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	statePath, err := state.Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateBefore, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(tppDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(tppDir, 0o755) })
+
+	if _, err := SyncHosts([]Host{host}, bin, Options{}); err == nil {
+		t.Fatalf("sync succeeded with unwritable extension directory %s", tppDir)
+	}
+	if got, err := os.ReadFile(entry); err != nil || !bytes.Equal(got, old) {
+		t.Fatalf("failed sync changed index.ts: %q, %v", got, err)
+	}
+	if _, err := os.Stat(module); !os.IsNotExist(err) {
+		t.Fatalf("failed sync left the new module %s: %v", module, err)
+	}
+	if _, err := os.Stat(filepath.Dir(module)); !os.IsNotExist(err) {
+		t.Fatalf("failed sync created the module directory: %v", err)
+	}
+	entries, err := os.ReadDir(tppDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.Name() != "index.ts" {
+			t.Errorf("failed sync left temporary or new file %s", filepath.Join(tppDir, entry.Name()))
+		}
+	}
+	stateAfter, err := os.ReadFile(statePath)
+	if err != nil || !bytes.Equal(stateBefore, stateAfter) {
+		t.Fatalf("failed sync changed state.json: %v", err)
+	}
+
+	if err := os.Chmod(tppDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SyncHosts([]Host{host}, bin, Options{}); err != nil {
+		t.Fatalf("sync after restoring permissions failed without --force: %v", err)
+	}
+	for path, source := range map[string]string{entry: "hosts/pi/tsp.ts", module: "hosts/pi/tsp/memory.ts"} {
+		got, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(got, embeddedHostFile(t, source)) {
+			t.Fatalf("sync after restoring permissions did not install %s: %v", path, err)
 		}
 	}
 }
