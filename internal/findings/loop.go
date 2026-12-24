@@ -263,7 +263,7 @@ func ignoredPlanPath(top string) (string, error) {
 	if ext != ".md" && ext != ".markdown" {
 		return "", nil
 	}
-	if gate.IsProductionSource(p) || bench.IsTestFile(p) {
+	if gate.IsProductionSource(p) || bench.IsTestAreaFile(p) {
 		return "", nil
 	}
 	info, err := os.Lstat(filepath.Join(top, filepath.FromSlash(p)))

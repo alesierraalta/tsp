@@ -1,0 +1,55 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.13, pytest-9.1.1, pluggy-1.7.0
+rootdir: /repo
+plugins: anyio-4.16.0
+collected 21 items / 1 error
+
+tests/test_service.py .......F...s                                       [ 57%]
+tests/test_view.py ........F                                             [100%]
+
+==================================== ERRORS ====================================
+_______________ ERROR collecting tests/test_pipeline_parallel.py _______________
+ImportError while importing test module '/repo/tests/test_pipeline_parallel.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+/usr/lib/python3.12/importlib/__init__.py:90: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/test_pipeline_parallel.py:14: in <module>
+    from app.pipeline import SAMPLE_RATE, Segment, _decode_all
+E   ImportError: cannot import name '_decode_all' from 'app.pipeline' (/repo/app/pipeline.py)
+=================================== FAILURES ===================================
+___________ test_delete_all_with_ids_spares_jobs_the_user_never_saw ____________
+
+    def test_delete_all_with_ids_spares_jobs_the_user_never_saw(client, tmp_path):
+        r = client.request("DELETE", "/api/jobs", json={"ids": [unseen, *many]})
+>       assert r.json() == {"deleted": 1, "cancelling": 0}
+E       AssertionError: assert {'detail': [{..., ...], ...}]} == {'deleted': 1...ancelling': 0}
+E         Left contains 1 more item:
+E         {'detail': [{'ctx': {'actual_length': 10002,
+E                              'field_type': 'List',
+E                              'max_length': 10000},
+E                      'input': ['9aea2e748380483e93bd8d38b591eb8c',
+E                                '00000000000000000000000000000000',...
+
+tests/test_service.py:240: AssertionError
+___ test_pages_and_modules_are_revalidated_so_a_deploy_never_mixes_versions ____
+
+    def test_pages_and_modules_are_revalidated_so_a_deploy_never_mixes_versions(client):
+        for path in ("/", "/t/x", "/static/transcript-view.js", "/static/job-list.js"):
+            r = client.get(path)
+            assert r.status_code == 200, path
+>           assert r.headers.get("cache-control") == "no-cache", path
+E           AssertionError: /
+E           assert None == 'no-cache'
+E            +  where None = get('cache-control')
+E            +    where get = Headers({'content-length': '23330', 'content-type': 'text/html; charset=utf-8'}).get
+E            +      where Headers({'content-length': '23330', 'content-type': 'text/html; charset=utf-8'}) = <Response [200 OK]>.headers
+
+tests/test_view.py:127: AssertionError
+=========================== short test summary info ============================
+PASSED tests/test_service.py::test_upload_produces_transcripts_and_keeps_no_media
+FAILED tests/test_service.py::test_delete_all_with_ids_spares_jobs_the_user_never_saw
+FAILED tests/test_view.py::test_pages_and_modules_are_revalidated_so_a_deploy_never_mixes_versions
+ERROR tests/test_pipeline_parallel.py
+========= 2 failed, 18 passed, 1 skipped, 1 warning, 1 error in 20.29s =========

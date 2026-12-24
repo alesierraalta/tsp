@@ -336,7 +336,7 @@ func gitChangedSinceScaffold(dir string) ([]string, error) {
 func guessedAssertions(ws string, changed []string, guessed []RouterGuess) []string {
 	var hits []string
 	for _, rel := range changed {
-		if !isTestFile(rel) {
+		if !isTestFileIn(ws, rel) {
 			continue
 		}
 		raw, err := os.ReadFile(filepath.Join(ws, rel))
