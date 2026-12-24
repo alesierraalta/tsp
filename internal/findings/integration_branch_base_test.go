@@ -1,6 +1,11 @@
 package findings_test
 
 import (
+	"bytes"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -273,4 +278,225 @@ func TestIntegrationDefaultBranchAndExplicitBaseKeepTheirMeaning(t *testing.T) {
 			t.Fatalf("explicit --base main must still compare with main: exit=%d ans=%+v", code, ans)
 		}
 	})
+}
+
+func TestIntegrationChildBranchDoesNotHideParentDebt(t *testing.T) {
+	t.Run("child ahead of parent", func(t *testing.T) {
+		dir := integrationRemoteDevRepo(t)
+		command(t, dir, "git", "checkout", "-q", "-b", "feat/parent", "origin/dev")
+		put(t, dir, "p.go", "package cov\n\nfunc P() int { return 1 }\n")
+		covCommitAll(t, dir, "parent p")
+		command(t, dir, "git", "push", "-q", "-u", "origin", "feat/parent")
+		command(t, dir, "git", "checkout", "-q", "-b", "feat/child", "feat/parent")
+		put(t, dir, "c.go", "package cov\n\nfunc C() int { return 1 }\n")
+		covCommitAll(t, dir, "child c")
+		command(t, dir, "git", "push", "-q", "-u", "origin", "feat/child")
+		command(t, dir, "git", "checkout", "-q", "feat/parent")
+
+		ans, code := findings.Coverage(dir, "")
+		if code != findings.ExitNotCovered || !slices.Equal(ans.UncoveredFiles, []string{"p.go"}) {
+			t.Fatalf("parent with pushed child coverage: exit=%d ans=%+v", code, ans)
+		}
+		out, guard := findings.PushGuard([]string{"-C", dir, "push", "origin", "feat/parent"})
+		if guard != findings.ExitPushBlock || !strings.Contains(out, "p.go") || strings.Contains(out, "c.go") {
+			t.Fatalf("parent with pushed child guard = (%q, %d), want block only p.go", out, guard)
+		}
+	})
+
+	t.Run("child cut from own remote tip after parent advances", func(t *testing.T) {
+		dir := integrationRemoteDevRepo(t)
+		command(t, dir, "git", "checkout", "-q", "-b", "feat/parent", "origin/dev")
+		put(t, dir, "p1.go", "package cov\n\nfunc P1() int { return 1 }\n")
+		covCommitAll(t, dir, "parent p1")
+		command(t, dir, "git", "push", "-q", "-u", "origin", "feat/parent")
+		command(t, dir, "git", "checkout", "-q", "-b", "feat/child", "feat/parent")
+		put(t, dir, "c.go", "package cov\n\nfunc C() int { return 1 }\n")
+		covCommitAll(t, dir, "child c")
+		command(t, dir, "git", "push", "-q", "-u", "origin", "feat/child")
+		command(t, dir, "git", "checkout", "-q", "feat/parent")
+		put(t, dir, "p2.go", "package cov\n\nfunc P2() int { return 2 }\n")
+		covCommitAll(t, dir, "parent p2")
+
+		ans, code := findings.Coverage(dir, "")
+		if code != findings.ExitNotCovered || !slices.Contains(ans.UncoveredFiles, "p1.go") || !slices.Contains(ans.UncoveredFiles, "p2.go") {
+			t.Fatalf("advanced parent with child from own remote tip coverage: exit=%d ans=%+v", code, ans)
+		}
+		if slices.Contains(ans.UncoveredFiles, "c.go") {
+			t.Fatalf("parent must not owe child's c.go: %+v", ans)
+		}
+	})
+}
+
+func TestIntegrationEqualNonIntegrationBranchDoesNotHideDebt(t *testing.T) {
+	dir := integrationRemoteDevRepo(t)
+	integrationFeatureFromDev(t, dir, "feature")
+	integrationRecord(t, dir, "origin/dev")
+	command(t, dir, "git", "branch", "mirror", "feature")
+	command(t, dir, "git", "push", "-q", "origin", "mirror")
+
+	ans, code := findings.Coverage(dir, "")
+	if code != findings.ExitCovered || ans.State != findings.CoverageCovered {
+		t.Fatalf("covered branch with an equal non-integration remote branch: exit=%d ans=%+v", code, ans)
+	}
+}
+
+func TestIntegrationMergedIntoIntegrationIsNothingToCover(t *testing.T) {
+	for _, integration := range []string{"dev", "develop"} {
+		t.Run(integration, func(t *testing.T) {
+			dir := integrationRemoteDevRepo(t)
+			if integration != "dev" {
+				command(t, dir, "git", "checkout", "-q", "-b", integration, "origin/dev")
+				command(t, dir, "git", "push", "-q", "-u", "origin", integration)
+			}
+			integrationFeatureFromDev(t, dir, "feature")
+			command(t, dir, "git", "checkout", "-q", integration)
+			command(t, dir, "git", "merge", "-q", "--no-ff", "--no-edit", "feature")
+			command(t, dir, "git", "push", "-q", "origin", integration)
+			command(t, dir, "git", "checkout", "-q", "feature")
+
+			// A non-integration branch also containing the feature tip must not hide that the
+			// integration branch already holds it.
+			command(t, dir, "git", "branch", "mirror", "feature")
+			command(t, dir, "git", "push", "-q", "origin", "mirror")
+
+			ans, code := findings.Coverage(dir, "")
+			if code != findings.ExitNothingToCover || ans.State != findings.CoverageNothingToCover {
+				t.Fatalf("feature merged into origin/%s: exit=%d ans=%+v", integration, code, ans)
+			}
+		})
+	}
+}
+
+func TestIntegrationStackedChildOwesOnlyItsOwnCommits(t *testing.T) {
+	dir := integrationRemoteDevRepo(t)
+	command(t, dir, "git", "checkout", "-q", "-b", "feat/parent", "origin/dev")
+	put(t, dir, "f.go", integrationF2)
+	put(t, dir, "f_test.go", integrationFTest)
+	covCommitAll(t, dir, "parent changes f")
+	command(t, dir, "git", "push", "-q", "-u", "origin", "feat/parent")
+	command(t, dir, "git", "checkout", "-q", "-b", "feat/child", "origin/feat/parent")
+	put(t, dir, "f.go", integrationF3)
+	put(t, dir, "f_test.go", "package cov\n\nimport \"testing\"\n\nfunc TestF(t *testing.T) { if F() != 3 { t.Fatal(F()) } }\n")
+	covCommitAll(t, dir, "child changes f again")
+
+	integrationRecord(t, dir, "origin/feat/parent")
+	ans, code := findings.Coverage(dir, "")
+	if code != findings.ExitCovered || ans.State != findings.CoverageCovered {
+		t.Fatalf("stacked child recorded --since origin/feat/parent: exit=%d ans=%+v", code, ans)
+	}
+}
+
+func TestIntegrationBranchDoesNotCountForItself(t *testing.T) {
+	dir := integrationRemoteDevRepo(t)
+	// integrationRemoteDevRepo leaves us on dev at origin/dev; add a local commit on dev.
+	put(t, dir, "other1.go", "package cov\n\nfunc Other1() int { return 9 }\n")
+	covCommitAll(t, dir, "local dev work")
+
+	ans, code := findings.Coverage(dir, "")
+	if code != findings.ExitNotCovered || ans.State == findings.CoverageNothingToCover || !slices.Contains(ans.UncoveredFiles, "other1.go") {
+		t.Fatalf("judging dev itself must keep today's answer: exit=%d ans=%+v", code, ans)
+	}
+}
+
+func TestIntegrationParentAdvancedAfterChildCutOwesMore(t *testing.T) {
+	dir := integrationRemoteDevRepo(t)
+	command(t, dir, "git", "checkout", "-q", "-b", "feat/parent", "origin/dev")
+	put(t, dir, "p1.go", "package cov\n\nfunc P1() int { return 1 }\n")
+	covCommitAll(t, dir, "parent p1")
+	// Push only the child, so the parent has no own remote copy to point at.
+	command(t, dir, "git", "checkout", "-q", "-b", "feat/child", "feat/parent")
+	put(t, dir, "c.go", "package cov\n\nfunc C() int { return 1 }\n")
+	covCommitAll(t, dir, "child c")
+	command(t, dir, "git", "push", "-q", "-u", "origin", "feat/child")
+	command(t, dir, "git", "checkout", "-q", "feat/parent")
+	put(t, dir, "p2.go", "package cov\n\nfunc P2() int { return 2 }\n")
+	covCommitAll(t, dir, "parent p2")
+
+	ans, code := findings.Coverage(dir, "")
+	if code != findings.ExitNotCovered || !slices.Contains(ans.UncoveredFiles, "p1.go") || !slices.Contains(ans.UncoveredFiles, "p2.go") {
+		t.Fatalf("parent advanced after child cut: exit=%d ans=%+v", code, ans)
+	}
+	if slices.Contains(ans.UncoveredFiles, "c.go") {
+		t.Fatalf("parent must not owe child's c.go: %+v", ans)
+	}
+}
+
+func TestIntegrationNothingToCoverNamesBase(t *testing.T) {
+	dir := integrationRemoteDevRepo(t)
+	integrationFeatureFromDev(t, dir, "feature")
+	command(t, dir, "git", "checkout", "-q", "dev")
+	command(t, dir, "git", "merge", "-q", "--no-ff", "--no-edit", "feature")
+	command(t, dir, "git", "push", "-q", "origin", "dev")
+	command(t, dir, "git", "checkout", "-q", "feature")
+
+	ans, code := findings.Coverage(dir, "")
+	if code != findings.ExitNothingToCover || ans.State != findings.CoverageNothingToCover {
+		t.Fatalf("merged feature coverage: exit=%d ans=%+v", code, ans)
+	}
+	if ans.Base == "" {
+		t.Fatalf("nothing_to_cover answer must name its base: %+v", ans)
+	}
+	if !strings.Contains(ans.Base, "dev") {
+		t.Fatalf("nothing_to_cover base should name origin/dev, got %q", ans.Base)
+	}
+}
+
+func TestCoverageGitCallCountDoesNotGrowWithBranchesOrCommits(t *testing.T) {
+	newFeature := func() string {
+		dir := integrationRemoteDevRepo(t)
+		integrationFeatureFromDev(t, dir, "feature")
+		return dir
+	}
+	fewBranches := newFeature()
+	manyBranches := newFeature()
+	mainSHA := command(t, manyBranches, "git", "rev-parse", "main")
+	var input bytes.Buffer
+	for i := 0; i < 475; i++ {
+		fmt.Fprintf(&input, "create refs/remotes/origin/b%03d %s\n", i, mainSHA)
+	}
+	runGitInput(t, manyBranches, input.String(), "update-ref", "--stdin")
+
+	fewCommits := newFeature()
+	manyCommits := newFeature()
+	for i := 0; i < 19; i++ {
+		put(t, manyCommits, "f.go", fmt.Sprintf("package cov\n\nfunc F() int { return %d }\n", i+3))
+		covCommitAll(t, manyCommits, fmt.Sprintf("extra commit %d", i))
+	}
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapperDir := t.TempDir()
+	logPath := filepath.Join(wrapperDir, "calls.log")
+	script := "#!/bin/sh\nprintf 'x\\n' >> '" + logPath + "'\nexec '" + realGit + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(wrapperDir, "git"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", wrapperDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	count := func(repo string) int {
+		if err := os.WriteFile(logPath, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ans, code := findings.Coverage(repo, "")
+		if code != findings.ExitNotCovered || ans.State != findings.CoverageNotCovered {
+			t.Fatalf("counting coverage = exit=%d state=%s ans=%+v", code, ans.State, ans)
+		}
+		b, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Count(string(b), "\n")
+	}
+
+	fewBCount, manyBCount := count(fewBranches), count(manyBranches)
+	fewCCount, manyCCount := count(fewCommits), count(manyCommits)
+	t.Logf("git calls: 1 branch=%d, 476 branches=%d; 1 commit=%d, 20 commits=%d", fewBCount, manyBCount, fewCCount, manyCCount)
+	if fewBCount != manyBCount {
+		t.Errorf("git calls grew with branch count: %d -> %d", fewBCount, manyBCount)
+	}
+	if fewCCount != manyCCount {
+		t.Errorf("git calls grew with commit count: %d -> %d", fewCCount, manyCCount)
+	}
 }

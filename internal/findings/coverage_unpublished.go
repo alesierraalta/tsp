@@ -9,17 +9,20 @@ import (
 )
 
 type coverageOptions struct {
-	remoteHeld  bool
-	remote      string
-	remoteRefs  []remoteTrackingRef
-	compareNote string
-	mergeRemote string
+	remoteHeld      bool
+	newRemoteBranch bool
+	remote          string
+	remoteRefs      []remoteTrackingRef
+	remoteBranch    string
+	compareNote     string
+	mergeRemote     string
 }
 
 type remoteTrackingRef struct {
-	name  string
-	short string
-	sha   string
+	name   string
+	short  string
+	sha    string
+	symref string
 }
 
 var errRemoteNotTrackingName = errors.New("remote is a URL or path, not a remote-tracking name")
@@ -28,7 +31,7 @@ func readRemoteTrackingRefsWith(top, remote string, runGit covGitFunc) ([]remote
 	if remote == "" || trackingRefFor(remote, "probe") == "" {
 		return nil, errRemoteNotTrackingName
 	}
-	out, err := runGit(top, "for-each-ref", "--format=%(refname)%09%(objectname)", "refs/remotes/"+remote+"/")
+	out, err := runGit(top, "for-each-ref", "--format=%(refname)%09%(objectname)%09%(symref)", "refs/remotes/"+remote+"/")
 	if err != nil {
 		return nil, err
 	}
@@ -46,7 +49,11 @@ func readRemoteTrackingRefsWith(top, remote string, runGit covGitFunc) ([]remote
 		if name == "" || sha == "" {
 			continue
 		}
-		refs = append(refs, remoteTrackingRef{name: name, short: strings.TrimPrefix(name, "refs/remotes/"), sha: sha})
+		symref := ""
+		if len(parts) >= 3 {
+			symref = strings.TrimSpace(parts[2])
+		}
+		refs = append(refs, remoteTrackingRef{name: name, short: strings.TrimPrefix(name, "refs/remotes/"), sha: sha, symref: symref})
 	}
 	return refs, nil
 }
@@ -87,27 +94,127 @@ func remoteRefShortForCommit(refs []remoteTrackingRef, sha string) string {
 	return best
 }
 
+var integrationBranchNames = map[string]bool{
+	"main": true, "master": true, "dev": true, "develop": true, "development": true, "trunk": true,
+}
+
+func remoteHeldDefaultBranch(opts *coverageOptions) string {
+	if opts == nil || opts.remote == "" {
+		return ""
+	}
+	headName := "refs/remotes/" + opts.remote + "/HEAD"
+	prefix := "refs/remotes/" + opts.remote + "/"
+	for _, r := range opts.remoteRefs {
+		if r.name == headName && r.symref != "" && strings.HasPrefix(r.symref, prefix) {
+			return strings.TrimPrefix(r.symref, prefix)
+		}
+	}
+	return ""
+}
+
+func isIntegrationRemoteRef(r remoteTrackingRef, remote, defaultBranch string) bool {
+	prefix := "refs/remotes/" + remote + "/"
+	if !strings.HasPrefix(r.name, prefix) {
+		return false
+	}
+	b := strings.TrimPrefix(r.name, prefix)
+	if b == "HEAD" {
+		return defaultBranch != ""
+	}
+	if defaultBranch != "" && b == defaultBranch {
+		return true
+	}
+	return remote == "origin" && integrationBranchNames[b]
+}
+
+func remoteAncestorsWith(top, sha, remote string, runGit covGitFunc) (map[string]bool, error) {
+	out, err := runGit(top, "for-each-ref", "--merged="+sha, "--format=%(refname)", "refs/remotes/"+remote+"/")
+	if err != nil {
+		return nil, err
+	}
+	ancestors := map[string]bool{}
+	for _, line := range strings.Split(out, "\n") {
+		if name := strings.TrimSpace(line); name != "" {
+			ancestors[name] = true
+		}
+	}
+	return ancestors, nil
+}
+
+// heldRemoteRefsForTipWith keeps the remote refs that hold commits for a branch at sha: every
+// integration branch, plus non-integration branches that are ancestors of (or equal to) sha.
+// Remote branches that contain sha as a strict descendant, or diverge from it (such as a child cut
+// from an older parent tip), do not count unless they are integration branches.
+func heldRemoteRefsForTipWith(top, sha string, opts *coverageOptions, runGit covGitFunc) ([]remoteTrackingRef, error) {
+	ownRef := trackingRefFor(opts.remote, opts.remoteBranch)
+	ownSha := ""
+	for _, r := range opts.remoteRefs {
+		if ownRef != "" && r.name == ownRef {
+			ownSha = r.sha
+			break
+		}
+	}
+	defaultBranch := remoteHeldDefaultBranch(opts)
+	ancestors, err := remoteAncestorsWith(top, sha, opts.remote, runGit)
+	if err != nil {
+		return nil, err
+	}
+	held := make([]remoteTrackingRef, 0, len(opts.remoteRefs))
+	for _, r := range opts.remoteRefs {
+		if ownRef != "" && r.name == ownRef {
+			continue
+		}
+		if isIntegrationRemoteRef(r, opts.remote, defaultBranch) {
+			held = append(held, r)
+			continue
+		}
+		// A branch at the same commit as this branch's own remote copy still contains its tip
+		// once the local branch has moved on, so it does not count as holding older work.
+		if ownSha != "" && ownSha != sha && r.sha == ownSha {
+			continue
+		}
+		// A non-integration branch at the very same commit is a descendant containing this
+		// branch's tip, so it does not hold the branch's commits while judging an existing
+		// branch. The first push of a new branch keeps #834's answer: a commit already held
+		// under another remote branch name publishes nothing new.
+		if r.sha == sha && !opts.newRemoteBranch {
+			continue
+		}
+		if ancestors[r.name] {
+			held = append(held, r)
+		}
+	}
+	return held, nil
+}
+
+func resolveCommitWith(top, commitRef string, runGit covGitFunc) (string, error) {
+	out, err := runGit(top, "rev-parse", "--verify", "--quiet", strings.TrimSpace(commitRef)+"^{commit}")
+	if err != nil {
+		return "", err
+	}
+	sha := strings.TrimSpace(out)
+	if sha == "" {
+		return "", fmt.Errorf("commit %q did not resolve", commitRef)
+	}
+	return sha, nil
+}
+
 type unpublishedCommit struct {
 	sha     string
 	parents []string
 }
 
-func listUnpublishedCommitsWith(top, commitRef string, heldRefs []remoteTrackingRef, runGit covGitFunc) (string, []unpublishedCommit, error) {
+func listUnpublishedCommitsWith(top, sha string, heldRefs []remoteTrackingRef, runGit covGitFunc) ([]unpublishedCommit, error) {
 	if len(heldRefs) == 0 {
-		return "", nil, errors.New("no remote branches held by the remote")
+		return nil, errors.New("no remote branches held by the remote")
 	}
-	out, err := runGit(top, "rev-parse", "--verify", "--quiet", strings.TrimSpace(commitRef)+"^{commit}")
-	if err != nil {
-		return "", nil, err
-	}
-	sha := strings.TrimSpace(out)
 	args := []string{"rev-list", "--parents", sha, "--not"}
 	for _, r := range heldRefs {
 		args = append(args, r.name)
 	}
-	out, err = runGit(top, args...)
+	out, err := runGit(top, args...)
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
 	var commits []unpublishedCommit
 	for _, line := range strings.Split(out, "\n") {
@@ -121,79 +228,11 @@ func listUnpublishedCommitsWith(top, commitRef string, heldRefs []remoteTracking
 		}
 		commits = append(commits, c)
 	}
-	return sha, commits, nil
+	return commits, nil
 }
 
 func diffTreeRootWith(top, commit string, runGit covGitFunc) (map[string]CoverageEntry, []string, error) {
 	return diffTreeRawWith(top, runGit, "--root", "-r", "--no-renames", "--raw", "-z", "--no-commit-id", commit)
-}
-
-func entryPathSet(entries map[string]CoverageEntry) map[string]bool {
-	keys := map[string]bool{}
-	for path := range entries {
-		keys[path] = true
-	}
-	return keys
-}
-
-func changedPathSetsForCommitWith(ctx context.Context, top string, c unpublishedCommit, runGit covGitFunc) ([]map[string]bool, error) {
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if len(c.parents) == 0 {
-		entries, _, err := diffTreeRootWith(top, c.sha, runGit)
-		if err != nil {
-			return nil, err
-		}
-		return []map[string]bool{entryPathSet(entries)}, nil
-	}
-	var sets []map[string]bool
-	for _, parent := range c.parents {
-		entries, _, err := diffTreeDetailedWith(top, parent, c.sha, runGit)
-		if err != nil {
-			return nil, err
-		}
-		sets = append(sets, entryPathSet(entries))
-	}
-	return sets, nil
-}
-
-func pathInEverySet(path string, sets []map[string]bool) bool {
-	for _, keys := range sets[1:] {
-		if !keys[path] {
-			return false
-		}
-	}
-	return true
-}
-
-func mergeCandidatePaths(candidates map[string]bool, sets []map[string]bool) {
-	if len(sets) == 1 {
-		for path := range sets[0] {
-			candidates[path] = true
-		}
-		return
-	}
-	for path := range sets[0] {
-		if pathInEverySet(path, sets) {
-			candidates[path] = true
-		}
-	}
-}
-
-func collectCandidatePathsWith(ctx context.Context, top string, commits []unpublishedCommit, runGit covGitFunc) (map[string]bool, error) {
-	candidates := map[string]bool{}
-	for _, c := range commits {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		sets, err := changedPathSetsForCommitWith(ctx, top, c, runGit)
-		if err != nil {
-			return nil, err
-		}
-		mergeCandidatePaths(candidates, sets)
-	}
-	return candidates, nil
 }
 
 // remoteHeldBoundaryParents names the parents just outside the unpublished commit set: those
@@ -271,75 +310,121 @@ func entryMatchesAnyCommitWith(top, path, mode, oid string, commits []string, ru
 	return false, nil
 }
 
-func neededEntryForPathWith(ctx context.Context, top, sha, path string, maximal []string, primary string, runGit covGitFunc) (CoverageEntry, bool, error) {
-	if ctx.Err() != nil {
-		return CoverageEntry{}, false, ctx.Err()
-	}
-	headMode, headOID, err := lsTreeWith(top, sha, path, runGit)
-	if err != nil {
-		return CoverageEntry{}, false, err
-	}
-	if len(maximal) > 0 {
-		matches, err := entryMatchesAnyCommitWith(top, path, headMode, headOID, maximal, runGit)
-		if err != nil {
-			return CoverageEntry{}, false, err
-		}
-		if matches {
-			return CoverageEntry{}, false, nil
-		}
-	}
-	baseMode, baseOID := "", ""
-	if primary != "" {
-		baseMode, baseOID, err = lsTreeWith(top, primary, path, runGit)
-		if err != nil {
-			return CoverageEntry{}, false, err
-		}
-	}
-	return CoverageEntry{BaseMode: baseMode, BaseOID: baseOID, HeadMode: headMode, HeadOID: headOID}, true, nil
-}
-
-func neededEntriesWith(ctx context.Context, top, sha string, candidates, maximal []string, primary string, runGit covGitFunc) (map[string]CoverageEntry, error) {
+func filterNeededEntriesWith(top string, changed map[string]CoverageEntry, maximal []string, runGit covGitFunc) (map[string]CoverageEntry, error) {
 	needed := map[string]CoverageEntry{}
-	for _, path := range candidates {
-		entry, keep, err := neededEntryForPathWith(ctx, top, sha, path, maximal, primary, runGit)
-		if err != nil {
-			return nil, err
+	for path, entry := range changed {
+		if len(maximal) > 0 {
+			matches, err := entryMatchesAnyCommitWith(top, path, entry.HeadMode, entry.HeadOID, maximal, runGit)
+			if err != nil {
+				return nil, err
+			}
+			if matches {
+				continue
+			}
 		}
-		if keep {
-			needed[path] = entry
-		}
+		needed[path] = entry
 	}
 	return needed, nil
 }
 
+func preferredHeldRefShort(refs []remoteTrackingRef, remote, defaultBranch string) string {
+	best, bestScore := "", -1
+	for _, r := range refs {
+		score := 0
+		if !strings.HasSuffix(r.short, "/HEAD") {
+			score++
+			if isIntegrationRemoteRef(r, remote, defaultBranch) {
+				score += 2
+			}
+		}
+		if score > bestScore || (score == bestScore && (best == "" || len(r.short) < len(best) || (len(r.short) == len(best) && r.short < best))) {
+			best, bestScore = r.short, score
+		}
+	}
+	return best
+}
+
+func chooseContainingRefShortWith(top, sha string, opts *coverageOptions, held []remoteTrackingRef, runGit covGitFunc) (string, error) {
+	out, err := runGit(top, "for-each-ref", "--contains", sha, "--format=%(refname)", "refs/remotes/"+opts.remote+"/")
+	if err != nil {
+		return "", err
+	}
+	contains := map[string]bool{}
+	for _, line := range strings.Split(out, "\n") {
+		if name := strings.TrimSpace(line); name != "" {
+			contains[name] = true
+		}
+	}
+	defaultBranch := remoteHeldDefaultBranch(opts)
+	var candidates []remoteTrackingRef
+	for _, r := range held {
+		if contains[r.name] {
+			candidates = append(candidates, r)
+		}
+	}
+	if len(candidates) == 0 {
+		candidates = held
+	}
+	return preferredHeldRefShort(candidates, opts.remote, defaultBranch), nil
+}
+
 // remoteHeldNeededWith answers which production paths a commit publishes that no branch of that
-// remote already holds. The new commits are one `rev-list --not <held refs>` (never a loop over refs);
-// a non-merge commit contributes its changed paths, a merge commit only the paths whose tree entry
-// differs from every parent, and each candidate is then compared by its FINAL content at the commit
-// against the maximal remote-held boundary commits (the parents just outside the unpublished set).
-// Comparing final content, not per-commit diffs, is sound because a file changed and changed back to
-// what the remote base holds publishes no new content; comparing against remote-held boundary commits
-// (not a single guessed default branch) makes a branch cut from origin/dev answer only for its own
-// commits.
-func remoteHeldNeededWith(ctx context.Context, top, commitRef string, refs []remoteTrackingRef, runGit covGitFunc) (map[string]CoverageEntry, string, string, error) {
-	sha, commits, err := listUnpublishedCommitsWith(top, commitRef, refs, runGit)
+// remote already holds. The unpublished commits are one `rev-list --not <held refs>` (never a loop
+// over refs or commits); candidate paths are one diff against the chosen primary base, and a path
+// whose final content already sits on any maximal held boundary commit is dropped. Comparing final
+// content is sound because a file changed and changed back to what the remote base holds publishes
+// no new content.
+func remoteHeldNeededWith(ctx context.Context, top, commitRef string, opts *coverageOptions, runGit covGitFunc) (map[string]CoverageEntry, string, string, error) {
+	sha, err := resolveCommitWith(top, commitRef, runGit)
+	if err != nil {
+		return nil, "", "", err
+	}
+	held, err := heldRemoteRefsForTipWith(top, sha, opts, runGit)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if len(held) == 0 {
+		return nil, "", "", errors.New("no remote branches held by the remote")
+	}
+	commits, err := listUnpublishedCommitsWith(top, sha, held, runGit)
 	if err != nil {
 		return nil, "", "", err
 	}
 	if len(commits) == 0 {
-		return map[string]CoverageEntry{}, "", "", nil
-	}
-	candidates, err := collectCandidatePathsWith(ctx, top, commits, runGit)
-	if err != nil {
-		return nil, "", "", err
+		primaryRef, err := chooseContainingRefShortWith(top, sha, opts, held, runGit)
+		if err != nil {
+			return nil, "", "", err
+		}
+		return map[string]CoverageEntry{}, sha, primaryRef, nil
 	}
 	boundaryList := remoteHeldBoundaryParents(commits)
 	maximal, err := maximalBoundariesWith(ctx, top, boundaryList, runGit)
 	if err != nil {
 		return nil, "", "", err
 	}
-	primary, primaryRef := choosePrimaryBase(refs, maximal)
-	needed, err := neededEntriesWith(ctx, top, sha, sortedEntryKeys(candidates), maximal, primary, runGit)
+	if len(maximal) == 0 {
+		entries, _, err := diffTreeRootWith(top, sha, runGit)
+		if err != nil {
+			return nil, "", "", err
+		}
+		needed, err := filterNeededEntriesWith(top, entries, nil, runGit)
+		if err != nil {
+			return nil, "", "", err
+		}
+		return needed, sha, preferredHeldRefShort(held, opts.remote, remoteHeldDefaultBranch(opts)), nil
+	}
+	primary, primaryRef := choosePrimaryBase(held, maximal)
+	changed, _, err := diffTreeDetailedWith(top, primary, sha, runGit)
+	if err != nil {
+		return nil, "", "", err
+	}
+	others := make([]string, 0, len(maximal))
+	for _, m := range maximal {
+		if m != primary {
+			others = append(others, m)
+		}
+	}
+	needed, err := filterNeededEntriesWith(top, changed, others, runGit)
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -388,11 +473,10 @@ func remoteHeldCoverageOptionsWith(top, branch, remote string, runGit covGitFunc
 	if err != nil || len(refs) == 0 {
 		return nil, false
 	}
-	held := remoteRefsExcept(refs, trackingRefFor(remote, branch))
-	if len(held) == 0 {
+	if len(remoteRefsExcept(refs, trackingRefFor(remote, branch))) == 0 {
 		return nil, false
 	}
-	return &coverageOptions{remoteHeld: true, remote: remote, remoteRefs: held}, true
+	return &coverageOptions{remoteHeld: true, remote: remote, remoteRefs: refs, remoteBranch: branch}, true
 }
 
 func remoteHeldCoverageForCommitWith(ctx context.Context, top, branch, commit string, runGit covGitFunc) (*CoverageRecord, bool) {
@@ -400,7 +484,7 @@ func remoteHeldCoverageForCommitWith(ctx context.Context, top, branch, commit st
 	if !ok {
 		return nil, false
 	}
-	needed, primary, primaryRef, err := remoteHeldNeededWith(ctx, top, commit, opts.remoteRefs, runGit)
+	needed, primary, primaryRef, err := remoteHeldNeededWith(ctx, top, commit, opts, runGit)
 	if err != nil || primary == "" {
 		return nil, false
 	}
@@ -418,7 +502,7 @@ func remoteHeldOwedPathsWith(ctx context.Context, top, branch, commitRef string,
 	if !ok {
 		return paths
 	}
-	needed, primary, _, err := remoteHeldNeededWith(ctx, top, commitRef, opts.remoteRefs, runGit)
+	needed, primary, _, err := remoteHeldNeededWith(ctx, top, commitRef, opts, runGit)
 	if err != nil || primary == "" {
 		return paths
 	}
@@ -558,7 +642,7 @@ func dropCoverageEntries(curDiff map[string]CoverageEntry, drop map[string]bool)
 }
 
 func remoteHeldDiffPlanWith(ctx context.Context, top, commitRef string, opts *coverageOptions, ans *CoverageAnswer, runGit covGitFunc) (coverageDiffPlan, *coverageOptions, CoverageAnswer, int) {
-	needed, primary, primaryRef, buildErr := remoteHeldNeededWith(ctx, top, commitRef, opts.remoteRefs, runGit)
+	needed, primary, primaryRef, buildErr := remoteHeldNeededWith(ctx, top, commitRef, opts, runGit)
 	if buildErr != nil && ctx.Err() != nil {
 		failAns, code := ans.asUnknown("could not read unpublished commits: "+buildErr.Error(), buildErr.Error())
 		return coverageDiffPlan{}, nil, failAns, code

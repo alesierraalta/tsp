@@ -571,15 +571,14 @@ func coverageOptionsForTarget(ctx context.Context, top string, t pushTarget, run
 		}
 		return &coverageOptions{remote: t.remote}, nil
 	}
-	held := remoteRefsExcept(refs, destRef)
-	if len(held) == 0 {
+	if len(remoteRefsExcept(refs, destRef)) == 0 {
 		// Only this branch's own remote copy exists: keep today's answer rather than calling it covered.
 		if destExists {
 			return &coverageOptions{remote: t.remote, mergeRemote: t.remote}, nil
 		}
 		return &coverageOptions{compareNote: fmt.Sprintf("no other remote branches on %s", t.remote)}, nil
 	}
-	return &coverageOptions{remoteHeld: true, remote: t.remote, remoteRefs: held}, nil
+	return &coverageOptions{remoteHeld: true, newRemoteBranch: !destExists, remote: t.remote, remoteRefs: refs, remoteBranch: t.dstBranch}, nil
 }
 
 // PushGuard decides whether a git invocation may proceed based on tsp findings coverage and the
