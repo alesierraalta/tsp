@@ -322,8 +322,8 @@ function parseTaskStatusEvent(data: unknown): { sessionId: string; running: bool
   }
   return { sessionId: event.sessionId, running };
 }
-/** Ceiling (seconds) on each bash command's timeout while a TSP run is active (#769): a model that passes 120000
- * thinking milliseconds gets 10 minutes, not 33 hours. One constant, one env var to change it. */
+/** Ceiling (seconds) on each bash command's timeout while a TSP run or its fix turn is active (#769, #818): a model
+ * that passes 120000 thinking milliseconds gets 10 minutes, not 33 hours. One constant, one env var to change it. */
 export const BASH_TIMEOUT_CEILING_SECONDS = 10 * 60;
 /** The env var that changes the bash timeout ceiling, in whole seconds. Unset or unusable falls back to the default. */
 export const BASH_TIMEOUT_CEILING_ENV = "TSP_BASH_TIMEOUT_CEILING_SECONDS";
@@ -4941,10 +4941,10 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     // A headless session still needs it: the repository's requirement reaches the agent through the boundary.
     turn = child || optedOut(ctx.cwd) || feedbackRun || fixRun || tspRun ? undefined : openTurn(ctx.cwd);
   });
-  // #769: while a TSP run is active, bound each bash command's timeout to the ceiling. Pi's bash tool takes the
-  // timeout in SECONDS, and a model that passes 120000 thinking milliseconds gets ~33 hours; a hanging test then
-  // holds the run forever. The ceiling applies when the timeout is missing or larger than it; a smaller value is
-  // kept. Outside a TSP run nothing changes.
+  // #769: while a TSP run or its loop's fix turn is active, bound each bash command's timeout to the ceiling. Pi's
+  // bash tool takes the timeout in SECONDS, and a model that passes 120000 thinking milliseconds gets ~33 hours; a
+  // hanging test then holds the run forever. The ceiling applies when the timeout is missing or larger than it; a
+  // smaller value is kept. Outside a TSP run and its fix turns nothing changes.
   pi.on("tool_call", (event, ctx) => {
     activeCtx = ctx;
     recordToolCallClaims(event.toolName, event.input, ctx.cwd);
@@ -4952,7 +4952,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): () => void {
     const input = event.input as { command?: unknown; timeout?: unknown };
     if (typeof input.command !== "string") return;
     if (memoryWatchRun) activeBashCalls.add(event.toolCallId);
-    if (!tspRun) return;
+    if (!tspRun && !fixRun) return;
     const ceiling = bashTimeoutCeilingFromEnv(env);
     const current = typeof input.timeout === "number" && Number.isFinite(input.timeout) && input.timeout > 0 ? input.timeout : undefined;
     if (current === undefined || current > ceiling) {

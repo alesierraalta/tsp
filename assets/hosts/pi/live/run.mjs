@@ -124,6 +124,22 @@ const CASES = [
     },
     script: [edit("src/add.js"), text(), text("fixed it")], prompts: ["haz el TSP"],
     want: (r) => r.settled >= 2 && r.seen.some((m) => m.text.startsWith("The TSP loop found defects to settle.")) },
+  // #818: the fix turn is TSP's own turn too, so a hanging bash command without a timeout must get the #769 ceiling.
+  // The fix continuation runs `sleep 45` with no timeout while the ceiling is 2s: the tool result reaching the model
+  // must carry the ceiling explanation, and the fix run must settle instead of holding the session.
+  { name: "a fix turn in a headless TSP loop bounds a hanging bash command (#818)", mode: "json", headless: true,
+    env: { TSP_BASH_TIMEOUT_CEILING_SECONDS: "2" },
+    tsp: {
+      "findings record": [{ out: "F1 recorded src/add.test.js TestAdd", exit: 0 }],
+      "findings next": [{ out: JSON.stringify({ next: "fix", round: 1, max_rounds: 5, tree: "t1", items: [{ id: "F1" }], reason: "round 1 of 5 left 1 item unsettled", review: "review", message: "F1 open src/add.test.js TestAdd" }), exit: 1 }],
+    },
+    script: [edit("src/add.js"), text(), { tool: "bash", args: { command: "sleep 45" } }, text("fixed it")],
+    prompts: ["haz el TSP"],
+    want: (r) => {
+      const hit = (r.bashResults ?? []).find((b) => b.text.includes("did not finish within the 2s ceiling"));
+      return r.settled >= 2 && r.seen.some((m) => m.text.startsWith("The TSP loop found defects to settle.")) &&
+        !!hit && hit.isError === true;
+    } },
   // #471: the loop judges commits, so `findings record` refuses an uncommitted tree. A session without a UI has nobody
   // to read that, so the extension asks the agent to commit and the turn it asks for records the round and continues.
   { name: "a TSP loop without a UI asks the agent to commit, and records after it", mode: "json", headless: true,
@@ -153,9 +169,10 @@ const CASES = [
     prompts: ["inspect the skill", "now edit production code"], answer: () => "No",
     want: (r) => offers(r).length === 1 },
   // #757: work a background agent finishes between two turns is part of the next starting state, so the comparison
-  // must start from the last state the extension judged, not from the start of the turn.
+  // must start from the last state the extension judged, not from the start of the turn. #801: the checkout counts as
+  // the session's own only after it used a write-capable tool.
   { name: "an edit finished between turns triggers the offer on the next turn (#757)",
-    script: [text("baseline")], prompts: ["hello"], answer: () => "No",
+    script: [{ tool: "bash", args: { command: "true" } }, text("baseline")], prompts: ["hello"], answer: () => "No",
     between: (sb) => { writeFileSync(join(sb.repo, "src/between.js"), "export const b = 1;\n"); },
     then: { script: [text("checking")], prompts: ["anything new?"] },
     want: (r) => offers(r).length === 1 && r.settled === 2 },
