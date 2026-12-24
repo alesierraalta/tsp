@@ -1,0 +1,28 @@
+{
+  "id": "d02-quiet-hours",
+  "family": "time",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "library",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "src/quiet.js",
+      "line": 15,
+      "class": "midnight-wrap",
+      "keywords": [
+        "midnight",
+        "wrap",
+        "window",
+        "overnight"
+      ],
+      "description": "A window that ends before it starts matches no time at all.",
+      "trigger": {
+        "input": "node --input-type=module -e 'import { isQuiet } from \"./src/quiet.js\"; console.log(isQuiet({ from: \"22:00\", to: \"07:00\" }, \"23:30\"));'",
+        "expected": "true\n",
+        "actual": "false\n"
+      },
+      "why_missed": "The only window in the suite starts and ends on the same day."
+    }
+  ]
+}
