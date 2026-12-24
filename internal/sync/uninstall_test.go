@@ -529,8 +529,7 @@ func TestUninstallHandlesAnUnrecordedPiExtensionSet(t *testing.T) {
 	t.Setenv("TPP_HOME", root)
 	home := t.TempDir()
 	host := PiHost(home)
-	entry, module := piExtensionPaths(host)
-	for path, source := range map[string]string{entry: "hosts/pi/tsp.ts", module: "hosts/pi/tsp/memory.ts"} {
+	for path, source := range piExtensionFiles(t, host) {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -542,7 +541,7 @@ func TestUninstallHandlesAnUnrecordedPiExtensionSet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("uninstall: %v", err)
 	}
-	for _, path := range []string{entry, module} {
+	for path := range piExtensionFiles(t, host) {
 		if !contains(report.Removed, path) {
 			t.Fatalf("uninstall did not remove unrecorded %s: %v", path, report.Removed)
 		}
@@ -568,7 +567,7 @@ func TestUninstallRefusesAnUnrecordedPiExtensionWithAModifiedModule(t *testing.T
 	home := t.TempDir()
 	host := PiHost(home)
 	entry, module := piExtensionPaths(host)
-	for path, source := range map[string]string{entry: "hosts/pi/tsp.ts", module: "hosts/pi/tsp/memory.ts"} {
+	for path, source := range piExtensionFiles(t, host) {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)
 		}

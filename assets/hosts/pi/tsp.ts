@@ -11,7 +11,7 @@
 // security authority. Gentle review authority is never called; UI writes are guarded by ctx.hasUI.
 
 import { Buffer } from "node:buffer";
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { accessSync, chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -23,244 +23,18 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@e
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { MEMORY_CEILING_ENV, createMemoryWatcher, defaultMemoryCeilingMb, formatMemoryKillMessage, memoryCeilingMbFromEnv } from "./tsp/memory.ts";
 import type { MemoryKillEvent, MemoryWatcherDeps } from "./tsp/memory.ts";
+import { GENTLE_OBSERVATION_ENV, CANONICAL_GENTLE_OBSERVATION_ENV, GENTLE_OBSERVATION_VALUE, observesGentleSession, childEnv, TSP_BIN, PUBLISH_GUARD_FEATURE, GIT_WRAPPER_MARKER, execTpp, MAX_NOTICE, notice, runTppCommand } from "./tsp/protocol.ts";
+import type { ExecResult, ExecTpp } from "./tsp/protocol.ts";
+import { RUN_ID_ENV, MODEL_RE, TOOL_NAME_RE, MAX_TELEMETRY_TOOLS, MAX_TELEMETRY_TURNS, mintRunId, telemetrySession, sendTelemetry, emptyUsage, countOf } from "./tsp/telemetry.ts";
+import type { OfferOutcome, TelemetryTokens, TelemetryHost, TelemetryRecord, TelemetrySink } from "./tsp/telemetry.ts";
+import { childTimeoutFromEnv, bashTimeoutCeilingFromEnv, BASH_TIMEOUT_CEILING_SECONDS, BASH_TIMEOUT_CEILING_ENV } from "./tsp/limits.ts";
 export * from "./tsp/memory.ts";
+export { GENTLE_OBSERVATION_ENV, GENTLE_OBSERVATION_VALUE, observesGentleSession, parseTppCommand, buildArgv, childEnv, TSP_BIN, PUBLISH_GUARD_FEATURE, GIT_WRAPPER_MARKER, execTpp, runTppCommand } from "./tsp/protocol.ts";
+export type { RegisteredTool, TppDispatch, ExecTpp, TppDeps } from "./tsp/protocol.ts";
+export { RUN_ID_ENV, mintRunId, telemetrySession, sendTelemetry } from "./tsp/telemetry.ts";
+export type { OfferOutcome, TelemetryTokens, TelemetryHost, TelemetryRecord, TelemetrySink } from "./tsp/telemetry.ts";
+export { CHILD_TIMEOUT_MS, CHILD_TIMEOUT_ENV, childTimeoutFromEnv, bashTimeoutCeilingFromEnv, BASH_TIMEOUT_CEILING_SECONDS, BASH_TIMEOUT_CEILING_ENV } from "./tsp/limits.ts";
 
-/** Protocol with internal/mode (Go); mode.VerifiedGentleSignal accepts only this exact pair. */
-export const GENTLE_OBSERVATION_ENV = "TPP_GENTLE_OBSERVATION";
-const CANONICAL_GENTLE_OBSERVATION_ENV = "TSP_GENTLE_OBSERVATION";
-export const GENTLE_OBSERVATION_VALUE = "pi-session-gentle-active";
-
-export interface RegisteredTool {
-  name: string;
-  sourceInfo?: { path?: string };
-}
-
-export type TppDispatch =
-  | { kind: "check"; rest: string[] } | { kind: "feedback-summary" }
-  | { kind: "doctor"; mode: "auto" | "gentle" } | { kind: "run" } | { kind: "help"; reason: string };
-
-// The Gentle-owned tools registered by gentle-pi, by exact name — not any gentle_* prefix.
-const GENTLE_TOOLS = new Set(["gentle_odd_phase", "gentle_review", "gentle_review_capture", "gentle_review_capture_group", "gentle_review_scope"]);
-// Gentle-owned directories, matched as whole path segments only — never as substrings.
-const GENTLE_DIRS = new Set(["gentle-pi", "gentle-ai"]);
-
-/** True when Gentle is actually registered in this session — no PATH lookup, no version probe. */
-export function observesGentleSession(tools: readonly RegisteredTool[]): boolean {
-  return tools.some((t) => GENTLE_TOOLS.has(t.name) || (t.sourceInfo?.path ?? "").split(/[\\/]+/).some((s) => GENTLE_DIRS.has(s)));
-}
-
-const HELP = "Usage: /tsp run · /tsp check [--path <plan.md>] [--suite \"<test command>\"] [--no-test-needed \"<reason>\"] · /tsp feedback --summary · /tsp doctor [--mode auto|gentle]";
-
-/** Splits arguments on whitespace, keeping a single- or double-quoted span as one word; null when a quote is left open. */
-function splitArgs(raw: string): string[] | null {
-  const words: string[] = [];
-  let word = "", quote = "", inWord = false;
-  for (const ch of raw) {
-    if (quote) {
-      if (ch === quote) quote = "";
-      else word += ch;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-      inWord = true;
-    } else if (/\s/.test(ch)) {
-      if (inWord) words.push(word);
-      word = "";
-      inWord = false;
-    } else {
-      word += ch;
-      inWord = true;
-    }
-  }
-  if (quote) return null;
-  if (inWord) words.push(word);
-  return words;
-}
-
-/** Maps the raw arguments after /tsp or its /tpp compatibility alias. */
-export function parseTppCommand(rawArgs: string): TppDispatch {
-  const words = splitArgs(rawArgs);
-  if (words === null) return { kind: "help", reason: "unclosed quote" };
-  const [head, ...rest] = words;
-  switch (head) {
-    case undefined: return { kind: "help", reason: "no subcommand" };
-    case "check": return { kind: "check", rest };
-    case "run": return rest.length === 0 ? { kind: "run" } : { kind: "help", reason: "run takes no arguments" };
-    case "feedback":
-      return rest.length === 1 && rest[0] === "--summary" ? { kind: "feedback-summary" } : { kind: "help", reason: "feedback supports only --summary" };
-    case "doctor": {
-      if (rest.length === 0) return { kind: "doctor", mode: "auto" };
-      const mode = rest[1];
-      return rest.length === 2 && rest[0] === "--mode" && (mode === "auto" || mode === "gentle")
-        ? { kind: "doctor", mode } : { kind: "help", reason: "doctor supports only [--mode auto|gentle]" };
-    }
-    default: return { kind: "help", reason: `unknown subcommand "${head}"` };
-  }
-}
-
-/** The shared CLI's argv for one dispatch. */
-export function buildArgv(d: TppDispatch, cwd: string): string[] {
-  switch (d.kind) {
-    case "check": return ["check", "--cwd", cwd, ...d.rest];
-    case "feedback-summary": return ["feedback", "--summary"];
-    case "doctor": return ["doctor", "--mode", d.mode];
-    case "run": return [];
-    case "help": return [];
-  }
-}
-
-/**
- * Child env for one tpp process: the observation rides an observed doctor or check child, the two that decide from it
- * (check holds a Gentle session to the required gate, #418); base is copied, never mutated.
- */
-export function childEnv(base: Readonly<Record<string, string | undefined>>, d: TppDispatch, gentleObserved: boolean): Record<string, string | undefined> {
-  const env: Record<string, string | undefined> = { ...base };
-  if (gentleObserved && (d.kind === "doctor" || d.kind === "check")) env[GENTLE_OBSERVATION_ENV] = GENTLE_OBSERVATION_VALUE;
-  return env;
-}
-
-type ExecResult = { stdout: string; stderr: string; code: number };
-type ExecOpts = { cwd: string; env: Record<string, string | undefined> };
-export type ExecTpp = (argv: readonly string[], opts: ExecOpts) => Promise<ExecResult>;
-
-// --- Usage telemetry (#491) -------------------------------------------------------------------
-// The extension is the host the ledger measures: it mints a run id, hands it to every tsp it spawns through
-// TSP_RUN_ID, and reports the run's usage to `tsp telemetry record` on settle. The record is the same closed shape
-// internal/telemetry/record.go validates, so anything free-form here is a refusal there — never a line in the ledger.
-export const RUN_ID_ENV = "TSP_RUN_ID";
-const RUN_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
-const MODEL_RE = /^[A-Za-z0-9._:/@-]{1,128}$/;
-const TOOL_NAME_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
-const MAX_TELEMETRY_TOOLS = 200;
-const MAX_TELEMETRY_TURNS = 5000;
-
-export type OfferOutcome = "accepted" | "declined" | "aborted" | "none";
-export interface TelemetryTokens { input?: number; output?: number; cache_read?: number; cache_write?: number }
-export interface TelemetryHost {
-  model?: string; turns: number; tool_calls: number; tool_errors: number; compactions: number;
-  wall_ms: number; first_tsp_ms?: number; tokens?: TelemetryTokens; cost_usd?: number;
-  per_turn?: TelemetryTokens[]; tools?: Record<string, number>; offer: OfferOutcome;
-}
-export interface TelemetryRecord { source: "pi"; run_id?: string; session?: string; host: TelemetryHost }
-export type TelemetrySink = (record: TelemetryRecord, opts: ExecOpts) => void | Promise<void>;
-
-/** A run id in the one shape the ledger accepts: tunable only so a test can pin the bytes it mints. */
-export function mintRunId(now: number = Date.now(), random: () => Buffer = () => randomBytes(4)): string {
-  const id = `tsp-${now}-${random().toString("hex")}`;
-  return RUN_ID_RE.test(id) ? id : `tsp-${now}-${randomBytes(4).toString("hex")}`;
-}
-
-/** A session id the ledger would accept, or undefined: a host id outside the pattern is omitted, never refused. */
-export function telemetrySession(id: unknown): string | undefined {
-  return typeof id === "string" && RUN_ID_RE.test(id) ? id : undefined;
-}
-
-export const TSP_BIN = "tsp";
-export const PUBLISH_GUARD_FEATURE = "publish-guard";
-export const GIT_WRAPPER_MARKER = "# tsp-git-wrapper-v1";
-
-/** Sends one host event to `tsp telemetry record` on stdin. It resolves silently on every failure: a missing tsp, a
- * refused event or telemetry switched off must never surface in the session. */
-export function sendTelemetry(record: TelemetryRecord, opts: ExecOpts): Promise<void> {
-  return new Promise((resolve) => {
-    let child: ReturnType<typeof execFile>;
-    try {
-      child = execFile(TSP_BIN, ["telemetry", "record"], { cwd: opts.cwd, env: opts.env as NodeJS.ProcessEnv, encoding: "utf8" }, () => resolve());
-    } catch {
-      resolve();
-      return;
-    }
-    child.on?.("error", () => resolve());
-    try { child.stdin?.end(JSON.stringify(record)); } catch { resolve(); }
-  });
-}
-
-interface RunUsage {
-  startedAt: number;
-  firstTspMs: number | undefined;
-  turns: number;
-  input: number; output: number; cacheRead: number; cacheWrite: number; hasTokens: boolean;
-  cost: number; hasCost: boolean;
-  perTurn: TelemetryTokens[];
-  tools: Map<string, number>;
-  toolCalls: number; toolErrors: number; compactions: number;
-  model: string | undefined;
-}
-const emptyUsage = (): RunUsage => ({
-  startedAt: Date.now(), firstTspMs: undefined, turns: 0,
-  input: 0, output: 0, cacheRead: 0, cacheWrite: 0, hasTokens: false,
-  cost: 0, hasCost: false, perTurn: [], tools: new Map(), toolCalls: 0, toolErrors: 0, compactions: 0, model: undefined,
-});
-const countOf = (value: unknown): number | undefined =>
-  typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
-
-// Node's default 1 MiB would kill a long answer with "stdout maxBuffer length exceeded"; notices truncate it anyway.
-const MAX_CHILD_OUTPUT = 64 * 1024 * 1024;
-
-/** One tpp child without a shell; a non-zero exit is data — only a binary that never started rejects. */
-export function execTpp(argv: readonly string[], opts: ExecOpts): Promise<ExecResult> {
-  return new Promise((resolve, reject) => {
-    execFile(TSP_BIN, [...argv], { cwd: opts.cwd, env: opts.env as NodeJS.ProcessEnv, encoding: "utf8", maxBuffer: MAX_CHILD_OUTPUT }, (error, stdout, stderr) => {
-      if (error && typeof (error as { code?: unknown }).code !== "number") return reject(error);
-      resolve({ stdout: String(stdout), stderr: String(stderr), code: error ? Number((error as { code?: unknown }).code) : 0 });
-    });
-  });
-}
-
-export interface TppDeps {
-  tools: readonly RegisteredTool[];
-  cwd: string;
-  env: Readonly<Record<string, string | undefined>>;
-  hasUI: boolean;
-  exec: ExecTpp;
-  notify: (message: string, type?: "info" | "warning" | "error") => void;
-  setStatus?: (text: string | undefined) => void; // status-bar writer; called only when hasUI
-  startRun?: () => void | Promise<void>; // `/tsp run`: the same isolated run the offer performs when it is accepted
-  show?: (text: string | undefined) => void; // panel writer for a report a toast cannot hold
-}
-
-const MAX_NOTICE = 1200; // a notification is a toast, not a terminal
-const notice = (text: string): string => (text.trim().length <= MAX_NOTICE ? text.trim() : text.trim().slice(0, MAX_NOTICE) + "…");
-
-/** Runs one invocation; every render is guarded by hasUI so headless sessions still get the child process. */
-export async function runTppCommand(rawArgs: string, deps: TppDeps): Promise<void> {
-  const d = parseTppCommand(rawArgs);
-  if (d.kind === "help") {
-    if (deps.hasUI) deps.notify(`${d.reason}. ${HELP}`, "warning");
-    return;
-  }
-  if (d.kind === "run") {
-    // A delegated child has nobody to run for, and the user still deserves the reason.
-    if (deps.env.GENTLE_PI_AGENTS_CHILD === "1") { deps.notify(notice("tsp run: this is a delegated subagent session, so it starts no TSP run"), "warning"); return; }
-    await deps.startRun?.();
-    return;
-  }
-  const observed = observesGentleSession(deps.tools);
-  const label = d.kind === "feedback-summary" ? "feedback" : d.kind;
-  let outcome: ExecResult;
-  try {
-    outcome = await deps.exec(buildArgv(d, deps.cwd), { cwd: deps.cwd, env: childEnv(deps.env, d, observed) });
-  } catch (error) {
-    if (deps.hasUI) {
-      deps.notify(notice(`tsp: ${error instanceof Error ? error.message : String(error)}`), "error");
-      deps.setStatus?.("tsp: failed");
-    }
-    return;
-  }
-  if (deps.hasUI) {
-    const output = outcome.stdout.trim() || outcome.stderr.trim();
-    const ok = outcome.code === 0;
-    const full = output || `tsp ${label}: ${ok ? "ok" : `exited ${outcome.code}`}`;
-    // A toast is a summary: a report too long for it is shown whole in the panel, and the toast says where.
-    if (deps.show !== undefined && full.length > MAX_NOTICE) {
-      deps.show(full);
-      deps.notify(`tsp ${label}: ${ok ? "ok" : `exit ${outcome.code}`} — the full output is in the panel`, ok ? "info" : "error");
-    } else {
-      deps.notify(notice(full), ok ? "info" : "error");
-    }
-    const suffix = observed && d.kind === "doctor" ? " · gentle session observed" : "";
-    deps.setStatus?.(`tsp ${label}: ${ok ? "ok" : `exit ${outcome.code}`}${suffix}`);
-  }
-}
 
 // The TSP offer. When a run ends after the agent edited source code, and the repository still owes that change
 // a test, Pi runs TSP in an isolated child Pi process when the repository requires it and asks in the chat when the
@@ -283,25 +57,6 @@ export const OFFER_NO = "No";
 export const TSP_PROMPT = "haz el TSP";
 export const CHILD_ENV_GUARD = "GENTLE_PI_AGENTS_CHILD";
 export const CHILD_TOOLS = ["read", "edit", "write", "bash"] as const;
-export const CHILD_TIMEOUT_MS = 10 * 60 * 1000;
-/** The env var that raises (or lowers) the child's wall-clock timeout, in whole milliseconds, without a rebuild. */
-export const CHILD_TIMEOUT_ENV = "TSP_CHILD_TIMEOUT_MS";
-
-/** The configured child timeout: a positive whole number of milliseconds, or the default when unset or unusable. */
-export function childTimeoutFromEnv(env: Readonly<Record<string, string | undefined>>): number {
-  const raw = env[CHILD_TIMEOUT_ENV]?.trim() ?? "";
-  if (!/^\d+$/.test(raw)) return CHILD_TIMEOUT_MS;
-  const ms = Number(raw);
-  return Number.isSafeInteger(ms) && ms > 0 ? ms : CHILD_TIMEOUT_MS;
-}
-
-/** The bash timeout ceiling: a positive whole number of seconds, or the default when unset or unusable (#769). */
-export function bashTimeoutCeilingFromEnv(env: Readonly<Record<string, string | undefined>>): number {
-  const raw = env[BASH_TIMEOUT_CEILING_ENV]?.trim() ?? "";
-  if (!/^\d+$/.test(raw)) return BASH_TIMEOUT_CEILING_SECONDS;
-  const secs = Number(raw);
-  return Number.isSafeInteger(secs) && secs > 0 ? secs : BASH_TIMEOUT_CEILING_SECONDS;
-}
 export const MAX_SUMMARY_CHARS = 2000;
 const MAX_SUMMARY_FIELD_CHARS = 400;
 export const MAX_AUTO_ATTEMPTS = 2;
@@ -325,11 +80,6 @@ function parseTaskStatusEvent(data: unknown): { sessionId: string; running: bool
   }
   return { sessionId: event.sessionId, running };
 }
-/** Ceiling (seconds) on each bash command's timeout while a TSP run or its fix turn is active (#769, #818): a model
- * that passes 120000 thinking milliseconds gets 10 minutes, not 33 hours. One constant, one env var to change it. */
-export const BASH_TIMEOUT_CEILING_SECONDS = 10 * 60;
-/** The env var that changes the bash timeout ceiling, in whole seconds. Unset or unusable falls back to the default. */
-export const BASH_TIMEOUT_CEILING_ENV = "TSP_BASH_TIMEOUT_CEILING_SECONDS";
 
 const MAX_TRACKED_WORKTREES = 32;
 const MAX_TRACKED_BRANCHES = 16;

@@ -819,8 +819,8 @@ func TestSyncPiHostDryRunIdempotenceAndBackup(t *testing.T) {
 	if !errors.Is(mustStat(t, entry), os.ErrNotExist) {
 		t.Fatal("dry-run wrote the pi extension")
 	}
-	if got := hostReport(t, dry, "pi").Counts[ActionCreate]; got != 2+skillFiles {
-		t.Fatalf("dry-run planned %d creates, want the extension's two files and %d skill files", got, skillFiles)
+	if got := hostReport(t, dry, "pi").Counts[ActionCreate]; got != len(piExtensionFiles(t, host))+skillFiles {
+		t.Fatalf("dry-run planned %d creates, want the extension's %d files and %d skill files", got, len(piExtensionFiles(t, host)), skillFiles)
 	}
 
 	if _, err := SyncHosts([]Host{host}, bin, Options{}); err != nil {
@@ -891,6 +891,22 @@ func piExtensionPaths(host Host) (entry, module string) {
 	return filepath.Join(host.SkillsDir, "tpp", "index.ts"), filepath.Join(host.SkillsDir, "tpp", "tsp", "memory.ts")
 }
 
+// piExtensionFiles maps each installed path to its embedded source, listed from the tree itself.
+func piExtensionFiles(t *testing.T, host Host) map[string]string {
+	t.Helper()
+	modules, err := fs.Glob(assets.Hosts(), "pi/tsp/*.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, _ := piExtensionPaths(host)
+	files := map[string]string{entry: "hosts/pi/tsp.ts"}
+	for _, module := range modules {
+		rel := filepath.FromSlash(strings.TrimPrefix(module, "pi/"))
+		files[filepath.Join(host.SkillsDir, "tpp", rel)] = "hosts/" + module
+	}
+	return files
+}
+
 // A fresh pi sync installs every extension file, never the tests or live harness, and uninstall removes every
 // managed file and the tpp directory it owns, while extensions, agent and .pi above it stay.
 func TestSyncPiInstallsEveryExtensionFileAndUninstallRemovesCreatedDirs(t *testing.T) {
@@ -906,7 +922,7 @@ func TestSyncPiInstallsEveryExtensionFileAndUninstallRemovesCreatedDirs(t *testi
 		t.Fatal(err)
 	}
 	entry, module := piExtensionPaths(host)
-	for path, source := range map[string]string{entry: "hosts/pi/tsp.ts", module: "hosts/pi/tsp/memory.ts"} {
+	for path, source := range piExtensionFiles(t, host) {
 		got, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatalf("pi extension file not installed at %s: %v", path, err)
@@ -928,9 +944,14 @@ func TestSyncPiInstallsEveryExtensionFileAndUninstallRemovesCreatedDirs(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{entry, module} {
+	for path := range piExtensionFiles(t, host) {
 		if !contains(report.Removed, path) {
 			t.Fatalf("uninstall did not remove %s: %v", path, report.Removed)
+		}
+	}
+	for path := range piExtensionFiles(t, host) {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("uninstall left %s: %v", path, err)
 		}
 	}
 	for _, gone := range []string{
@@ -1083,7 +1104,7 @@ func TestSyncPiUpgradesAnIndexOnlyInstallWithoutForce(t *testing.T) {
 	if got := hostReport(t, report, "pi"); contains(got.Modified, entry) || contains(got.Modified, module) {
 		t.Fatalf("upgrade refused or skipped files without --force: modified=%v", got.Modified)
 	}
-	for path, source := range map[string]string{entry: "hosts/pi/tsp.ts", module: "hosts/pi/tsp/memory.ts"} {
+	for path, source := range piExtensionFiles(t, host) {
 		got, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatalf("upgrade did not install %s: %v", path, err)
@@ -1096,7 +1117,7 @@ func TestSyncPiUpgradesAnIndexOnlyInstallWithoutForce(t *testing.T) {
 		if err != nil || d.IsDir() {
 			return err
 		}
-		if d.Name() != "index.ts" && d.Name() != "memory.ts" {
+		if _, shipped := piExtensionFiles(t, host)[path]; !shipped {
 			t.Errorf("normal upgrade left unexpected or temporary file %s", path)
 		}
 		return nil
@@ -1190,7 +1211,7 @@ func TestSyncPiRollsBackWhenModuleDirUnwritable(t *testing.T) {
 	if _, err := SyncHosts([]Host{host}, bin, Options{}); err != nil {
 		t.Fatalf("sync after restoring permissions failed without --force: %v", err)
 	}
-	for path, source := range map[string]string{entry: "hosts/pi/tsp.ts", module: "hosts/pi/tsp/memory.ts"} {
+	for path, source := range piExtensionFiles(t, host) {
 		got, err := os.ReadFile(path)
 		if err != nil || !bytes.Equal(got, embeddedHostFile(t, source)) {
 			t.Fatalf("sync after restoring permissions did not install %s: %v", path, err)
@@ -1268,7 +1289,7 @@ func TestSyncPiRollsBackWhenExtensionDirUnwritable(t *testing.T) {
 	if _, err := SyncHosts([]Host{host}, bin, Options{}); err != nil {
 		t.Fatalf("sync after restoring permissions failed without --force: %v", err)
 	}
-	for path, source := range map[string]string{entry: "hosts/pi/tsp.ts", module: "hosts/pi/tsp/memory.ts"} {
+	for path, source := range piExtensionFiles(t, host) {
 		got, err := os.ReadFile(path)
 		if err != nil || !bytes.Equal(got, embeddedHostFile(t, source)) {
 			t.Fatalf("sync after restoring permissions did not install %s: %v", path, err)
@@ -1333,7 +1354,7 @@ func TestSyncPiKeepsExtensionCoherentWhenAModuleIsModified(t *testing.T) {
 	if _, err := SyncHosts([]Host{host}, bin, Options{Force: true}); err != nil {
 		t.Fatal(err)
 	}
-	for path, source := range map[string]string{entry: "hosts/pi/tsp.ts", module: "hosts/pi/tsp/memory.ts"} {
+	for path, source := range piExtensionFiles(t, host) {
 		got, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatalf("--force did not write %s: %v", path, err)

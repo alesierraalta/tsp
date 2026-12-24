@@ -180,9 +180,16 @@ func TestPiExtensionIsOptInAndHashedFromTheEmbeddedFile(t *testing.T) {
 		t.Fatalf("manifest files: %v", err)
 	}
 	payload := files["tpp"]
-	wantFiles := map[string]string{
-		"hosts/pi/tsp.ts":        "index.ts",
-		"hosts/pi/tsp/memory.ts": "tsp/memory.ts",
+	modules, err := fs.Glob(assets.Hosts(), "pi/tsp/*.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFiles := map[string]string{"hosts/pi/tsp.ts": "index.ts"}
+	for _, module := range modules {
+		wantFiles["hosts/"+module] = strings.TrimPrefix(module, "pi/")
+	}
+	if wantFiles["hosts/pi/tsp.ts"] != "index.ts" || wantFiles["hosts/pi/tsp/memory.ts"] != "tsp/memory.ts" {
+		t.Fatalf("embedded tree lists %v, want the entry and tsp/memory.ts", wantFiles)
 	}
 	if len(payload) != len(wantFiles) {
 		t.Fatalf("tpp payload = %d files, want %d: %+v", len(payload), len(wantFiles), payload)
