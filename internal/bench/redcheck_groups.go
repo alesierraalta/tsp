@@ -1,10 +1,12 @@
 package bench
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -14,6 +16,7 @@ type redCheckGroup struct {
 	suite       string
 	files       []string
 	fallbackEnv string
+	noModule    bool
 }
 
 type inferredBuckets struct {
@@ -69,17 +72,43 @@ func goRedCheckGroups(root string, files []string) ([]redCheckGroup, []Uncollect
 		return nil, nil
 	}
 	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
-		var out []Uncollected
-		for _, file := range files {
-			out = append(out, Uncollected{File: file, Reason: "no go.mod found for Go test"})
-		}
-		return nil, out
+		return goFileListGroups(files), nil
 	}
 	suite, ok := goSuite(root, files)
 	if !ok {
 		return nil, nil
 	}
 	return []redCheckGroup{{suite: suite, files: files}}, nil
+}
+
+// goFileListGroups runs Go test files without a module in file-list mode, one directory per group: go test
+// accepts named files from one directory and needs no go.mod for them, so a lone witness still gets judged.
+func goFileListGroups(files []string) []redCheckGroup {
+	byDir := map[string][]string{}
+	var dirs []string
+	for _, file := range files {
+		dir := path.Dir(file)
+		if _, seen := byDir[dir]; !seen {
+			dirs = append(dirs, dir)
+		}
+		byDir[dir] = append(byDir[dir], file)
+	}
+	sort.Strings(dirs)
+	var groups []redCheckGroup
+	for _, dir := range dirs {
+		list := byDir[dir]
+		sort.Strings(list)
+		quoted := make([]string, len(list))
+		for i, file := range list {
+			quoted[i] = shellQuote(file)
+		}
+		groups = append(groups, redCheckGroup{
+			suite:    "go test -count=1 " + strings.Join(quoted, " "),
+			files:    list,
+			noModule: true,
+		})
+	}
+	return groups
 }
 
 func pythonRedCheckGroup(root string, files []string) (redCheckGroup, bool) {
@@ -284,6 +313,17 @@ func runInferredGroup(head, root string, stage []string, group redCheckGroup, ru
 
 func finishInferredGroup(res inferredGroupResult, root, head, runner string, timeout time.Duration, out string) (inferredGroupResult, error) {
 	group := res.group
+	line, failed := goBuildFailure(out)
+	if group.noModule && failed && wholeSuiteOutcome(res.after) {
+		reason := "no go.mod found for this Go test"
+		if line != "" {
+			reason += ": " + line
+		}
+		for _, file := range group.files {
+			res.rep.Uncollected = append(res.rep.Uncollected, Uncollected{File: file, Reason: reason})
+		}
+		return res, nil
+	}
 	witnessSuite := scopedGoSuite(root, group.suite, group.files)
 	if !wholeSuiteOutcome(res.after) {
 		if err := judgeReport(&res.rep, root, head, witnessSuite, runner, declaredWrapper(group.suite, runner), group.files, res.before, res.after, out, timeout); err != nil {
@@ -306,8 +346,59 @@ func finishInferredGroup(res inferredGroupResult, root, head, runner string, tim
 	if len(res.rep.Uncollected) > 0 {
 		return res, nil
 	}
-	err := suiteCause(unjudgeable(group.suite, out, nil), true, group.suite, out)
+	if failed && line != "" {
+		for _, file := range group.files {
+			res.rep.Uncollected = append(res.rep.Uncollected, Uncollected{File: file, Reason: line})
+		}
+	}
+	err := suiteCause(unjudgeable(group.suite, out, res.rep.Uncollected), true, group.suite, out)
 	return res, withUsedEnvironmentError(err, group.fallbackEnv)
+}
+
+// goBuildFailure returns the first compiler diagnostic from a go test -json report and whether the build failed.
+func goBuildFailure(out string) (string, bool) {
+	line := ""
+	failed := false
+	for _, raw := range strings.Split(out, "\n") {
+		var ev struct {
+			Action string
+			Output string
+		}
+		if json.Unmarshal([]byte(raw), &ev) != nil {
+			continue
+		}
+		switch ev.Action {
+		case "build-output":
+			for _, text := range strings.Split(ev.Output, "\n") {
+				text = strings.TrimSpace(text)
+				if text == "" || strings.HasPrefix(text, "#") {
+					continue
+				}
+				if line == "" {
+					line = goDiagnosticMessage(text)
+				}
+			}
+		case "build-fail":
+			failed = true
+		}
+	}
+	return line, failed || line != ""
+}
+
+func goDiagnosticMessage(text string) string {
+	idx := strings.Index(text, ".go:")
+	if idx < 0 {
+		return text
+	}
+	rest := text[idx+len(".go:"):]
+	for rest != "" && (rest[0] == ':' || rest[0] >= '0' && rest[0] <= '9') {
+		rest = rest[1:]
+	}
+	rest = strings.TrimSpace(rest)
+	if rest != "" {
+		return rest
+	}
+	return text
 }
 
 func wholeSuiteOutcome(after map[string]bool) bool {

@@ -364,6 +364,9 @@ func goFlagName(word string) string {
 // executing. The packages go right after the suite's own: go test reads a package named after a flag
 // as an argument for the test binary and silently skips it.
 func withTestPackages(argv, testFiles []string) []string {
+	if goFileListMode(argv) {
+		return argv
+	}
 	var patterns []string
 	at := 2
 	for i := 2; i < len(argv); i++ {
@@ -406,6 +409,25 @@ func withTestPackages(argv, testFiles []string) []string {
 	}
 	out := append(append([]string{}, argv[:at]...), extra...)
 	return append(out, argv[at:]...)
+}
+
+// goFileListMode reports whether a go test argv names .go files instead of package patterns.
+func goFileListMode(argv []string) bool {
+	for i := 2; i < len(argv); i++ {
+		if argv[i] == "-args" || argv[i] == "--args" {
+			return false
+		}
+		if strings.HasPrefix(argv[i], "-") {
+			if goValueFlags[goFlagName(argv[i])] {
+				i++
+			}
+			continue
+		}
+		if strings.HasSuffix(argv[i], ".go") {
+			return true
+		}
+	}
+	return false
 }
 
 // goPatternsCover reports whether relative package patterns (., ./x, ./x/, ./x/..., ./...) include dir.

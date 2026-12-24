@@ -329,10 +329,17 @@ func unjudgeable(suite, out string, uncollected []Uncollected) error {
 	detail := tail(out, 600)
 	if len(uncollected) > 0 {
 		var diagnostics []string
+		python := false
 		for _, file := range uncollected {
 			diagnostics = append(diagnostics, "could not collect: "+file.File+" ("+file.Reason+")")
+			if strings.HasSuffix(file.File, ".py") {
+				python = true
+			}
 		}
-		detail = strings.Join(diagnostics, "; ") + `; select the project environment with --suite "<venv>/bin/python -m pytest ..."`
+		detail = strings.Join(diagnostics, "; ")
+		if python {
+			detail += `; select the project environment with --suite "<venv>/bin/python -m pytest ..."`
+		}
 	}
 	return NoOutcome(fmt.Sprintf("the changed tests could not be run test by test with %q: %s", suite, detail))
 }
