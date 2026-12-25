@@ -22,18 +22,59 @@ func judgeBesideIgnored(rep RedCheckReport, head, root string, files, covered, i
 	}
 	keepTracked(&with, root, out, covered, ignored)
 	unsettled := len(with.Uncollected) + len(with.NewCode)
-	if err == nil && unsettled == 0 {
+	shared := sharedNames(with, root, out, covered, ignored)
+	if err == nil && unsettled == 0 && len(shared) == 0 {
 		return with, before, after, out, nil
 	}
 	alone, b, a, o, aloneErr := judgeFiles(rep, head, root, without(files, ignored), covered, suite, runner, timeout)
 	if aloneErr != nil {
+		settleShared(&with, RedCheckReport{}, root, out, covered, ignored, shared)
 		return with, before, after, out, err
 	}
 	better := len(alone.NewCode) < len(with.NewCode) || len(alone.NewCode) == len(with.NewCode) && len(alone.Uncollected) < len(with.Uncollected)
 	if err != nil || better {
 		return alone, b, a, o, nil
 	}
+	settleShared(&with, alone, root, out, covered, ignored, shared)
 	return with, before, after, out, nil
+}
+
+// sharedNames are the judged names an ignored file may hold too: runners merge two tests of one name into one
+// outcome, so that outcome does not say whose it is.
+func sharedNames(rep RedCheckReport, root, out string, covered, ignored []string) []string {
+	return slices.DeleteFunc(slices.Concat(rep.Red, rep.PinsNothing), func(name string) bool {
+		return len(claimants(root, out, covered, ignored, name)) == 0
+	})
+}
+
+// claimants are the ignored files that may hold a test of that name. A name built at run time is only guessed at
+// where the runner names no file for it.
+func claimants(root, out string, covered, ignored []string, name string) []string {
+	owners := attributedTo(root, out, slices.Concat(covered, ignored), name)
+	return slices.DeleteFunc(slices.Clone(ignored), func(file string) bool {
+		return !slices.Contains(owners, file) && !declaresTest(root, file, name) && (len(owners) > 0 || !buildsNames(root, file, name))
+	})
+}
+
+// settleShared gives each shared name the verdict it has without the ignored files, and none when that run has none.
+func settleShared(rep *RedCheckReport, alone RedCheckReport, root, out string, covered, ignored, shared []string) {
+	for _, name := range shared {
+		is := func(n string) bool { return n == name }
+		rep.Red, rep.PinsNothing = slices.DeleteFunc(rep.Red, is), slices.DeleteFunc(rep.PinsNothing, is)
+		switch {
+		case slices.Contains(alone.Red, name):
+			rep.Red = uniqueSorted(append(rep.Red, name))
+		case slices.Contains(alone.PinsNothing, name):
+			rep.PinsNothing = uniqueSorted(append(rep.PinsNothing, name))
+		default:
+			file := covered[0]
+			if i := slices.IndexFunc(covered, func(f string) bool { return declaresTest(root, f, name) }); i >= 0 {
+				file = covered[i]
+			}
+			rep.Uncollected = append(rep.Uncollected, Uncollected{File: file, Reason: "`" + name + "` may also be a test of " +
+				strings.Join(claimants(root, out, covered, ignored, name), ", ") + ", ignored by git, and the run cannot tell them apart"})
+		}
+	}
 }
 
 // keepTracked takes out of a report what belongs to the ignored files.

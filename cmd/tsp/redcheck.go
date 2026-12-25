@@ -103,6 +103,9 @@ func runRedcheck(args []string) int {
 		}
 		fmt.Println("nothing was judged, so no defect is pinned.")
 		return 2
+	case len(rep.TestFiles) == 0:
+		fmt.Println("no changed test file was judged, so no defect is pinned.")
+		return 1
 	case len(rep.Red) == 0 && len(rep.PinsNothing) == 0:
 		fmt.Println("no new test was found in the changed files, so no defect is pinned.")
 		return 1
@@ -122,7 +125,7 @@ func redcheckCode(rep bench.RedCheckReport, recordable int) int {
 	switch {
 	case recordable > 0:
 		return 0
-	case rep.NothingRan, len(rep.NewCode) == 0 && len(rep.Uncollected) > 0 && !slices.ContainsFunc(rep.TestFiles, func(file string) bool {
+	case rep.NothingRan, len(rep.NewCode) == 0 && len(rep.Uncollected) > rep.Unselected && !slices.ContainsFunc(rep.TestFiles, func(file string) bool {
 		return !slices.ContainsFunc(rep.Uncollected, func(u bench.Uncollected) bool { return u.File == file })
 	}):
 		return 2

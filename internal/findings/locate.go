@@ -81,6 +81,29 @@ func locate(root, name string, files []string) (string, string, string) {
 	return "", "", ""
 }
 
+// unwritten says what keeps a name a runner reported from having a body to pin, where its shape shows it.
+func unwritten(root, name, suite string, files []string) string {
+	if file, rest, ok := strings.Cut(name, "::"); ok && strings.HasSuffix(file, ".py") {
+		parts := strings.Split(rest, "::")
+		if len(parts) < 2 {
+			return ""
+		}
+		test, _, _ := strings.Cut(parts[len(parts)-1], "[")
+		return fmt.Sprintf(" (no `def %s` is written in class %s of %s: a test inherited from a base class, or made at run time, cannot be recorded)", test, parts[len(parts)-2], file)
+	}
+	if !strings.HasPrefix(suite, "cargo ") {
+		return ""
+	}
+	test := name[strings.LastIndex(name, ":")+1:]
+	declared := regexp.MustCompile(`\bfn\s+` + regexp.QuoteMeta(test) + `\b`)
+	for _, file := range files {
+		if body, err := os.ReadFile(filepath.Join(root, file)); err == nil && declared.Match(body) {
+			return ""
+		}
+	}
+	return fmt.Sprintf(" (no `fn %s` is written in a changed test file: a test made by a macro, or declared elsewhere, cannot be recorded)", test)
+}
+
 // relocate finds a recorded test wherever it lives now. want, when set, is the body a match must have: a test that
 // carries the same name in another file is a different test, so a verdict is never moved onto it.
 func relocate(root string, f Finding, want string) (string, string, string) {

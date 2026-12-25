@@ -477,12 +477,16 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 		fmt.Fprintf(&out, "%s recorded %s %s\n", f.ID, f.File, f.Test)
 	}
 	for _, name := range unplaceable {
-		fmt.Fprintf(&unjudged, "unjudged %s: no test of that name is in %s\n", name, top)
+		fmt.Fprintf(&unjudged, "unjudged %s: no test of that name is in %s%s\n", name, top, unwritten(top, name, rep.Suite, rep.TestFiles))
 	}
 	// No witness could be placed: the round is refused before anything is saved, and the first unplaceable
 	// name says why, as before.
 	if out.Len() == 0 && len(unplaceable) > 0 {
-		return failure(fmt.Errorf("cannot judge %s: no test of that name is in %s, so the round would pin a witness no review could read", unplaceable[0], top))
+		others := ""
+		for _, name := range unplaceable[1:] {
+			others += fmt.Sprintf("\nunjudged %s: no test of that name is in %s%s", name, top, unwritten(top, name, rep.Suite, rep.TestFiles))
+		}
+		return failure(fmt.Errorf("cannot judge %s: no test of that name is in %s%s, so the round would pin a witness no review could read%s", unplaceable[0], top, unwritten(top, unplaceable[0], rep.Suite, rep.TestFiles), others))
 	}
 	if endedOn(r.Loop, start) {
 		r.Loop.Closed = false
