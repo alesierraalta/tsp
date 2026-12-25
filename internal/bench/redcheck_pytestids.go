@@ -40,7 +40,8 @@ func namePytestFiles(dir string, argv []string, out string) string {
 	return strings.Join(lines, "\n")
 }
 
-// pytestOwner is the only file argument that defines test, "Class::method" or "function[case]".
+// pytestOwner is the file of test, "Class::method" or "function[case]", when that is certain: one argument
+// defines it and no other could hold it, by naming it (an import, an assignment) or by importing everything.
 func pytestOwner(dir string, args []string, test string) string {
 	test, _, _ = strings.Cut(test, "[")
 	parts := strings.Split(test, "::")
@@ -48,16 +49,17 @@ func pytestOwner(dir string, args []string, test string) string {
 	if len(parts) > 1 {
 		patterns = []string{`(?m)^class\s+` + regexp.QuoteMeta(parts[0]) + `\b`, `(?m)^\s+(?:async\s+)?def\s+` + regexp.QuoteMeta(parts[len(parts)-1]) + `\b`}
 	}
+	mention := regexp.MustCompile(`\b` + regexp.QuoteMeta(parts[0]) + `\b|(?m)^\s*from\s+\S+\s+import\s+\*`)
 	owner := ""
 	for _, arg := range args {
 		if !strings.HasSuffix(arg, ".py") {
 			continue
 		}
 		body, err := os.ReadFile(filepath.Join(dir, arg))
-		if err != nil || !allMatch(patterns, body) {
+		if err != nil || !mention.Match(body) {
 			continue
 		}
-		if owner != "" {
+		if owner != "" || !allMatch(patterns, body) {
 			return ""
 		}
 		owner = filepath.ToSlash(arg)

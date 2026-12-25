@@ -6,8 +6,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // judgeBesideIgnored judges the tracked tests with the ignored files where they lie, as they may hold what those
@@ -99,7 +101,8 @@ func attributedTo(root, out string, files []string, name string) (owners []strin
 }
 
 var (
-	jsTestTitle = regexp.MustCompile("(?:^|[^.\\w$])(?:it|test|describe|suite|specify)(?:\\.[\\w$]+)*\\s*\\(\\s*['\"`]([^'\"`\\n$]+)['\"`]\\s*[,)]")
+	// jsTestTitle captures a title written out whole, whichever quote holds it; a template that interpolates is not one.
+	jsTestTitle = regexp.MustCompile("(?:^|[^.\\w$])(?:it|test|describe|suite|specify)(?:\\.[\\w$]+)*\\s*\\(\\s*(?:'((?:\\\\.|[^'\\\\\\n])*)'|\"((?:\\\\.|[^\"\\\\\\n])*)\"|`((?:\\\\.|[^`\\\\$]|\\$[^{`])*)`)\\s*[,)]")
 	jsBuiltName = regexp.MustCompile("(?:^|[^.\\w$])(?:it|test|describe|suite|specify)(?:\\.[\\w$]+)*\\s*\\(\\s*(?:`[^`]*\\$\\{|['\"][^'\"\\n]*['\"]\\s*\\+|[A-Za-z_$])")
 )
 
@@ -129,10 +132,41 @@ func declaresTest(root, file, name string) bool {
 	if sameFilePath(name, file) {
 		return true
 	}
-	return slices.ContainsFunc(jsTestTitle.FindAllSubmatch(body, -1), func(m [][]byte) bool {
-		title := string(m[1])
-		return name == title || strings.HasSuffix(name, " "+title) || strings.HasSuffix(name, "/"+title)
+	var titles []string
+	for _, m := range jsTestTitle.FindAllSubmatch(body, -1) {
+		titles = append(titles, jsUnescape(string(m[1])+string(m[2])+string(m[3])))
+	}
+	// node joins nested titles with "/" and jest with a space; either way every part is one whole title.
+	return composedOf(name, titles, "/") || composedOf(name, titles, " ")
+}
+
+func composedOf(name string, titles []string, separator string) bool {
+	return slices.ContainsFunc(titles, func(title string) bool {
+		rest, ok := strings.CutPrefix(name, title+separator)
+		return name == title || ok && composedOf(rest, titles, separator)
 	})
+}
+
+// jsUnescape decodes a string literal's escapes; one Go does not know stands for the character itself.
+func jsUnescape(literal string) string {
+	var decoded strings.Builder
+	for literal != "" {
+		char, _, rest, err := strconv.UnquoteChar(literal, 0)
+		if err != nil {
+			if literal[0] == '\\' && len(literal) > 1 {
+				literal = literal[1:]
+			}
+			char, rest = rune(literal[0]), literal[1:]
+			if char >= utf8.RuneSelf {
+				var size int
+				char, size = utf8.DecodeRuneInString(literal)
+				rest = literal[size:]
+			}
+		}
+		decoded.WriteRune(char)
+		literal = rest
+	}
+	return decoded.String()
 }
 
 // buildsNames reports whether file can make a test whose name its source does not spell out.

@@ -111,3 +111,65 @@ func TestAWitnessThatNeedsAnIgnoredHelperIsRecorded(t *testing.T) {
 		t.Fatalf("record: %d %q", code, out)
 	}
 }
+
+// Names are compared decoded and whole: an ignored test keeps its own name, whatever characters it holds.
+func TestAnIgnoredNodeTestNeverRefusesTheRoundWhateverItsName(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node is not on PATH")
+	}
+	for label, c := range map[string]struct{ tracked, private string }{
+		"quote":  {"ok", `'returns "x" twice'`},
+		"dollar": {"ok", `'costs $5'`},
+		"escape": {"ok", `'it\'s here'`},
+		"suffix": {"input", `'rejects bad input'`},
+	} {
+		for _, suite := range []string{"", "node --test"} {
+			t.Run(label+" "+suite, func(t *testing.T) {
+				d := repo(t)
+				put(t, d, "package.json", "{\"type\":\"module\"}\n")
+				put(t, d, ".gitignore", "priv.test.mjs\n")
+				command(t, d, "git", "add", ".")
+				command(t, d, "git", "commit", "-qm", "node")
+				put(t, d, "a.test.mjs", "import {test} from 'node:test'; test('"+c.tracked+"', () => {})\n")
+				put(t, d, "priv.test.mjs", "import {test} from 'node:test'; test("+c.private+", () => { throw new Error() })\n")
+				out, code := recordSuite(t, d, suite)
+				if code != 1 || strings.Contains(out, "cannot judge") || !strings.Contains(out, "priv.test.mjs") {
+					t.Fatalf("record: %d %q", code, out)
+				}
+				rep, err := bench.RedCheckAt(d, suite, "HEAD~1", wait)
+				if err != nil || len(rep.Red) != 0 {
+					t.Fatalf("redcheck red = %v, %v", rep.Red, err)
+				}
+			})
+		}
+	}
+}
+
+// pytest names a file outside its rootdir by the rootdir; when another file could be its owner, none is chosen.
+func TestAnOutcomeWithAnUncertainPythonFileIsNotRecorded(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 is not on PATH")
+	}
+	d := repo(t)
+	site := t.TempDir()
+	put(t, site, "pytest.py", `import os, sys
+if os.path.exists("test_a.py"):
+    print("FAILED sub::test_x")
+    print("PASSED sub/test_s.py::test_s")
+    sys.exit(1)
+sys.exit(5)
+`)
+	t.Setenv("PYTHONPATH", site)
+	t.Setenv("PYTHONDONTWRITEBYTECODE", "1")
+	put(t, d, "sub/pytest.ini", "[pytest]\n")
+	put(t, d, "cases.py", "def test_x():\n    assert False\n")
+	command(t, d, "git", "add", ".")
+	command(t, d, "git", "commit", "-qm", "python")
+	put(t, d, "test_a.py", "from cases import test_x\n")
+	put(t, d, "test_b.py", "def test_x():\n    pass\n")
+	put(t, d, "sub/test_s.py", "def test_s():\n    pass\n")
+	out, code := recordSuite(t, d, "")
+	if code != 2 || strings.Contains(out, "test_b.py::test_x") {
+		t.Fatalf("record: %d %q", code, out)
+	}
+}
