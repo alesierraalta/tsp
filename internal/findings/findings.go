@@ -362,6 +362,14 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 	for _, file := range rep.Uncollected {
 		fmt.Fprintf(&diagnostics, "could not collect: %s (%s)\n", file.File, file.Reason)
 	}
+	// A file the build leaves out is not one the caller narrowed away: it is named even so.
+	if suite != "" {
+		for _, file := range bench.LeftOutByBuild(top, rep.TestFiles, suite) {
+			if !slices.ContainsFunc(rep.Uncollected, func(u bench.Uncollected) bool { return u.File == file.File }) {
+				fmt.Fprintf(&diagnostics, "could not collect: %s (%s)\n", file.File, file.Reason)
+			}
+		}
+	}
 	// Even a round that pins nothing is booked: the loop converges on a round that attacked the current code
 	// and found nothing, so that round has to be on record.
 	if dirty, e := dirtyTree(top); e != nil {

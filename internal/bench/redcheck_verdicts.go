@@ -47,6 +47,9 @@ func (r RedCheckReport) Unjudged() error {
 	if !r.NothingRan {
 		return nil
 	}
+	if r.Hidden != "" {
+		return NoOutcome(r.Hidden)
+	}
 	reasons := make([]string, len(r.Uncollected))
 	for i, u := range r.Uncollected {
 		reasons[i] = u.File + " (" + u.Reason + ")"

@@ -93,6 +93,9 @@ func runRedcheck(args []string) int {
 	}
 	switch {
 	case code == 2:
+		if rep.Hidden != "" {
+			fmt.Println(rep.Hidden)
+		}
 		fmt.Println("nothing was judged, so no defect is pinned.")
 		return 2
 	case len(rep.Red) == 0 && len(rep.PinsNothing) == 0:
