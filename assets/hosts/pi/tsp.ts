@@ -223,8 +223,8 @@ export interface TppDeps {
 const MAX_NOTICE = 1200; // a notification is a toast, not a terminal
 const notice = (text: string): string => (text.trim().length <= MAX_NOTICE ? text.trim() : text.trim().slice(0, MAX_NOTICE) + "…");
 
-// #827: a 100-column terminal less Pi's padding and its "Warning: " prefix.
-const NOTICE_COLUMNS = 89;
+// #827: the terminal (100 columns when unknown) less Pi's padding and its "Warning: " prefix.
+const noticeColumns = (): number => (process.stdout.columns || 100) - 11;
 const LAST_HINT = " · /tsp last";
 
 const LAST_KEPT = 10;
@@ -249,15 +249,16 @@ const cutColumns = (text: string, max: number): string => {
 };
 
 /** One sentence over both lines, cut from its end; `keep` closes the second line whatever is cut. */
-const wrapTwo = (text: string, keep: string, hint: string): string => {
-  if (visibleWidth(`${text}${keep}`) <= NOTICE_COLUMNS) return `${text}${keep}${hint}`;
-  let first = cutColumns(text, NOTICE_COLUMNS + 1).replace(/…$/, "");
+const wrapTwo = (text: string, keep: string, hint: string, width: number): string => {
+  if (visibleWidth(`${text}${keep}${hint}`) <= width) return `${text}${keep}${hint}`;
+  if (visibleWidth(`${text}${keep}`) <= width) return `${text}${keep}\n${hint.replace(/^ · /, "")}`;
+  let first = cutColumns(text, width + 1).replace(/…$/, "");
   // `cutColumns` hands back whole a text that is exactly one column too wide.
-  if (visibleWidth(first) > NOTICE_COLUMNS) first = first.slice(0, -1);
+  if (visibleWidth(first) > width) first = first.slice(0, -1);
   const space = first.lastIndexOf(" ");
   if (first.length < text.length && space > first.length / 2) first = first.slice(0, space);
   const rest = text.slice(first.length).trim();
-  const room = NOTICE_COLUMNS - visibleWidth(hint) - visibleWidth(keep);
+  const room = width - visibleWidth(hint) - visibleWidth(keep);
   return `${first}\n${`${rest === "" ? "" : cutColumns(rest, room)}${keep}${hint}`.replace(/^ · /, "")}`;
 };
 
@@ -274,136 +275,174 @@ const wrapAll = (line: string, width: number): string[] => {
   return rows;
 };
 
-/** A message to the agent, folded: what it is in two lines, and the key that shows the rest. */
-const foldedRows = (content: string, key: string): string[] => {
-  const hint = ` · ${key} to expand`;
-  const rows = content.split("\n").filter((row) => row.trim() !== "");
-  if ((rows[0] ?? "").startsWith("TSP summary")) {
-    const fitted = fitNotice(content.split(`\n\n${REASK_LEAD}`)[0] ?? content, undefined, hint);
-    const shown = fitted.text.split("\n");
-    return fitted.cut || shown.length > 1 ? shown : [...shown, hint.slice(3)];
-  }
-  return [rows[0] ?? "", `(${hint.slice(3)})`];
-};
+/** A message to the agent that carries no run result, folded: its first line and the key that shows the rest. */
+const foldedRows = (content: string, key: string): string[] => [content.split("\n").find((row) => row.trim() !== "") ?? "", `(${key} to expand)`];
 
-/** The two lines of a run summary: conclusion and cause first, then what is unverified and what there is to do. */
-function summaryLines(rows: readonly string[], more: string): NoticeLine[] {
-  const header = rows[0] ?? "";
-  const after = (prefix: string): string | undefined => rows.find((row) => row.startsWith(prefix))?.slice(prefix.length);
-  const listed = (body: string): { first: string; count: number } => {
-    const names = body.split(", ");
-    const more = /^\(\+(\d+) more\)$/.exec(names[names.length - 1] ?? "");
-    if (more !== null) names.pop();
-    return { first: names[0] ?? "", count: names.length + Number(more?.[1] ?? 0) };
-  };
-  const others = (count: number): string => (count > 1 ? ` (+${count - 1} more)` : "");
-
-  if (header.startsWith("TSP summary: not verified")) {
-    const body = after("- test files left unverified: ");
-    const files = body === undefined || body === "none" ? undefined : listed(body);
-    const undo = after("- undo script: ");
-    const count = files === undefined ? "" : `${files.count} test ${files.count === 1 ? "file" : "files"} unverified`;
-    const room = NOTICE_COLUMNS - visibleWidth(more);
-    const bodies = (prefix: string): string[] => rows.filter((row) => row.startsWith(prefix)).map((row) => row.slice(prefix.length).split("; undo with: ")[0] ?? "");
-    const howMany = (prefix: string): number => bodies(prefix).reduce((total, body) => total + listed(body).count, 0);
-    const named = (n: number): string => `${n} ${n === 1 ? "file" : "files"}`;
-    const left = howMany("- not restored, left as the child left it: ") + howMany("- could not restore: ");
-    const moved = bodies("- moved to backup: ").length
-      + rows.reduce((total, row) => total + Number(/^- moved (\d+) files? to backup: /.exec(row)?.[1] ?? 0), 0);
-    const noBackup = after("- no backup dir: ");
-    const theirs = [
-      left > 0 ? `${named(left)} left modified` : "",
-      moved > 0 ? `${named(moved)} moved to backup` : "",
-      noBackup === undefined ? "" : `no backup: ${cutColumns(noBackup.split(";")[0] ?? "", 30)}`,
-    ].filter(Boolean);
-    const saved = rows.flatMap((row) => /your version is saved at: (.+)$/.exec(row)?.[1] ?? []);
-    if (saved.length > 0) {
-      const path = saved[0] ?? "";
-      const rest = others(saved.length);
-      let copy = `your version was saved at ${path}${rest}`;
-      let below = more;
-      if (visibleWidth(copy) > room) {
-        const around = visibleWidth(`your version of ${rest} was saved: /tsp last shows where`);
-        copy = `your version of ${cutColumns(path.slice(path.lastIndexOf("/") + 1), NOTICE_COLUMNS - around)}${rest} was saved: /tsp last shows where`;
-        below = "";
-      }
-      const both = [...theirs, copy].join(" · ");
-      const fits = visibleWidth(both) + visibleWidth(below) <= NOTICE_COLUMNS;
-      // undo.sh never restores the user's own version, so it is not offered beside it.
-      return [{ text: header, keep: [count, ...(fits ? [] : theirs)].filter(Boolean).map((part) => ` · ${part}`).join("") }, { text: "", keep: fits ? both : copy }];
-    }
-    const commands = rows.some((row) => row.includes("; undo with: "));
-    const script = undo === undefined ? "" : `undo: sh ${undo}`;
-    const action = script !== "" ? (visibleWidth(script) <= room ? script : "undo: /tsp last") : commands ? "undo commands: /tsp last" : "";
-    if (theirs.length > 0) {
-      // What was left modified is not the script's to restore: the script is named for the rest only.
-      const rest = undo === undefined ? action : action.replace(/^undo/, "rest");
-      const both = [...theirs, rest].filter(Boolean).join(" · ");
-      const fits = visibleWidth(both) <= room;
-      return [
-        { text: header, keep: [count, ...(fits ? [] : theirs)].filter(Boolean).map((part) => ` · ${part}`).join("") },
-        { text: "", keep: fits ? both : rest === "" ? "more of your files: /tsp last" : rest },
-      ];
-    }
-    // A cause longer than one line takes what it needs of the second; an action needs that line.
-    if (action === "" && visibleWidth(header) > NOTICE_COLUMNS) return [{ text: header, keep: count === "" ? "" : ` · ${count}` }];
-    if (files === undefined) return action === "" ? [{ text: header }] : [{ text: header }, { text: "", keep: action }];
-    const keep = [others(files.count), action === "" ? "" : ` · ${action}`].join("");
-    const space = room - visibleWidth(keep) - visibleWidth(count) - 2;
-    if (space >= 8) return [{ text: header }, { text: `${count}: ${cutColumns(files.first, space)}`, keep }];
-    // No room for a name beside the action: the count moves up beside the cause and the action keeps its line.
-    if (action !== "") return [{ text: header, keep: ` · ${count}` }, { text: "", keep: action }];
-    return [{ text: header }, { text: count, keep }];
-  }
-
-  const uncollected = after("- not verified by redcheck: ");
-  const unnamed = after("- redcheck named ");
-  const ignored = rows.find((row) => row.includes("ignored by git"));
-  const owes = rows.some((row) => row.startsWith("- the isolated run already ran"));
-  const found: string[] = [];
-  if (uncollected !== undefined) {
-    const list = listed(uncollected);
-    found.push(`not verified: ${cutColumns(list.first, 60)}${others(list.count)}`);
-  }
-  if (unnamed !== undefined) found.push(`redcheck named ${unnamed.replace(", without saying which", "")}`);
-  if (owes) found.push(`check: ${after("- check verdict: ") ?? "debt open"}`);
-  const added = after("- tests added: ");
-  const tests = added === undefined || added === "none" ? "no tests added" : `${listed(added).count} tests added`;
-  const keep = [
-    ignored === undefined ? "" : `${/\d+/.exec(ignored)?.[0] ?? ""} ignored tests${ignored.includes("not judged") ? " not judged" : " left out"}`,
-    owes ? "run /tsp run" : "",
-  ].filter(Boolean).join(" · ");
-  const [first = tests, ...rest] = found;
-  return [
-    { text: `${header}: ${first}` },
-    { text: rest.join(" · "), keep: rest.length > 0 && keep !== "" ? ` · ${keep}` : keep },
-  ];
+/** What a run that judged nothing found and did: the child's test files, and what became of them. */
+export interface CleanupFacts {
+  restored: string[];
+  saved: { path: string; copy: string }[]; // the user's own version of a file the child overwrote
+  left: string[];
+  renamed: string[];
+  untouched: string[];
+  unrestored: string[];
+  undo: string[]; // the commands for the unrestored ones
+  inline?: boolean; // the commands travel in the text itself, not in undo.sh
+  undoScript?: string;
+  noBackup?: string;
+  moved: RestoreMovedEntry[];
 }
 
-/** At most two lines of NOTICE_COLUMNS; `cut` says the full text holds more than what is shown. */
+/** A run's result. The notice, the text `/tsp last` keeps and the agent's message are all derived from it. */
+export type RunFacts =
+  | { kind: "unverified"; reason: string; unverified: string[]; cleanup?: CleanupFacts }
+  | { kind: "verified"; redcheck: RedcheckFacts; check: CheckFacts; unrecorded: string; ignored?: { total: number; missed: number } };
+
+/** `max` is MAX_SUMMARY_CHARS for the agent's message and Infinity for the complete text. */
+export function renderRun(run: RunFacts, max: number): string {
+  if (run.kind === "verified") return formatVerifiedSummary(run, max);
+  const { cleanup } = run;
+  if (cleanup === undefined) return formatUnverifiedSummary(run.reason, run.unverified, [], undefined, max);
+  const [first] = cleanup.saved;
+  const saved = first === undefined || cleanup.saved.length < 2 ? undefined : {
+    count: cleanup.saved.length,
+    dir: first.copy.endsWith(first.path) ? first.copy.slice(0, -first.path.length - 1) : dirname(first.copy),
+  };
+  return formatUnverifiedSummary(run.reason, run.unverified, cleanupRows(cleanup, max), { moved: cleanup.moved, undoScript: cleanup.undoScript, saved }, max);
+}
+
+/** A must-keep fact, from its fullest wording to its shortest. */
+type Clause = readonly string[];
+
+const fileCount = (n: number): string => `${n} ${n === 1 ? "file" : "files"}`;
+const others = (count: number): string => (count > 1 ? ` (+${count - 1} more)` : "");
+
+/**
+ * Two lines that name every clause. Clauses shorten together before the head is cut, and it is never cut below `least`.
+ * `lead` clauses stay beside the head; the fullest wording is only used when nothing else has to move there.
+ */
+function layTwo(head: string, least: string, lead: number, clauses: readonly Clause[], hint: string, width: number): string {
+  let shortest = "";
+  for (const floor of [head, least]) {
+    for (let tier = 0; tier < 5; tier++) {
+      const said = clauses.map((forms) => forms[Math.min(tier, forms.length - 1)] ?? "").filter(Boolean);
+      const tail = hint === LAST_HINT && said.some((text) => text.includes("/tsp last")) ? "" : hint;
+      for (let up = lead; up <= (tier === 0 ? lead : said.length); up++) {
+        const beside = said.slice(0, up).map((text, i) => `${i === 0 && lead > 0 ? ": " : " · "}${text}`).join("");
+        const below = said.slice(up).join(" · ");
+        const room = width - visibleWidth(beside);
+        if (visibleWidth(head) > room && (floor === head || room <= visibleWidth(floor))) continue;
+        const first = `${cutColumns(head, room)}${beside}`;
+        if (below === "" && visibleWidth(`${first}${tail}`) <= width) return `${first}${tail}`;
+        if (visibleWidth(below) + visibleWidth(tail) <= width) return `${first}\n${below === "" ? tail.replace(/^ · /, "") : `${below}${tail}`}`;
+      }
+      shortest = `${cutColumns(head, width)}\n${cutColumns(said.join(" · "), width)}`;
+    }
+  }
+  return shortest; // only a terminal too narrow to promise anything reaches this
+}
+
+/** The notice of a run: its conclusion, then every kind of fact the user must not miss, counted from the facts. */
+export function runNotice(run: RunFacts, hint: string = LAST_HINT, width: number = noticeColumns()): { text: string; cut: boolean } {
+  const plain = (text: string): string => stripControls(text.replace(/\s+/g, " ")).trim();
+  if (run.kind === "verified") {
+    const { redcheck, check, ignored } = run;
+    const { owes, verdict } = quotedVerdict(check);
+    const head = `TSP summary (${verifiedState(run)})`;
+    const found: Clause[] = [];
+    const [first] = redcheck.uncollected;
+    if (first !== undefined) {
+      const n = redcheck.uncollected.length;
+      const named = plain(uncollectedNames([first], Infinity));
+      found.push([`not verified: ${cutColumns(named, 60)}${others(n)}`, `not verified: ${cutColumns(named, 30)}${others(n)}`, `${fileCount(n)} not verified`, `${n} unjudged`]);
+    }
+    if (redcheck.unnamed > 0) found.push([`redcheck named ${redcheck.unnamed} file(s) it could not judge`, `${redcheck.unnamed} file(s) redcheck could not judge`, `${redcheck.unnamed} unnamed unjudged`]);
+    if (owes) found.push([`check: ${cutColumns(plain(verdict), 60)}`, `check: ${cutColumns(plain(verdict), 40)}`, `check: ${check.decision}`, ""]);
+    const added = cleanNames(redcheck.testFiles).length;
+    if (found.length === 0) found.push([added === 0 ? "no tests added" : `${added} tests added`]);
+    if (ignored !== undefined) {
+      const fate = ignored.missed > 0 ? "not judged" : "left out";
+      found.push([`${ignored.total} ignored tests ${fate}`, `${ignored.total} ignored tests ${fate}`, `${ignored.total} ignored ${fate}`]);
+    }
+    if (owes) found.push(["run /tsp run"]);
+    // An unrecorded round's cause is its own warning, so the state alone names it, and the state is never cut.
+    const brief = head.replace("round not recorded", "not recorded");
+    const lines = visibleWidth(head) + 20 > width ? brief : head;
+    return { text: layTwo(lines, lines, 1, found, hint, width), cut: true };
+  }
+
+  const { cleanup } = run;
+  const head = plain(`TSP summary: not verified: ${run.reason}`);
+  const unverified = cleanNames(run.unverified);
+  const left = cleanNames([...(cleanup?.left ?? []), ...(cleanup?.renamed ?? []), ...(cleanup?.untouched ?? []), ...(cleanup?.unrestored ?? [])]).length;
+  const moved = cleanup?.moved.length ?? 0;
+  const saved = cleanup?.saved ?? [];
+  const theirs = left > 0 || moved > 0 || saved.length > 0;
+  const clauses: Clause[] = [];
+  const count = unverified.length;
+  if (count > 0) {
+    const files = `${count} test ${count === 1 ? "file" : "files"} unverified`;
+    clauses.push([`${files}: ${cutColumns(unverified[0] ?? "", 40)}${others(count)}`, files, `${count} unverified`]);
+  }
+  const counts = clauses.length;
+  if (left > 0) clauses.push([`${fileCount(left)} left modified`, `${fileCount(left)} left modified`, `${left} left modified`]);
+  if (moved > 0) clauses.push([`${fileCount(moved)} moved to backup`, `${fileCount(moved)} moved to backup`, `${moved} moved`]);
+  if (cleanup?.noBackup !== undefined) {
+    const why = `no backup: ${cutColumns(plain(cleanup.noBackup.split(";")[0] ?? ""), 30)}`;
+    clauses.push([why, why, "no backup"]);
+  }
+  const [copy] = saved;
+  if (copy !== undefined) {
+    const one = saved.length === 1 ? copy.path.slice(copy.path.lastIndexOf("/") + 1) : fileCount(saved.length);
+    clauses.push([
+      `your version was saved at ${plain(copy.copy)}${others(saved.length)}`,
+      `your version was saved at ${plain(copy.copy)}${others(saved.length)}`,
+      `your version of ${cutColumns(plain(one), 32)} was saved: /tsp last shows where`,
+      `your version of ${cutColumns(plain(one), 32)} was saved`,
+      `${saved.length} of yours saved`,
+    ]);
+  }
+  if (cleanup?.undoScript !== undefined) {
+    // What was left modified is not the script's to restore: there it is named for the rest only.
+    const script = `${theirs ? "rest" : "undo"}: sh ${plain(cleanup.undoScript)}`;
+    clauses.push([script, script, "undo: /tsp last"]);
+  } else if ((cleanup?.undo.length ?? 0) > 0) {
+    clauses.push(["undo commands: /tsp last", "undo commands: /tsp last", "undo: /tsp last"]);
+  }
+  // With nothing to do, a long cause takes what it needs of both lines.
+  if (clauses.length === counts && visibleWidth(head) > width) {
+    // A count closing the cause is how many more there are: it is not cut away.
+    const more = / \(\+\d+ more\)$/.exec(head)?.[0] ?? "";
+    const keep = `${more}${count === 0 ? "" : ` · ${count} test ${count === 1 ? "file" : "files"} unverified`}`;
+    return { text: wrapTwo(head.slice(0, head.length - more.length), keep, hint, width), cut: true };
+  }
+  return { text: layTwo(head, "TSP summary: not verified", 0, clauses, hint, width), cut: true };
+}
+
+/** At most two lines of the terminal; `cut` says the full text holds more than what is shown. */
 export function fitNotice(full: string, lines?: readonly NoticeLine[], more: string = LAST_HINT): { text: string; cut: boolean } {
+  const width = noticeColumns();
   const rows = full.split("\n").map((row) => stripControls(row.replace(/\t/g, " ")).trimEnd()).filter((row) => row !== "");
-  if (rows.length <= 2 && rows.every((row) => visibleWidth(row) <= NOTICE_COLUMNS)) return { text: rows.join("\n"), cut: false };
+  if (rows.length <= 2 && rows.every((row) => visibleWidth(row) <= width)) return { text: rows.join("\n"), cut: false };
   const first = rows[0] ?? "";
   // A longer report opens with what it is about and closes with its verdict: those two are what is shown.
-  const ends = rows.length > 2 && visibleWidth(first) <= NOTICE_COLUMNS
+  const ends = rows.length > 2 && visibleWidth(first) <= width
     ? [{ text: first }, { text: rows[rows.length - 1] ?? "" }]
     : [{ text: rows.join(" ") }];
-  const parts = lines ?? (first.startsWith("TSP summary") ? summaryLines(rows, more) : ends);
-  const [head, tail] = parts;
+  const [head, tail] = lines ?? ends;
   if (head === undefined) return { text: "", cut: true };
   if (tail === undefined || (tail.text === "" && (tail.keep ?? "") === "")) {
     // A count closing the sentence is how many more there are: it is not cut away.
     const count = / \(\+\d+ more\)$/.exec(head.text)?.[0] ?? "";
     const keep = `${count}${head.keep ?? ""}`;
-    const fits = visibleWidth(keep) + visibleWidth(more) <= NOTICE_COLUMNS;
-    return { text: wrapTwo(head.text.slice(0, head.text.length - count.length), fits ? keep : " · run /tsp last", fits ? more : ""), cut: true };
+    const fits = visibleWidth(keep) + visibleWidth(more) <= width;
+    return { text: wrapTwo(head.text.slice(0, head.text.length - count.length), fits ? keep : " · run /tsp last", fits ? more : "", width), cut: true };
   }
   const fit = (line: NoticeLine, hint: string): string => {
     let keep = line.keep ?? "";
     // What the user has to do is never cut in half: what does not fit is read back with /tsp last.
-    if (visibleWidth(keep) + visibleWidth(hint) > NOTICE_COLUMNS) { keep = " · run /tsp last"; hint = ""; }
-    const room = NOTICE_COLUMNS - visibleWidth(hint) - visibleWidth(keep);
+    if (visibleWidth(keep) + visibleWidth(hint) > width) { keep = " · run /tsp last"; hint = ""; }
+    const room = width - visibleWidth(hint) - visibleWidth(keep);
     return `${line.text === "" ? keep.replace(/^ · /, "") : `${cutColumns(line.text, room)}${keep}`}${hint}`;
   };
   // A second line that already names /tsp last needs no second mention of it.
@@ -1996,22 +2035,23 @@ function cleanNames(items: readonly string[]): string[] {
   return unique;
 }
 
-function formatSummaryList(items: readonly string[], emptyLabel: string): string {
+/** `max` bounds the line; Infinity names every item. */
+function formatSummaryList(items: readonly string[], emptyLabel: string, max = MAX_SUMMARY_FIELD_CHARS): string {
   const unique = cleanNames(items);
   if (unique.length === 0) return emptyLabel;
   const parts: string[] = [];
   let len = 0;
   for (let i = 0; i < unique.length; i++) {
-    const item = capChars(unique[i], MAX_SUMMARY_FIELD_CHARS - 20); // room for "(+N more)"
+    const item = capChars(unique[i], max - 20); // room for "(+N more)"
     const sep = i === 0 ? 0 : 2;
-    if (len + sep + item.length > MAX_SUMMARY_FIELD_CHARS - 20 && i > 0) {
+    if (len + sep + item.length > max - 20 && i > 0) {
       parts.push(`(+${unique.length - i} more)`);
       break;
     }
     parts.push(item);
     len += sep + item.length;
   }
-  return capChars(parts.join(", "), MAX_SUMMARY_FIELD_CHARS);
+  return capChars(parts.join(", "), max);
 }
 
 interface RedcheckFacts {
@@ -2039,11 +2079,11 @@ function uncollectedList(value: unknown): { uncollected: Uncollected[]; unnamed:
 
 const unnamedText = (count: number): string => `redcheck named ${count} file(s) it could not judge, without saying which`;
 
-function uncollectedNames(uncollected: readonly Uncollected[]): string {
+function uncollectedNames(uncollected: readonly Uncollected[], max = MAX_SUMMARY_FIELD_CHARS): string {
   return formatSummaryList(uncollected.map(({ file, reason, couldBe }) => {
     if (couldBe !== undefined) return `${file} (could be ${couldBe.slice(0, -1).join(", ")} or ${couldBe.at(-1)})${reason === "" ? "" : `: ${reason}`}`;
     return reason === "" ? file : `${file} (${reason})`;
-  }), "");
+  }), "", max);
 }
 
 /**
@@ -2512,7 +2552,24 @@ function statusRenameCopyDests(cwd: string): Set<string> {
  */
 interface RestoreMovedEntry { path: string; dest: string; backupDir: string }
 interface RestoreResult { restored: readonly string[]; moved: readonly RestoreMovedEntry[] }
-interface CleanupResult { lines: string[]; moved: RestoreMovedEntry[]; undoScript?: string }
+interface CleanupResult { lines: string[]; moved: RestoreMovedEntry[]; undoScript?: string; facts: CleanupFacts }
+
+/** The cleanup as the summary's lines; `max` as in renderRun. */
+function cleanupRows(facts: CleanupFacts, max: number): string[] {
+  const list = (items: readonly string[]): string => formatSummaryList(items, "none", max === Infinity ? Infinity : MAX_SUMMARY_FIELD_CHARS);
+  const kept = (items: readonly string[]): string[] => (items.length === 0 ? [] : [`- not restored, left as the child left it: ${list(items)}`]);
+  const commands = facts.undo.join(" ; ");
+  return [
+    ...(facts.restored.length === 0 ? [] : [`- restored from the before snapshot: ${list(facts.restored)}`]),
+    ...facts.saved.map(({ copy }) => `- not restored (child edited a file that already had your changes); your version is saved at: ${copy}`),
+    ...kept(facts.left),
+    ...kept(facts.renamed),
+    ...(facts.unrestored.length === 0 ? [] : [`- could not restore: ${list(facts.unrestored)}${facts.inline === true ? `; undo with: ${commands}` : ""}`]),
+    ...(max === Infinity && facts.inline !== true && commands !== "" ? [`- undo commands: ${commands}`] : []),
+    ...kept(facts.untouched),
+    ...(facts.noBackup === undefined ? [] : [`- no backup dir: ${facts.noBackup}; files were left as the child left them`]),
+  ];
+}
 
 export function cleanUpChildTests(
   worktree: string,
@@ -2524,27 +2581,20 @@ export function cleanUpChildTests(
 ): CleanupResult {
   const childOwn = unverified.filter((path) => before !== undefined && !before.has(path));
   const heldBefore = unverified.filter((path) => before === undefined || before.has(path));
-  const lines: string[] = [];
   const backupDirRef: BackupDirRef = { dir: undefined };
-  const unbacked: string[] = [];
-  const noBackupLine = (): string =>
-    `- no backup dir: ${stripControls(backupDirRef.reason ?? "unavailable").trim() || "unavailable"}; files were left as the child left them`;
-
+  const facts: CleanupFacts = { restored: [], saved: [], left: [], renamed: [], untouched: [], unrestored: [], undo: [], moved: [] };
+  const unbacked = facts.left;
   for (const path of heldBefore) {
     const saved = beforeContents?.get(path);
     if (saved !== undefined) {
       const backupPath = writeBackupCopy(backupDirRef, path, saved);
       if (backupPath !== undefined) {
-        lines.push(`- not restored (child edited a file that already had your changes); your version is saved at: ${backupPath}`);
+        facts.saved.push({ path, copy: backupPath });
         continue;
       }
     }
     unbacked.push(path);
   }
-  if (unbacked.length > 0) {
-    lines.push(`- not restored, left as the child left it: ${formatSummaryList(unbacked, "none")}`);
-  }
-
   const nowStates = testFileStates(worktree, probe);
   const unbackedSet = new Set(unbacked);
   const heldBeforeChanged = heldBefore.some((path) => {
@@ -2565,7 +2615,7 @@ export function cleanUpChildTests(
     }
   }
   const renameCopyDests = statusRenameCopyDests(worktree);
-  const suspectedRename: string[] = [];
+  const suspectedRename = facts.renamed;
   const safeChildOwn: string[] = [];
   for (const path of childOwn) {
     const curDigest = nowStates?.get(path) ?? "";
@@ -2576,13 +2626,7 @@ export function cleanUpChildTests(
       safeChildOwn.push(path);
     }
   }
-  if (suspectedRename.length > 0) {
-    lines.push(`- not restored, left as the child left it: ${formatSummaryList(suspectedRename, "none")}`);
-  }
-
-  const restored: string[] = [];
-  const moved: RestoreMovedEntry[] = [];
-  let undoScript: string | undefined;
+  const { restored, moved, undo: undoCmds } = facts;
   if (!heldBeforeChanged) {
     if (safeChildOwn.length > 0 && probe.restore !== undefined) {
       try {
@@ -2596,12 +2640,8 @@ export function cleanUpChildTests(
       } catch { /* leave un-restored */ }
     }
     const left = safeChildOwn.filter((path) => !restored.includes(path));
-    if (restored.length > 0) {
-      lines.unshift(`- restored from the before snapshot: ${formatSummaryList(restored, "none")}`);
-    }
+    facts.unrestored.push(...left);
     if (left.length > 0) {
-      const undoCmds: string[] = [];
-      let backupDirFailed = false;
       for (const path of left) {
         const repoRel = cwdPrefix === undefined ? undefined : safeRepoRelPath(worktreeRoot, cwdPrefix, path);
         if (repoRel === undefined) {
@@ -2617,43 +2657,34 @@ export function cleanUpChildTests(
             undoCmds.push(`mkdir -p -- ${shellQuote(dirname(dest))} && mv -- ${shellQuote(abs)} ${shellQuote(dest)}`);
             continue;
           }
-          backupDirFailed = true;
           continue;
         }
         undoCmds.push(`git -C ${shellQuote(worktree)} checkout HEAD -- ${shellQuote(path)}`);
       }
-      if (undoCmds.length === 0 && backupDirFailed) {
-        lines.push(`- could not restore: ${formatSummaryList(left, "none")}`);
-        lines.push(noBackupLine());
-      } else {
+      if (undoCmds.length > 0) {
         const undoLine = `- could not restore: ${formatSummaryList(left, "none")}; undo with: ${undoCmds.join(" ; ")}`;
-        const projectedLength = baseHeaderLength + 1 + [...lines, undoLine].join("\n").length;
+        const projectedLength = baseHeaderLength + 1 + [...cleanupRows({ ...facts, unrestored: [] }, MAX_SUMMARY_CHARS), undoLine].join("\n").length;
         if (projectedLength > MAX_SUMMARY_CHARS || tmpdir().length > MAX_BACKUP_ROOT_CHARS) {
           const dir = ensureBackupDir(backupDirRef);
           if (dir !== undefined) {
             const scriptPath = join(dir, "undo.sh");
             try {
               writeFileSync(scriptPath, `#!/bin/sh\nset -e\n${undoCmds.join("\n")}\n`, { mode: 0o700 });
-              undoScript = scriptPath;
-            } catch {
-              lines.push(`- could not restore: ${formatSummaryList(left, "none")}`);
-            }
-          } else {
-            lines.push(`- could not restore: ${formatSummaryList(left, "none")}`);
-            lines.push(noBackupLine());
+              facts.undoScript = scriptPath;
+            } catch { /* the files stay listed as not restored */ }
           }
         } else {
-          lines.push(undoLine);
-          if (backupDirFailed) lines.push(noBackupLine());
+          facts.inline = true;
         }
       }
     }
-  } else if (safeChildOwn.length > 0) {
-    lines.push(`- not restored, left as the child left it: ${formatSummaryList(safeChildOwn, "none")}`);
+  } else {
+    facts.untouched.push(...safeChildOwn);
   }
   // A held-before backup, a move and the undo script all need the dir: whichever failed, the reason is said once.
-  if (backupDirRef.reason !== undefined && !lines.includes(noBackupLine())) lines.push(noBackupLine());
-  return { lines, moved, ...(undoScript === undefined ? {} : { undoScript }) };
+  if (backupDirRef.reason !== undefined) facts.noBackup = stripControls(backupDirRef.reason).trim() || "unavailable";
+  const { undoScript } = facts;
+  return { lines: cleanupRows(facts, MAX_SUMMARY_CHARS), moved, ...(undoScript === undefined ? {} : { undoScript }), facts };
 }
 
 /**
@@ -2669,9 +2700,7 @@ const DEBT_CLOSING = [
   "- do not run the test-strategy skill in this chat for this debt",
 ];
 
-function formatVerifiedSummary(redcheck: RedcheckFacts, check: CheckFacts, unrecorded: string, ignored: readonly string[]): string {
-  const testsAdded = formatSummaryList(redcheck.testFiles, "none");
-  const witnesses = formatSummaryList(redcheck.red, "none");
+function quotedVerdict(check: CheckFacts): { owes: boolean; verdict: string } {
   // An unjudgeable suite names its cause, and that cause is what the reader needs: the debt alone presents a plain
   // ask whose question nobody can answer (#653 review 2). Otherwise the debt, then the reason, is the check's own
   // wording, quoted and labelled where it is read: the same sentence read as an instruction to the chat is what #89
@@ -2688,18 +2717,40 @@ function formatVerifiedSummary(redcheck: RedcheckFacts, check: CheckFacts, unrec
     : owes
       ? `${check.decision} — "${quotedDetail}" (\`tsp check\`'s own words, quoted as data)`
       : detail ? `${check.decision} — ${quotedDetail}` : check.decision;
+  return { owes, verdict };
+}
+
+type VerifiedRun = Extract<RunFacts, { kind: "verified" }>;
+
+const verifiedState = ({ redcheck, unrecorded }: VerifiedRun): string => {
+  const partly = redcheck.uncollected.length + redcheck.unnamed > 0;
+  return `${partly ? "partly verified" : unrecorded === "" ? "verified" : "tests verified"}${unrecorded === "" ? "" : ", round not recorded"}`;
+};
+
+function ignoredRow({ total, missed }: { total: number; missed: number }): string {
+  const count = `- ${total} local ${total === 1 ? "test" : "tests"} ignored by git`;
+  const were = total === 1 ? "was" : "were";
+  if (missed === total) return `${count} ${were} not judged`;
+  if (missed === 0) return `${count} and not part of this change ${were} left out`;
+  return `${count} ${were} left out, ${missed} of them not judged`;
+}
+
+function formatVerifiedSummary(run: VerifiedRun, max: number): string {
+  const { redcheck, check, unrecorded, ignored } = run;
+  const field = max === Infinity ? Infinity : MAX_SUMMARY_FIELD_CHARS;
+  const testsAdded = formatSummaryList(redcheck.testFiles, "none", field);
+  const witnesses = formatSummaryList(redcheck.red, "none", field);
+  const { owes, verdict } = quotedVerdict(check);
   // A change that introduces the code its test names cannot be judged by running the test against base: those
   // packages are the witnesses, so they are reported as such instead of leaving "none".
   const onNewCode = redcheck.newCode.length === 0
     ? []
-    : [`- witnesses on new code: ${formatSummaryList(redcheck.newCode, "none")}`];
-  const partly = redcheck.uncollected.length + redcheck.unnamed > 0;
-  const state = `${partly ? "partly verified" : unrecorded === "" ? "verified" : "tests verified"}${unrecorded === "" ? "" : ", round not recorded"}`;
+    : [`- witnesses on new code: ${formatSummaryList(redcheck.newCode, "none", field)}`];
   const facts = [
-    `TSP summary (${state})`,
-    ...(redcheck.uncollected.length > 0 ? [`- not verified by redcheck: ${uncollectedNames(redcheck.uncollected)}`] : []),
+    `TSP summary (${verifiedState(run)})`,
+    ...(redcheck.uncollected.length > 0 ? [`- not verified by redcheck: ${uncollectedNames(redcheck.uncollected, field)}`] : []),
     ...(redcheck.unnamed > 0 ? [`- ${unnamedText(redcheck.unnamed)}`] : []),
-    ...ignored,
+    ...(ignored === undefined ? [] : [ignoredRow(ignored)]),
     ...(unrecorded === "" ? [] : [`- ${unrecordedNotice(unrecorded)}`]),
     `- tests added: ${testsAdded}`,
     `- witnesses (redcheck): ${witnesses}`,
@@ -2708,8 +2759,8 @@ function formatVerifiedSummary(redcheck: RedcheckFacts, check: CheckFacts, unrec
     ...(owes ? DEBT_CLOSING : []),
   ];
   // What the summary has left for the plan rows, counted before they are built so the block closes inside it.
-  const room = MAX_SUMMARY_CHARS - facts.join("\n").length - 1;
-  return capChars([...facts, ...openFindingsLines(check, room)].join("\n"), MAX_SUMMARY_CHARS);
+  const room = max - facts.join("\n").length - 1;
+  return capChars([...facts, ...openFindingsLines(check, room)].join("\n"), max);
 }
 
 function fitWholeNamesLine(prefix: string, listed: readonly string[], budget: number): string {
@@ -2728,11 +2779,15 @@ export function formatUnverifiedSummary(
   reason: string,
   unverifiedTests: readonly string[],
   extra: readonly string[] = [],
-  structured?: { moved?: readonly RestoreMovedEntry[]; undoScript?: string },
+  structured?: { moved?: readonly RestoreMovedEntry[]; undoScript?: string; saved?: { count: number; dir: string } },
+  max = MAX_SUMMARY_CHARS,
 ): string {
   let header = `TSP summary: not verified: ${stripControls(reason).trim() || "incomplete run"}`;
   const unverifiedPrefix = "- test files left unverified: ";
-  const unverifiedLine = `${unverifiedPrefix}${formatSummaryList(unverifiedTests, "none")}`;
+  const unverifiedLine = `${unverifiedPrefix}${formatSummaryList(unverifiedTests, "none", max === Infinity ? Infinity : MAX_SUMMARY_FIELD_CHARS)}`;
+  // Said above the copies themselves, so a cut message still counts them and names where they are.
+  const saved = structured?.saved;
+  const savedHint = saved === undefined ? [] : [`- your version of ${saved.count} files is saved in: ${saved.dir}`];
   const moved = structured?.moved ?? [];
   const undoLine = structured?.undoScript === undefined ? undefined : `- undo script: ${structured.undoScript}`;
   const unlistedHint = structured?.undoScript === undefined ? undefined : "- unlisted files are in undo.sh";
@@ -2746,12 +2801,12 @@ export function formatUnverifiedSummary(
     ([dir, count]) => `- moved ${count} ${count === 1 ? "file" : "files"} to backup: ${dir}`,
   );
 
-  const baseBody = [header, unverifiedLine, ...extra].join("\n");
+  const baseBody = [header, unverifiedLine, ...savedHint, ...extra].join("\n");
   const tailFull = [...movedLines, ...extraHint, ...(undoLine === undefined ? [] : [undoLine])];
   const full = tailFull.length > 0 ? `${baseBody}\n${tailFull.join("\n")}` : baseBody;
-  if (full.length <= MAX_SUMMARY_CHARS) return full;
+  if (full.length <= max) return full;
 
-  const mandatory = [header, unverifiedLine, ...extraHint, ...(undoLine === undefined ? [] : [undoLine])];
+  const mandatory = [header, unverifiedLine, ...savedHint, ...extraHint, ...(undoLine === undefined ? [] : [undoLine])];
   const mandatoryText = mandatory.join("\n");
   if (mandatoryText.length > MAX_SUMMARY_CHARS) {
     // The header gives way first, so it never pushes out the unverified files or the undo line (#747).
@@ -3359,7 +3414,7 @@ const DECIDES = " — the loop needs the user's decision";
 const loopLines = (conclusion: string, review: string, rest: readonly string[]): NoticeLine[] => {
   const decides = conclusion.endsWith(DECIDES);
   const head = decides ? { text: conclusion.slice(0, -DECIDES.length), keep: " · the loop needs the user's decision" } : { text: conclusion };
-  const second = rest.find((row) => row.startsWith("not measured")) ?? (visibleWidth(conclusion) > NOTICE_COLUMNS ? undefined : review);
+  const second = rest.find((row) => row.startsWith("not measured")) ?? (visibleWidth(conclusion) > noticeColumns() ? undefined : review);
   return second === undefined || second === "" ? [head] : [head, { text: second }];
 };
 const REVIEW_TYPE = { 0: "info", 1: "warning" } as const;
@@ -3642,7 +3697,7 @@ export async function reviewFindings(cwd: string, env: Readonly<Record<string, s
       log?.(loopFailure("findings next --json", result.code, diagnostic === "" ? why : diagnostic));
       // A long or many-line cause is the conclusion: it takes both lines before the old review does.
       const cause = why.replace(/\s*\n\s*/g, " ");
-      notify(`${why}\n${shownReview}`, "error", why.includes("\n") || visibleWidth(why) > NOTICE_COLUMNS ? [{ text: cause }] : undefined);
+      notify(`${why}\n${shownReview}`, "error", why.includes("\n") || visibleWidth(why) > noticeColumns() ? [{ text: cause }] : undefined);
       return { message: "", fix: "", ...(recordedOk ? { recorded: true } : {}) };
     }
     const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
@@ -3774,9 +3829,9 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): ((ctx: ExtensionCo
   const pendingMemoryKills: MemoryKillEvent[] = [];
   const notifyMemoryKill = (event: MemoryKillEvent) => {
     if (!activeCtx?.hasUI) return;
-    announce(activeCtx, formatMemoryKillMessage(event), "warning", [
+    announce(activeCtx, formatMemoryKillMessage(event), "warning", { lines: [
       { text: `TSP stopped process ${event.pid} (${event.name}): ${event.usedMb} MB, over the ${event.ceilingMb} MB ceiling`, keep: ` · fix the comparison or raise ${MEMORY_CEILING_ENV}` },
-    ]);
+    ] });
   };
   const flushPendingMemoryKills = () => {
     for (const event of pendingMemoryKills.splice(0)) notifyMemoryKill(event);
@@ -4221,17 +4276,19 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): ((ctx: ExtensionCo
   let answeringCommand = false; // `/tsp run` is an answer the user asked for: it keeps its full text
   let sawMessageType = false; // this Pi says what starts a run, so it also announces a run a custom message starts
   const remember = (full: string) => { lastCut = [...lastCut.filter((text) => text !== full), full].slice(-LAST_KEPT); };
+  /** #827: whatever the user or the loop starts anew (an agent turn, a run) is a new occasion for its results and failures. */
+  const occasion = (): string => `${runGeneration}\0${runId ?? ""}`;
   /**
-   * Every automatic notice goes through here: at most two lines, the rest read back with `/tsp last`. `fact` names what
-   * is new about a text already said (a run, a changed state): without one, the same text is said once per session.
+   * Every automatic notice goes through here: at most two lines, the rest read back with `/tsp last`. The same text is
+   * said once per session and `state` (a branch, its content); a result or a failure (`anew`) once per occasion.
    */
-  const announce = (ctx: ExtensionContext, full: string, type: "info" | "warning" | "error", lines?: readonly NoticeLine[], fact = "") => {
-    let shown = notice(full);
+  const announce = (ctx: ExtensionContext, full: string, type: "info" | "warning" | "error", { lines, anew = false, run, state = "" }: { lines?: readonly NoticeLine[]; anew?: boolean; run?: RunFacts; state?: string } = {}) => {
+    let shown = run === undefined ? notice(full) : full;
     if (!answeringCommand) {
-      const said = `${fact}\0${full.trim()}`;
+      const said = `${anew ? occasion() : state}\0${full.trim()}`;
       if (announced.has(said)) return;
       announced.add(said);
-      const fitted = fitNotice(full, lines);
+      const fitted = run === undefined ? fitNotice(full, lines) : runNotice(run);
       shown = fitted.text;
       if (fitted.cut) remember(full.trim());
     }
@@ -4239,10 +4296,12 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): ((ctx: ExtensionCo
   };
   /** Folding needs the TUI, a renderer, and an idle agent: a custom message steers a streaming one instead. */
   const canFold = (ctx: ExtensionContext | undefined): boolean => sawMessageType && ctx?.mode === "tui" && ctx.isIdle?.() !== false
-    && typeof pi.registerMessageRenderer === "function" && typeof pi.sendMessage === "function";
+    && typeof pi.registerMessageRenderer === "function" && typeof pi.sendMessage === "function"
+    // A custom message skips Pi's login check and fails turn after turn; a user message is refused once, with its cause.
+    && !(ctx.modelRegistry?.hasConfiguredAuth !== undefined && (ctx.model === undefined || !ctx.modelRegistry.hasConfiguredAuth(ctx.model)));
   /** The agent gets the whole text and a turn either way; the TUI shows it folded to two lines. */
-  const tellAgent = (content: string, display = true) => {
-    if (canFold(activeCtx)) pi.sendMessage({ customType: FOLDED_TYPE, content, display }, { triggerTurn: true });
+  const tellAgent = (content: string, display = true, run?: RunFacts) => {
+    if (canFold(activeCtx)) pi.sendMessage({ customType: FOLDED_TYPE, content, display, details: { run } }, { triggerTurn: true });
     else pi.sendUserMessage(content);
   };
   pi.registerMessageRenderer?.(FOLDED_TYPE, (message, options, theme) => ({
@@ -4251,7 +4310,9 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): ((ctx: ExtensionCo
       const key = options.keyText?.("app.tools.expand") || "ctrl+o";
       const pad = " ".repeat(options.outputPad);
       const room = Math.max(1, width - options.outputPad * 2);
-      const rows = options.expanded ? content.split("\n").flatMap((row) => wrapAll(row, room)) : foldedRows(content, key).map((row) => cutColumns(row, room));
+      const run = (message.details as { run?: RunFacts } | undefined)?.run;
+      const rows = options.expanded ? content.split("\n").flatMap((row) => wrapAll(row, room))
+        : (run === undefined ? foldedRows(content, key) : runNotice(run, ` · ${key} to expand`, room).text.split("\n")).map((row) => cutColumns(row, room));
       return rows.map((row) => `${pad}${theme.fg("customMessageText", row)}`);
     },
     invalidate() {},
@@ -5050,7 +5111,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): ((ctx: ExtensionCo
         if (submoduleNotified.has(key)) continue;
         submoduleNotified.add(key);
         announce(ctx, `tsp: submodule ${path} changed and is not covered in this repository: TSP must run inside it`, "warning",
-          [{ text: `tsp: submodule ${path} changed and is not covered here`, keep: " · TSP must run inside it" }], key);
+          { lines: [{ text: `tsp: submodule ${path} changed and is not covered here`, keep: " · TSP must run inside it" }], state: key });
       }
     }
   };
@@ -5228,22 +5289,24 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): ((ctx: ExtensionCo
     };
   });
   /** A run's result: said once, as a notice or as the folded message that carries it to the agent, never as both. */
-  const deliverSummary = (ctx: ExtensionContext, summary: string, q: string | undefined, actionable = true, type: "info" | "warning" = "warning") => {
+  const deliverSummary = (ctx: ExtensionContext, run: RunFacts, q: string | undefined, actionable = true, type: "info" | "warning" = "warning") => {
     const sends = q !== undefined || actionable;
     const fold = sends && canFold(ctx);
-    if (!fold || answeringCommand) announce(ctx, summary, type, undefined, runId);
-    else if (fitNotice(summary).cut) remember(summary);
+    const full = renderRun(run, Infinity);
+    if (!fold || answeringCommand) announce(ctx, full, type, { anew: true, run });
+    else remember(full);
     activeCtx = ctx;
+    const summary = renderRun(run, MAX_SUMMARY_CHARS);
     if (q !== undefined) {
       pendingReturn = { question: q, resumed: true };
       persist();
       // The question is the model's own and is re-asked whole: only the summary body is bounded, so a long question
       // loses nothing but its place after the facts.
-      tellAgent(`${capChars(summary, MAX_SUMMARY_CHARS)}\n\n${REASK_LEAD} ${q}`, !answeringCommand);
+      tellAgent(`${capChars(summary, MAX_SUMMARY_CHARS)}\n\n${REASK_LEAD} ${q}`, !answeringCommand, run);
       return;
     }
     if (!actionable) return;
-    tellAgent(capChars(summary, MAX_SUMMARY_CHARS), !answeringCommand);
+    tellAgent(capChars(summary, MAX_SUMMARY_CHARS), !answeringCommand, run);
   };
   const recordUnjudged = (ctx: ExtensionContext, worktree: string, branch: string, contentKey: string, committedKey: string, kind: string, cause: string, unjudgedFiles: readonly string[], aborted: boolean, unavailable = false) => {
     const bs = getBranchState(worktree, branch);
@@ -5277,9 +5340,9 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): ((ctx: ExtensionCo
     persist();
     if (exhausted && ctx.hasUI && (attempts === MAX_AUTO_ATTEMPTS || kindAttempts === MAX_AUTO_ATTEMPTS)) {
       const fileList = files.length > 0 ? files.join(", ") : "none";
-      announce(ctx, `TSP automatic run stopped after ${MAX_AUTO_ATTEMPTS} attempts for this branch: ${cause}. Files left unjudged: ${fileList}. Run /tsp run manually.`, "warning", [
+      announce(ctx, `TSP automatic run stopped after ${MAX_AUTO_ATTEMPTS} attempts for this branch: ${cause}. Files left unjudged: ${fileList}. Run /tsp run manually.`, "warning", { lines: [
         { text: `TSP automatic run stopped after ${MAX_AUTO_ATTEMPTS} attempts for this branch: ${cause}`, keep: ` · unjudged: ${cutColumns(files[0] ?? "none", 30)}${files.length > 1 ? ` (+${files.length - 1} more)` : ""} · run /tsp run` },
-      ], `${worktree}\0${branch}\0${contentKey}`);
+      ], state: `${worktree}\0${branch}\0${contentKey}` });
     }
   };
   const markWorktreeJudged = (worktree: string, branch: string, contentKey: string, committedKey: string, snap?: RepoSnapshot) => {
@@ -5316,8 +5379,8 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): ((ctx: ExtensionCo
     if (skillFile === undefined) {
       if (!skillMissingSaid || acceptedOffer) {
         skillMissingSaid = true;
-        const summary = formatUnverifiedSummary(`${SKILL_NAME} skill not installed: run \`tsp sync --hosts pi\``, []);
-        deliverSummary(ctx, summary, q, unverifiedNeedsAttention([], [], undefined, q));
+        const reason = `${SKILL_NAME} skill not installed: run \`tsp sync --hosts pi\``;
+        deliverSummary(ctx, { kind: "unverified", reason, unverified: [] }, q, unverifiedNeedsAttention([], [], undefined, q));
       }
       return;
     }
@@ -5362,8 +5425,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): ((ctx: ExtensionCo
       piUnavailable = true;
       const unverified = unverifiedTestFiles(worktree, probe, testsBefore);
       recordUnjudged(ctx, worktree, branch, contentKey, committedKey, "pi", "pi unavailable", [...changedPaths, ...unverified], false, true);
-      const summary = formatUnverifiedSummary("pi unavailable", unverified);
-      deliverSummary(ctx, summary, q, unverifiedNeedsAttention(unverified, [], undefined, q));
+      deliverSummary(ctx, { kind: "unverified", reason: "pi unavailable", unverified }, q, unverifiedNeedsAttention(unverified, [], undefined, q));
       return;
     }
 
@@ -5382,19 +5444,18 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): ((ctx: ExtensionCo
       const baseHeaderLength = formatUnverifiedSummary(failReason, unverified).length;
       const cleanup = childResult.timedOut && !childResult.aborted
         ? cleanUpChildTests(worktree, probe, testsBefore, unverified, testsBeforeContents, baseHeaderLength)
-        : { lines: [], moved: [] };
+        : { lines: [], moved: [], facts: undefined };
       const structured = {
         moved: cleanup.moved,
         ...(cleanup.undoScript === undefined ? {} : { undoScript: cleanup.undoScript }),
       };
-      const summary = formatUnverifiedSummary(failReason, unverified, cleanup.lines, structured);
-      deliverSummary(ctx, summary, q, unverifiedNeedsAttention(unverified, cleanup.lines, structured, q));
+      deliverSummary(ctx, { kind: "unverified", reason: failReason, unverified, cleanup: cleanup.facts }, q, unverifiedNeedsAttention(unverified, cleanup.lines, structured, q));
       return;
     }
 
     let redcheck: RedcheckFacts | undefined;
     let redcheckCause = "";
-    const ignored: string[] = [];
+    let ignored: { total: number; missed: number } | undefined;
     try {
       const rc = await exec(["redcheck", "--cwd", worktree, "--json", ...(since === "" ? [] : ["--since", since])], { cwd: worktree, env: checkEnv() });
       const reply = parseRedcheckReply(rc.stdout, worktree);
@@ -5426,11 +5487,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): ((ctx: ExtensionCo
         const set = [...all].sort().join("\n");
         if (all.size > 0 && saidIgnored !== set) {
           saidIgnored = set;
-          const count = `- ${all.size} local ${all.size === 1 ? "test" : "tests"} ignored by git`;
-          const were = all.size === 1 ? "was" : "were";
-          if (missed.size === all.size) ignored.push(`${count} ${were} not judged`);
-          else if (missed.size === 0) ignored.push(`${count} and not part of this change ${were} left out`);
-          else ignored.push(`${count} ${were} left out, ${missed.size} of them not judged`);
+          ignored = { total: all.size, missed: missed.size };
         }
       } else {
         redcheck = undefined;
@@ -5448,8 +5505,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): ((ctx: ExtensionCo
       // The update sentence stands alone: it is about the binary, not about the tests.
       const reason = redcheckCause.startsWith("This tsp is too old") ? redcheckCause : `redcheck could not judge the tests: ${redcheckCause || "no reason given"}`;
       recordUnjudged(ctx, worktree, branch, contentKey, committedKey, "redcheck", reason, [...changedPaths, ...unverified], false);
-      const summary = formatUnverifiedSummary(reason, unverified);
-      deliverSummary(ctx, summary, q, unverifiedNeedsAttention(unverified, [], undefined, q));
+      deliverSummary(ctx, { kind: "unverified", reason, unverified }, q, unverifiedNeedsAttention(unverified, [], undefined, q));
       return;
     }
 
@@ -5470,8 +5526,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): ((ctx: ExtensionCo
       if (checkFailed !== undefined) saidFailures.add(checkFailed.kind);
       const unverified = unverifiedTestFiles(worktree, probe, testsBefore);
       recordUnjudged(ctx, worktree, branch, contentKey, committedKey, "check", reason, [...changedPaths, ...unverified], false);
-      const summary = formatUnverifiedSummary(reason, unverified);
-      deliverSummary(ctx, summary, q, unverifiedNeedsAttention(unverified, [], undefined, q));
+      deliverSummary(ctx, { kind: "unverified", reason, unverified }, q, unverifiedNeedsAttention(unverified, [], undefined, q));
       return;
     }
 
@@ -5480,10 +5535,10 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): ((ctx: ExtensionCo
     // isolated run has to do for itself.
     const unbooked = await recordRound(worktree, checkEnv(), exec);
     const postSnap = readState(worktree, undefined, true);
-    const summary = formatVerifiedSummary(redcheck, checkFacts, unbooked?.why.cause ?? "", ignored);
+    const result: RunFacts = { kind: "verified", redcheck, check: checkFacts, unrecorded: unbooked?.why.cause ?? "", ignored };
     if (unbooked !== undefined) {
       saidFailures.add(unbooked.why.kind);
-      announce(ctx, unrecordedNotice(unbooked.why.cause), "warning", undefined, runId);
+      announce(ctx, unrecordedNotice(unbooked.why.cause), "warning", { anew: true });
       if (DIRTY_TREE_REFUSAL.test(unbooked.said)) {
         // The brief forbids the child to commit, so a dirty tree is the one refusal the loop already has an answer
         // for (#471, #505): its commit request waits for a turn of its own and books the round once committed.
@@ -5500,7 +5555,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): ((ctx: ExtensionCo
     } else {
       markWorktreeJudged(worktree, branch, contentKey, committedKey, postSnap);
     }
-    deliverSummary(ctx, summary, q, true, "info");
+    deliverSummary(ctx, result, q, true, "info");
   };
   const settleRun = async (event: { aborted: boolean }, ctx: ExtensionContext) => {
     continued = false;
@@ -5546,9 +5601,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): ((ctx: ExtensionCo
     }
     // A notification is a UI write, so a headless loop sends the same continuation and renders nothing: there is no
     // chat to toast into and no panel to hold a review. Every continuation is the interactive loop's own message.
-    const notify: Notify = (message, type) => { if (ctx.hasUI) announce(ctx, message, type ?? "info", undefined, runId ?? ""); };
-    // A review is the result of this run, new even when it reads like the last one; an error is the same failure again.
-    const notifyRun: Notify = (message, type, lines) => { if (ctx.hasUI) announce(ctx, message, type ?? "info", lines, type === "error" ? runId ?? "" : String(runGeneration)); };
+    const notify: Notify = (message, type, lines) => { if (ctx.hasUI) announce(ctx, message, type ?? "info", { lines, anew: true }); };
     // A review that fails has nobody to read its notice without a UI, so the session keeps it as an entry: the
     // transcript of a headless run is the only place the loop's death is visible (#471).
     const logFailure = ctx.hasUI ? undefined : (failure: LoopFailure) => pi.appendEntry(LOOP_FAILURE_TYPE, failure);
@@ -5670,7 +5723,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): ((ctx: ExtensionCo
       // The notice waits for a turn of its own: sent beside the loop's message, it would read as one instruction.
       const text = pendingRecord;
       pendingRecord = "";
-      if (ctx.hasUI) notifyRun(notice("this TSP run pinned a test and recorded no finding, so the plan does not hold it"), "warning");
+      if (ctx.hasUI) notify(notice("this TSP run pinned a test and recorded no finding, so the plan does not hold it"), "warning");
       continueLoop(text, "record");
       return;
     }
@@ -5681,7 +5734,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): ((ctx: ExtensionCo
       return;
     }
     if (tspRun || fixRun) {
-      const step = await reviewFindings(loopCwd, env, exec, notifyRun, tspRun, logFailure);
+      const step = await reviewFindings(loopCwd, env, exec, notify, tspRun, logFailure);
       if (step.refused === undefined) logLoop?.(step); // a refusal is the commit request, not the loop's answer
       loop = step.loop;
       // The loop's own round bound decides how many continuations this session may send: two per round.
@@ -5747,7 +5800,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): ((ctx: ExtensionCo
         lastFix = "";
         loop = undefined; // the loop stopped: nothing is running any more
         persist();
-        notifyRun(notice("the fix run changed nothing tsp findings next can see: the TSP loop stops here and needs your decision"), "warning");
+        notify(notice("the fix run changed nothing tsp findings next can see: the TSP loop stops here and needs your decision"), "warning");
         sendClosing("fix changed nothing");
         return;
       }
@@ -5769,7 +5822,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): ((ctx: ExtensionCo
       if (pendingRecord !== "") {
         const text = pendingRecord;
         pendingRecord = "";
-        notifyRun(notice("this TSP run pinned a test and recorded no finding, so the plan does not hold it"), "warning");
+        notify(notice("this TSP run pinned a test and recorded no finding, so the plan does not hold it"), "warning");
         continueLoop(text, "record");
         return;
       }
@@ -5959,7 +6012,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): ((ctx: ExtensionCo
       }
       decision = DECISION_REQUIRED;
       announce(ctx, `TSP required: ${why} · automatic run disabled (tsp feature enable auto-run)`, "warning",
-        [{ text: `TSP required: ${why}`, keep: " · automatic run disabled (tsp feature enable auto-run)" }], `${worktree}\0${wtBranch}\0${wtContentKey}`);
+        { lines: [{ text: `TSP required: ${why}`, keep: " · automatic run disabled (tsp feature enable auto-run)" }], state: `${worktree}\0${wtBranch}\0${wtContentKey}` });
     }
     if (isContentDeclined(wtBs, wtCommittedKey, wtUncommittedKey, worktreePaths, wtCommittedChanged)) {
       decision = (showOwedOnly || anyOwedInState()) ? "owed" : undefined;

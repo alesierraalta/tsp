@@ -414,7 +414,7 @@ function offerHarness(opts = {}) {
   // The cancellable loader the run shows while the child works: the harness presses Escape when a test asks it to.
   const screens = [];
   const pressEscape = () => { for (const screen of screens) if (!screen.finished()) screen.component.handleInput?.("escape"); };
-  const ctx = { mode, isIdle: () => true, hasUI, cwd, signal, sessionManager: { getBranch: () => entries, getSessionId: () => sessionId }, ui: {
+  const ctx = { mode, isIdle: () => true, hasUI, cwd, signal, ...("login" in opts ? { model: { provider: "scripted" }, modelRegistry: { hasConfiguredAuth: () => opts.login } } : {}), sessionManager: { getBranch: () => entries, getSessionId: () => sessionId }, ui: {
     select: async (title, options) => { shown.push(statuses.at(-1)); asked.push({ title, options }); return answer; },
     notify: (message, type) => notes.push({ message, type }),
     setStatus: (_key, text) => statuses.push(text),
@@ -11693,6 +11693,15 @@ const printedLines = (message, type) => {
 const shortEnough = (note) => assert.ok(printedLines(note.message, note.type) <= 2, `more than two lines at 100 columns: ${note.message}`);
 const longName = (i) => `packages/payments/settlement/reconciliation/ledger_entry_rounding_${String(i).padStart(2, "0")}.test.ts`;
 const redcheckOf = (files) => ({ stdout: JSON.stringify({ test_files: files, red: files, pins_nothing: [] }), stderr: "", code: 0 });
+const unverifiedRun = (reason, cleanup, unverified = Array.from({ length: 30 }, (_, i) => longName(i))) => ({
+  kind: "unverified", reason, unverified,
+  cleanup: { restored: [], saved: [], left: [], renamed: [], untouched: [], unrestored: [], undo: [], moved: [], ...cleanup },
+});
+const verifiedRun = ({ redcheck = {}, check = {}, ...rest }) => ({
+  kind: "verified", unrecorded: "", ...rest,
+  redcheck: { testFiles: Array.from({ length: 30 }, (_, i) => longName(i)), red: [], pinsNothing: [], newCode: [], uncollected: [], unnamed: 0, ...redcheck },
+  check: { decision: "none", detail: "", debt: "", reason: "", unjudgeable: false, openFindings: [], ...check },
+});
 const lastText = async (h) => { await h.command("last"); return h.notes.pop().message; };
 
 test("#827: 45 worktrees over several turns print only short results", async () => {
@@ -11765,23 +11774,21 @@ test("#827: an answer the user just gave is answered, even with the same text", 
 
 test("#827: every kind of automatic notice fits two lines at its longest, keeping its action", () => {
   const cause = "漢字テスト ".repeat(40) + "exited with status 2";
-  const list = `${longName(0)}, ${longName(1)}, (+28 more)`;
+  const list = Array.from({ length: 30 }, (_, i) => longName(i));
   const undo = "/home/somebody/.tsp/backups/tsp-timeout-backup-Ab12Cd/undo.sh";
-  const fit = (full, lines, ...want) => {
-    const shown = tspExports.fitNotice(full, lines);
+  const fit = (input, ...want) => {
+    const shown = typeof input === "string" ? tspExports.fitNotice(input) : tspExports.runNotice(input);
     shortEnough({ message: shown.text, type: "warning" });
     for (const pattern of want) assert.match(shown.text, pattern);
   };
-  fit(`TSP summary: not verified: ${cause}\n- test files left unverified: ${list}\n- not restored, left as the child left it: ${list}\n- undo script: ${undo}`, undefined,
-    /not verified/, /30 test files unverified/, /sh \/home\/somebody\/.*undo\.sh/);
-  fit(`TSP summary: not verified: timeout after 600000ms\n- test files left unverified: ${list}\n- could not restore: ${list}; undo with: git -C '/w' checkout HEAD -- 'a'`, undefined,
-    /not verified/, /30 test files unverified/, /undo commands/);
-  fit(`TSP summary (partly verified, round not recorded)\n- not verified by redcheck: ${list}\n- 3 local tests ignored by git were not judged\n- tsp findings record failed, so this round was not recorded: ${cause}\n- tests added: ${list}\n- check verdict: required — "${cause}"\n- the isolated run already ran in its own worktree: this debt is not work left in this chat`, undefined,
+  fit(unverifiedRun(cause, { left: list, undoScript: undo, undo: ["x"] }), /not verified/, /30 (test files )?unverified/, /sh \/home\/somebody\/.*undo\.sh|undo: \/tsp last/);
+  fit(unverifiedRun("timeout after 600000ms", { unrestored: list, undo: ["git -C '/w' checkout HEAD -- 'a'"], inline: true }), /not verified/, /30 (test files )?unverified/, /undo( commands)?: \/tsp last/);
+  fit(verifiedRun({ unrecorded: cause, ignored: { total: 3, missed: 3 }, redcheck: { uncollected: list.map((file) => ({ file, reason: "" })) }, check: { decision: "required", debt: cause } }),
     /partly verified/, /not verified/, /ignored.*not judged/, /tsp run/);
-  fit(`TSP summary (verified)\n- tests added: ${list}\n- witnesses (redcheck): ${list}\n- check verdict: none`, undefined, /verified/, /30 tests added/);
-  fit(`tsp findings record failed, so this round was not recorded: ${cause}`, undefined, /not recorded/);
-  fit(`TSP summary (partly verified)\n- redcheck named 2 file(s) it could not judge, without saying which\n- tests added: ${list}\n- check verdict: none`, undefined, /partly verified/, /2 file\(s\) it could not judge/);
-  fit(`TSP summary: not verified: timeout\n- test files left unverified: ${list}`, undefined, /not verified/, /30 test files unverified: packages/, /\(\+29 more\)/);
+  fit(verifiedRun({}), /verified/, /30 tests added/);
+  fit(`tsp findings record failed, so this round was not recorded: ${cause}`, /not recorded/);
+  fit(verifiedRun({ redcheck: { unnamed: 2 } }), /partly verified/, /2 file\(s\) it could not judge/);
+  fit(unverifiedRun("timeout", {}), /not verified/, /30 test files unverified: packages/, /\(\+29 more\)/);
 });
 
 test("#827: every automatic notice goes through the one shared function", () => {
@@ -11908,9 +11915,8 @@ test("#827: /tsp run keeps its full answer and hands the agent the summary witho
 });
 
 test("#827: an undo command that does not fit is replaced by /tsp last, never cut", () => {
-  const list = `${longName(0)}, (+29 more)`;
   const undo = `/home/${"deeply/".repeat(20)}undo.sh`;
-  const shown = tspExports.fitNotice(`TSP summary: not verified: timeout\n- test files left unverified: ${list}\n- undo script: ${undo}`);
+  const shown = tspExports.runNotice(unverifiedRun("timeout", { undoScript: undo, undo: ["x"] }));
   shortEnough({ message: shown.text, type: "warning" });
   assert.match(shown.text, /undo: \/tsp last$/);
   assert.ok(!shown.text.includes("/home/"), shown.text);
@@ -11923,31 +11929,37 @@ test("#827: an undo command that does not fit is replaced by /tsp last, never cu
 });
 
 test("#827: the cause of an unrecorded round is printed once, not again in the folded summary", () => {
-  const shown = tspExports.fitNotice(`TSP summary (tests verified, round not recorded)\n- tsp findings record failed, so this round was not recorded: the disk is full\n- tests added: a.test.js\n- witnesses (redcheck): a.test.js\n- check verdict: none`);
+  const shown = tspExports.runNotice(verifiedRun({ unrecorded: "the disk is full" }));
   assert.match(shown.text, /round not recorded/);
   assert.ok(!shown.text.includes("the disk is full"), "the warning beside it carries the cause");
 });
 
 // The verifier's losses: what a short notice must never drop.
-const SAVED = "- not restored (child edited a file that already had your changes); your version is saved at: ";
-const fitted = (full, hint) => { const shown = tspExports.fitNotice(full, undefined, hint); shortEnough({ message: shown.text, type: "warning" }); return shown.text; };
+const fitted = (input, hint) => {
+  const shown = typeof input === "string" ? tspExports.fitNotice(input, undefined, hint) : tspExports.runNotice(input, hint);
+  shortEnough({ message: shown.text, type: "warning" });
+  return shown.text;
+};
 const BACKUP = "/home/somebody/.tsp-backups/tsp-timeout-backup-Ab12Cd/packages/payments/settlement/ledger_entry_rounding.test.ts";
-const thirty = `${longName(0)}, ${longName(1)}, (+28 more)`;
+const thirty = Array.from({ length: 30 }, (_, i) => longName(i));
 const undoAt = "/home/somebody/.tsp-backups/tsp-timeout-backup-Ab12Cd/undo.sh";
-const timeout = (...rows) => [`TSP summary: not verified: timeout after 600000ms`, `- test files left unverified: ${thirty}`, ...rows].join("\n");
+const timeout = (cleanup = {}) => unverifiedRun("timeout after 600000ms", cleanup);
+const copyAt = (copy) => ({ path: copy.slice(copy.indexOf("packages/") === -1 ? copy.lastIndexOf("/") + 1 : copy.indexOf("packages/")), copy });
+const script = { undoScript: undoAt, undo: ["x"] };
+const movedFour = Array.from({ length: 4 }, (_, i) => ({ path: `m${i}`, dest: `/b/m${i}`, backupDir: "/b" }));
 
 test("#827 (v1): a saved copy of the user's work is named, by path or by file, before lists and undo hints", () => {
-  const short = fitted(timeout(`${SAVED}/tmp/b/a.test.js`));
+  const short = fitted(timeout({ saved: [copyAt("/tmp/b/a.test.js")] }));
   assert.match(short, /not verified[^]*your version was saved at \/tmp\/b\/a\.test\.js/);
-  const long = fitted(timeout(`${SAVED}${BACKUP}`, `${SAVED}${BACKUP}.2`, `- undo script: ${undoAt}`));
-  assert.match(long, /not verified[^]*your version of ledger_entry_rounding\.test\.ts \(\+1 more\) was saved: \/tsp last shows where/);
+  const long = fitted(timeout({ saved: [copyAt(BACKUP), copyAt(`${BACKUP}.2`)], ...script }));
+  assert.match(long, /not verified[^]*your version of (ledger_entry_rounding\.test\.ts \(\+1 more\)|2 files) was saved/);
   assert.ok(!/undo: sh/.test(long), `undo.sh does not restore the user's copy: ${long}`);
-  assert.match(long, /30 test files unverified/);
-  const all = fitted(timeout(`${SAVED}${BACKUP}`, `- not restored, left as the child left it: ${thirty}`, `- moved 4 files to backup: /home/somebody/.tsp-backups/x`, `- undo script: ${undoAt}`));
-  assert.match(all, /30 files left modified/);
-  assert.match(all, /4 files moved to backup/);
-  assert.match(all, /your version of ledger_entry_rounding\.test\.ts was saved: \/tsp last shows where/);
-  assert.match(fitted(timeout(`${SAVED}${BACKUP}`), " · ctrl+o to expand"), /was saved/);
+  assert.match(long, /30 (test files )?unverified/);
+  const all = fitted(timeout({ saved: [copyAt(BACKUP)], left: thirty, moved: movedFour, ...script }));
+  assert.match(all, /30 (files )?left modified/);
+  assert.match(all, /4 (files )?moved/);
+  assert.match(all, /your version of (ledger_entry_rounding\.test\.ts|1 file) was saved|1 of yours saved/);
+  assert.match(fitted(timeout({ saved: [copyAt(BACKUP)] }), " · ctrl+o to expand"), /was saved/);
 });
 
 test("#827 (v1): the timeout of an isolated run that overwrote the user's test names the copy in the chat and in the folded message", async () => {
@@ -12052,14 +12064,14 @@ test("#827 (v6): every automatic notice keeps its conclusion, the user's files, 
   const cause = `the ledger database is locked by another process ${"and more detail ".repeat(12)}`;
   const long = "services/backend/payments/reconciliation/".repeat(3);
   const table = [
-    ["skill missing", timeout().replace("timeout after 600000ms", "test-strategy skill not installed: run `tsp sync --hosts pi`"), [/not verified/, /`tsp sync --hosts pi`/]],
-    ["pi unavailable", timeout().replace("timeout after 600000ms", "pi unavailable"), [/not verified/, /pi unavailable/, /30 test files unverified/]],
-    ["redcheck failed", timeout().replace("timeout after 600000ms", `redcheck could not judge the tests: ${cause}`), [/not verified/, /ledger database is locked/, /30 test files unverified/]],
-    ["timeout, copy saved", timeout(`${SAVED}${BACKUP}`), [/not verified/, /timeout/, /was saved/, /tsp last/]],
-    ["timeout, left modified", timeout(`- not restored, left as the child left it: ${thirty}`), [/not verified/, /30 files left modified/, /30 test files unverified/]],
-    ["timeout, undo", timeout(`- undo script: ${undoAt}`), [/not verified/, /sh \S+undo\.sh|undo: \/tsp last/, /30 test files unverified/]],
-    ["timeout, no backup", timeout(`- no backup dir: ${cause}; files were left as the child left them`, `- could not restore: ${long}a.ts`), [/not verified/, /1 file left modified/, /no backup: the ledger/]],
-    ["partly verified", `TSP summary (partly verified)\n- not verified by redcheck: ${thirty}\n- 3 local tests ignored by git were not judged\n- tests added: ${thirty}\n- check verdict: none`, [/partly verified/, /not verified/, /ignored.*not judged/]],
+    ["skill missing", unverifiedRun("test-strategy skill not installed: run `tsp sync --hosts pi`", {}), [/not verified/, /`tsp sync --hosts pi`/]],
+    ["pi unavailable", unverifiedRun("pi unavailable", {}), [/not verified/, /pi unavailable/, /30 test files unverified/]],
+    ["redcheck failed", unverifiedRun(`redcheck could not judge the tests: ${cause}`, {}), [/not verified/, /ledger database is locked/, /30 test files unverified/]],
+    ["timeout, copy saved", timeout({ saved: [copyAt(BACKUP)] }), [/not verified/, /timeout/, /was saved/, /tsp last/]],
+    ["timeout, left modified", timeout({ left: thirty }), [/not verified/, /30 files left modified/, /30 test files unverified/]],
+    ["timeout, undo", timeout(script), [/not verified/, /sh \S+undo\.sh|undo: \/tsp last/, /30 test files unverified/]],
+    ["timeout, no backup", timeout({ noBackup: cause, unrestored: [`${long}a.ts`] }), [/not verified/, /1 file left modified/, /no backup: the le/]],
+    ["partly verified", verifiedRun({ ignored: { total: 3, missed: 3 }, redcheck: { uncollected: thirty.map((file) => ({ file, reason: "" })) } }), [/partly verified/, /not verified/, /ignored tests not judged/]],
     ["record failed", `tsp findings record failed, so this round was not recorded: ${cause}`, [/not recorded/, /ledger database is locked/]],
   ];
   for (const [name, full, facts] of table) {
@@ -12153,4 +12165,134 @@ test("#827: the same notice for another branch or another worktree is shown", as
   await two.run("here", [["edit", "/repo/src/a.js"]]);
   await two.run("there", [["edit", "/repo-worktrees/wt/src/a.js"]]);
   assert.equal(two.notes.filter((n) => /TSP required/.test(n.message)).length, 2, JSON.stringify(two.notes));
+});
+
+// #827 verifier: what only a run's own facts can keep. Everything here is read the way the user reads it.
+const timedOutRun = async ({ held, created }) => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-827-facts-"));
+  const put = (path, body) => { mkdirSync(dirname(join(dir, path)), { recursive: true }); writeFileSync(join(dir, path), body); };
+  put("src/a.go", "package src\n");
+  const files = new Map([["src/a.go", "1"]]);
+  held.forEach((path, i) => { put(path, `mine ${i}`); files.set(path, `u${i}`); });
+  const probe = { state: () => ({ head: "abc123", files: new Map(files) }), committed: () => [], restore: () => [] };
+  try {
+    const h = offerHarness({ cwd: dir, probe, spawnPi: async () => {
+      held.forEach((path, i) => { put(path, `child ${i}`); files.set(path, `v${i}`); });
+      created.forEach((path, i) => { put(path, `new ${i}`); files.set(path, `c${i}`); });
+      return { code: null, timedOut: true, aborted: false };
+    } });
+    await h.run("change a", [["edit", "src/a.go"]]);
+    const note = h.notes.find((n) => n.message.startsWith("TSP summary"));
+    return { dir, note, last: await lastText(h), agent: [...h.sent, ...h.folded.map((f) => f.message.content)].join("\n") };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+};
+const testNames = (prefix, count) => Array.from({ length: count }, (_, i) => `src/${prefix}_${String(i).padStart(2, "0")}_test.go`);
+
+for (const created of [1, 20]) {
+  test(`#827: a failed restore over a saved copy and ${created} new tests keeps every kind in two lines`, async () => {
+    const { note, last } = await timedOutRun({ held: testNames("held", 1), created: testNames("new", created) });
+    shortEnough(note);
+    for (const fact of [/not verified/, /saved/, new RegExp(`${created} (files? )?left modified`), /undo/]) assert.match(note.message, fact);
+    for (const path of testNames("new", created)) assert.ok(last.includes(`checkout HEAD -- '${path}'`), `no undo command for ${path}`);
+  });
+}
+
+for (const count of [11, 30]) {
+  test(`#827: ${count} saved copies are all listed and counted exactly`, async () => {
+    const { note, last, agent } = await timedOutRun({ held: testNames("held", count), created: [] });
+    shortEnough(note);
+    assert.match(note.message, new RegExp(`${count} (files|of yours)|\\(\\+${count - 1} more\\)`));
+    const copies = [...last.matchAll(/your version is saved at: (.+)$/gm)].map((m) => m[1]);
+    assert.equal(copies.length, count, last);
+    assert.ok(agent.length <= MAX_SUMMARY_CHARS + 200);
+    assert.match(agent, new RegExp(`${count} files is saved in: \\S+tsp-timeout-backup`), agent);
+  });
+}
+
+test("#827: a failure is said again for each new fix turn, and once within it", async () => {
+  const reply = (body) => ({ stdout: JSON.stringify({ review: "review", reason: "r", lines: [], round: 1, max_rounds: 5, ...body }), stderr: "", code: 1 });
+  const broken = { stdout: "", stderr: "tsp findings: the ledger is locked\n", code: 2 };
+  const replies = [reply({ next: "fix", message: "fix F1", tree: "t1" }), broken, reply({ next: "fix", message: "fix F2", tree: "t2" }), broken];
+  let at = 0;
+  const h = offerHarness({ findings: { get next() { return replies[at++] ?? broken; } } });
+  const failures = () => h.notes.filter((n) => /ledger is locked/.test(n.message)).length;
+  for (const round of [1, 2]) {
+    await h.run("haz el TSP", [["edit", "src/a.js"]]);
+    await h.run(h.sent.at(-1), [["edit", "src/a.js"]]);
+    assert.equal(failures(), round, JSON.stringify({ notes: h.notes, sent: h.sent }));
+  }
+});
+
+test("#827: a model Pi knows has no login gets the plain message, which stops after one turn", async () => {
+  const h = offerHarness({ mode: "tui", login: false, findings: { next: { stdout: JSON.stringify({ next: "fix", message: "fix F1", tree: "t1", review: "r", reason: "r", lines: [] }), stderr: "", code: 1 } } });
+  await h.run("haz el TSP", [["edit", "src/a.js"]]);
+  assert.equal(h.folded.length, 0, JSON.stringify(h.folded));
+  assert.equal(h.sent.length, 1);
+});
+
+const atColumns = (columns, body) => {
+  const before = Object.getOwnPropertyDescriptor(process.stdout, "columns");
+  Object.defineProperty(process.stdout, "columns", { configurable: true, value: columns });
+  try { return body(); } finally {
+    if (before === undefined) delete process.stdout.columns; else Object.defineProperty(process.stdout, "columns", before);
+  }
+};
+
+test("#827: whatever a run leaves, two lines name every kind and /tsp last holds every path and command", () => {
+  let seed = 827;
+  const random = (limit) => { seed = (seed * 48271) % 2147483647; return seed % limit; };
+  const some = () => (random(3) === 0 ? 0 : random(41));
+  const names = (kind) => Array.from({ length: some() }, (_, i) => `packages/payments/settlement/reconciliation/${kind}_ledger_entry_rounding_${i}.test.ts`);
+  const backup = "/home/somebody/.tsp/backups/tsp-timeout-backup-Ab12Cd";
+  for (let round = 0; round < 1500; round++) {
+    const columns = [80, 100, 200][round % 3];
+    const reason = random(2) === 0 ? "timeout after 600000ms" : `redcheck could not judge the tests: ${"the ledger is locked ".repeat(random(20) + 1)}`;
+    const restoreFails = random(2) === 0;
+    const unrestored = names("unrestored");
+    const undo = restoreFails ? unrestored.map((path) => `git -C '/w' checkout HEAD -- '${path}'`) : [];
+    const cleanup = {
+      restored: names("restored"), saved: names("saved").map((path) => ({ path, copy: `${backup}/${path}` })),
+      left: names("left"), renamed: names("renamed"), untouched: names("untouched"), unrestored, undo,
+      moved: names("moved").map((path) => ({ path, dest: `${backup}/${path}`, backupDir: backup })),
+      ...(undo.length > 0 && random(2) === 0 ? { undoScript: `${backup}/undo.sh` } : {}),
+      ...(random(4) === 0 ? { noBackup: "HOME is empty or not absolute" } : {}),
+    };
+    const unverified = names("unverified");
+    const verified = random(3) === 0;
+    const facts = verified
+      ? { kind: "verified", unrecorded: random(2) === 0 ? "the disk is full" : "", ...(random(3) === 0 ? {} : { ignored: { total: 4 * (random(10) + 1), missed: 1 } }),
+          redcheck: { testFiles: names("added"), red: names("red"), pinsNothing: [], newCode: names("newcode"), uncollected: names("uncollected").map((file) => ({ file, reason: "syntax error" })), unnamed: random(3) },
+          check: random(2) === 0 ? { decision: "none", detail: "", debt: "", reason: "", unjudgeable: false, openFindings: [] } : { decision: "required", detail: "", debt: "layers swept: 1 of 3", reason: "", unjudgeable: false, openFindings: [] } }
+      : { kind: "unverified", reason, unverified, cleanup };
+    const { text } = atColumns(columns, () => tspExports.runNotice(facts));
+    const what = `round ${round} at ${columns}: ${text}`;
+    const rows = text.split("\n");
+    assert.ok(rows.length <= 2 && rows.every((row) => standInVisibleWidth(row) <= columns - 11), what);
+    const flat = text.replaceAll("\n", " ");
+    const full = tspExports.renderRun(facts, Infinity);
+    const named = (when, pattern) => { if (when) assert.match(flat, pattern, what); };
+    const held = (paths) => { for (const path of paths) assert.ok(full.includes(path), `${what}: /tsp last lost ${path}`); };
+    if (verified) {
+      named(true, /TSP summary \((partly |tests )?verified/);
+      named(facts.redcheck.uncollected.length > 0, /not verified|unjudged/);
+      named(facts.redcheck.unnamed > 0, /judge|unjudged/);
+      named(facts.unrecorded !== "", /not recorded/);
+      named(facts.ignored !== undefined, /ignored/);
+      named(facts.check.decision === "required", /tsp run/);
+      held([...facts.redcheck.testFiles, ...facts.redcheck.red, ...facts.redcheck.newCode, ...facts.redcheck.uncollected.map((u) => u.file)]);
+      continue;
+    }
+    const left = cleanup.left.length + cleanup.renamed.length + cleanup.untouched.length + unrestored.length;
+    named(true, /not verified/);
+    named(unverified.length > 0, new RegExp(`\\b${unverified.length} (test files? )?unverified`));
+    named(left > 0, new RegExp(`\\b${left} (files? )?left modified`));
+    named(cleanup.saved.length > 0, /saved/);
+    named(cleanup.moved.length > 0, /moved/);
+    named(cleanup.noBackup !== undefined, /no backup/);
+    named(undo.length > 0, /undo/);
+    if (/undo(\.sh)?: sh/.test(flat)) assert.ok(flat.includes(`sh ${cleanup.undoScript}`), `cut command: ${what}`);
+    held([...unverified, ...cleanup.restored, ...cleanup.saved.map((s) => s.copy), ...cleanup.left, ...cleanup.renamed, ...cleanup.untouched, ...unrestored, ...cleanup.moved.map((m) => m.dest), ...undo, ...(cleanup.undoScript ? [cleanup.undoScript] : [])]);
+  }
 });
