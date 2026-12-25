@@ -1577,7 +1577,10 @@ is_tsp_wrapper() {
 nl='
 '
 call="$PWD $# $*"
-[ "\${#call}" -le 4000 ] || call="$PWD $# \${#call}"
+# Children inherit it: arguments that may hold a credential, or are long, are kept as a checksum.
+case "\${#call}:$call" in
+  ????*:*|*://*|*[hH]eader*|*[pP]assword*|*[tT]oken*) call="$PWD $# $(printf '%s' "$*" | cksum)" ;;
+esac
 skipped=''
 repeats=0
 depth="\${TSP_GIT_WRAPPER_DEPTH:-0}"

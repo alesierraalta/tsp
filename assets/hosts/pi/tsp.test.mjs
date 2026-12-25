@@ -12492,6 +12492,22 @@ test("publish-guard (#882): nesting that puts the wrapper back on PATH keeps its
   });
 });
 
+test("publish-guard (#882): a credential in the arguments never reaches the environment of a child", () => {
+  loopFixture(({ base, run, wrapDir, addShim, realDir }) => {
+    const spy = join(base, "spy");
+    mkdirSync(spy);
+    writeExec(join(spy, "git"), "#!/bin/sh\nenv\n");
+    const calls = [["clone", "https://me:s3cret@example.com/x"], ["-c", "http.extraHeader=Authorization: s3cret", "status"], ["status", "s3cret".padStart(5000, "x")]];
+    for (const args of calls) {
+      const res = run("git", args, `${wrapDir}:${spy}:/usr/bin:/bin`);
+      assert.match(res.stdout, /^TSP_GIT_WRAPPER_CALL=/m, res.stderr);
+      assert.doesNotMatch(res.stdout, /s3cret/);
+    }
+    const looped = run("git", ["-c", "http.extraHeader=a", "--version"], `${addShim("child", "child")}:${realDir}`);
+    assert.match(looped.stdout, /^git version /, looped.stderr);
+  });
+});
+
 test("publish-guard (#882): a shim that adds an argument to each call is stopped", () => {
   loopFixture(({ base, inst, run, realDir }) => {
     const dir = join(base, "adds");
