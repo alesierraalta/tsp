@@ -283,7 +283,105 @@ func TestFindingsPlanAddsNoBreach(t *testing.T) {
 	r.writePlan(body)
 	r.fix("a + b", "a")
 	_, out := r.tsp("findings", "next")
-	if r.plan() != body || !strings.Contains(out, "tsp plan settle --id F1 --status fixed") {
+	if r.plan() != body || !strings.Contains(out, "row F1 is out of date") || !strings.Contains(out, "never admitted") {
+		t.Fatalf("plan:\n%s\n%s", r.plan(), out)
+	}
+	if strings.Contains(out, "plan settle --id") {
+		t.Fatalf("a command that would refuse was printed:\n%s", out)
+	}
+}
+
+// runPrinted runs the one settle command of an answer exactly as a shell would read it.
+func (r followRepo) runPrinted(out string) {
+	r.t.Helper()
+	var command string
+	for _, line := range strings.Split(out, "\n") {
+		if _, rest, ok := strings.Cut(line, "run `tsp plan settle "); ok {
+			command = "tsp plan settle " + strings.TrimSuffix(rest, "`")
+		}
+	}
+	if command == "" {
+		r.t.Fatalf("no command printed:\n%s", out)
+	}
+	cmd := exec.Command("sh", "-c", `tsp() { "$TSP_BIN" "$@"; }; `+command)
+	cmd.Dir, cmd.Env = r.dir, append(os.Environ(), "TSP_BIN="+r.bin)
+	if got, err := cmd.CombinedOutput(); err != nil {
+		r.t.Fatalf("%s: %v\n%s", command, err, got)
+	}
+}
+
+// Other rows of a real plan already break plan check; the printed command must run anyway.
+func TestFindingsPlanPrintedCommandRuns(t *testing.T) {
+	const reason = "it's $(touch pwned) `not` promised | by the contract"
+	broken := "| F5 |  no path | high | yes | E1 | - | Open (red) |"
+	for _, tc := range []struct {
+		name, header, status, verdict string
+	}{
+		{"fixed", "", "open", ""},
+		{"reopened", "", "fixed", "open"},
+		{"rejected with a Reason column", " Reason |", "open", "rejected"},
+		{"rejected without one", "", "open", "rejected"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newFollowRepo(t)
+			row, other := followRow("F7", "pkg/a_test.go :: TestSum", tc.status), broken
+			body := followPlan(other, row)
+			if tc.header != "" {
+				body = followPlan(other+" - |", row+" - |")
+				body = strings.Replace(body, "| Status |", "| Status |"+tc.header, 1)
+				body = strings.Replace(body, "| --- |\n", "| --- | --- |\n", 1)
+			}
+			r.writePlan(strings.ReplaceAll(body, "\n", "\r\n"))
+			want := tc.verdict
+			switch tc.verdict {
+			case "":
+				want = "fixed"
+				r.fix("a + b", "a")
+			case "open":
+				r.fix("a * b", "a")
+			case "rejected":
+				if code, out := r.tsp("findings", "verdict", "F2", "rejected", "--reason", reason); code != 0 {
+					t.Fatalf("verdict: %d %s", code, out)
+				}
+			}
+			_, out := r.tsp("findings", "check")
+			r.runPrinted(out)
+			got := r.plan()
+			if !strings.Contains(got, "TestSum | "+want+" |") || strings.Count(got, "\r\n") != strings.Count(got, "\n") {
+				t.Fatalf("plan: %q", got)
+			}
+			if tc.header != "" && !strings.Contains(got, `it's $(touch pwned)`) {
+				t.Fatalf("the reason did not land: %q", got)
+			}
+			if _, err := os.Stat(filepath.Join(r.dir, "pwned")); err == nil {
+				t.Fatal("the reason ran as a command")
+			}
+		})
+	}
+}
+
+func TestPlanSettleRejectsWithoutAReasonColumn(t *testing.T) {
+	r := newFollowRepo(t)
+	r.writePlan(followPlan(followRow("F7", "a_test.go :: TestSum", "open")))
+	cmd := exec.Command(r.bin, "plan", "settle", "--id", "F7", "--status", "rejected", "--reason", "not promised")
+	cmd.Dir = r.dir
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "no Reason column") || !strings.Contains(string(out), "not promised") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if !strings.Contains(r.plan(), "| rejected |") || strings.Contains(r.plan(), "not promised") {
+		t.Fatalf("plan:\n%s", r.plan())
+	}
+}
+
+func TestFindingsPlanPrintsNoCommandForAnIgnoredPlan(t *testing.T) {
+	r := newFollowRepo(t)
+	body := followPlan(followRow("F7", "pkg/a_test.go :: TestSum", "open"))
+	r.writePlan(body)
+	writeIn(t, r.dir, ".git/info/exclude", "docs/\n")
+	r.fix("a + b", "a")
+	_, out := r.tsp("findings", "next")
+	if r.plan() != body || !strings.Contains(out, "row F7 is out of date") || !strings.Contains(out, "git ignores") || strings.Contains(out, "plan settle --id") {
 		t.Fatalf("plan:\n%s\n%s", r.plan(), out)
 	}
 }

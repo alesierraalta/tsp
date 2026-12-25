@@ -9,10 +9,11 @@ import (
 )
 
 // Proven is what a run of one recorded witness proved: fixed, open or rejected, or "" when it proved none of them.
-type Proven struct{ File, Test, Status string }
+type Proven struct{ File, Test, Status, Reason string }
 
-// Unfollowed is a Findings row that contradicts its verdict and was left alone.
-type Unfollowed struct{ ID, Status string }
+// Unfollowed is a Findings row that contradicts its verdict and was left alone. Refused says why `plan settle`
+// would not write it either.
+type Unfollowed struct{ ID, Status, Reason, Refused string }
 
 // beforeFollowWrite lets a test edit the plan the way a writer that takes no lock would.
 var beforeFollowWrite func()
@@ -35,23 +36,29 @@ func Follow(path string, proven []Proven) []Unfollowed {
 	}
 	body, moved, left := followDocument(string(raw), proven)
 	if body == string(raw) {
-		return quotable(left)
+		return explain(body, left)
 	}
 	if lockErr != nil {
-		return quotable(append(left, moved...))
+		return explain(string(raw), append(left, moved...))
 	}
 	if beforeFollowWrite != nil {
 		beforeFollowWrite()
 	}
 	if now, err := os.ReadFile(target); err != nil || !bytes.Equal(now, raw) || writePlan(target, body) != nil {
-		return quotable(append(left, moved...))
+		return explain(string(raw), append(left, moved...))
 	}
-	return quotable(left)
+	return explain(body, left)
 }
 
-// quotable drops rows whose id cannot go into a command line as written.
-func quotable(rows []Unfollowed) []Unfollowed {
-	return slices.DeleteFunc(rows, func(r Unfollowed) bool { return !rowIDForm.MatchString(r.ID) })
+// explain drops rows whose id cannot go into a command line, and tries each settle on the plan as it now stands.
+func explain(doc string, rows []Unfollowed) []Unfollowed {
+	rows = slices.DeleteFunc(rows, func(r Unfollowed) bool { return !rowIDForm.MatchString(r.ID) })
+	for i, r := range rows {
+		if _, _, err := settledDocument(doc, SettleEdit{ID: r.ID, Status: r.Status, Reason: r.Reason}); err != nil {
+			rows[i].Refused = strings.TrimSuffix(err.Error(), "; the plan is unchanged")
+		}
+	}
+	return rows
 }
 
 var rowIDForm = regexp.MustCompile(`^[\w.-]+$`)
@@ -77,19 +84,22 @@ func followDocument(doc string, proven []Proven) (body string, moved, left []Unf
 			continue
 		}
 		old := strings.TrimSpace(line[start:end])
-		status, certain := rowVerdict(cell(r.cells, cols.pin), proven)
+		status, reason, certain := rowVerdict(cell(r.cells, cols.pin), proven)
 		if old == "" || status == "" {
 			continue
 		}
 		read := strings.ToLower(strings.Trim(old, "`* "))
 		id := strings.Trim(cell(r.cells, idColumn(table.header)), "`* ")
 		row := Unfollowed{ID: id, Status: status}
+		if status == "rejected" {
+			row.Reason = reason
+		}
 		if certain && writableStatus(read, status) {
 			at := start + strings.Index(line[start:end], old)
 			candidate := slices.Clone(lines)
 			candidate[r.line-1] = line[:at] + status + line[at+len(old):]
 			next := strings.Join(candidate, "\n")
-			if !addsBreach(body, next) {
+			if len(addedBreaches(body, next)) == 0 {
 				lines, body, moved = candidate, next, append(moved, row)
 				continue
 			}
@@ -124,14 +134,18 @@ func contradicts(read, status string) bool {
 
 // rowVerdict is the one status every test a row pins was proven to have. It is certain only when each of them is
 // a recorded witness by exact file and name; a path that only ends alike is enough to name the row, not to move it.
-func rowVerdict(pin string, proven []Proven) (status string, certain bool) {
+func rowVerdict(pin string, proven []Proven) (status, reason string, certain bool) {
 	certain = true
-	var statuses []string
+	var statuses, reasons []string
 	for _, p := range pinnedTests(pin) {
 		var exact, near []string
+		var why []string
 		for _, v := range proven {
 			if v.Test != p.Test {
 				continue
+			}
+			if v.Reason != "" && !slices.Contains(reasons, v.Reason) {
+				why = append(why, v.Reason)
 			}
 			if v.File == p.File {
 				exact = append(exact, v.Status)
@@ -142,20 +156,20 @@ func rowVerdict(pin string, proven []Proven) (status string, certain bool) {
 		if len(exact) == 0 {
 			certain, exact = false, near
 		}
-		statuses = append(statuses, exact...)
+		statuses, reasons = append(statuses, exact...), append(reasons, why...)
 	}
 	if len(statuses) == 0 {
-		return "", false
+		return "", "", false
 	}
 	if slices.Contains(statuses, "open") {
 		// One failing test keeps the row open, but it moves the row only if the others fail too.
 		certain = certain && !slices.ContainsFunc(statuses, func(s string) bool { return s != "open" })
-		return "open", certain
+		return "open", "", certain
 	}
 	if slices.ContainsFunc(statuses, func(s string) bool { return s != statuses[0] }) {
-		return "", false
+		return "", "", false
 	}
-	return statuses[0], certain
+	return statuses[0], strings.Join(reasons, "; "), certain
 }
 
 var (
@@ -192,17 +206,4 @@ func pinnedTests(cell string) []Proven {
 		}
 	}
 	return tests
-}
-
-func addsBreach(before, after string) bool {
-	had := map[string]int{}
-	for _, p := range CheckDocument(before) {
-		had[p]++
-	}
-	for _, p := range CheckDocument(after) {
-		if had[p]--; had[p] < 0 {
-			return true
-		}
-	}
-	return false
 }

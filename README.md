@@ -1023,7 +1023,9 @@ cell names the judged test by exact file and name (`path :: name`; several may s
 all must agree) has its Status cell set to `fixed`, `rejected`, or back to `open` from `fixed`. Only
 that cell changes. A row closed any other way or carrying a note is not overwritten, and a row is not
 moved into a breach `plan check` did not already report. When such a row contradicts the verdict, the
-answer names it with its `tsp plan settle` command. A missing or unreadable plan is left alone.
+answer names it with its `tsp plan settle` command, or says why `settle` would refuse it.
+`plan settle` itself refuses only a breach its own change would add, and settles a `rejected` row on a
+table with no Reason column, printing the reason instead. A missing or unreadable plan is left alone.
 
 One TSP pass is not the end: the fix can break what the pass did not test. `tsp findings next`
 answers what the loop TSP → fix → TSP owes now, so the loop stops on a rule the tool computes, not

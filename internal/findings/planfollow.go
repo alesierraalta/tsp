@@ -32,15 +32,30 @@ func followPlan(top string, records []Finding) []string {
 		if path, name, ok := strings.Cut(test, "::"); ok && strings.HasSuffix(path, ".py") {
 			test = name
 		}
-		proven = append(proven, plan.Proven{File: f.File, Test: test, Status: status})
+		reason := ""
+		if f.Verdict != nil {
+			reason = f.Verdict.Reason
+		}
+		proven = append(proven, plan.Proven{File: f.File, Test: test, Status: status, Reason: reason})
 	}
 	var notes []string
+	// `plan settle` refuses to write a plan git ignores, so no command is suggested for one.
+	hidden := ignored(top, path)
 	for _, row := range plan.Follow(filepath.Join(top, filepath.FromSlash(path)), proven) {
-		reason := ""
-		if row.Status == "rejected" {
-			reason = ` --reason "<why>"`
+		note := fmt.Sprintf("%s row %s is out of date", path, row.ID)
+		switch {
+		case hidden:
+			note += fmt.Sprintf(" (%s): git ignores the plan, so `tsp plan settle` would refuse it", row.Status)
+		case row.Refused != "":
+			note += fmt.Sprintf(" (%s): `tsp plan settle` would refuse it: %s", row.Status, row.Refused)
+		default:
+			command := fmt.Sprintf("tsp plan settle --id %s --status %s", row.ID, row.Status)
+			if row.Status == "rejected" {
+				command += " --reason " + shellQuote(strings.Join(strings.Fields(row.Reason), " "))
+			}
+			note += ": run `" + command + "`"
 		}
-		notes = append(notes, fmt.Sprintf("%s row %s is out of date: run `tsp plan settle --id %s --status %s%s`", path, row.ID, row.ID, row.Status, reason))
+		notes = append(notes, note)
 	}
 	return notes
 }
