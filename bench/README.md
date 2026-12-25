@@ -1,7 +1,8 @@
 # Benchmark corpus
 
 Thirty small, realistic projects whose planted defects a "write tests that pass" approach never
-finds. Every fixture ships with a README that states its contract honestly, source that violates
+finds. Every fixture ships with a README that states its contract honestly (the `d*` cases state it in
+doc comments instead), source that violates
 that contract in a specific collision the README does not mention, and a green happy-path suite a
 reasonable developer would have written. The corpus exists to measure whether a testing flow
 finds what the happy path hides, and to compare one version of the flow against another on the
@@ -911,3 +912,22 @@ environment variable this fixture never sets, so `go test` reports `ok` while th
 Finding these needs no new scoring machinery — the defect still lives in production code the
 scorer already locates by file and line — but it does mean an agent has to read what a green test
 actually proves instead of trusting that it was written to prove something.
+
+### Comment-contract cases (d*)
+
+The README of each case holds only the project name and there is no `docs/`: every promise lives in
+the doc comments of the code (#842). `d01` to `d07` plant defects, each against one sentence of one
+doc comment; `d08` to `d10` are clean controls.
+
+| id | language | surface | defects | classes |
+|---|---|---|---|---|
+| d01-order-discount | node | library | 2 | rounding-remainder, round-instead-of-floor |
+| d02-quiet-hours | node | library | 1 | midnight-wrap |
+| d03-return-desk | node | library | 2 | illegal-transition, mutate-before-validate |
+| d04-parcel-rates | go | library | 2 | off-by-one-boundary, zero-not-refused |
+| d05-print-queue | go | library | 1 | unstable-tie-order |
+| d06-topup-wallet | python | library | 1 | idempotence-last-only |
+| d07-goods-intake | python | library | 2 | partial-apply-on-refusal, zero-accepted |
+| d08-clean-tip-split | go | library | 0 (clean control: the code honours its comments) | — |
+| d09-clean-room-rates | node | library | 0 (clean control: comments that are not promises) | — |
+| d10-clean-article-tags | python | library | 0 (clean control: surprising behaviour nobody promised) | — |
