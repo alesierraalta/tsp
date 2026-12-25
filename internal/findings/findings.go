@@ -487,7 +487,7 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 		fmt.Fprintf(&diagnostics, "ignored by git, left out of this round: %s\n", strings.Join(unnamed, ", "))
 	}
 	if len(names) == 0 {
-		return diagnostics.String() + "no defect witnesses recorded\n", 1
+		return diagnostics.String() + fmt.Sprintf("no defect witnesses recorded: no new or changed test fails because of the code at %.7s. The round is saved: run `tsp findings next`\n", base), 1
 	}
 	// Reaching here with nothing recorded means every witness the run found lives where git cannot version it.
 	if out.Len() == 0 {

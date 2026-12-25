@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"testing"
 
 	"github.com/alesierraalta/tsp/internal/findings"
@@ -180,7 +181,7 @@ func TestADryRoundOverTheFixedCodeConverges(t *testing.T) {
 	next(t, d, 1)
 	put(t, d, "more_test.go", passingTest)
 	commitAll(t, d, "passing coverage")
-	if out, code := recordSuite(t, d, ""); code != 1 || out != "no defect witnesses recorded\n" {
+	if out, code := recordSuite(t, d, ""); code != 1 || !savedWithoutWitness(out) {
 		t.Fatalf("dry round exit=%d: %q", code, out)
 	}
 	a := next(t, d, 0)
@@ -201,7 +202,7 @@ func TestARoundThatFindsNothingConvergesAtOnce(t *testing.T) {
 	d := repo(t)
 	put(t, d, "value_test.go", "package sample\nimport \"testing\"\nfunc TestZero(t *testing.T) { if Value() != 0 { t.Fatal(\"no\") } }\n")
 	commitAll(t, d, "round one")
-	if out, code := recordSuite(t, d, ""); code != 1 || out != "no defect witnesses recorded\n" {
+	if out, code := recordSuite(t, d, ""); code != 1 || !savedWithoutWitness(out) {
 		t.Fatalf("record exit=%d: %q", code, out)
 	}
 	a := next(t, d, 0)
@@ -235,3 +236,8 @@ func TestARejectedTestStaysOwedUntilItIsRemoved(t *testing.T) {
 		t.Fatalf("removing the rejected test settles the finding: %+v", a)
 	}
 }
+
+var withoutWitness = regexp.MustCompile("^no defect witnesses recorded: no new or changed test fails because of the code at [0-9a-f]{7}\\. The round is saved: run `tsp findings next`\n$")
+
+// savedWithoutWitness matches the whole answer to a round that is saved and pins nothing: why, and the next command.
+func savedWithoutWitness(out string) bool { return withoutWitness.MatchString(out) }
