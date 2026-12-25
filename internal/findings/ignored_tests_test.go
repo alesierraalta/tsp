@@ -57,3 +57,14 @@ func TestAnOnlyIgnoredNewTestIsNotAWitnessForRedcheckOrRecord(t *testing.T) {
 		t.Fatalf("redcheck disagrees with record: %+v", rep)
 	}
 }
+
+// A helper file is ordinary Go, so the round that carries one is complete.
+func TestAGoHelperFileLeavesTheRecordedRoundComplete(t *testing.T) {
+	d := repo(t)
+	put(t, d, "value_test.go", redTest)
+	put(t, d, "export_test.go", "package sample\n\nvar Exported = Value\n")
+	out, code := recordSuite(t, d, "")
+	if code != 0 || out != "F1 recorded value_test.go example.invalid/sample.TestPromise\n" {
+		t.Fatalf("record: %d %q", code, out)
+	}
+}

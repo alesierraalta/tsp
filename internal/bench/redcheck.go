@@ -152,22 +152,36 @@ func judgeFiles(rep RedCheckReport, head, root string, files, testFiles []string
 		sort.Strings(rep.NewCode)
 	}
 	if wholeSuiteOutcome(after) {
+		load := fileRun{root: root, head: head, suite: suite, out: out, files: testFiles, after: after}
+		if load.failedToLoad() {
+			unjudged, _, added := load.settle(rep.Uncollected, nil)
+			rep.Uncollected = append(rep.Uncollected, unjudged...)
+			rep.NewCode = uniqueSorted(append(rep.NewCode, added...))
+			rep.NothingRan = len(added) == 0
+			return rep, before, after, out, nil
+		}
 		cause := noOutcomes(&rep, root, suite, runner, runTests, timeout, out)
 		if IsNoOutcome(cause) && allHoldNoTests(root, suite, out, testFiles) {
 			run := fileRun{root: root, suite: suite, out: out, files: testFiles}
-			rep.Uncollected = append(rep.Uncollected, run.settle(rep.Uncollected, nil)...)
-			rep.NothingRan = true
-			return rep, before, after, out, nil
+			// Helpers alone name nothing, so the run stays the failure it was.
+			if unjudged, _, _ := run.settle(rep.Uncollected, nil); len(unjudged) > 0 {
+				rep.Uncollected = append(rep.Uncollected, unjudged...)
+				rep.NothingRan = true
+				return rep, before, after, out, nil
+			}
 		}
 		return rep, before, after, out, suiteCause(cause, false, suite, out)
 	}
 	if err = judgeReport(&rep, root, head, suite, runner, declaredWrapper(suite, runner), runTests, before, after, out, timeout); err != nil {
 		return rep, before, after, out, err
 	}
-	run := fileRun{root: root, suite: suite, out: out, explicit: true, files: testFiles, after: after}
-	unjudged := run.settle(rep.Uncollected, rep.NewCode)
+	run := fileRun{root: root, head: head, suite: suite, out: out, explicit: true, files: testFiles, after: after}
+	unjudged, helpers, added := run.settle(rep.Uncollected, rep.NewCode)
 	rep.Uncollected = append(rep.Uncollected, unjudged...)
-	rep.PinsNothing = without(rep.PinsNothing, fileNames(unjudged))
+	rep.NewCode = uniqueSorted(append(rep.NewCode, added...))
+	// A file that did not load ran no test, so the failure node files under its name is neither red nor a pin.
+	dropped := append(helpers, fileNames(unjudged)...)
+	rep.Red, rep.PinsNothing = without(rep.Red, dropped), without(rep.PinsNothing, dropped)
 	return rep, before, after, out, nil
 }
 

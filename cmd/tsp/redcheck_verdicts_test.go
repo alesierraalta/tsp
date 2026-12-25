@@ -19,7 +19,7 @@ for p in [a for a in sys.argv[1:] if a.endswith(".py")]:
     spec = importlib.util.spec_from_file_location("m%d" % abs(hash(p)), p)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    for name in sorted(n for n in dir(mod) if n.startswith("test_")):
+    for name in sorted(n for n in dir(mod) if n.startswith("test_") and not getattr(getattr(mod, n), "is_fixture", False)):
         seen += 1
         try:
             getattr(mod, name)()

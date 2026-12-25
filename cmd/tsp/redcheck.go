@@ -114,7 +114,7 @@ func redcheckCode(rep bench.RedCheckReport, recordable int) int {
 	switch {
 	case recordable > 0:
 		return 0
-	case len(rep.Uncollected) > 0 && !slices.ContainsFunc(rep.TestFiles, func(file string) bool {
+	case rep.NothingRan, len(rep.NewCode) == 0 && len(rep.Uncollected) > 0 && !slices.ContainsFunc(rep.TestFiles, func(file string) bool {
 		return !slices.ContainsFunc(rep.Uncollected, func(u bench.Uncollected) bool { return u.File == file })
 	}):
 		return 2

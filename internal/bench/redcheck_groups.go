@@ -168,6 +168,7 @@ type inferredState struct {
 	testFiles    []string
 	unsupported  int
 	unjudged     []string
+	helpers      int
 }
 
 func newInferredState(rep RedCheckReport, testFiles []string, unsupported []Uncollected) *inferredState {
@@ -191,11 +192,13 @@ type inferredGroupResult struct {
 	allSkip   bool
 	skipStats skipStats
 	unjudged  []string
+	helpers   int
 }
 
 func (st *inferredState) add(r inferredGroupResult) {
 	st.uncollected = append(st.uncollected, r.rep.Uncollected...)
 	st.unjudged = append(st.unjudged, r.unjudged...)
+	st.helpers += r.helpers
 	st.out = r.out
 	if r.allSkip {
 		st.skipStats.merge(r.skipStats)
@@ -318,15 +321,22 @@ func runInferredGroup(head, root string, stage []string, group redCheckGroup, ru
 	}
 	res.rep.Uncollected = withUsedEnvironmentEntries(append(res.rep.Uncollected, skipped...), group.fallbackEnv)
 	res.rep.NewCode = pythonNewCode(root, res.rep.Uncollected)
-	res, err = finishInferredGroup(res, root, head, runner, timeout, out)
-	if err != nil {
-		return res, err
+	run := fileRun{root: root, head: head, suite: group.suite, out: out, files: group.files, after: after}
+	// Files that did not load are explained one by one below, not by a witness for their whole directory.
+	if !wholeSuiteOutcome(after) || !run.failedToLoad() {
+		res, err = finishInferredGroup(res, root, head, runner, timeout, out)
+		if err != nil {
+			return res, err
+		}
 	}
-	run := fileRun{root: root, suite: group.suite, out: out, files: group.files, after: after}
-	unjudged := run.settle(res.rep.Uncollected, res.rep.NewCode)
-	res.unjudged = fileNames(unjudged)
+	unjudged, helpers, added := run.settle(res.rep.Uncollected, res.rep.NewCode)
+	if len(added) > 0 {
+		res.rep.NewCode, res.judged = uniqueSorted(append(res.rep.NewCode, added...)), true
+	}
+	res.unjudged, res.helpers = fileNames(unjudged), len(helpers)
 	res.rep.Uncollected = append(res.rep.Uncollected, withUsedEnvironmentEntries(unjudged, group.fallbackEnv)...)
-	res.rep.PinsNothing = without(res.rep.PinsNothing, res.unjudged)
+	dropped := append(helpers, res.unjudged...)
+	res.rep.Red, res.rep.PinsNothing = without(res.rep.Red, dropped), without(res.rep.PinsNothing, dropped)
 	return res, nil
 }
 
@@ -431,7 +441,7 @@ func wholeSuiteOutcome(after map[string]bool) bool {
 func (st *inferredState) finish(groups []redCheckGroup) (RedCheckReport, map[string]bool, map[string]bool, string, error) {
 	if len(st.suites) == 0 {
 		st.rep.Uncollected = st.uncollected
-		if len(st.unjudged) == len(st.testFiles) {
+		if len(st.unjudged) > 0 && len(st.unjudged)+st.helpers == len(st.testFiles) {
 			st.rep.NothingRan = true
 			return st.rep, st.before, st.after, st.out, nil
 		}
