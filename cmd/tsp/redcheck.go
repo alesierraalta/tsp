@@ -91,6 +91,11 @@ func runRedcheck(args []string) int {
 	if len(rep.Ignored.Files) > 0 {
 		fmt.Println("ignored by git, so not covered by any round:", strings.Join(rep.Ignored.Files, ", "))
 	}
+	// The conclusion speaks only for what was judged; the lines above name the rest.
+	scope := "new"
+	if len(rep.Uncollected) > len(rep.Ignored.Files) || len(rep.NewCode) > 0 {
+		scope = "judged"
+	}
 	switch {
 	case code == 2:
 		if rep.Hidden != "" {
@@ -102,13 +107,13 @@ func runRedcheck(args []string) int {
 		fmt.Println("no new test was found in the changed files, so no defect is pinned.")
 		return 1
 	case len(rep.Red) == 0:
-		fmt.Println("no new test fails on the unmodified code, so none of them pins a defect: change the input or setup until a test fails for the reason the contract names, or report the defect as unconfirmed.")
+		fmt.Println("no "+scope+" test fails on the unmodified code, so none of them pins a defect: change the input or setup until a test fails for the reason the contract names, or report the defect as unconfirmed.")
 		return 1
 	case len(rep.PinsNothing) > 0:
 		fmt.Printf("%d new test(s) pass on the unmodified code: keep them only as checks of promises the code keeps; they are not evidence of a defect.\n", len(rep.PinsNothing))
 		return 0
 	}
-	fmt.Println("every new test fails on the unmodified code.")
+	fmt.Println("every "+scope+" test fails on the unmodified code.")
 	return 0
 }
 

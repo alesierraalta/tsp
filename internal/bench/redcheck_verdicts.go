@@ -397,7 +397,8 @@ func (run fileRun) goReason(file string) string {
 	default:
 		return helperFile
 	}
-	if line, failed := goBuildFailure(run.out); failed {
+	// A package that reported a test built, so a compiler line in the output is about another one.
+	if line, failed := goBuildFailure(run.out); failed && !ran(func(string) bool { return true }) {
 		return noOutcomeReason + ": " + line
 	}
 	return noOutcomeReason

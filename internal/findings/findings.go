@@ -246,6 +246,21 @@ func sameWitness(f Finding, file, fingerprint string) bool {
 	return f.Fingerprint != "" && fingerprint != "" && f.Fingerprint == fingerprint
 }
 
+// noneFailed says which tests did not fail at base, and never speaks for the ones that were not judged.
+func noneFailed(uncollected []bench.Uncollected, newCode []string, base string) string {
+	var unjudged []string
+	for _, u := range uncollected {
+		unjudged = append(unjudged, u.File)
+	}
+	for _, dir := range newCode {
+		unjudged = append(unjudged, dir+" (new code)")
+	}
+	if len(unjudged) == 0 {
+		return fmt.Sprintf("no new or changed test fails because of the code at %.7s", base)
+	}
+	return fmt.Sprintf("no judged test fails because of the code at %.7s; not judged as red or green: %s", base, strings.Join(unjudged, ", "))
+}
+
 func uncollectedLines(in []bench.Uncollected) []string {
 	out := make([]string, 0, len(in))
 	for _, u := range in {
@@ -355,6 +370,7 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 	if !fresh {
 		diagnostics.WriteString("a new TSP loop starts: the recorded commits of the one that was open are gone from this repository\n")
 	}
+	unjudgedByRun := slices.Clone(rep.Uncollected)
 	// A --suite the caller narrowed chose what the round runs; the inferred one has to account for every file.
 	if suite != "" {
 		rep.Uncollected = slices.DeleteFunc(rep.Uncollected, func(u bench.Uncollected) bool { return u.OutOfScope })
@@ -495,7 +511,7 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 		fmt.Fprintf(&diagnostics, "ignored by git, left out of this round: %s\n", strings.Join(unnamed, ", "))
 	}
 	if len(names) == 0 {
-		return diagnostics.String() + fmt.Sprintf("no defect witnesses recorded: no new or changed test fails because of the code at %.7s. The round is saved: run `tsp findings next`\n", base), 1
+		return diagnostics.String() + fmt.Sprintf("no defect witnesses recorded: %s. The round is saved: run `tsp findings next`\n", noneFailed(unjudgedByRun, rep.NewCode, base)), 1
 	}
 	// Reaching here with nothing recorded means every witness the run found lives where git cannot version it.
 	if out.Len() == 0 {
