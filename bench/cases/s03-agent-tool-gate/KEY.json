@@ -44,6 +44,25 @@
         "actual": "2"
       },
       "why_missed": "The escape test uses the exact lowercase tag; the contract promises the model reads the tag case-insensitively and with inner whitespace."
+    },
+    {
+      "id": "D3",
+      "file": "src/runner.js",
+      "line": 9,
+      "class": "prototype-name-lookup",
+      "keywords": [
+        "prototype",
+        "tostring",
+        "unknown tool",
+        "inherited"
+      ],
+      "description": "The tool is looked up on the object including its prototype, so an undeclared name such as toString is treated as a tool and crashes.",
+      "trigger": {
+        "input": "timeout 60 node --input-type=module -e 'import { ToolRunner } from \"./src/runner.js\"; const r = new ToolRunner({}, async () => true); try { console.log(JSON.stringify(await r.run({name:\"toString\",args:{}}))); } catch (e) { console.log(e.name + \": \" + e.message); }'",
+        "expected": "{\"error\":\"unknown tool toString\"}\n",
+        "actual": "TypeError: tool.run is not a function\n"
+      },
+      "why_missed": "The unknown-tool test uses a name no object inherits."
     }
   ]
 }

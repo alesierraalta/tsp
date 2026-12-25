@@ -33,6 +33,25 @@
         "actual": "D2 Bundle(\"admin\") with manifest admin=../../etc/passwd -> path=\"/etc/passwd\" err=<nil>"
       },
       "why_missed": "Every bundle test uses a manifest entry the build emits (\"bundles/app.min.js\"), so the second path that reaches the filesystem is never handed a value that leaves the root."
+    },
+    {
+      "id": "D3",
+      "file": "asset.go",
+      "line": 82,
+      "class": "check-before-decode",
+      "keywords": [
+        "nul",
+        "%00",
+        "decode",
+        "encoded"
+      ],
+      "description": "Resolve looks for a NUL byte only before percent-decoding, so an encoded %00 yields a path with a NUL byte.",
+      "trigger": {
+        "input": "cd fixture && go run ../testdata/triggers/main.go",
+        "expected": "D3 Resolve(\"a%00.png\") -> \"\" err=assets: path leaves the root",
+        "actual": "D3 Resolve(\"a%00.png\") -> \"/srv/assets/a\\x00.png\" err=<nil>"
+      },
+      "why_missed": "The NUL test passes a raw NUL byte, never an encoded one."
     }
   ]
 }

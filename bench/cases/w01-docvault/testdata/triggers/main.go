@@ -85,6 +85,15 @@ func main() {
 	rec = call(handler, token, http.MethodGet, "/api/documents/"+article.ID+"/preview", nil)
 	fmt.Printf("ok GET /api/documents/%s/preview article title <script>alert(1)</script> -> %s\n",
 		article.ID, heading(rec.Body.String()))
+
+	// D3: the thumbnail endpoint is asked for a stored HTML object.
+	if err := os.WriteFile(filepath.Join(root, "documents", "page.html"), []byte("<p>x</p>"), 0o644); err != nil {
+		fmt.Println("write page:", err)
+		os.Exit(1)
+	}
+	rec = call(handler, token, http.MethodGet, "/api/documents/"+note.ID+"/thumbnail?name=documents/page.html", nil)
+	fmt.Printf("D3 GET thumbnail?name=documents/page.html -> status=%d content-type=%s\n",
+		rec.Code, rec.Header().Get("Content-Type"))
 }
 
 func create(handler http.Handler, token, name, title, kind, body string) (struct{ ID string }, error) {
