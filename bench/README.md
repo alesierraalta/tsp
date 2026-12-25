@@ -1,7 +1,8 @@
 # Benchmark corpus
 
 Thirty small, realistic projects whose planted defects a "write tests that pass" approach never
-finds. Every fixture ships with a README that states its contract honestly, source that violates
+finds. Every fixture ships with a README that states its contract honestly (the `d*` cases state it in
+doc comments instead), source that violates
 that contract in a specific collision the README does not mention, and a green happy-path suite a
 reasonable developer would have written. The corpus exists to measure whether a testing flow
 finds what the happy path hides, and to compare one version of the flow against another on the
