@@ -2173,7 +2173,7 @@ test("the loop's notes reach the user with a round, so what the loop did not hol
   const tsp = { stdout: JSON.stringify({ next: "tsp", review: "review 4", reason: "round 2 of 5 — the last fix changed 1 source file: a.go", message: "round 2 of 5 of the TSP loop", notes: ["kept failing by the user's wontfix: F3 c_test.go TestC — accepted"] }), stderr: "", code: 1 };
   const h = offerHarness({ findings: { next: tsp } });
   await h.run("haz el TSP", []);
-  assert.deepEqual(h.notes, [{ message: short("review 4\nround 2 of 5 — the last fix changed 1 source file: a.go\nkept failing by the user's wontfix: F3 c_test.go TestC — accepted"), type: "info" }]);
+  assert.deepEqual(h.notes, [{ message: "round 2 of 5 — the last fix changed 1 source file: a.go\nreview 4 · /tsp last", type: "info" }]);
   assert.deepEqual(h.sent, ["haz el TSP — round 2 of 5 of the TSP loop"]);
 });
 
@@ -2198,12 +2198,12 @@ test("the notice shows every finding's review line, and for an end the whole mes
   const done = { stdout: JSON.stringify({ next: "done", review: "review 5 on feat/x: 0 fixed, 0 open, 0 new, 0 regressed", lines: ["F1 fixed a_test.go TestA — A holds", "F2 rejected b_test.go TestB — not promised"], reason: "converged after 2 rounds: 1 fixed, 1 rejected, 0 wontfix", message: "converged after 2 rounds: 1 fixed, 1 rejected, 0 wontfix\nF2 rejected b_test.go TestB — not promised\nnot measured: probe arch: no rules", notes: ["not measured: probe arch: no rules"] }), stderr: "", code: 0 };
   const h = offerHarness({ findings: { next: done } });
   await h.run("haz el TSP", []);
-  assert.deepEqual(h.notes, [{ message: short("review 5 on feat/x: 0 fixed, 0 open, 0 new, 0 regressed\nF1 fixed a_test.go TestA — A holds\nF2 rejected b_test.go TestB — not promised\nconverged after 2 rounds: 1 fixed, 1 rejected, 0 wontfix\nF2 rejected b_test.go TestB — not promised\nnot measured: probe arch: no rules"), type: "info" }]);
+  assert.deepEqual(h.notes, [{ message: "converged after 2 rounds: 1 fixed, 1 rejected, 0 wontfix\nnot measured: probe arch: no rules · /tsp last", type: "info" }]);
   assert.deepEqual(h.sent, ["The TSP run finished: done. Tell the user what this TSP run found, what it changed, and what remains."]);
   const fix = { stdout: JSON.stringify({ next: "fix", review: "review 2", lines: ["F1 open a_test.go TestA — A holds"], reason: "round 1 of 5 left 1 item unsettled", message: "F1 open a_test.go TestA — A holds\nsettle each item", notes: [] }), stderr: "", code: 1 };
   const f = offerHarness({ findings: { next: fix } });
   await f.run("haz el TSP", []);
-  assert.deepEqual(f.notes, [{ message: short("review 2\nF1 open a_test.go TestA — A holds\nround 1 of 5 left 1 item unsettled"), type: "info" }]);
+  assert.deepEqual(f.notes, [{ message: "round 1 of 5 left 1 item unsettled\nreview 2 · /tsp last", type: "info" }]);
 });
 
 test("a fix run that changes nothing ends the loop instead of sending the same fix again", async () => {
@@ -2948,9 +2948,9 @@ test("a findings review longer than the toast limit is readable in full", async 
   const done = { next: "done", round: 1, max_rounds: 3, items: [], message: "settled", review: "review", lines };
   const h = offerHarness({ findings: { next: { stdout: JSON.stringify(done), stderr: "", code: 0 } } });
   await h.run("haz el TSP", []);
-  assert.ok(h.widgets.length > 0, "the full review reaches the panel");
-  const shown = h.widgets.filter((w) => w.lines !== undefined).at(-1).lines.join("\n");
-  for (const line of lines) assert.ok(shown.includes(line), "every finding line is readable");
+  assert.deepEqual(h.widgets, [], "no panel opens by itself");
+  const shown = await lastText(h);
+for (const line of lines) assert.ok(shown.includes(line), "every finding line is readable");
   assert.ok(h.notes.at(-1).message.length < 300, "the toast is a pointer, not the report");
 });
 
@@ -11926,4 +11926,231 @@ test("#827: the cause of an unrecorded round is printed once, not again in the f
   const shown = tspExports.fitNotice(`TSP summary (tests verified, round not recorded)\n- tsp findings record failed, so this round was not recorded: the disk is full\n- tests added: a.test.js\n- witnesses (redcheck): a.test.js\n- check verdict: none`);
   assert.match(shown.text, /round not recorded/);
   assert.ok(!shown.text.includes("the disk is full"), "the warning beside it carries the cause");
+});
+
+// The verifier's losses: what a short notice must never drop.
+const SAVED = "- not restored (child edited a file that already had your changes); your version is saved at: ";
+const fitted = (full, hint) => { const shown = tspExports.fitNotice(full, undefined, hint); shortEnough({ message: shown.text, type: "warning" }); return shown.text; };
+const BACKUP = "/home/somebody/.tsp-backups/tsp-timeout-backup-Ab12Cd/packages/payments/settlement/ledger_entry_rounding.test.ts";
+const thirty = `${longName(0)}, ${longName(1)}, (+28 more)`;
+const undoAt = "/home/somebody/.tsp-backups/tsp-timeout-backup-Ab12Cd/undo.sh";
+const timeout = (...rows) => [`TSP summary: not verified: timeout after 600000ms`, `- test files left unverified: ${thirty}`, ...rows].join("\n");
+
+test("#827 (v1): a saved copy of the user's work is named, by path or by file, before lists and undo hints", () => {
+  const short = fitted(timeout(`${SAVED}/tmp/b/a.test.js`));
+  assert.match(short, /not verified[^]*your version was saved at \/tmp\/b\/a\.test\.js/);
+  const long = fitted(timeout(`${SAVED}${BACKUP}`, `${SAVED}${BACKUP}.2`, `- undo script: ${undoAt}`));
+  assert.match(long, /not verified[^]*your version of ledger_entry_rounding\.test\.ts \(\+1 more\) was saved: \/tsp last shows where/);
+  assert.ok(!/undo: sh/.test(long), `undo.sh does not restore the user's copy: ${long}`);
+  assert.match(long, /30 test files unverified/);
+  const all = fitted(timeout(`${SAVED}${BACKUP}`, `- not restored, left as the child left it: ${thirty}`, `- moved 4 files to backup: /home/somebody/.tsp-backups/x`, `- undo script: ${undoAt}`));
+  assert.match(all, /30 files left modified/);
+  assert.match(all, /4 files moved to backup/);
+  assert.match(all, /your version of ledger_entry_rounding\.test\.ts was saved: \/tsp last shows where/);
+  assert.match(fitted(timeout(`${SAVED}${BACKUP}`), " · ctrl+o to expand"), /was saved/);
+});
+
+test("#827 (v1): the timeout of an isolated run that overwrote the user's test names the copy in the chat and in the folded message", async () => {
+  for (const mode of [undefined, "tui"]) {
+    const run = probeTimeoutRun();
+    try {
+      const h = offerHarness({ mode, cwd: run.cwd, probe: run.probe, spawnPi: async () => { run.childWrites(); return { code: null, timedOut: true, aborted: false }; } });
+      await h.run("change a", [["edit", "src/a.go"]]);
+      const said = mode === "tui" ? h.render(h.folded[0].message).join(" ") : h.notes.find((n) => /not verified/.test(n.message)).message;
+      assert.match(said, /your version (was saved at \S+user_test\.go|of user_test\.go was saved)/, said);
+    } finally {
+      run.cleanup();
+    }
+  }
+});
+
+const DECIDES = " — the loop needs the user's decision";
+const nextReply = (next, message, extra = {}) => ({ stdout: JSON.stringify({ next, review: "review 3 on main: 0 fixed, 2 open, 0 new, 0 regressed", lines: ["F1 open src/add.go TestAdd", "F2 open src/sub.go TestSub"], reason: "", items: [], message, ...extra }), stderr: "", code: 3 });
+const loopNote = async (reply, opts = {}) => {
+  const h = offerHarness({ findings: { next: reply }, ...opts });
+  await h.run("haz el TSP", []);
+  return h;
+};
+
+test("#827 (v2): a stop says why and that the user decides, first, however long the review is", async () => {
+  const messages = [
+    `2 rounds reached: src/add.go changed after round 2 and no round has attacked that change${DECIDES}\nnot measured: arch: go list failed`,
+    `no progress: 2 items stayed unsettled after two fixes${DECIDES}\nF1 open src/add.go TestAdd — got 3 want 2\n${"F2 open src/sub.go TestSub — got 1 want 0\n".repeat(60)}`,
+    `2 rounds reached: ${Array.from({ length: 9 }, (_, i) => longName(i)).join(", ")} changed after round 2${DECIDES}`,
+  ];
+  for (const [i, why] of [/^2 rounds reached/, /^no progress/, /^2 rounds reached/].entries()) {
+    const h = await loopNote(nextReply("stop", messages[i]), { mode: "tui" });
+    const note = h.notes.find((n) => /tsp last$/.test(n.message) || /decision/.test(n.message));
+    shortEnough(note);
+    assert.match(note.message, why);
+    assert.match(note.message, /needs the user's decision/);
+    if (i === 0) assert.match(note.message, /not measured/);
+    assert.deepEqual(h.widgets, [], "no panel opens by itself");
+  }
+});
+
+test("#827 (v3): the same loop failure in a second run is said again, and once within a run", async () => {
+  const h = await loopNote({ stdout: "", stderr: "ledger is locked", code: 2 });
+  const failures = () => h.notes.filter((n) => /ledger is locked/.test(n.message)).length;
+  assert.equal(failures(), 1);
+  await h.run("haz el TSP", []);
+  assert.equal(failures(), 2, JSON.stringify(h.notes));
+  const unrecorded = offerHarness({ findings: { record: { stdout: "", stderr: "permission denied on ledger db", code: 2 } } });
+  const said = () => unrecorded.notes.filter((n) => /^tsp findings record failed/.test(n.message)).length;
+  await unrecorded.run("change a", [["edit", "src/a.js"]]);
+  assert.equal(said(), 1);
+  await unrecorded.run("change b", [["edit", "src/b.js"]]);
+  assert.equal(said(), 2, JSON.stringify(unrecorded.notes));
+});
+
+// Pi draws a notification as Text(`Warning: ${message}`, 1, 0) (interactive-mode showWarning).
+const piTui = (() => {
+  const pi = (process.env.PATH ?? "").split(":").map((dir) => join(dir, "pi")).find((file) => existsSync(file));
+  if (pi === undefined) return undefined;
+  let dir = dirname(realpathSync(pi));
+  for (let i = 0; i < 5; i++, dir = dirname(dir)) {
+    const found = join(dir, "node_modules/@earendil-works/pi-tui/dist/index.js");
+    if (existsSync(found)) return found;
+  }
+  return undefined;
+})();
+
+test("#827 (v4): at every length around the limit a notice takes two rendered lines", { skip: piTui === undefined && "pi is not installed" }, async () => {
+  const { Text } = await import(piTui);
+  const rows = (message) => new Text(`Warning: ${message}`, 1, 0).render(100).length;
+  for (let size = 80; size <= 104; size++) {
+    for (const full of [
+      `tsp findings record failed, so this round was not recorded: ${"x".repeat(size - 60)}`,
+      `tsp findings record failed, so this round was not recorded: permission denied on ledger db`.padEnd(size, "y"),
+      "word ".repeat(30).slice(0, size),
+      "漢".repeat(Math.floor(size / 2)) + "a".repeat(size % 2),
+      "z".repeat(size),
+    ]) {
+      const { text } = tspExports.fitNotice(full);
+      assert.ok(rows(text) <= 2, `${size}: ${rows(text)} lines for ${JSON.stringify(text)}`);
+    }
+  }
+});
+
+test("#827 (v5): every status-line text is one plain line of safe width", async () => {
+  const hostile = `because\u001b[31m of\n${"a very long reason ".repeat(20)}`;
+  const siblings = Array.from({ length: 45 }, (_, i) => `/repo-worktrees/w${i}`);
+  const { probe } = cloneProbe({ cwd: "/repo", wt: siblings[0], extra: siblings.slice(1), states: () => snapshot({}), worktrees: siblings.map((path) => ({ path, prunable: false })) });
+  const entries = [{ type: "custom", customType: "tsp-state", data: { worktrees: {}, claimed: siblings, lastFix: "", pending: "", recordNudged: false } }];
+  const h = offerHarness({ cwd: "/repo", probe, entries, check: requiredVerdict(hostile, hostile) });
+  await h.start("startup");
+  await h.run("turn", [["edit", `${siblings[0]}/src/a.js`]]);
+  const said = h.statuses.filter((t) => t !== undefined);
+  assert.ok(said.length > 1);
+  for (const text of said) {
+    assert.ok(!/[\u0000-\u001f\u007f-\u009f]/.test(text), JSON.stringify(text));
+    assert.ok(standInVisibleWidth(text) <= 72, `${standInVisibleWidth(text)} columns: ${text}`);
+  }
+});
+
+test("#827 (v6): every automatic notice keeps its conclusion, the user's files, the action and the cause", async () => {
+  const cause = `the ledger database is locked by another process ${"and more detail ".repeat(12)}`;
+  const long = "services/backend/payments/reconciliation/".repeat(3);
+  const table = [
+    ["skill missing", timeout().replace("timeout after 600000ms", "test-strategy skill not installed: run `tsp sync --hosts pi`"), [/not verified/, /`tsp sync --hosts pi`/]],
+    ["pi unavailable", timeout().replace("timeout after 600000ms", "pi unavailable"), [/not verified/, /pi unavailable/, /30 test files unverified/]],
+    ["redcheck failed", timeout().replace("timeout after 600000ms", `redcheck could not judge the tests: ${cause}`), [/not verified/, /ledger database is locked/, /30 test files unverified/]],
+    ["timeout, copy saved", timeout(`${SAVED}${BACKUP}`), [/not verified/, /timeout/, /was saved/, /tsp last/]],
+    ["timeout, left modified", timeout(`- not restored, left as the child left it: ${thirty}`), [/not verified/, /30 files left modified/, /30 test files unverified/]],
+    ["timeout, undo", timeout(`- undo script: ${undoAt}`), [/not verified/, /sh \S+undo\.sh|undo: \/tsp last/, /30 test files unverified/]],
+    ["timeout, no backup", timeout(`- no backup dir: ${cause}; files were left as the child left them`, `- could not restore: ${long}a.ts`), [/not verified/, /1 file left modified/, /no backup: the ledger/]],
+    ["partly verified", `TSP summary (partly verified)\n- not verified by redcheck: ${thirty}\n- 3 local tests ignored by git were not judged\n- tests added: ${thirty}\n- check verdict: none`, [/partly verified/, /not verified/, /ignored.*not judged/]],
+    ["record failed", `tsp findings record failed, so this round was not recorded: ${cause}`, [/not recorded/, /ledger database is locked/]],
+  ];
+  for (const [name, full, facts] of table) {
+    const text = fitted(full);
+    for (const fact of facts) assert.match(text.replaceAll("\n", " "), fact, `${name}: ${text}`);
+  }
+  const live = async (name, opts, edits, facts) => {
+    const h = offerHarness(opts);
+    await h.run(edits.length === 0 ? "haz el TSP" : "change", edits);
+    const note = h.notes.find((n) => facts[0].test(n.message));
+    assert.ok(note, `${name}: ${JSON.stringify(h.notes)}`);
+    shortEnough(note);
+    for (const fact of facts) assert.match(note.message.replaceAll("\n", " "), fact, `${name}: ${note.message}`);
+  };
+  await live("required, auto-run off", { status: autoRunOff, check: requiredVerdict(cause) }, [["edit", "src/a.js"]], [/TSP required/, /tsp feature enable auto-run/]);
+  await live("loop stop", { findings: { next: nextReply("stop", `no progress: ${cause}${DECIDES}`) } }, [], [/no progress/, /needs the user's decision/]);
+  await live("loop done", { findings: { next: nextReply("done", `converged after 2 rounds: 1 fixed, 0 rejected, 0 wontfix\n${"F1 fixed a_test.go TestA — holds\n".repeat(8)}not measured: probe arch: no rules`) } }, [], [/converged/, /not measured/]);
+  await live("loop error", { findings: { next: nextReply("error", `the base commit is gone ${cause}\nnot measured: probe arch: no rules`) } }, [], [/base commit is gone/]);
+  await live("loop fix", { findings: { next: nextReply("fix", "F1 open a_test.go TestA", { reason: "round 1 of 5 left 1 item unsettled", notes: ["not measured: probe arch: no rules"] }) } }, [], [/round 1 of 5 left 1 item/, /not measured/]);
+});
+
+test("#747: long and repeated names, all five points", () => {
+  const names = Array.from({ length: 40 }, (_, i) => longName(i)).flatMap((n) => [n, `${n}\u0007`, n]);
+  const huge = ["n".repeat(700), "n".repeat(700), ...names];
+  for (const reason of ["timeout", "r".repeat(1500), "r".repeat(1800), "r".repeat(5000)]) {
+    for (const list of [names, huge]) {
+      const text = tspExports.formatUnverifiedSummary(reason, list, [], { undoScript: UNDO });
+      const line = text.split("\n").find((l) => l.startsWith("- test files left unverified: "));
+      assert.ok(text.length <= MAX_SUMMARY_CHARS && line, `${reason.length}`);
+      assert.ok(!/[\u0000-\u0009\u000b-\u001f]/.test(text), "no control characters");
+      const shown = line.slice("- test files left unverified: ".length).split(", ");
+      const missing = Number(/^\(\+(\d+) more\)$/.exec(shown.at(-1))?.[1] ?? 0);
+      if (missing > 0) shown.pop();
+      assert.equal(new Set(shown).size, shown.length, line);
+      assert.equal(shown.length + missing, list === huge ? 41 : 40, line);
+      assert.match(text, /unlisted files are in undo\.sh/);
+      assert.match(text, /- undo script: .*undo\.sh/);
+    }
+  }
+  const home = process.env.HOME, tmp = process.env.TMPDIR;
+  process.env.HOME = "relative";
+  process.env.TMPDIR = `/${"long/".repeat(250)}`;
+  try {
+    const held = [longName(0), longName(1)];
+    const result = tspExports.cleanUpChildTests("/w", { state: () => undefined, committed: () => [] }, new Map(held.map((n) => [n, "1"])), held, new Map(held.map((n) => [n, Buffer.from("mine")])));
+    assert.equal(result.lines.filter((l) => /no backup dir: HOME is empty or not absolute/.test(l)).length, 1, result.lines.join("\n"));
+  } finally {
+    process.env.HOME = home;
+    process.env.TMPDIR = tmp;
+  }
+});
+
+test("#827: /tsp last with nothing, more than ten, headless, in help, and after --continue", async () => {
+  const empty = offerHarness();
+  assert.match(await lastText(empty), /nothing was shortened in this session/);
+  await empty.command("nonsense");
+  assert.match(empty.notes.at(-1).message, /\/tsp last/);
+  // A branch per turn, so each turn is new content and gets its own run.
+  let n = 0, turns = 0;
+  const probe = { state: () => ({ head: "abc123", branch: `b${turns}`, files: new Map([["src/a.js", `${turns}`]]) }), committed: () => [] };
+  const many = offerHarness({ probe, redcheck: () => redcheckOf([`t${n++}.test.js`, ...Array.from({ length: 8 }, (_, i) => longName(i))]), check: requiredVerdict("no test") });
+  for (; turns < 12; turns++) await many.run("change", [["edit", "src/a.js"]]);
+  const kept = await lastText(many);
+  assert.equal(many.piSpawns.length, 12);
+  assert.equal(kept.match(/^TSP summary/gm).length, 10);
+  assert.ok(!kept.includes("t1.test.js,") && kept.includes("t11.test.js"), "the latest ten");
+  const headless = offerHarness({ hasUI: false });
+  await headless.command("last");
+  assert.deepEqual([headless.notes, headless.calls], [[], []]);
+  for (const reason of ["startup", "resume"]) {
+    const h = offerHarness({ entries: [{ type: "message", message: { role: "user", content: "earlier" } }] });
+    await h.start(reason);
+    assert.match(await lastText(h), /nothing is kept from before this session was reopened/, reason);
+  }
+});
+
+test("#827: the same notice for another branch or another worktree is shown", async () => {
+  let files = new Map([["src/a.js", "1"]]), branch = "main";
+  const probe = { state: () => ({ head: "abc123", branch, files: new Map(files) }), committed: () => [] };
+  const h = offerHarness({ probe, status: autoRunOff, check: requiredVerdict("no test was added") });
+  const said = () => h.notes.filter((n) => /TSP required/.test(n.message)).length;
+  files = new Map([["src/a.js", "2"]]);
+  await h.run("change", [["edit", "src/a.js"]]);
+  await h.run("again", [["edit", "src/a.js"]]);
+  assert.equal(said(), 1);
+  branch = "other";
+  await h.run("other branch", [["edit", "src/a.js"]]);
+  assert.equal(said(), 2, JSON.stringify(h.notes));
+  const { probe: clones } = cloneProbe({ cwd: "/repo", wt: "/repo-worktrees/wt", states: () => snapshot({}), worktrees: [{ path: "/repo", prunable: false }, { path: "/repo-worktrees/wt", prunable: false }] });
+  const two = offerHarness({ cwd: "/repo", probe: clones, status: autoRunOff, check: requiredVerdict("no test was added") });
+  await two.run("here", [["edit", "/repo/src/a.js"]]);
+  await two.run("there", [["edit", "/repo-worktrees/wt/src/a.js"]]);
+  assert.equal(two.notes.filter((n) => /TSP required/.test(n.message)).length, 2, JSON.stringify(two.notes));
 });
