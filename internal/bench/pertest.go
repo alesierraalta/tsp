@@ -711,12 +711,47 @@ func perTestOutcomes(parser func(string) map[string]bool, out string, code int) 
 // error, so no caller reads the cut run as complete.
 func runCut(tests map[string]bool, out string, timedOut bool, timeout time.Duration) error {
 	if timedOut {
-		return fmt.Errorf("%w after %s", errSuiteTimedOut, timeout)
+		return fmt.Errorf("%w after %s%s", errSuiteTimedOut, timeout, hungTests(out))
 	}
 	if said, cut := runnerTimedOut(tests, out); cut {
 		return fmt.Errorf("%w: the runner ended the run on its own timeout: %s", errSuiteTimedOut, said)
 	}
 	return nil
+}
+
+// maxHungNames caps how many unfinished tests a timeout names: parallel packages can leave many.
+const maxHungNames = 3
+
+// hungTests names the tests a go test -json report shows running when the cap ended the run, oldest first. A parent
+// waits for its subtests and a paused test waits for its turn, so neither is what hung.
+func hungTests(out string) string {
+	var running []string
+	for _, line := range strings.Split(out, "\n") {
+		var ev struct{ Action, Package, Test string }
+		if json.Unmarshal([]byte(line), &ev) != nil || ev.Test == "" {
+			continue
+		}
+		name := ev.Package + "." + ev.Test
+		switch ev.Action {
+		case "run", "cont":
+			running = append(running, name)
+		case "pass", "fail", "skip", "pause":
+			running = slices.DeleteFunc(running, func(n string) bool { return n == name })
+		}
+	}
+	var hung []string
+	for _, name := range running {
+		if !slices.ContainsFunc(running, func(n string) bool { return strings.HasPrefix(n, name+"/") }) {
+			hung = append(hung, name)
+		}
+	}
+	switch {
+	case len(hung) == 0:
+		return ""
+	case len(hung) > maxHungNames:
+		return fmt.Sprintf(" while running %s and %d more", strings.Join(hung[:maxHungNames], ", "), len(hung)-maxHungNames)
+	}
+	return " while running " + strings.Join(hung, ", ")
 }
 
 // EarlyEnd says that a signal ended the run, naming the last test a go test -json report shows started and never
