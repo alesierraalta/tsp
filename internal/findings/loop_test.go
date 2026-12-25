@@ -6,8 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/alesierraalta/tsp/internal/findings"
