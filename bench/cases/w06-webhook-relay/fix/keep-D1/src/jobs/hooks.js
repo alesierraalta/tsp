@@ -1,6 +1,4 @@
-import { exec } from 'node:child_process';
-import { hookFailed } from '../util/errors.js';
-import { runHook } from '../hooks/runner.js';
+import { assertHookArgument, runHook } from '../hooks/runner.js';
 
 export const IMPORT_EVENT = 'import.finished';
 
@@ -14,23 +12,9 @@ export function runPostImportHook(registry, payloadName, options = {}) {
     return Promise.resolve({ skipped: true, reason: `no ${IMPORT_EVENT} hook` });
   }
   const timeoutMs = options.timeoutMs ?? hook.timeoutMs ?? 10000;
-  return new Promise((resolve, reject) => {
-    exec(
-      hookCommand(hook, payloadName),
-      { timeout: timeoutMs, env: { ...process.env, ...(options.env ?? {}) } },
-      (error, stdout, stderr) => {
-        if (error) {
-          reject(
-            hookFailed(`hook ${hook.name} failed: ${error.message}`, {
-              stdout: String(stdout).trim(),
-              stderr: String(stderr).trim(),
-            }),
-          );
-          return;
-        }
-        resolve({ code: 0, stdout: String(stdout).trim(), stderr: String(stderr).trim() });
-      },
-    );
+  return runHook(hook.script, [assertHookArgument(payloadName)], {
+    timeoutMs,
+    env: options.env,
   });
 }
 
