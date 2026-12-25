@@ -1013,7 +1013,8 @@ Check exits 0 when nothing remains unresolved (including an empty registry), 1 f
 findings, and 2 when it cannot judge a finding (a suite does not build or times out), or the
 registry cannot be read. Record exits 0 for recorded or refreshed witnesses, 1 for
 none, and 2 for errors. Re-recording a failing witness refreshes its body fingerprint rather
-than allocating another id.
+than allocating another id. In a round after a fix, when
+every new test was judged and passed, the no-witness answer says the new tests found no defect in the fix.
 
 ### Loop until the change converges
 
@@ -1023,7 +1024,8 @@ cell names the judged test by exact file and name (`path :: name`; several may s
 all must agree) has its Status cell set to `fixed`, `rejected`, or back to `open` from `fixed`. Only
 that cell changes, and only when the whole status is one agents write (`Open`, `Open (red)`, `fixed`; case
 and emphasis aside): a row closed any other way or carrying a note is not overwritten. A read-only plan or
-one resolving outside the repository is not written. A row is not
+one resolving outside the repository is not written. The answer that wrote
+rows names them in one line (`plan updated: docs/testing/test-plan.md F1, F2 fixed`). A row is not
 moved into a breach `plan check` did not already report. When such a row contradicts the verdict, the
 answer names it with its `tsp plan settle` command, or says why `settle` would refuse it.
 `plan settle` itself refuses only a breach its own change would add, and settles a `rejected` row on a
@@ -1057,7 +1059,9 @@ on the model's judgement. Run it after `tsp findings record`:
   the commit the loop started from are clean: what `tsp check` owes for the source it changed (a
   repository that declares `gate never` or carries `.no-testing-gate` is not held to it),
   `tsp probe quality` on non-test files, and `tsp probe arch`. A gate that cannot measure is listed
-  as not measured, never as clean.
+  as not measured, never as clean. A project with no `.tsp-arch.json` never asked for `tsp probe arch`
+  and gets no line about it. The answer ends with `nothing is owed` unless something was not measured
+  or a plan row is left out of date.
 - a suite that could not collect every input leaves the change it never reached unjudged: `next`
   names it in the notes (`not measured: no recorded suite collected <file>: <reason>`) and answers
   with an `unjudged` item, so the loop stays open instead of claiming convergence.

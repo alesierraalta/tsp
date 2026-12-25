@@ -26,13 +26,13 @@ func TestFollowPlanReadsEachRunnersTestName(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			notes := followPlan(top, []Finding{{File: tc.file, Test: tc.recorded, Status: "fixed"}})
+			notes, _ := followPlan(top, []Finding{{File: tc.file, Test: tc.recorded, Status: "fixed"}})
 
 			got, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if string(got) != head+" | fixed |\n" || len(notes) != 0 {
+			if string(got) != head+" | fixed |\n" || strings.Join(notes, "\n") != "plan updated: docs/testing/test-plan.md F1 fixed" {
 				t.Fatalf("plan:\n%s\nnotes: %s", got, strings.Join(notes, "\n"))
 			}
 		})

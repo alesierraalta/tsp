@@ -8,12 +8,12 @@ import (
 	"github.com/alesierraalta/tsp/internal/plan"
 )
 
-// followPlan moves the plan's rows with what this review proved, and returns one line per row left contradicting
-// it. Only the plan dirtyTree ignores is written, so following it never dirties the tree or opens a round.
-func followPlan(top string, records []Finding) []string {
+// followPlan moves the plan's rows with what this review proved, and returns one line naming the rows it wrote and
+// one per row left contradicting it, which stale reports. Only the plan dirtyTree ignores is written, so following it never dirties the tree or opens a round.
+func followPlan(top string, records []Finding) (notes []string, stale bool) {
 	path, err := ignoredPlanPath(top)
 	if err != nil || path == "" || resolvedInRepo(top, path) == "" {
-		return nil
+		return nil, false
 	}
 	proven := make([]plan.Proven, 0, len(records))
 	for _, f := range records {
@@ -38,10 +38,13 @@ func followPlan(top string, records []Finding) []string {
 		}
 		proven = append(proven, plan.Proven{File: f.File, Test: test, Status: status, Reason: reason})
 	}
-	var notes []string
 	// `plan settle` refuses to write a plan git ignores, so no command is suggested for one.
 	hidden := ignored(top, path)
-	for _, row := range plan.Follow(filepath.Join(top, filepath.FromSlash(path)), proven) {
+	written, left := plan.Follow(filepath.Join(top, filepath.FromSlash(path)), proven)
+	if len(written) > 0 {
+		notes = append(notes, "plan updated: "+path+" "+rowsByStatus(written))
+	}
+	for _, row := range left {
 		note := fmt.Sprintf("%s row %s is out of date", path, row.ID)
 		switch {
 		case row.ReadOnly:
@@ -59,5 +62,21 @@ func followPlan(top string, records []Finding) []string {
 		}
 		notes = append(notes, note)
 	}
-	return notes
+	return notes, len(left) > 0
+}
+
+// rowsByStatus reads as "F1, F2 fixed; F3 open", in the order the plan holds them.
+func rowsByStatus(rows []plan.Unfollowed) string {
+	var statuses []string
+	ids := map[string][]string{}
+	for _, row := range rows {
+		if ids[row.Status] == nil {
+			statuses = append(statuses, row.Status)
+		}
+		ids[row.Status] = append(ids[row.Status], row.ID)
+	}
+	for i, status := range statuses {
+		statuses[i] = strings.Join(ids[status], ", ") + " " + status
+	}
+	return strings.Join(statuses, "; ")
 }

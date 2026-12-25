@@ -487,6 +487,7 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 	if endedOn(r.Loop, start) {
 		r.Loop.Closed = false
 	}
+	noDefectInFix := len(unjudgedByRun) == 0 && passedOverAFix(top, r.Loop, rep)
 	prevRounds := 0
 	if open(r.Loop) {
 		prevRounds = len(r.Loop.Rounds)
@@ -511,13 +512,27 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 		fmt.Fprintf(&diagnostics, "ignored by git, left out of this round: %s\n", strings.Join(unnamed, ", "))
 	}
 	if len(names) == 0 {
-		return diagnostics.String() + fmt.Sprintf("no defect witnesses recorded: %s. The round is saved: run `tsp findings next`\n", noneFailed(unjudgedByRun, rep.NewCode, base)), 1
+		found := noneFailed(unjudgedByRun, rep.NewCode, base)
+		if noDefectInFix {
+			found = fmt.Sprintf("the new tests found no defect in the fix (they pass on %.7s)", base)
+		}
+		return diagnostics.String() + "no defect witnesses recorded: " + found + ". The round is saved: run `tsp findings next`\n", 1
 	}
 	// Reaching here with nothing recorded means every witness the run found lives where git cannot version it.
 	if out.Len() == 0 {
 		return diagnostics.String() + skipped.String() + "nothing recorded: every witness lives under a path git ignores\n", 1
 	}
 	return diagnostics.String() + skipped.String() + unjudged.String() + out.String(), 0
+}
+
+// passedOverAFix reports a round opened over changed source whose new tests were all judged and all passed: only
+// then does finding no witness say anything about the fix.
+func passedOverAFix(top string, l *Loop, rep bench.RedCheckReport) bool {
+	if !open(l) || l.Pending == "" || len(rep.Red) > 0 || len(rep.PinsNothing) == 0 || len(rep.Ignored.Files) > 0 {
+		return false
+	}
+	changed, err := changedSource(top, l.Rounds[len(l.Rounds)-1].End, l.Pending)
+	return err == nil && len(changed) > 0
 }
 
 // HasRound reports whether a TSP round is on record for the current branch: a round that pinned nothing counts,
@@ -588,7 +603,8 @@ func Check(dir string, timeout time.Duration) (string, int) {
 		return fmt.Sprintf("no findings recorded on %s\n", j.branch), 0
 	}
 	out := j.summary + "\n" + j.lines
-	for _, note := range followPlan(j.top, j.records) {
+	planNotes, _ := followPlan(j.top, j.records)
+	for _, note := range planNotes {
 		out += note + "\n"
 	}
 	return out, j.code
