@@ -9,11 +9,13 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -208,10 +210,22 @@ func uniqueSorted(items []string) []string {
 func judgeReport(rep *RedCheckReport, root, head, suite, runner string, wrapper bool, files []string, before, after map[string]bool, out string, timeout time.Duration) error {
 	// One package that does not build at base hides inside an aggregate run: its tests never report, so they cannot
 	// fail, and the other packages keep the report looking judged. A test that cannot be built at base cannot pass
-	// there either, so it is a witness when the change itself compiles and passes it.
-	if len(rep.Red) == 0 && strings.Contains(out, "[build failed]") {
-		if ok, err := addWitnessNewCode(rep, root, suite, runner, files, timeout, out); err != nil || ok {
+	// there either, so it is a witness when the change itself compiles and passes it. The other packages' tests ran,
+	// so they are judged all the same.
+	hidden := false
+	if len(goFailedPackages(out)) > 0 {
+		var err error
+		if hidden, err = addWitnessNewCode(rep, root, suite, runner, files, timeout, out); err != nil {
 			return err
+		}
+		// A wrapper cannot report the tests of a package that did not build.
+		if wrapper {
+			files = slices.DeleteFunc(slices.Clone(files), func(f string) bool {
+				return strings.HasSuffix(f, "_test.go") && slices.Contains(rep.NewCode, path.Dir(f))
+			})
+			if len(files) == 0 {
+				return nil
+			}
 		}
 	}
 	if wrapper {
@@ -223,9 +237,13 @@ func judgeReport(rep *RedCheckReport, root, head, suite, runner string, wrapper 
 			return err
 		}
 		rep.Red, rep.PinsNothing = red, pins
-		return nil
+	} else {
+		rep.Red, rep.PinsNothing = judgeTests(before, after)
 	}
-	rep.Red, rep.PinsNothing = judgeTests(before, after)
+	// Beside new code, a run with nothing red is that witness alone: the tests that pass are not held against it.
+	if hidden && len(rep.Red) == 0 {
+		rep.PinsNothing = nil
+	}
 	return nil
 }
 
@@ -692,10 +710,13 @@ func newCodeWitness(root, suite, runner string, files []string, timeout time.Dur
 		// output through it, and never let it stand as new code (#658).
 		return nil, shadowedTreeCause(err, "HEAD")
 	}
-	if err != nil || !everyTestPasses(own) {
+	if err != nil {
 		return nil, nil
 	}
-	packages := packagesNamedByFailure(files, baseOut)
+	if own, err = withUnrunGoPackages(root, files, baseOut, own, timeout); err != nil {
+		return nil, err
+	}
+	packages := packagesNamedByFailure(root, files, baseOut, own)
 	sort.Strings(packages)
 	return packages, nil
 }
@@ -718,9 +739,12 @@ func everyTestPasses(own map[string]bool) bool {
 	return true
 }
 
-// packagesNamedByFailure keeps the directories the base commit's failure actually names: a build
-// error names the test file, and a package the change created names the missing directory.
-func packagesNamedByFailure(files []string, baseOut string) []string {
+// packagesNamedByFailure keeps the directories whose tests the base commit could not run and the change's own
+// code passes. A Go package must be one the go command failed to build or load: an ordinary test failure also
+// mentions its package and files. Other runners name the test file or the missing directory.
+func packagesNamedByFailure(root string, files []string, baseOut string, own map[string]bool) []string {
+	failed := goFailedPackages(baseOut)
+	others := everyTestPasses(own)
 	seen := map[string]bool{}
 	var packages []string
 	for _, file := range files {
@@ -729,11 +753,95 @@ func packagesNamedByFailure(files []string, baseOut string) []string {
 			continue
 		}
 		seen[dir] = true
-		if failureNames(dir, file, baseOut) {
+		if strings.HasSuffix(file, "_test.go") {
+			if ran, passed := goPackageOutcomes(root, file, own); ran && passed && goPackageFailed(root, file, failed) {
+				packages = append(packages, dir)
+			}
+		} else if others && failureNames(dir, file, baseOut) {
 			packages = append(packages, dir)
 		}
 	}
 	return packages
+}
+
+var goFailedLine = regexp.MustCompile(`^FAIL\s+(\S+).*\[(?:build|setup) failed\]`)
+
+// goFailedPackages names what go test reported it could not build or load, from its text or -json output.
+func goFailedPackages(out string) []string {
+	var failed []string
+	for _, line := range strings.Split(out, "\n") {
+		var ev struct{ Output string }
+		if json.Unmarshal([]byte(line), &ev) == nil {
+			line = ev.Output
+		}
+		if m := goFailedLine.FindStringSubmatch(line); m != nil {
+			failed = append(failed, m[1])
+		}
+	}
+	return failed
+}
+
+func goPackageFailed(root, file string, failed []string) bool {
+	// The base tree may lack a go.mod the change adds, so the root module can be the one that names the package.
+	names := []string{goPackagePath(root, file), goPackagePath(root, "go.mod")}
+	if names[1] != "" {
+		names[1] = path.Join(names[1], path.Dir(file))
+	}
+	return slices.ContainsFunc(failed, func(name string) bool {
+		return slices.Contains(names, name) || path.Clean(name) == path.Dir(file)
+	})
+}
+
+// goPackageOutcomes reports whether a run has tests of the file's package, and whether all of them passed.
+func goPackageOutcomes(root, file string, outcomes map[string]bool) (ran, passed bool) {
+	prefix := goPackagePath(root, file) + "."
+	passed = true
+	for name, ok := range outcomes {
+		test, found := strings.CutPrefix(name, prefix)
+		if test, _, _ = strings.Cut(test, "/"); !found || strings.Contains(test, ".") {
+			continue
+		}
+		ran, passed = true, passed && ok
+	}
+	return ran, passed
+}
+
+// withUnrunGoPackages adds to the change's own outcomes those of each package that failed on the base and that
+// the suite leaves out or cannot reach from the root module, so it is never called new code unbuilt.
+func withUnrunGoPackages(root string, files []string, baseOut string, own map[string]bool, timeout time.Duration) (map[string]bool, error) {
+	all := map[string]bool{}
+	maps.Copy(all, own)
+	failed := goFailedPackages(baseOut)
+	for _, file := range files {
+		if ran, _ := goPackageOutcomes(root, file, all); ran || !strings.HasSuffix(file, "_test.go") || !goPackageFailed(root, file, failed) {
+			continue
+		}
+		dir := path.Dir(file)
+		module := dir
+		for module != "." {
+			if _, err := os.Stat(filepath.Join(root, module, "go.mod")); err == nil {
+				break
+			}
+			module = path.Dir(module)
+		}
+		rel, err := filepath.Rel(module, dir)
+		if err != nil {
+			return nil, err
+		}
+		var tests []string
+		for _, f := range files {
+			if path.Dir(f) == dir {
+				tests = append(tests, f)
+			}
+		}
+		suite := scopedGoSuite(root, "go test -count=1 ./"+filepath.ToSlash(rel), tests)
+		alone, _, _, err := perTest(filepath.Join(root, module), suite, timeout)
+		if errors.Is(err, errSuiteTimedOut) {
+			return nil, err
+		}
+		maps.Copy(all, alone)
+	}
+	return all, nil
 }
 
 // failureNames reports whether the failure output mentions this file or its directory.
