@@ -22,13 +22,14 @@ type Unfollowed struct {
 // beforeFollowWrite lets a test edit the plan the way a writer that takes no lock would.
 var beforeFollowWrite func()
 
-// Follow moves the status cell of each Findings row whose pinning tests are certainly the proven witnesses, and
-// returns the rows that contradict a verdict but are not safe to write. A plan it cannot read is left alone.
-func Follow(path string, proven []Proven) []Unfollowed {
+// Follow moves the status cell of each Findings row whose pinning tests are certainly the proven witnesses. It
+// returns the rows it wrote, and the rows that contradict a verdict but are not safe to write. A plan it cannot
+// read is left alone.
+func Follow(path string, proven []Proven) (written, stale []Unfollowed) {
 	target := canonicalPath(path)
 	// A missing plan must not cost a lock wait.
 	if _, err := os.Stat(target); err != nil {
-		return nil
+		return nil, nil
 	}
 	lock, lockErr := LockPlanWithin(target, lockWait)
 	if lockErr == nil {
@@ -36,7 +37,7 @@ func Follow(path string, proven []Proven) []Unfollowed {
 	}
 	raw, err := os.ReadFile(target)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	body, moved, left := followDocument(string(raw), proven)
 	// The write replaces the file by rename, which would get past the permission its owner set.
@@ -45,28 +46,28 @@ func Follow(path string, proven []Proven) []Unfollowed {
 		for i := range rows {
 			rows[i].ReadOnly = true
 		}
-		return rows
+		return nil, rows
 	} else {
 		_ = file.Close()
 	}
 	if body == string(raw) {
-		return explain(body, left)
+		return nil, explain(body, left)
 	}
 	if lockErr != nil {
-		return explain(string(raw), append(left, moved...))
+		return nil, explain(string(raw), append(left, moved...))
 	}
 	if beforeFollowWrite != nil {
 		beforeFollowWrite()
 	}
 	if now, err := os.ReadFile(target); err != nil || !bytes.Equal(now, raw) || writePlan(target, body) != nil {
-		return explain(string(raw), append(left, moved...))
+		return nil, explain(string(raw), append(left, moved...))
 	}
-	return explain(body, left)
+	return slices.DeleteFunc(moved, unnamedRow), explain(body, left)
 }
 
 // explain drops rows whose id cannot go into a command line, and tries each settle on the plan as it now stands.
 func explain(doc string, rows []Unfollowed) []Unfollowed {
-	rows = slices.DeleteFunc(rows, func(r Unfollowed) bool { return !rowIDForm.MatchString(r.ID) })
+	rows = slices.DeleteFunc(rows, unnamedRow)
 	for i, r := range rows {
 		if _, _, err := settledDocument(doc, SettleEdit{ID: r.ID, Status: r.Status, Reason: r.Reason}); err != nil {
 			rows[i].Refused = strings.TrimSuffix(err.Error(), "; the plan is unchanged")
@@ -76,6 +77,8 @@ func explain(doc string, rows []Unfollowed) []Unfollowed {
 }
 
 var rowIDForm = regexp.MustCompile(`^[\w.-]+$`)
+
+func unnamedRow(r Unfollowed) bool { return !rowIDForm.MatchString(r.ID) }
 
 func followDocument(doc string, proven []Proven) (body string, moved, left []Unfollowed) {
 	lines := strings.Split(doc, "\n")

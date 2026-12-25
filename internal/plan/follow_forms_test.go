@@ -10,7 +10,7 @@ const followHead = "## Findings\n\n| Id | Finding | Pinning test | Status |\n|--
 func followOne(t *testing.T, pin, status string, proven ...Proven) (string, []Unfollowed) {
 	t.Helper()
 	p := write(t, t.TempDir(), "plan.md", followHead+"| F1 | a.go:3 | "+pin+" | "+status+" |\n")
-	left := Follow(p, proven)
+	_, left := Follow(p, proven)
 	cells := strings.Split(strings.TrimSpace(strings.TrimPrefix(readPlan(t, p), followHead)), "|")
 	return strings.TrimSpace(cells[len(cells)-2]), left
 }

@@ -20,7 +20,7 @@ func TestFollowKeepsAnEditMadeWhileItWasDeciding(t *testing.T) {
 	}
 	t.Cleanup(func() { beforeFollowWrite = nil })
 
-	left := Follow(path, []Proven{{File: "a_test.go", Test: "TestA", Status: "fixed"}})
+	_, left := Follow(path, []Proven{{File: "a_test.go", Test: "TestA", Status: "fixed"}})
 
 	got, err := os.ReadFile(path)
 	if err != nil {
