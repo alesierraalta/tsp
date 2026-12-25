@@ -49,7 +49,7 @@ const verdictCargo = `#!/bin/sh
 echo "     Running tests/real.rs (target/debug/deps/real-1)"
 echo "running 1 test"
 echo "test real ... FAILED"
-for f in empty gated; do
+for f in empty gated forgot; do
   echo "     Running tests/$f.rs (target/debug/deps/$f-1)"
   echo "running 0 tests"
 done

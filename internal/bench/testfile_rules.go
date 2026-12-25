@@ -144,14 +144,17 @@ func pytestPythonFiles(root string) ([]string, bool) {
 	return patterns, present
 }
 
-func pythonFilesSetting(text string) ([]string, bool) {
+func pythonFilesSetting(text string) ([]string, bool) { return iniList(text, "python_files") }
+
+// iniList reads one list setting of a pytest configuration, on its line or indented below it.
+func iniList(text, key string) ([]string, bool) {
 	lines := strings.Split(text, "\n")
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if !strings.HasPrefix(trimmed, "python_files") {
+		if !strings.HasPrefix(trimmed, key) {
 			continue
 		}
-		rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "python_files"))
+		rest := strings.TrimSpace(strings.TrimPrefix(trimmed, key))
 		if !strings.HasPrefix(rest, "=") && !strings.HasPrefix(rest, ":") {
 			continue
 		}

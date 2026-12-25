@@ -1,10 +1,12 @@
 package findings_test
 
 import (
+	"os/exec"
 	"strings"
 	"testing"
 
 	"github.com/alesierraalta/tsp/internal/bench"
+	"github.com/alesierraalta/tsp/internal/findings"
 )
 
 const ignoredLine = "ignored by git, left out of this round: old_test.go\n"
@@ -66,5 +68,26 @@ func TestAGoHelperFileLeavesTheRecordedRoundComplete(t *testing.T) {
 	out, code := recordSuite(t, d, "")
 	if code != 0 || out != "F1 recorded value_test.go example.invalid/sample.TestPromise\n" {
 		t.Fatalf("record: %d %q", code, out)
+	}
+}
+
+// A name built at run time cannot be placed in a file, and an ignored test must not refuse the round for it.
+func TestAnIgnoredTestWithARuntimeNameNeverRefusesTheRound(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node is not on PATH")
+	}
+	d := repo(t)
+	put(t, d, "package.json", "{\"type\":\"module\"}\n")
+	put(t, d, ".gitignore", "priv.test.mjs\n")
+	command(t, d, "git", "add", ".")
+	command(t, d, "git", "commit", "-qm", "node")
+	put(t, d, "priv.test.mjs", "import {test} from 'node:test'; for (const n of [1]) test('case'+n, () => { throw new Error() })\n")
+	put(t, d, "a.test.mjs", "import {test} from 'node:test'; test('ok', () => {})\n")
+	out, code := recordSuite(t, d, "node --test")
+	if code != 1 || !strings.Contains(out, "ignored by git, left out of this round: priv.test.mjs\n") || strings.Contains(out, "cannot judge") {
+		t.Fatalf("record: %d %q", code, out)
+	}
+	if ok, err := findings.HasRound(d); err != nil || !ok {
+		t.Fatalf("no round recorded: %v %v", ok, err)
 	}
 }

@@ -412,6 +412,10 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 		// settle. It is named on an unjudged line of the round's output instead of refusing the round, so one
 		// unplaceable name — a suite node reports but no test body holds, a name a helper built at runtime —
 		// never hides the witnesses around it. The round is still refused when no witness can be placed at all.
+		if file == "" && i >= len(rep.Red) {
+			// An ignored test never refuses the round: its file is named with the ones left out.
+			continue
+		}
 		if file == "" {
 			unplaceable = append(unplaceable, name)
 			continue
