@@ -442,3 +442,74 @@ func TestFindingsPlanNeverStopsTheLoop(t *testing.T) {
 		})
 	}
 }
+
+func TestFindingsPlanLeavesAReadOnlyPlan(t *testing.T) {
+	r := newFollowRepo(t)
+	body := followPlan(followRow("F1", "a_test.go :: TestSum", "open"))
+	r.writePlan(body)
+	if err := os.Chmod(filepath.Join(r.dir, followPlanPath), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	r.fix("a + b", "a")
+	code, out := r.tsp("findings", "next")
+	if code == 2 || r.plan() != body {
+		t.Fatalf("exit %d\n%s\n%s", code, out, r.plan())
+	}
+	if !strings.Contains(out, "not writable") || strings.Contains(out, "plan settle --id") {
+		t.Fatalf("notice:\n%s", out)
+	}
+}
+
+func TestFindingsPlanThroughSymlinks(t *testing.T) {
+	row := followRow("F1", "a_test.go :: TestSum", "open")
+	for _, tc := range []struct {
+		name, link, target, real string
+		outside, commit, follows bool
+	}{
+		{name: "file outside", link: followPlanPath, real: "plan.md", target: "plan.md", outside: true},
+		{name: "directory outside", link: "docs/testing", real: "test-plan.md", outside: true},
+		{name: "directory inside", link: "docs/testing", real: "kept/test-plan.md", target: "../kept", commit: true, follows: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newFollowRepo(t)
+			base := r.dir
+			if tc.outside {
+				base = t.TempDir()
+				tc.target = filepath.Join(base, tc.target)
+			}
+			real := filepath.Join(base, tc.real)
+			if err := os.MkdirAll(filepath.Dir(real), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeIn(t, base, tc.real, followPlan(row))
+			link := filepath.Join(r.dir, tc.link)
+			if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(tc.target, link); err != nil {
+				t.Fatal(err)
+			}
+			if tc.commit {
+				r.commit("plan", tc.real, tc.link)
+			} else {
+				writeIn(t, r.dir, ".git/info/exclude", "docs/\n")
+			}
+			r.fix("a + b", "a")
+			code, out := r.tsp("findings", "next")
+			got, err := os.ReadFile(real)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := followPlan(row)
+			if tc.follows {
+				want = followPlan(followRow("F1", "a_test.go :: TestSum", "fixed"))
+			}
+			if code == 2 || string(got) != want {
+				t.Fatalf("exit %d\n%s\nplan:\n%s", code, out, got)
+			}
+			if again, second := r.tsp("findings", "next"); again == 2 {
+				t.Fatalf("writing the plan stopped the loop:\n%s", second)
+			}
+		})
+	}
+}

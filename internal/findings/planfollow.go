@@ -12,7 +12,7 @@ import (
 // it. Only the plan dirtyTree ignores is written, so following it never dirties the tree or opens a round.
 func followPlan(top string, records []Finding) []string {
 	path, err := ignoredPlanPath(top)
-	if err != nil || path == "" {
+	if err != nil || path == "" || resolvedInRepo(top, path) == "" {
 		return nil
 	}
 	proven := make([]plan.Proven, 0, len(records))
@@ -44,6 +44,8 @@ func followPlan(top string, records []Finding) []string {
 	for _, row := range plan.Follow(filepath.Join(top, filepath.FromSlash(path)), proven) {
 		note := fmt.Sprintf("%s row %s is out of date", path, row.ID)
 		switch {
+		case row.ReadOnly:
+			note += fmt.Sprintf(" (%s): the plan is not writable", row.Status)
 		case hidden:
 			note += fmt.Sprintf(" (%s): git ignores the plan, so `tsp plan settle` would refuse it", row.Status)
 		case row.Refused != "":

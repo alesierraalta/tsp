@@ -1021,7 +1021,9 @@ than allocating another id.
 finding. `next` and `check` keep the plan current by witness instead: a Findings row whose pinning test
 cell names the judged test by exact file and name (`path :: name`; several may share a cell, and then
 all must agree) has its Status cell set to `fixed`, `rejected`, or back to `open` from `fixed`. Only
-that cell changes. A row closed any other way or carrying a note is not overwritten, and a row is not
+that cell changes, and only when the whole status is one agents write (`Open`, `Open (red)`, `fixed`; case
+and emphasis aside): a row closed any other way or carrying a note is not overwritten. A read-only plan or
+one resolving outside the repository is not written. A row is not
 moved into a breach `plan check` did not already report. When such a row contradicts the verdict, the
 answer names it with its `tsp plan settle` command, or says why `settle` would refuse it.
 `plan settle` itself refuses only a breach its own change would add, and settles a `rejected` row on a

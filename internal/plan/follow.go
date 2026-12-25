@@ -2,6 +2,7 @@ package plan
 
 import (
 	"bytes"
+	"maps"
 	"os"
 	"regexp"
 	"slices"
@@ -13,7 +14,10 @@ type Proven struct{ File, Test, Status, Reason string }
 
 // Unfollowed is a Findings row that contradicts its verdict and was left alone. Refused says why `plan settle`
 // would not write it either.
-type Unfollowed struct{ ID, Status, Reason, Refused string }
+type Unfollowed struct {
+	ID, Status, Reason, Refused string
+	ReadOnly                    bool
+}
 
 // beforeFollowWrite lets a test edit the plan the way a writer that takes no lock would.
 var beforeFollowWrite func()
@@ -35,6 +39,16 @@ func Follow(path string, proven []Proven) []Unfollowed {
 		return nil
 	}
 	body, moved, left := followDocument(string(raw), proven)
+	// The write replaces the file by rename, which would get past the permission its owner set.
+	if file, err := os.OpenFile(target, os.O_WRONLY, 0); err != nil {
+		rows := explain(string(raw), append(left, moved...))
+		for i := range rows {
+			rows[i].ReadOnly = true
+		}
+		return rows
+	} else {
+		_ = file.Close()
+	}
 	if body == string(raw) {
 		return explain(body, left)
 	}
@@ -88,7 +102,7 @@ func followDocument(doc string, proven []Proven) (body string, moved, left []Unf
 		if old == "" || status == "" {
 			continue
 		}
-		read := strings.ToLower(strings.Trim(old, "`* "))
+		read := strings.TrimSpace(strings.ToLower(emphasis.Replace(old)))
 		id := strings.Trim(cell(r.cells, idColumn(table.header)), "`* ")
 		row := Unfollowed{ID: id, Status: status}
 		if status == "rejected" {
@@ -111,9 +125,18 @@ func followDocument(doc string, proven []Proven) (body string, moved, left []Unf
 	return body, moved, left
 }
 
+var emphasis = strings.NewReplacer("*", "", "_", "", "`", "")
+
+// openStatuses are the whole cells agents write for a defect still open. Any other text is somebody's note.
+var openStatuses = map[string]bool{
+	"open": true, "red": true, "confirmed": true,
+	"open (red)": true, "open (failing)": true, "open (pinned, failing)": true,
+	"open (red on head)": true, "open (red on current code)": true,
+	"red (open)": true, "red (pinned)": true, "failing (red)": true,
+	"red (fails on current code)": true, "red (fails on today's code)": true,
+}
+
 var (
-	// A parenthesis that only describes the test run is part of an open status; any other is somebody's note.
-	openStatus    = regexp.MustCompile(`^(open|red|failing|confirmed)(\s*\((open|red|pinned|fail\w*)\b[^)]*\))?$`)
 	openPrefix    = regexp.MustCompile(`^(open|red|failing|confirmed)\b`)
 	settledPrefix = regexp.MustCompile(`^(fixed|rejected|gap-closed)\b`)
 )
@@ -122,7 +145,7 @@ func writableStatus(read, status string) bool {
 	if status == "open" {
 		return read == "fixed"
 	}
-	return openStatus.MatchString(read)
+	return openStatuses[read]
 }
 
 func contradicts(read, status string) bool {
@@ -132,31 +155,54 @@ func contradicts(read, status string) bool {
 	return openPrefix.MatchString(read) || settledPrefix.MatchString(read) && !strings.HasPrefix(read, status) && !strings.HasPrefix(read, "gap-closed")
 }
 
-// rowVerdict is the one status every test a row pins was proven to have. It is certain only when each of them is
-// a recorded witness by exact file and name; a path that only ends alike is enough to name the row, not to move it.
+// rowVerdict is the one status every test a row pins was proven to have. It is certain only when one reading of
+// the cell names a recorded witness, by exact file and name, for every entry, and no reading names any other. A
+// path that only ends alike is enough to name the row, not to move it.
 func rowVerdict(pin string, proven []Proven) (status, reason string, certain bool) {
-	certain = true
 	var statuses, reasons []string
-	for _, p := range pinnedTests(pin) {
-		var exact, near []string
-		var why []string
-		for _, v := range proven {
-			if v.Test != p.Test {
-				continue
-			}
-			if v.Reason != "" && !slices.Contains(reasons, v.Reason) {
-				why = append(why, v.Reason)
-			}
-			if v.File == p.File {
-				exact = append(exact, v.Status)
-			} else if strings.HasSuffix(v.File, "/"+p.File) || strings.HasSuffix(p.File, "/"+v.File) {
-				near = append(near, v.Status)
-			}
+	note := func(v Proven) {
+		statuses = append(statuses, v.Status)
+		if v.Reason != "" && !slices.Contains(reasons, v.Reason) {
+			reasons = append(reasons, v.Reason)
 		}
-		if len(exact) == 0 {
-			certain, exact = false, near
+	}
+	named := map[[2]string]bool{}
+	var complete []map[[2]string]bool
+	for _, reading := range pinnedReadings(pin) {
+		ids, whole := map[[2]string]bool{}, true
+		for _, entry := range reading {
+			var exact, near []Proven
+			entryIDs := map[[2]string]bool{}
+			for _, v := range proven {
+				for _, p := range entry {
+					if v.Test != p.Test {
+						continue
+					}
+					if v.File == p.File {
+						exact = append(exact, v)
+						entryIDs[[2]string{v.File, v.Test}] = true
+					} else if strings.HasSuffix(v.File, "/"+p.File) || strings.HasSuffix(p.File, "/"+v.File) {
+						near = append(near, v)
+					}
+				}
+			}
+			if len(exact) == 0 {
+				exact = near
+			}
+			for _, v := range exact {
+				note(v)
+			}
+			whole = whole && len(entryIDs) == 1
+			maps.Copy(named, entryIDs)
+			maps.Copy(ids, entryIDs)
 		}
-		statuses, reasons = append(statuses, exact...), append(reasons, why...)
+		if whole {
+			complete = append(complete, ids)
+		}
+	}
+	certain = len(complete) > 0
+	for _, ids := range complete {
+		certain = certain && maps.Equal(ids, named)
 	}
 	if len(statuses) == 0 {
 		return "", "", false
@@ -173,37 +219,82 @@ func rowVerdict(pin string, proven []Proven) (status, reason string, certain boo
 }
 
 var (
-	nextPinned = regexp.MustCompile(`[;,]\s*((?:[^\s;,]+\.\w+\s*)?::)`)
-	goTestList = regexp.MustCompile(`^(Test|Fuzz|Example)\w*(\s*[;,]\s*(Test|Fuzz|Example)\w*)+$`)
+	nextPinned = regexp.MustCompile("(?:[;,]|<br>)\\s*((?:`?[^\\s;,`]+\\.\\w+`?\\s*)?`?::)")
+	goTestList = regexp.MustCompile(`^(Test|Fuzz|Example)\w*(\s*([;,]|<br>)\s*(Test|Fuzz|Example)\w*)+$`)
+	goTestName = regexp.MustCompile(`(Test|Fuzz|Example)\w*`)
 )
 
-// pinnedTests reads a pinning cell: `path :: name`, several separated by `;` or `,`, where a later entry may drop
-// the path, and a list of Go test names after one path.
-func pinnedTests(cell string) []Proven {
-	cell = strings.ReplaceAll(strings.ReplaceAll(cell, "`", ""), "<br>", ";")
-	var parts []string
-	from := 0
-	for _, m := range nextPinned.FindAllStringSubmatchIndex(cell, -1) {
-		parts = append(parts, cell[from:m[0]])
-		from = m[2]
+// forms are the ways to read a piece of a cell: as written, and without a pair of backticks wrapping all of it.
+func forms(s string) []string {
+	s = strings.TrimSpace(s)
+	if len(s) > 1 && s[0] == '`' && s[len(s)-1] == '`' {
+		return []string{s, strings.TrimSpace(s[1 : len(s)-1])}
 	}
-	var tests []Proven
-	file := ""
-	for _, part := range append(parts, cell[from:]) {
-		path, name, ok := strings.Cut(part, "::")
-		if !ok {
-			return nil
+	return []string{s}
+}
+
+// pinnedReadings reads a pinning cell every way it can be read: `path :: name`, or several separated by `;`, `,`
+// or `<br>`, where a later entry may drop the path, and a list of Go test names after one path. Each entry of a
+// reading holds the spellings backtick formatting allows it.
+func pinnedReadings(cell string) (readings [][][]Proven) {
+	for _, text := range forms(cell) {
+		var parts []string
+		from := 0
+		for _, m := range nextPinned.FindAllStringSubmatchIndex(text, -1) {
+			parts = append(parts, text[from:m[0]])
+			from = m[2]
 		}
-		if path = strings.TrimPrefix(strings.TrimSpace(path), "./"); path != "" {
-			file = path
-		}
-		names := []string{strings.TrimSpace(name)}
-		if goTestList.MatchString(names[0]) {
-			names = strings.FieldsFunc(names[0], func(r rune) bool { return r == ',' || r == ';' || r == ' ' })
-		}
-		for _, n := range names {
-			tests = append(tests, Proven{File: file, Test: n})
+		readings = append(readings, readEntries(append(parts, text[from:])))
+		if len(parts) > 0 {
+			readings = append(readings, readEntries([]string{text}))
 		}
 	}
-	return tests
+	return readings
+}
+
+func readEntries(parts []string) (entries [][]Proven) {
+	var files []string
+	for _, part := range parts {
+		var entry []Proven
+		var list []string
+		var carried []string
+		for _, form := range forms(part) {
+			path, name, ok := strings.Cut(form, "::")
+			if !ok {
+				continue
+			}
+			paths := files
+			if strings.TrimSpace(path) != "" {
+				paths = nil
+				for _, p := range forms(path) {
+					paths = append(paths, strings.TrimPrefix(p, "./"))
+				}
+			}
+			carried = paths
+			for _, n := range forms(name) {
+				// Go names hold no backtick, comma or space, so a list of them reads one way only.
+				plain := strings.ReplaceAll(n, "`", "")
+				goFile := slices.ContainsFunc(paths, func(p string) bool { return strings.HasSuffix(strings.Trim(p, "`"), ".go") })
+				if goFile && goTestList.MatchString(plain) {
+					list = goTestName.FindAllString(plain, -1)
+				}
+				for _, p := range paths {
+					entry = append(entry, Proven{File: p, Test: n})
+				}
+			}
+		}
+		files = carried
+		if list == nil {
+			entries = append(entries, entry)
+			continue
+		}
+		for _, test := range list {
+			var one []Proven
+			for _, p := range files {
+				one = append(one, Proven{File: p, Test: test})
+			}
+			entries = append(entries, one)
+		}
+	}
+	return entries
 }

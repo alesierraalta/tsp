@@ -259,11 +259,7 @@ func ignoredPlanPath(top string) (string, error) {
 		return "", err
 	}
 	p = path.Clean(filepath.ToSlash(p))
-	ext := strings.ToLower(path.Ext(p))
-	if ext != ".md" && ext != ".markdown" {
-		return "", nil
-	}
-	if gate.IsProductionSource(p) || bench.IsTestAreaFile(p) {
+	if !plannable(p) {
 		return "", nil
 	}
 	info, err := os.Lstat(filepath.Join(top, filepath.FromSlash(p)))
@@ -271,6 +267,26 @@ func ignoredPlanPath(top string) (string, error) {
 		return "", nil
 	}
 	return p, nil
+}
+
+// plannable is a Markdown document that is neither production source nor a test file.
+func plannable(p string) bool {
+	ext := strings.ToLower(path.Ext(p))
+	return (ext == ".md" || ext == ".markdown") && !gate.IsProductionSource(p) && !bench.IsTestAreaFile(p)
+}
+
+// resolvedInRepo is where the file at the repository path p really lives, or "" when that is outside the repository.
+func resolvedInRepo(top, p string) string {
+	root, rootErr := filepath.EvalSymlinks(top)
+	real, err := filepath.EvalSymlinks(filepath.Join(top, filepath.FromSlash(p)))
+	if rootErr != nil || err != nil {
+		return ""
+	}
+	rel, err := filepath.Rel(root, real)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	return filepath.ToSlash(rel)
 }
 
 // isPlanIgnoredStatus allows only an untracked or modified (including staged add/modify) plan file.
@@ -297,6 +313,14 @@ func dirtyTree(top string) (bool, error) {
 	if e != nil {
 		return false, e
 	}
+	// A plan reached through a symlinked directory shows in git under the file's own path.
+	real := ""
+	if ignore != "" {
+		real = resolvedInRepo(top, ignore)
+		if !plannable(real) {
+			real = ""
+		}
+	}
 	for _, entry := range strings.Split(out, "\x00") {
 		if entry == "" {
 			continue
@@ -308,7 +332,7 @@ func dirtyTree(top string) (bool, error) {
 		if status[0] == 'R' || status[0] == 'C' {
 			return true, nil
 		}
-		if ignore != "" && p == ignore && isPlanIgnoredStatus(status) {
+		if ignore != "" && (p == ignore || p == real) && isPlanIgnoredStatus(status) {
 			continue
 		}
 		return true, nil
