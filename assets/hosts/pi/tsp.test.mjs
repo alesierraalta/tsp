@@ -11841,7 +11841,8 @@ test("#747 (5): a backup dir failure for a held-before file is reported once wit
     assert.equal(said.length, 1, result.lines.join("\n"));
   } finally {
     process.env.HOME = home;
-    process.env.TMPDIR = tmp;
+    if (tmp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = tmp;
   }
 });
 
@@ -12120,7 +12121,8 @@ test("#747: long and repeated names, all five points", () => {
     assert.equal(result.lines.filter((l) => /no backup dir: HOME is empty or not absolute/.test(l)).length, 1, result.lines.join("\n"));
   } finally {
     process.env.HOME = home;
-    process.env.TMPDIR = tmp;
+    if (tmp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = tmp;
   }
 });
 
