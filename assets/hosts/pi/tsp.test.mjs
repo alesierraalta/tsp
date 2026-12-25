@@ -12357,7 +12357,7 @@ for (const form of ["exec", "child"]) {
       }
       const none = run("git", ["--version"], [shim, wrapDir].join(":"));
       assert.equal(none.status, 127, none.stderr);
-      assert.match(none.stderr, /tsp: .*calls? it back|tsp: .*calling it/);
+      assert.match(none.stderr, /every git on PATH calls tsp back/);
     });
   });
 }
@@ -12463,17 +12463,43 @@ test("publish-guard (#882): stale wrapper variables never change which git runs"
     mkdirSync(first);
     writeExec(join(first, "git"), "#!/bin/sh\necho first\n");
     const path = [wrapDir, first, realDir].join(":");
-    for (const caller of [`1 1 0`, `${process.pid} ${process.ppid} 0`, "999999999 999999999 99", "junk", ""]) {
-      const res = run("git", ["--version"], path, {
-        TSP_GIT_WRAPPER_CALLER: caller,
-        TSP_GIT_WRAPPER_CHAIN: join(first, "git"),
-        TSP_GIT_WRAPPER_PATH: "/elsewhere",
-      });
-      // This process really is an ancestor of the wrapper, so only that value may skip the first git.
-      const want = caller.startsWith(`${process.pid} `) ? undefined : "first\n";
-      if (want) assert.equal(res.stdout, want, `${caller}: ${res.stderr}`);
+    const stale = { TSP_GIT_WRAPPER_GIT: join(first, "git"), TSP_GIT_WRAPPER_SKIPPED: `${join(first, "git")}\n` };
+    for (const extra of [
+      { TSP_GIT_WRAPPER_CALL: `${base} 1 status`, TSP_GIT_WRAPPER_REPEATS: "5", TSP_GIT_WRAPPER_DEPTH: "7" },
+      { TSP_GIT_WRAPPER_CALL: `/elsewhere 1 --version`, TSP_GIT_WRAPPER_REPEATS: "5" },
+      { TSP_GIT_WRAPPER_REPEATS: "08", TSP_GIT_WRAPPER_DEPTH: "08" },
+      { TSP_GIT_WRAPPER_REPEATS: "junk", TSP_GIT_WRAPPER_DEPTH: "a b" },
+    ]) {
+      const res = run("git", ["--version"], path, { ...stale, ...extra });
+      assert.equal(res.stdout, "first\n", `${JSON.stringify(extra)}: ${res.stderr}`);
       assert.equal(res.status, 0, res.stderr);
     }
+  });
+});
+
+test("publish-guard (#882): nesting that puts the wrapper back on PATH keeps its git, also when git is a script", () => {
+  loopFixture(({ base, run, wrapDir, realDir }) => {
+    const script = join(base, "script");
+    mkdirSync(script);
+    writeExec(join(script, "git"), `#!/bin/sh\nexec ${posixQuote(REAL_GIT)} "$@"\n`);
+    const nest = 'alias.r=!f() { if [ "$1" -gt 0 ]; then PATH="$ORIG" git r $(($1-1)); else PATH="$ORIG" git --version; fi; }; f';
+    for (const dir of [script, realDir]) {
+      const path = `${wrapDir}:${dir}`;
+      const res = run("git", ["-c", nest, "r", "40"], path, { ORIG: `${path}:/usr/bin:/bin` });
+      assert.match(res.stdout, /^git version /, `${dir}: ${res.stderr}`);
+      assert.equal(res.status, 0, res.stderr);
+    }
+  });
+});
+
+test("publish-guard (#882): a shim that adds an argument to each call is stopped", () => {
+  loopFixture(({ base, inst, run, realDir }) => {
+    const dir = join(base, "adds");
+    mkdirSync(dir);
+    writeExec(join(dir, "git"), `#!/bin/sh\nexec ${posixQuote(inst.path)} -c a.b=1 "$@"\n`);
+    const res = run("git", ["--version"], `${dir}:${realDir}`);
+    assert.equal(res.status, 127, res.stderr);
+    assert.match(res.stderr, /git called itself 200 times through .*adds\/git/);
   });
 });
 
