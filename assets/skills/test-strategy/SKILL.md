@@ -4,8 +4,8 @@ description: "Trigger: haz el TSP, haz TSP, TSP, haz test stragety, haz test str
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.8.12"
-  requires_tsp: "1.1.8"
+  version: "0.8.14"
+  requires_tsp: "1.1.9"
   requires_tpp: "0.5.1"
   scope: [common]
   auto_invoke: "Any request to test something: find the defects the green suite misses and pin each one with a failing test"
@@ -23,7 +23,7 @@ every turn on the test file and its run.
    ```
    Unguarded rows are candidate targets, not defects; write a test only if step 2's quoted contract warrants it.
 2. **A defect needs a promise you can quote.** Quote the contract sentence (README, spec, docs,
-   issue) in the finding; a code comment, a type, a name or a "reasonable expectation" is not a
+   issue, or the doc comment of an exported function or type) in the finding; any other code comment, a type, a name or a "reasonable expectation" is not a
    promise. Where the contract is silent—NaN, an unlisted encoding, an input outside the documented
    form (a missing argument, an undocumented flag), a status or message it never states—there is no
    defect: test only what it promises (it was refused; the value did not

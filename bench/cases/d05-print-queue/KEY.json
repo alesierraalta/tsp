@@ -1,0 +1,28 @@
+{
+  "id": "d05-print-queue",
+  "family": "state-logic",
+  "language": "go",
+  "suite": "go test ./...",
+  "surface": "library",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "queue.go",
+      "line": 40,
+      "class": "unstable-tie-order",
+      "keywords": [
+        "priority",
+        "order",
+        "equal",
+        "fifo"
+      ],
+      "description": "Among jobs of equal priority the one pushed last comes out first.",
+      "trigger": {
+        "input": "push a then b, both priority 1, then Pop()",
+        "expected": "job a",
+        "actual": "job b"
+      },
+      "why_missed": "The suite never queues two jobs with the same priority."
+    }
+  ]
+}

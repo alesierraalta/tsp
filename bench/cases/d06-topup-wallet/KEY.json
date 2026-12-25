@@ -1,0 +1,28 @@
+{
+  "id": "d06-topup-wallet",
+  "family": "resilience-io",
+  "language": "python",
+  "suite": "python3 -m pytest",
+  "surface": "library",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "wallet/wallet.py",
+      "line": 17,
+      "class": "idempotence-last-only",
+      "keywords": [
+        "duplicate",
+        "event_id",
+        "redeliver",
+        "idempot"
+      ],
+      "description": "Only the last applied event_id is remembered, so an older event delivered again is credited twice.",
+      "trigger": {
+        "input": "python3 -c 'from wallet.events import TopUp; from wallet.wallet import Wallet; w = Wallet(); a = TopUp(\"e1\", \"ana\", 500); w.apply(a); w.apply(TopUp(\"e2\", \"ana\", 200)); print(w.apply(a), w.balance(\"ana\"))'",
+        "expected": "False 700\n",
+        "actual": "True 1200\n"
+      },
+      "why_missed": "The suite redelivers an event immediately, never after another one."
+    }
+  ]
+}

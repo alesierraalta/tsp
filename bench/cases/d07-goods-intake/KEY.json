@@ -1,0 +1,47 @@
+{
+  "id": "d07-goods-intake",
+  "family": "input-domain",
+  "language": "python",
+  "suite": "python3 -m pytest",
+  "surface": "library",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "intake/stock.py",
+      "line": 18,
+      "class": "partial-apply-on-refusal",
+      "keywords": [
+        "atomic",
+        "partial",
+        "row",
+        "unchanged"
+      ],
+      "description": "Rows are booked one by one, so the rows before an invalid one stay booked when the delivery is refused.",
+      "trigger": {
+        "input": "python3 -c 'from intake.stock import Stock\ns = Stock()\ntry: s.receive([{\"sku\": \"bolt\", \"quantity\": 4}, {\"sku\": \"nut\", \"quantity\": -1}])\nexcept ValueError: print(\"ValueError\", s.units(\"bolt\"))'",
+        "expected": "ValueError 0\n",
+        "actual": "ValueError 4\n"
+      },
+      "why_missed": "The suite refuses a delivery whose only row is the invalid one."
+    },
+    {
+      "id": "D2",
+      "file": "intake/rows.py",
+      "line": 10,
+      "class": "zero-accepted",
+      "keywords": [
+        "zero",
+        "quantity",
+        "positive",
+        "valid"
+      ],
+      "description": "A quantity of zero is accepted as valid.",
+      "trigger": {
+        "input": "python3 -c 'from intake.stock import Stock; print(Stock().receive([{\"sku\": \"nut\", \"quantity\": 0}]))'",
+        "expected": "ValueError",
+        "actual": "1\n"
+      },
+      "why_missed": "The suite refuses a negative quantity and never passes zero."
+    }
+  ]
+}
