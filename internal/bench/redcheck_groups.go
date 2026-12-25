@@ -116,7 +116,7 @@ func pythonRedCheckGroup(root string, files []string) (redCheckGroup, bool) {
 		return redCheckGroup{}, false
 	}
 	env := choosePytestInterpreter(root, files)
-	suite := env.quoted + " -m pytest " + pytestRootdir(root, files) + strings.Join(files, " ")
+	suite := env.quoted + " -m pytest " + strings.Join(files, " ")
 	return redCheckGroup{suite: suite, files: files, fallbackEnv: env.fallback}, true
 }
 

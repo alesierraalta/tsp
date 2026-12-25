@@ -2,7 +2,6 @@ package bench
 
 import (
 	"encoding/json"
-	"fmt"
 	"go/ast"
 	"go/build"
 	"go/parser"
@@ -29,6 +28,7 @@ const (
 	cargoSkippedReason = "cargo ran no test from this file"
 	cargoNotRunReason  = "cargo did not run this file: an earlier test binary failed (--no-fail-fast runs them all)"
 	cargoLeftOutReason = "cargo did not run this file: the suite leaves it out"
+	cargoUnclearReason = "cargo's output does not say whether this file ran: another package has a target at the same path"
 	// helperFile marks a file that declares no test and that nobody would take for one: it is never reported.
 	helperFile = "helper"
 )
@@ -121,63 +121,6 @@ func judgeIgnored(head, root string, stage, ignored []string, suite, runner stri
 	result.Red = without(rep.Red, listed)
 	result.PinsNothing = without(rep.PinsNothing, listed)
 	return result
-}
-
-// pytestConfigDir is the nearest directory at or above file that holds a pytest configuration, or "".
-func pytestConfigDir(root, file string) string {
-	markers := [][2]string{{"pytest.ini", ""}, {".pytest.ini", ""}, {"pyproject.toml", "[tool.pytest"}, {"tox.ini", "[pytest]"}, {"setup.cfg", "[tool:pytest]"}}
-	for dir := path.Dir(file); ; dir = path.Dir(dir) {
-		for _, m := range markers {
-			if data, err := os.ReadFile(filepath.Join(root, dir, m[0])); err == nil && strings.Contains(string(data), m[1]) {
-				return dir
-			}
-		}
-		if dir == "." || dir == "/" {
-			return ""
-		}
-	}
-}
-
-// pytestRootdir pins the rootdir to the repository when the files sit under different configurations: one below it
-// would move the rootdir, and with it the file each outcome is named after.
-func pytestRootdir(root string, files []string) string {
-	if pytestConfigDir(root, "x") == "." {
-		return ""
-	}
-	for _, file := range files {
-		if pytestConfigDir(root, file) != pytestConfigDir(root, files[0]) {
-			return "--rootdir=. "
-		}
-	}
-	return ""
-}
-
-var jsLiteralRe = regexp.MustCompile("['\"`]([^'\"`\\n]+)['\"`]")
-
-// holdsName reports whether one of the files holds the test a report names.
-func holdsName(root string, files []string, name string) bool {
-	for _, file := range files {
-		switch {
-		case strings.HasSuffix(file, ".py"):
-			if reported, _, ok := strings.Cut(name, "::"); ok && sameFilePath(reported, file) {
-				return true
-			}
-		case strings.HasSuffix(file, "_test.go"):
-			rest, ok := strings.CutPrefix(name, goPackagePath(root, file)+".")
-			test, _, _ := strings.Cut(rest, "/")
-			if ok && slices.Contains(readGoDecls(root, file).tests, test) {
-				return true
-			}
-		default:
-			body, _ := os.ReadFile(filepath.Join(root, file))
-			for _, m := range jsLiteralRe.FindAllStringSubmatch(string(body), -1) {
-				if name == m[1] || strings.HasSuffix(name, " "+m[1]) || strings.HasSuffix(name, "/"+m[1]) {
-					return true
-				}
-			}
-		}
-	}
-	return false
 }
 
 // pythonFilesExcluded names the Python files the repository's own python_files keeps pytest from collecting.
@@ -311,7 +254,7 @@ func readGoDecls(root, file string) (d goDecls) {
 		name := fn.Name.Name
 		params, results := fn.Type.Params.NumFields(), fn.Type.Results.NumFields()
 		if fn.Recv != nil {
-			if goTestPrefix(name) == "Test" && params == 0 && results == 0 {
+			if goTestPrefix(name) == "Test" && results == 0 && (params == 0 || params == 1 && testingType(fn.Type.Params.List[0].Type) == "T") {
 				d.suiteMethods = append(d.suiteMethods, name)
 			}
 			continue
@@ -445,7 +388,7 @@ func (run fileRun) goReason(file string) string {
 				return ""
 			}
 		}
-		return noTestsReason
+		return noOutcomeReason
 	case d.lookalike || !d.declares:
 		return noTestsReason
 	default:
@@ -458,7 +401,6 @@ func (run fileRun) goReason(file string) string {
 }
 
 var (
-	pythonTestRe  = regexp.MustCompile(`(?m)^\s*(?:async\s+)?def\s+test|^\s*class\s+\w*Test`)
 	pythonComment = regexp.MustCompile(`(?m)^\s*#.*$|[ \t]+#[^'"\n]*$`)
 	pythonTriple  = regexp.MustCompile(`(?s)""".*?"""|\'\'\'.*?\'\'\'`)
 	pythonQuoted  = regexp.MustCompile(`"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'`)
@@ -508,28 +450,37 @@ func (n pythonNaming) test(name string) bool {
 	return pythonTestName.MatchString(name) || n.configured(name)
 }
 
-// selects reports whether the repository's own naming picks a definition in body.
-func (n pythonNaming) selects(body []byte) bool {
-	return slices.ContainsFunc(pythonDefRe.FindAllSubmatch(body, -1), func(m [][]byte) bool { return n.configured(string(m[2])) })
+// pythonHolds says what a module without outcomes can be shown to hold.
+type pythonHolds int
+
+const (
+	// pythonOnlyHelpers only declares, under names pytest does not take, and brings nothing in.
+	pythonOnlyHelpers pythonHolds = iota
+	// pythonNothing has no test, and nothing that reads as a helper either.
+	pythonNothing
+	// pythonMayHoldTests declares, builds or brings in what could be tests.
+	pythonMayHoldTests
+)
+
+func isPythonHelper(root, file string, body []byte) bool {
+	return readPython(root, file, body) == pythonOnlyHelpers
 }
 
-// isPythonHelper reports whether the module can be shown to hold no test: it only declares, under names pytest does
-// not take, and brings in nothing that could be one. Anything it cannot show keeps the file reported.
-func isPythonHelper(root, file string, body []byte) bool {
+func readPython(root, file string, body []byte) pythonHolds {
 	naming := pythonNamingFor(root, file)
 	code := pythonComment.ReplaceAllString(pythonTriple.ReplaceAllString(string(body), `""`), "")
 	if pythonImportsTests(root, naming, code) {
-		return false
+		return pythonMayHoldTests
 	}
 	code = pythonFixture.ReplaceAllString(pythonQuoted.ReplaceAllString(code, `""`), "def _fixture")
-	declares := false
+	declares, lookalike := false, false
 	for _, m := range pythonDefRe.FindAllStringSubmatch(code, -1) {
 		// A base class can hand down tests.
 		bases := strings.TrimSpace(m[3])
-		if naming.test(m[2]) || m[1] == "class" && bases != "" && bases != "object" {
-			return false
+		if strings.HasPrefix(m[2], "test") || strings.HasPrefix(m[2], "Test") || naming.configured(m[2]) || m[1] == "class" && bases != "" && bases != "object" {
+			return pythonMayHoldTests
 		}
-		declares = true
+		declares, lookalike = true, lookalike || naming.test(m[2])
 	}
 	depth := 0
 	for _, line := range strings.Split(code, "\n") {
@@ -541,14 +492,17 @@ func isPythonHelper(root, file string, body []byte) bool {
 		}
 		if m := pythonAssign.FindStringSubmatch(line); m != nil {
 			if naming.test(m[1]) {
-				return false
+				return pythonMayHoldTests
 			}
 			declares = true
 		} else if !pythonPlain.MatchString(line) {
-			return false
+			return pythonMayHoldTests
 		}
 	}
-	return declares
+	if declares && !lookalike {
+		return pythonOnlyHelpers
+	}
+	return pythonNothing
 }
 
 // pythonImportsTests reports whether an import could bring a test in: a name pytest takes, or every name, from a
@@ -576,12 +530,13 @@ func (run fileRun) pythonReason(file string) string {
 		}
 	}
 	body, err := os.ReadFile(filepath.Join(run.root, file))
-	switch {
-	case err != nil:
+	if err != nil {
 		return noOutcomeReason
-	case isPythonHelper(run.root, file, body):
+	}
+	switch readPython(run.root, file, body) {
+	case pythonOnlyHelpers:
 		return helperFile
-	case !pythonTestRe.Match(pythonComment.ReplaceAll(body, nil)) && !pythonNamingFor(run.root, file).selects(body):
+	case pythonNothing:
 		return noTestsReason
 	}
 	return noOutcomeReason
@@ -598,86 +553,18 @@ var (
 	jsChecks  = regexp.MustCompile(`assert|expect|throw|process\.exit`)
 	jsExports = regexp.MustCompile(`(?m)^\s*export\s|module\.exports|(^|[^.\w$])exports\.\w+\s*=`)
 	// jsFramework brings a test function in under any name; jsTopCall may register tests from elsewhere.
-	jsFramework   = regexp.MustCompile(`(?m)^\s*import\s+(?:[\w$]+|\*\s+as\s+[\w$]+|\{[^}]*\b(?:test|it|describe|suite|default)\b[^}]*\})[^'"\n]*from\s*['"](?:node:test|test|vitest|@jest/globals|bun:test)['"]|require\(['"](?:node:test|test)['"]\)`)
-	jsTopCall     = regexp.MustCompile(`(?m)^(?:await\s+)?[A-Za-z_$][\w$.]*\s*\(`)
-	jsLiteralTest = regexp.MustCompile("(^|[^.\\w$])(it|test)\\s*\\(\\s*['\"`]")
-	nodeNamedRe   = regexp.MustCompile(`(^|/)(__tests__|test)/|[._-](test|spec)\.[cm]?[jt]sx?$|(^|/)(test|spec)[-.]`)
+	jsFramework    = regexp.MustCompile(`(?m)^\s*import\s+(?:[\w$]+|\*\s+as\s+[\w$]+|\{[^}]*\b(?:test|it|describe|suite|default)\b[^}]*\})[^'"\n]*from\s*['"](?:node:test|test|vitest|@jest/globals|bun:test)['"]|require\(['"](?:node:test|test)['"]\)`)
+	jsTopCall      = regexp.MustCompile(`(?m)^(?:await\s+)?[A-Za-z_$][\w$.]*\s*\(`)
+	jsLiteralTest  = regexp.MustCompile("(^|[^.\\w$])(it|test)\\s*\\(\\s*['\"`]")
+	nodeNamedRe    = regexp.MustCompile(`(^|/)(__tests__|test)/|[._-](test|spec)\.[cm]?[jt]sx?$|(^|/)(test|spec)[-.]`)
+	nodeTestNameRe = regexp.MustCompile(`[._-](test|spec)\.[cm]?[jt]sx?$`)
+	nodeSetupRe    = regexp.MustCompile(`^(setup|globals?|env|helpers?|utils?|fixtures?|mocks?|polyfills?)([._-][\w.-]*)?\.[cm]?[jt]sx?$`)
 )
-
-var (
-	rustTargetRe = regexp.MustCompile(`(^|/)tests/([^/]+\.rs|[^/]+/main\.rs)$`)
-	rustCallRe   = regexp.MustCompile(`(?m)^(?:\w+::)*\w+!\s*[({\[]`)
-)
-
-// cargoBinary is what Cargo's output says one test binary did: it heads each with its file, then "running N tests".
-type cargoBinary struct {
-	found, headings bool
-	count           string
-	ran, ignored    int
-}
-
-// cargoRan reads file's binary out of the run; --quiet hides the headings.
-func cargoRan(out, file string) (b cargoBinary) {
-	current := false
-	for _, line := range strings.Split(out, "\n") {
-		fields := strings.Fields(line)
-		switch {
-		case len(fields) > 1 && (fields[0] == "Running" || fields[0] == "Doc-tests"):
-			current = file == fields[1] || strings.HasSuffix(file, "/"+fields[1])
-			b.headings, b.found = true, b.found || current
-		case !current:
-		case len(fields) > 2 && fields[0] == "running":
-			b.count = fields[1]
-		default:
-			outcome, _, _ := strings.Cut(strings.TrimSpace(line), ", ")
-			switch m := cargoLine.FindStringSubmatch(outcome); {
-			case m == nil:
-			case m[2] == "ignored":
-				b.ignored++
-			default:
-				b.ran++
-			}
-		}
-	}
-	return b
-}
-
-func (run fileRun) cargoReason(file string) string {
-	body, err := os.ReadFile(filepath.Join(run.root, file))
-	if err != nil {
-		return ""
-	}
-	binary := cargoRan(run.out, file)
-	switch {
-	case binary.ran > 0:
-		return ""
-	case binary.ignored > 0:
-		return fmt.Sprintf("all %d tests skipped: #[ignore]", binary.ignored)
-	case binary.found && binary.count != "" && binary.count != "0":
-		return ""
-	}
-	declares := rustTestRe.Match(body)
-	switch {
-	case !declares && !rustLookalikeRe.Match(body) && !rustCallRe.Match(body) && rustSharedRe.Match(body):
-		return helperFile
-	case len(strings.TrimSpace(string(body))) == 0:
-		return noTestsReason
-	case !binary.found && binary.headings && rustTargetRe.MatchString(file):
-		if strings.Contains(run.out, "error: test failed") {
-			return cargoNotRunReason
-		}
-		return cargoLeftOutReason
-	case !declares:
-		return noTestsReason
-	case binary.found && binary.count == "0":
-		return cargoSkippedReason
-	}
-	return ""
-}
 
 type jsFile struct {
 	count   int
 	message string
+	names   []string
 }
 
 // jsReport reads the per-file results jest and vitest print: the tests each file they collected holds, and what
@@ -690,7 +577,7 @@ func jsReport(out string) (map[string]jsFile, bool) {
 		var report struct {
 			TestResults []struct {
 				Name, Message    string
-				AssertionResults []struct{ Status string }
+				AssertionResults []struct{ Status, FullName string }
 			}
 		}
 		if json.NewDecoder(strings.NewReader(out[i:])).Decode(&report) != nil || report.TestResults == nil {
@@ -702,7 +589,12 @@ func jsReport(out string) (map[string]jsFile, bool) {
 				return nil, false
 			}
 			name := filepath.ToSlash(file.Name)
-			counts[name] = jsFile{counts[name].count + len(file.AssertionResults), counts[name].message + file.Message}
+			result := counts[name]
+			result.count, result.message = result.count+len(file.AssertionResults), result.message+file.Message
+			for _, test := range file.AssertionResults {
+				result.names = append(result.names, test.FullName)
+			}
+			counts[name] = result
 		}
 		return counts, true
 	}
@@ -722,6 +614,10 @@ func (run fileRun) nodeReason(file string) string {
 	registers := jsFramework.Match(code) || jsTopCall.Match(code)
 	helper := !declares && jsExports.Match(code) && !registers
 	empty := !declares && !jsChecks.Match(code)
+	// Named for setup, not for a test, holding code but no test and no assertion.
+	if empty && nodeSetupRe.MatchString(path.Base(file)) && !nodeTestNameRe.MatchString(path.Base(file)) && len(strings.TrimSpace(string(code))) > 0 {
+		helper = true
+	}
 	if report, ok := jsReport(run.out); ok {
 		result, collected := run.reported(report, file)
 		count := result.count
@@ -779,7 +675,8 @@ func (run fileRun) reported(report map[string]jsFile, file string) (result jsFil
 			}
 		}
 		if owner == file {
-			result, collected = jsFile{result.count + report[name].count, result.message + report[name].message}, true
+			result = jsFile{result.count + report[name].count, result.message + report[name].message, append(result.names, report[name].names...)}
+			collected = true
 		}
 	}
 	return result, collected

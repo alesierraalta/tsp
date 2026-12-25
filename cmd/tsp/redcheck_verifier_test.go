@@ -15,7 +15,8 @@ import (
 const rootdirPytest = `import glob, importlib.util, os, sys
 args = [a for a in sys.argv[1:] if a.endswith(".py")]
 root = "."
-if "--rootdir=." not in sys.argv and not glob.glob("pytest.ini"):
+moved = any(a.startswith("--rootdir") for a in sys.argv)
+if not moved and not glob.glob("pytest.ini"):
     for a in args:
         d = os.path.dirname(a)
         if d and os.path.exists(os.path.join(d, "pytest.ini")):
@@ -25,8 +26,10 @@ for p in args:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     for name in sorted(n for n in dir(mod) if n.startswith("test_")):
-        ident = root if p == "test_ok.py" and root != "." else os.path.relpath(p, root)
-        print("FAILED %s::%s" % (ident, name))
+        # As pytest: ids are printed relative to the working directory, except for a file outside the rootdir.
+        ident = root if p == "test_ok.py" and root != "." else p
+        ok = name == "test_rootpath" and not moved
+        print("%s %s::%s" % ("PASSED" if ok else "FAILED", ident, name))
 sys.exit(1)
 `
 
@@ -37,12 +40,16 @@ func TestRedcheckNamesEachPythonWitnessByItsOwnFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.write("sub/pytest.ini", "")
+	commitIn(t, r)
 	r.write("test_ok.py", "def test_ok():\n    assert False\n")
-	r.write("sub/b_test.py", "def test_b():\n    assert False\n")
+	r.write("sub/b_test.py", "def test_b():\n    assert False\ndef test_rootpath():\n    pass\ndef test_ok():\n    assert False\n")
 	v := r.redcheck()
 	wantVerdict(t, v, 0, []string{"sub/b_test.py", "test_ok.py"}, map[string]string{})
-	if want := []string{"sub/b_test.py::test_b", "test_ok.py::test_ok"}; !reflect.DeepEqual(v.red, want) {
+	if want := []string{"sub/b_test.py::test_b", "sub/b_test.py::test_ok", "test_ok.py::test_ok"}; !reflect.DeepEqual(v.red, want) {
 		t.Errorf("red = %v, want %v", v.red, want)
+	}
+	if want := []string{"sub/b_test.py::test_rootpath"}; !reflect.DeepEqual(v.pins, want) {
+		t.Errorf("pins_nothing = %v, want %v: the tests must see pytest's own rootdir", v.pins, want)
 	}
 }
 
@@ -84,7 +91,7 @@ const macroRs = "#[macro_use]\nmod common;\npub const N: i32 = 1;\nmk!(gen_one);
 
 func TestRedcheckNeverCallsACargoFileWithAnOutcomeTestless(t *testing.T) {
 	r := fakeCargo(t, "     Running tests/m.rs (target/debug/deps/m-1)\nrunning 1 test\ntest gen_one ... FAILED\nerror: test failed, to rerun pass `--test m`\n")
-	r.write("tests/m.rs", macroRs)
+	r.write("tests/m.rs", "#[macro_use]\nmod common;\nmk!(gen_one);\n")
 	wantVerdict(t, r.redcheck("--suite", "cargo test"), 0, []string{"tests/m.rs"}, map[string]string{})
 }
 

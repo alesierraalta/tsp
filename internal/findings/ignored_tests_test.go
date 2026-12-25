@@ -1,6 +1,7 @@
 package findings_test
 
 import (
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -89,5 +90,24 @@ func TestAnIgnoredTestWithARuntimeNameNeverRefusesTheRound(t *testing.T) {
 	}
 	if ok, err := findings.HasRound(d); err != nil || !ok {
 		t.Fatalf("no round recorded: %v %v", ok, err)
+	}
+}
+
+// The ignored file only holds a helper, so the tracked test's witness is recorded as it would be without it.
+func TestAWitnessThatNeedsAnIgnoredHelperIsRecorded(t *testing.T) {
+	d := repo(t)
+	bin := t.TempDir()
+	put(t, bin, "cargo", "#!/bin/sh\n[ -f tests/a.rs ] || exit 0\nif [ ! -f tests/priv_util.rs ]; then echo 'error[E0583]: file not found for module'; exit 101; fi\nprintf '     Running tests/a.rs (target/debug/deps/a-1)\\nrunning 1 test\\ntest a_t ... FAILED\\n'\nexit 101\n")
+	command(t, bin, "chmod", "+x", "cargo")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	put(t, d, "Cargo.toml", "[package]\n")
+	put(t, d, ".gitignore", "tests/priv_util.rs\n")
+	command(t, d, "git", "add", ".")
+	command(t, d, "git", "commit", "-qm", "cargo")
+	put(t, d, "tests/priv_util.rs", "pub fn h() -> i32 { 1 }\n")
+	put(t, d, "tests/a.rs", "mod priv_util;\n#[test]\nfn a_t() {}\n")
+	out, code := recordSuite(t, d, "cargo test")
+	if code != 0 || !strings.Contains(out, "recorded tests/a.rs a_t") {
+		t.Fatalf("record: %d %q", code, out)
 	}
 }

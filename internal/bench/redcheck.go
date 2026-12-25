@@ -14,7 +14,6 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -118,18 +117,7 @@ func redCheckDetailWithRunner(dir, suite, runner, rev string, agentFiles []strin
 	covered, ignored := splitIgnored(root, testFiles)
 	rep.TestFiles = covered
 	if len(covered) > 0 {
-		base := rep
-		rep, before, after, out, err = judgeFiles(base, head, root, without(files, ignored), covered, suite, runner, timeout)
-		// An ignored file may hold a helper the tracked tests need. It is put back only when they could not all
-		// be judged without it, and then only what a tracked file holds is kept.
-		if unsettled := len(rep.Uncollected) + len(rep.NewCode); len(ignored) > 0 && (err != nil || unsettled > 0) {
-			with, b, a, o, werr := judgeFiles(base, head, root, files, covered, suite, runner, timeout)
-			if werr == nil && (err != nil || len(with.Uncollected)+len(with.NewCode) < unsettled) {
-				foreign := func(name string) bool { return !holdsName(root, covered, name) }
-				with.Red, with.PinsNothing = slices.DeleteFunc(with.Red, foreign), slices.DeleteFunc(with.PinsNothing, foreign)
-				rep, before, after, out, err = with, b, a, o, nil
-			}
-		}
+		rep, before, after, out, err = judgeBesideIgnored(rep, head, root, files, covered, ignored, suite, runner, timeout)
 	}
 	if err == nil && len(ignored) > 0 {
 		rep.Ignored = judgeIgnored(head, root, files, ignored, suite, runner, rep, timeout)
@@ -926,7 +914,7 @@ func pySuite(root string, files []string) (string, bool) {
 	if len(py) == 0 {
 		return "", false
 	}
-	return pytestInterpreter(root, py) + " -m pytest " + pytestRootdir(root, py) + strings.Join(py, " "), true
+	return pytestInterpreter(root, py) + " -m pytest " + strings.Join(py, " "), true
 }
 
 // nodeSuite runs the changed JavaScript files through the repository's own runner, or through node when it
