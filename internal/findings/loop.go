@@ -447,6 +447,10 @@ func Next(dir string, timeout time.Duration) (Answer, int) {
 			return failed(e)
 		}
 	}
+	for _, note := range followPlan(top, j.records) {
+		a.Notes = append(a.Notes, note)
+		a.Message += "\n" + note
+	}
 	if classes, e := ClassMemory(dir); e == nil {
 		a.Classes = classes
 	}
