@@ -40,6 +40,8 @@ type RedCheckReport struct {
 	NothingRan bool `json:"-"`
 	// Hidden says the build constraint that left every changed test out, and the command that compiles them.
 	Hidden string `json:"-"`
+	// Unselected counts the Uncollected entries only a configured pattern selects: they are not changed test files.
+	Unselected int `json:"-"`
 }
 
 // RedCheck runs the tests added or changed in the repository holding dir against the code its HEAD commit
@@ -110,6 +112,12 @@ func redCheckDetailWithRunner(dir, suite, runner, rev string, agentFiles []strin
 		return rep, nil, nil, "", err
 	}
 	defer discardTree(head)
+	if agentFiles == nil {
+		custom := customPatternFiles(root, head)
+		defer func() {
+			rep.Uncollected, rep.Unselected = append(rep.Uncollected, custom...), len(custom)
+		}()
+	}
 	testFiles := realTestFiles(root, files)
 	rep.TestFiles = testFiles
 	if err := cargoInlineFailure(root, suite, timeout); err != nil {
