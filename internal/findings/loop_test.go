@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/alesierraalta/tsp/internal/findings"
@@ -181,7 +182,7 @@ func TestADryRoundOverTheFixedCodeConverges(t *testing.T) {
 	next(t, d, 1)
 	put(t, d, "more_test.go", passingTest)
 	commitAll(t, d, "passing coverage")
-	if out, code := recordSuite(t, d, ""); code != 1 || !savedWithoutWitness(out) {
+	if out, code := recordSuite(t, d, ""); code != 1 || !strings.Contains(out, "no defect witnesses recorded: the new tests found no defect in the fix") {
 		t.Fatalf("dry round exit=%d: %q", code, out)
 	}
 	a := next(t, d, 0)

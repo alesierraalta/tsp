@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path"
@@ -471,7 +472,11 @@ func Next(dir string, timeout time.Duration) (Answer, int) {
 			return failed(e)
 		}
 	}
-	for _, note := range followPlan(top, j.records) {
+	planNotes, stalePlan := followPlan(top, j.records)
+	if a.Next == NextDone && !stalePlan && !slices.ContainsFunc(a.Notes, unmeasured) {
+		planNotes = append(planNotes, "nothing is owed")
+	}
+	for _, note := range planNotes {
 		a.Notes = append(a.Notes, note)
 		a.Message += "\n" + note
 	}
@@ -480,6 +485,8 @@ func Next(dir string, timeout time.Duration) (Answer, int) {
 	}
 	return a, exitOf(a.Next)
 }
+
+func unmeasured(note string) bool { return strings.HasPrefix(note, "not measured:") }
 
 var errChanged = errors.New("the commit changed while next judged it: run next again")
 
@@ -765,7 +772,10 @@ func runGates(top, branch, base, snap string) gateReport {
 		}
 	}
 	if r, e := arch.Run(context.Background(), arch.Options{Cwd: top, Base: base}); e != nil {
-		notMeasured("probe arch", e)
+		// A project with no rules file never asked for this check.
+		if _, missing := os.Lstat(filepath.Join(top, arch.RulesName)); !errors.Is(missing, fs.ErrNotExist) {
+			notMeasured("probe arch", e)
+		}
 	} else {
 		for _, f := range r.Findings {
 			g.items = append(g.items, Item{Status: "arch", File: f.File, Detail: fmt.Sprintf("line %d: %s", f.Line, f.Message)})
