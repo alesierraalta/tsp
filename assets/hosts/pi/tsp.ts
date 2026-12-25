@@ -1571,6 +1571,74 @@ is_tsp_wrapper() {
   { IFS= read -r _l1 && [ "$_l1" = "#!/bin/sh" ] && IFS= read -r _l2 && [ "$_l2" = ${posixQuote(GIT_WRAPPER_MARKER)} ]; } < "$1" 2>/dev/null
 }
 
+# A git chosen below may call this wrapper back (a shim on PATH); such callers are skipped.
+is_ancestor() {
+  _p=$PPID
+  while [ "\${_p:-0}" -gt 1 ]; do
+    [ "$_p" = "$1" ] && return 0
+    if [ -r "/proc/$_p/stat" ]; then
+      _st=''
+      while IFS= read -r _line || [ -n "$_line" ]; do _st="$_st$_line"; done < "/proc/$_p/stat"
+      set -- "$1" \${_st##*") "}
+      _p=\${3:-0}
+    else
+      set -- "$1" $(ps -o ppid= -p "$_p" 2>/dev/null)
+      _p=\${2:-0}
+    fi
+  done
+  return 1
+}
+
+chain=''
+hops=0
+caller="\${TSP_GIT_WRAPPER_CALLER:-}"
+caller_hops="\${caller##* }"
+caller="\${caller% *}"
+caller_pid="\${caller%% *}"
+case "$caller_pid,$caller_hops" in
+  ,*|*,|*[!0-9,]*) ;;
+  *)
+    if [ "$caller" = "$$ $PPID" ]; then
+      chain="\${TSP_GIT_WRAPPER_CHAIN:-}"
+      hops=$caller_hops
+    else
+      # A real git prepends its exec path for whatever it runs; a shim does not.
+      called_back=1
+      case "\${PATH:-}" in
+        *"\${GIT_EXEC_PATH:-//}:\${TSP_GIT_WRAPPER_PATH:-}") called_back=0 ;;
+        *)
+          last="\${TSP_GIT_WRAPPER_CHAIN##*:}"
+          first_line=''
+          [ -f "$last" ] && IFS= read -r first_line 2>/dev/null < "$last"
+          case "$first_line" in
+            '#!'*) ;;
+            # A binary is normally git itself (a hook that reset PATH), but not twenty times in a row.
+            *)
+              hops=$((caller_hops + 1))
+              [ "$hops" -ge 20 ] || called_back=0
+              ;;
+          esac
+          ;;
+      esac
+      if [ "$called_back" = 1 ] && is_ancestor "$caller_pid"; then
+        chain="\${TSP_GIT_WRAPPER_CHAIN:-}"
+      fi
+    fi
+    ;;
+esac
+
+is_caller() {
+  _rest="$chain"
+  while [ -n "$_rest" ]; do
+    [ "$1" -ef "\${_rest%%:*}" ] && return 0
+    case "$_rest" in
+      *:*) _rest="\${_rest#*:}" ;;
+      *) break ;;
+    esac
+  done
+  return 1
+}
+
 real_git=''
 real_git_dir=''
 after_any_git=''
@@ -1618,7 +1686,7 @@ if [ -n "$path_in" ]; then
       else
         clean_path="$clean_path:$d"
       fi
-      if [ -f "$cand" ] && [ -x "$cand" ]; then
+      if [ -f "$cand" ] && [ -x "$cand" ] && ! is_caller "$cand"; then
         if [ -z "$fallback_git" ]; then
           fallback_git="$cand"
           fallback_git_dir="$d"
@@ -1650,9 +1718,22 @@ if [ -z "$real_git" ]; then
 fi
 
 if [ -z "$real_git" ]; then
-  printf 'tsp: real git not found on PATH\\n' >&2
+  if [ -n "$chain" ]; then
+    printf 'tsp: every git on PATH is calling it back (%s); no real git found\\n' "$chain" >&2
+  else
+    printf 'tsp: real git not found on PATH\\n' >&2
+  fi
   exit 127
 fi
+
+case "$real_git" in
+  /*) called="$real_git" ;;
+  *) called="$PWD/$real_git" ;;
+esac
+TSP_GIT_WRAPPER_CALLER="$$ $PPID $hops"
+TSP_GIT_WRAPPER_CHAIN="\${chain:+$chain:}$called"
+TSP_GIT_WRAPPER_PATH="\${PATH:-}"
+export TSP_GIT_WRAPPER_CALLER TSP_GIT_WRAPPER_CHAIN TSP_GIT_WRAPPER_PATH
 
 guard_git_dir="$real_git_dir"
 case "$guard_git_dir" in
