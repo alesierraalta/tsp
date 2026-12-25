@@ -150,16 +150,17 @@ func judgeFiles(rep RedCheckReport, head, root string, files, testFiles []string
 	}
 	runStage := runFiles(root, files)
 	runTests := realTestFiles(root, runFiles(root, testFiles))
-	before, after, out, err = runSuites(head, root, runStage, runTests, suite, runner, timeout, false)
+	before, after, out, aside, err := runSuites(head, root, runStage, runTests, suite, runner, timeout, false)
 	if err != nil {
 		return rep, before, after, out, err
 	}
+	runTests, testFiles = without(runTests, fileNames(aside)), without(testFiles, fileNames(aside))
 	skips := scanSkipped(root, runTests, suite, out)
 	after = skips.filterOutcomes(after)
 	if skips.allSkipped(root, runTests, after) {
 		return rep, before, after, out, allSkippedError(skips, runTests)
 	}
-	rep.Uncollected = append(pytestUncollected(out), skips.uncollected(root, runTests, after)...)
+	rep.Uncollected = slices.Concat(aside, pytestUncollected(out), skips.uncollected(root, runTests, after))
 	if newCode := pythonNewCode(root, rep.Uncollected); len(newCode) > 0 {
 		rep.NewCode = append(rep.NewCode, newCode...)
 		sort.Strings(rep.NewCode)
@@ -336,20 +337,21 @@ func inNestedModule(root, dir string) bool {
 // runSuites runs the suite at HEAD and again with the change's test files: the two outcomes judgeTests compares.
 // Both runs of an inferred suite carry the same -run filter, which is why it is built here and not in the inferred
 // suite: the report names the whole suite the record stores and the loop replays.
-func runSuites(head, root string, stage, testFiles []string, suite, runner string, timeout time.Duration, inferred bool) (before, after map[string]bool, out string, err error) {
+func runSuites(head, root string, stage, testFiles []string, suite, runner string, timeout time.Duration, inferred bool) (before, after map[string]bool, out string, aside []Uncollected, err error) {
 	run := suite
 	if inferred {
 		run = scopedGoSuite(root, suite, testFiles)
 	}
 	before, _, out, err = perTestWithRunnerMode(head, run, runner, timeout, inferred)
 	if err != nil {
-		return nil, nil, out, shadowedTreeCause(err, "base")
+		return nil, nil, out, nil, shadowedTreeCause(err, "base")
 	}
 	after, _, out, err = testsOnWithRunnerStage(head, "", root, stage, testFiles, run, runner, timeout, inferred)
 	if err != nil {
-		return nil, nil, out, shadowedTreeCause(err, "base")
+		return nil, nil, out, nil, shadowedTreeCause(err, "base")
 	}
-	return before, after, out, nil
+	after, out, aside, err = setAsideUnbuildable(head, root, stage, testFiles, suite, run, runner, timeout, inferred, before, after, out)
+	return before, after, out, aside, err
 }
 
 // shadowedTreeCause turns a run refused because the tree shadows the runner into the unjudgeable cause that
