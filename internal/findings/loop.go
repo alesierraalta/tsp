@@ -567,12 +567,40 @@ func witnessSet(findings []Finding, runs map[string]suiteRun, top string) (map[s
 		} else if file, _, _ := relocate(top, f, verdictBody(f)); file != "" {
 			// Its explicit removal item already holds the loop; do not also call it an unrelated failure.
 			witnesses[key][f.Test] = true
+			coverSubtests(witnesses[key], f.Test, key, runs)
 		}
+		coverParents(witnesses[key], f.Test, key, runs)
 		if note, ok := wontfixNote(f, runs[f.Suite]); ok {
 			notes = append(notes, note)
 		}
 	}
 	return witnesses, notes
+}
+
+// coverSubtests adds the subtests of a rejected test: removing it removes them.
+func coverSubtests(witnesses map[string]bool, test, key string, runs map[string]suiteRun) {
+	for _, run := range runs {
+		for name := range run.tests {
+			if suiteKey(run.suite) == key && strings.HasPrefix(name, test+"/") {
+				witnesses[name] = true
+			}
+		}
+	}
+}
+
+// coverParents adds the parents of a finding that still fails: they fail because of it. Once it passes, a parent
+// that keeps failing is nobody's finding and is listed.
+func coverParents(witnesses map[string]bool, test, key string, runs map[string]suiteRun) {
+	for _, run := range runs {
+		if passed, ran := run.tests[test]; !ran || passed || suiteKey(run.suite) != key {
+			continue
+		}
+		for name := range run.tests {
+			if strings.HasPrefix(test, name+"/") {
+				witnesses[name] = true
+			}
+		}
+	}
 }
 
 // wontfixNote names a witness the user kept failing with wontfix, with the reason they gave.
