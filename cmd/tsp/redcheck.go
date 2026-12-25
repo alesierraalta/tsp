@@ -107,13 +107,13 @@ func runRedcheck(args []string) int {
 		fmt.Println("no new test was found in the changed files, so no defect is pinned.")
 		return 1
 	case len(rep.Red) == 0:
-		fmt.Println("no "+scope+" test fails on the unmodified code, so none of them pins a defect: change the input or setup until a test fails for the reason the contract names, or report the defect as unconfirmed.")
+		fmt.Println("no " + scope + " test fails on the unmodified code, so none of them pins a defect: change the input or setup until a test fails for the reason the contract names, or report the defect as unconfirmed.")
 		return 1
 	case len(rep.PinsNothing) > 0:
 		fmt.Printf("%d new test(s) pass on the unmodified code: keep them only as checks of promises the code keeps; they are not evidence of a defect.\n", len(rep.PinsNothing))
 		return 0
 	}
-	fmt.Println("every "+scope+" test fails on the unmodified code.")
+	fmt.Println("every " + scope + " test fails on the unmodified code.")
 	return 0
 }
 
