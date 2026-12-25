@@ -400,6 +400,8 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 	created := []string{}
 	witnesses := []classWitness{}
 	unplaceable := []string{}
+	type placedRed struct{ name, file, fingerprint, promise string }
+	placed := []placedRed{}
 	for i, name := range names {
 		files := rep.TestFiles
 		if i >= len(rep.Red) {
@@ -416,6 +418,14 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 		}
 		if ignored(top, file) {
 			fmt.Fprintf(&skipped, "skipped %s %s: witness under a git-ignored path\n", file, name)
+			continue
+		}
+		placed = append(placed, placedRed{name, file, fingerprint, promise})
+	}
+	for _, p := range placed {
+		name, file, fingerprint, promise := p.name, p.file, p.fingerprint, p.promise
+		// A parent fails because its subtest does: booking both lets a rejected parent order the subtest's removal.
+		if slices.ContainsFunc(placed, func(sub placedRed) bool { return strings.HasPrefix(sub.name, name+"/") }) {
 			continue
 		}
 		index := -1
