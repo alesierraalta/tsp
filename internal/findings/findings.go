@@ -563,7 +563,11 @@ func Check(dir string, timeout time.Duration) (string, int) {
 	if j.summary == "" {
 		return fmt.Sprintf("no findings recorded on %s\n", j.branch), 0
 	}
-	return j.summary + "\n" + j.lines, j.code
+	out := j.summary + "\n" + j.lines
+	for _, note := range followPlan(j.top, j.records) {
+		out += note + "\n"
+	}
+	return out, j.code
 }
 
 // judged is one review of every recorded finding, as it was saved.
@@ -573,6 +577,8 @@ type judged struct {
 	lines    string // one line per finding
 	code     int    // check's exit code
 	findings int    // how many findings the review read
+	top      string
+	records  []Finding
 }
 
 // suiteRun is one run of a suite: each test's outcome, whether the run could be judged at all, and the cause a run
@@ -679,7 +685,8 @@ func reviewAll(dir string, timeout time.Duration, extra []string, amend func(lat
 	r = latest
 	p.announceDropped(removed)
 	r.Review++
-	j := judged{branch: r.Branch, summary: p.summary(r), lines: p.lines.String(), code: p.exitCode(), findings: len(r.Findings)}
+	j := judged{branch: r.Branch, summary: p.summary(r), lines: p.lines.String(), code: p.exitCode(), findings: len(r.Findings),
+		top: top, records: r.Findings}
 	if amend != nil {
 		if e = amend(r, p.runs, j); e != nil {
 			return judged{}, e
