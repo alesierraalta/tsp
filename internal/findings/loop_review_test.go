@@ -174,7 +174,7 @@ func TestAWitnessCoversItsTestInItsOwnSuiteOnly(t *testing.T) {
 	d := repo(t)
 	put(t, d, "a_test.go", "//go:build !b\n\npackage sample\n\nimport \"testing\"\n\nfunc TestSame(t *testing.T) { if Value() != 1 { t.Fatal(\"a\") } }\n")
 	put(t, d, "b_test.go", "//go:build b\n\npackage sample\n\nimport \"testing\"\n\nfunc TestSame(t *testing.T) { if Value() != 0 { t.Fatal(\"b\") } }\n")
-	if out, code := recordSuite(t, d, "go test -count=1 ."); code != 0 || out != "F1 recorded a_test.go example.invalid/sample.TestSame\n" {
+	if out, code := recordSuite(t, d, "go test -count=1 ."); code != 0 || out != "could not collect: b_test.go (excluded by build constraints: //go:build b)\nF1 recorded a_test.go example.invalid/sample.TestSame\n" {
 		t.Fatalf("record a: %d %q", code, out)
 	}
 	if out, code := recordSuite(t, d, "go test -count=1 -tags=b ."); code != 1 {

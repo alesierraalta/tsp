@@ -38,6 +38,8 @@ type RedCheckReport struct {
 	Ignored IgnoredTests `json:"-"`
 	// NothingRan says no changed test holds anything the suite could run; Uncollected says why for each.
 	NothingRan bool `json:"-"`
+	// Hidden says the build constraint that left every changed test out, and the command that compiles them.
+	Hidden string `json:"-"`
 }
 
 // RedCheck runs the tests added or changed in the repository holding dir against the code its HEAD commit
@@ -120,6 +122,15 @@ func redCheckDetailWithRunner(dir, suite, runner, rev string, agentFiles []strin
 	rep.TestFiles = covered
 	if len(covered) > 0 {
 		rep, before, after, out, err = judgeBesideIgnored(rep, head, root, files, covered, ignored, suite, runner, timeout)
+		if len(rep.Red)+len(rep.PinsNothing)+len(rep.NewCode) == 0 && (err == nil || IsNoOutcome(err)) {
+			if hint := hiddenTestsHint(root, suite, testFiles); hint != "" {
+				if err != nil {
+					err = NoOutcome(hint)
+				} else {
+					rep.NothingRan, rep.Hidden = true, hint
+				}
+			}
+		}
 	}
 	if err == nil && len(ignored) > 0 {
 		rep.Ignored = judgeIgnored(head, root, files, ignored, suite, runner, rep, timeout)
