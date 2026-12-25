@@ -72,7 +72,8 @@ func TestADryRoundThatProvesLessKeepsTheFacts(t *testing.T) {
 		put(t, d, "more_test.go", passingTest)
 		put(t, d, "skipped_test.go", "package sample\nimport \"testing\"\nfunc TestLater(t *testing.T) { t.Skip(\"later\") }\n")
 		out, code := recordSuite(t, d, "")
-		if code != 1 || !strings.Contains(out, "no new or changed test fails") || strings.Contains(out, "found no defect") {
+		if code != 1 || !strings.Contains(out, "no judged test fails") || !strings.Contains(out, "not judged as red or green: skipped_test.go.") ||
+			strings.Contains(out, "no new or changed test fails") || strings.Contains(out, "found no defect") {
 			t.Fatalf("exit=%d: %q", code, out)
 		}
 	})
