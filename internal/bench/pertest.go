@@ -644,6 +644,7 @@ func perTestWithRunnerMode(dir, suite, runner string, timeout time.Duration, inf
 	if startErr != nil {
 		return nil, code, out, fmt.Errorf("the suite command %q could not start: %v", suite, startErr)
 	}
+	out = namePytestFiles(dir, withAgentTestFiles(dir, argv, testFiles), out)
 	tests := perTestOutcomes(parser, out, code)
 	if err := runCut(tests, out, timedOut, timeout); err != nil {
 		return tests, code, out, err

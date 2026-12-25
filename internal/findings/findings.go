@@ -340,7 +340,11 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 	if e != nil {
 		return failure(e)
 	}
-	recorded.Count = telemetry.Count(len(rep.Red))
+	if e := rep.Unjudged(); e != nil {
+		return failure(e)
+	}
+	names := slices.Concat(rep.Red, rep.Ignored.Red)
+	recorded.Count = telemetry.Count(len(names))
 	if rep.Suite == "" {
 		rep.Suite = suite
 	}
@@ -350,6 +354,10 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 	var diagnostics strings.Builder
 	if !fresh {
 		diagnostics.WriteString("a new TSP loop starts: the recorded commits of the one that was open are gone from this repository\n")
+	}
+	// A --suite the caller narrowed chose what the round runs; the inferred one has to account for every file.
+	if suite != "" {
+		rep.Uncollected = slices.DeleteFunc(rep.Uncollected, func(u bench.Uncollected) bool { return u.OutOfScope })
 	}
 	for _, file := range rep.Uncollected {
 		fmt.Fprintf(&diagnostics, "could not collect: %s (%s)\n", file.File, file.Reason)
@@ -394,12 +402,20 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 	unplaceable := []string{}
 	type placedRed struct{ name, file, fingerprint, promise string }
 	placed := []placedRed{}
-	for _, name := range rep.Red {
-		file, fingerprint, promise := locate(top, name, rep.TestFiles)
+	for i, name := range names {
+		files := rep.TestFiles
+		if i >= len(rep.Red) {
+			files = rep.Ignored.Files
+		}
+		file, fingerprint, promise := locate(top, name, files)
 		// A witness the tree cannot place is not recorded: a finding with no file reads as debt no review can
 		// settle. It is named on an unjudged line of the round's output instead of refusing the round, so one
 		// unplaceable name — a suite node reports but no test body holds, a name a helper built at runtime —
 		// never hides the witnesses around it. The round is still refused when no witness can be placed at all.
+		if file == "" && i >= len(rep.Red) {
+			// An ignored test never refuses the round: its file is named with the ones left out.
+			continue
+		}
 		if file == "" {
 			unplaceable = append(unplaceable, name)
 			continue
@@ -461,7 +477,16 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 			return failure(fmt.Errorf("the round is recorded but its defect class could not be remembered: %w", e))
 		}
 	}
-	if len(rep.Red) == 0 {
+	var unnamed []string
+	for _, file := range rep.Ignored.Files {
+		if !strings.Contains(skipped.String(), "skipped "+file+" ") {
+			unnamed = append(unnamed, file)
+		}
+	}
+	if len(unnamed) > 0 {
+		fmt.Fprintf(&diagnostics, "ignored by git, left out of this round: %s\n", strings.Join(unnamed, ", "))
+	}
+	if len(names) == 0 {
 		return diagnostics.String() + "no defect witnesses recorded\n", 1
 	}
 	// Reaching here with nothing recorded means every witness the run found lives where git cannot version it.
