@@ -140,3 +140,13 @@ func TestModuleGoBuildFailureNamesCompilerLine(t *testing.T) {
 		t.Fatalf("build failure reached a verdict: %+v", rep)
 	}
 }
+
+// check and falsify read a report as a judgement, so a change with nothing to run must stay unjudgeable for them.
+func TestRedCheckWithNothingToRunIsNoOutcomeForTheCheckPath(t *testing.T) {
+	dir := redCheckRepo(t)
+	writeFile(t, dir, "sub/tagged_test.go", "//go:build never\n\npackage sub\n")
+	_, err := RedCheckWithRunner(dir, "", "", time.Minute)
+	if !IsNoOutcome(err) || !strings.Contains(err.Error(), "tagged_test.go") {
+		t.Fatalf("err = %v, want an unjudgeable run that names tagged_test.go", err)
+	}
+}

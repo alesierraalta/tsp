@@ -46,7 +46,7 @@ func (c CatchResult) Count() int {
 }
 
 var (
-	testPathRe    = regexp.MustCompile(`(^|/)(tests?|__tests__|spec)/|(_test\.go|\.(test|spec)\.[cm]?[jt]sx?|_spec\.rb|(^|/)test_[^/]*\.py|(^|/)test\.[cm]?js|[-_]test\.[cm]?js|(^|/)test-[^/]*\.[cm]?js)$`)
+	testPathRe    = regexp.MustCompile(`(^|/)(tests?|__tests__|spec)/|(_test\.go|_test\.py|\.(test|spec)\.[cm]?[jt]sx?|_spec\.rb|(^|/)test_[^/]*\.py|(^|/)test\.[cm]?js|[-_]test\.[cm]?js|(^|/)test-[^/]*\.[cm]?js)$`)
 	ignoredPathRe = regexp.MustCompile(`(^|/)(\.git|node_modules|vendor|\.atl|\.claude|docs|testdata|\.venv|venv|__pycache__|\.pytest_cache|site-packages|dist-packages|__pypackages__)(/|$)`)
 	// scratchPathRe matches the trees a benchmark writes inside the repository: its result directories
 	// and the agent config it stages beside them. They hold test files an agent wrote for a measurement,
@@ -313,7 +313,7 @@ func changedTest(path string, info os.FileInfo, fixture, ws string) (bool, bool,
 	if info.IsDir() {
 		return false, staysOutOf(path, rel), nil
 	}
-	if !isTestAreaFile(rel) {
+	if !isTestAreaFile(rel) && !isTestFileIn(ws, filepath.ToSlash(rel)) {
 		return false, false, nil
 	}
 	got, err := os.ReadFile(path)

@@ -94,6 +94,7 @@ func Falsify(dir, suite string, timeout time.Duration) (FalsifyReport, error) {
 	if len(change.testFiles) > 0 {
 		red, before, _, _, redErr := redCheckDetail(root, suite, "HEAD", change.testFiles, timeout)
 		rep.Suite, rep.Uncollected = red.Suite, red.Uncollected
+		redErr = errors.Join(redErr, red.Unjudged())
 		if redErr != nil {
 			judgeErr = redErr
 		} else {

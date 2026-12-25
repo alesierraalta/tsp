@@ -167,6 +167,7 @@ type inferredState struct {
 	skipStats    skipStats
 	testFiles    []string
 	unsupported  int
+	unjudged     []string
 }
 
 func newInferredState(rep RedCheckReport, testFiles []string, unsupported []Uncollected) *inferredState {
@@ -189,10 +190,12 @@ type inferredGroupResult struct {
 	judged    bool
 	allSkip   bool
 	skipStats skipStats
+	unjudged  []string
 }
 
 func (st *inferredState) add(r inferredGroupResult) {
 	st.uncollected = append(st.uncollected, r.rep.Uncollected...)
+	st.unjudged = append(st.unjudged, r.unjudged...)
 	st.out = r.out
 	if r.allSkip {
 		st.skipStats.merge(r.skipStats)
@@ -243,12 +246,19 @@ func (st *inferredState) allTestsSkipped(groups int) bool {
 }
 
 func redCheckInferred(rep RedCheckReport, head, root string, stageFiles, testFiles []string, runner string, timeout time.Duration) (RedCheckReport, map[string]bool, map[string]bool, string, error) {
+	excluded := pythonFilesExcluded(root, testFiles)
+	testFiles = without(testFiles, fileNames(excluded))
 	groups, unsupported := inferRedCheckGroups(root, testFiles)
 	if len(groups) == 0 {
+		if len(excluded) > 0 {
+			rep.Uncollected, rep.NothingRan = append(excluded, unsupported...), true
+			return rep, nil, nil, "", nil
+		}
 		return noInferredGroups(rep, unsupported)
 	}
 	stage := runFiles(root, stageFiles)
 	st := newInferredState(rep, testFiles, unsupported)
+	st.uncollected = append(st.uncollected, excluded...)
 	for _, group := range groups {
 		result, err := runInferredGroup(head, root, stage, group, runner, timeout)
 		if err != nil {
@@ -308,7 +318,16 @@ func runInferredGroup(head, root string, stage []string, group redCheckGroup, ru
 	}
 	res.rep.Uncollected = withUsedEnvironmentEntries(append(res.rep.Uncollected, skipped...), group.fallbackEnv)
 	res.rep.NewCode = pythonNewCode(root, res.rep.Uncollected)
-	return finishInferredGroup(res, root, head, runner, timeout, out)
+	res, err = finishInferredGroup(res, root, head, runner, timeout, out)
+	if err != nil {
+		return res, err
+	}
+	run := fileRun{root: root, suite: group.suite, out: out, files: group.files, after: after}
+	unjudged := run.settle(res.rep.Uncollected, res.rep.NewCode)
+	res.unjudged = fileNames(unjudged)
+	res.rep.Uncollected = append(res.rep.Uncollected, withUsedEnvironmentEntries(unjudged, group.fallbackEnv)...)
+	res.rep.PinsNothing = without(res.rep.PinsNothing, res.unjudged)
+	return res, nil
 }
 
 func finishInferredGroup(res inferredGroupResult, root, head, runner string, timeout time.Duration, out string) (inferredGroupResult, error) {
@@ -350,6 +369,9 @@ func finishInferredGroup(res inferredGroupResult, root, head, runner string, tim
 		for _, file := range group.files {
 			res.rep.Uncollected = append(res.rep.Uncollected, Uncollected{File: file, Reason: line})
 		}
+	}
+	if allHoldNoTests(root, group.suite, out, group.files) {
+		return res, nil
 	}
 	err := suiteCause(unjudgeable(group.suite, out, res.rep.Uncollected), true, group.suite, out)
 	return res, withUsedEnvironmentError(err, group.fallbackEnv)
@@ -409,6 +431,10 @@ func wholeSuiteOutcome(after map[string]bool) bool {
 func (st *inferredState) finish(groups []redCheckGroup) (RedCheckReport, map[string]bool, map[string]bool, string, error) {
 	if len(st.suites) == 0 {
 		st.rep.Uncollected = st.uncollected
+		if len(st.unjudged) == len(st.testFiles) {
+			st.rep.NothingRan = true
+			return st.rep, st.before, st.after, st.out, nil
+		}
 		if st.allTestsSkipped(len(groups)) {
 			return st.rep, st.before, st.after, st.out, allSkippedError(st.skipStats, st.testFiles)
 		}

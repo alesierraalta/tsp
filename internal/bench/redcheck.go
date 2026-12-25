@@ -32,6 +32,10 @@ type RedCheckReport struct {
 	// NewCode names the identifiers the changed tests reference and the base commit does not define. They are
 	// the reason a package a change introduces cannot be judged by running its tests against base at all.
 	NewCode []string `json:"new_code,omitempty"`
+	// Ignored are the changed tests git ignores; the lists above hold none of them.
+	Ignored IgnoredTests `json:"-"`
+	// NothingRan says no changed test holds anything the suite could run; Uncollected says why for each.
+	NothingRan bool `json:"-"`
 }
 
 // RedCheck runs the tests added or changed in the repository holding dir against the code its HEAD commit
@@ -45,7 +49,8 @@ func RedCheck(dir, suite string, timeout time.Duration) (RedCheckReport, error) 
 // RedCheckWithRunner is RedCheck with the runner a --suite wrapper executes declared, so its output is read
 // test by test instead of as one whole-suite result.
 func RedCheckWithRunner(dir, suite, runner string, timeout time.Duration) (RedCheckReport, error) {
-	return redCheckAt(dir, suite, runner, "HEAD", nil, timeout)
+	rep, err := redCheckAt(dir, suite, runner, "HEAD", nil, timeout)
+	return rep, errors.Join(err, rep.Unjudged())
 }
 
 // RedCheckAt asks RedCheck's question of another revision: the code rev holds, and the tests the working tree
@@ -71,14 +76,15 @@ func RedCheckRange(dir, suite, base string, changed []string, timeout time.Durat
 func RedCheckRangeWithRunner(dir, suite, runner, base string, changed []string, timeout time.Duration) (RedCheckReport, error) {
 	tests := make([]string, 0, len(changed))
 	for _, p := range changed {
-		if isTestAreaFile(p) {
+		if isTestAreaFile(p) || isTestFileIn(dir, p) {
 			tests = append(tests, p)
 		}
 	}
 	if len(tests) == 0 {
 		return RedCheckReport{Suite: suite, TestFiles: []string{}}, nil
 	}
-	return redCheckAt(dir, suite, runner, base, tests, timeout)
+	rep, err := redCheckAt(dir, suite, runner, base, tests, timeout)
+	return rep, errors.Join(err, rep.Unjudged())
 }
 
 func redCheckAt(dir, suite, runner, rev string, agentFiles []string, timeout time.Duration) (RedCheckReport, error) {
@@ -108,6 +114,20 @@ func redCheckDetailWithRunner(dir, suite, runner, rev string, agentFiles []strin
 	if len(testFiles) == 0 {
 		return rep, nil, nil, "", nil
 	}
+	covered, ignored := splitIgnored(root, testFiles)
+	rep.TestFiles = covered
+	if len(covered) > 0 {
+		rep, before, after, out, err = judgeFiles(rep, head, root, without(files, ignored), covered, suite, runner, timeout)
+	}
+	if err == nil && len(ignored) > 0 {
+		rep.Ignored = judgeIgnored(head, root, files, ignored, suite, runner, rep, timeout)
+	}
+	return rep, before, after, out, err
+}
+
+// judgeFiles judges one set of changed tests, staging files beside them on the base tree.
+func judgeFiles(rep RedCheckReport, head, root string, files, testFiles []string, suite, runner string, timeout time.Duration) (_ RedCheckReport, before, after map[string]bool, out string, err error) {
+	rep.TestFiles = testFiles
 	if suite == "" {
 		return redCheckInferred(rep, head, root, files, testFiles, runner, timeout)
 	}
@@ -132,11 +152,22 @@ func redCheckDetailWithRunner(dir, suite, runner, rev string, agentFiles []strin
 		sort.Strings(rep.NewCode)
 	}
 	if wholeSuiteOutcome(after) {
-		return rep, before, after, out, suiteCause(noOutcomes(&rep, root, suite, runner, runTests, timeout, out), false, suite, out)
+		cause := noOutcomes(&rep, root, suite, runner, runTests, timeout, out)
+		if IsNoOutcome(cause) && allHoldNoTests(root, suite, out, testFiles) {
+			run := fileRun{root: root, suite: suite, out: out, files: testFiles}
+			rep.Uncollected = append(rep.Uncollected, run.settle(rep.Uncollected, nil)...)
+			rep.NothingRan = true
+			return rep, before, after, out, nil
+		}
+		return rep, before, after, out, suiteCause(cause, false, suite, out)
 	}
 	if err = judgeReport(&rep, root, head, suite, runner, declaredWrapper(suite, runner), runTests, before, after, out, timeout); err != nil {
 		return rep, before, after, out, err
 	}
+	run := fileRun{root: root, suite: suite, out: out, explicit: true, files: testFiles, after: after}
+	unjudged := run.settle(rep.Uncollected, rep.NewCode)
+	rep.Uncollected = append(rep.Uncollected, unjudged...)
+	rep.PinsNothing = without(rep.PinsNothing, fileNames(unjudged))
 	return rep, before, after, out, nil
 }
 
@@ -848,7 +879,7 @@ func goTestNames(root string, files []string) []string {
 				continue
 			}
 			name := fn.Name.Name
-			if strings.HasPrefix(name, "Test") && name != "TestMain" && !seen[name] {
+			if isGoTestName(name) && name != "TestMain" && !seen[name] {
 				seen[name] = true
 				names = append(names, name)
 			}

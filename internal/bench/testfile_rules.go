@@ -105,7 +105,7 @@ func IsTestFileIn(root, rel string) bool { return isTestFileIn(root, rel) }
 // test directory stays a test when python_files names it, and stays a test when that setting exists in a
 // form we do not parse (keeping a real test is safer than dropping it).
 func isTestFileIn(root, rel string) bool {
-	if isTestFile(rel) {
+	if isTestFile(rel) || namedByPythonFiles(root, filepath.ToSlash(rel)) || root != "" && namedByJest(root, filepath.ToSlash(rel)) {
 		return true
 	}
 	if root == "" || !isExcludedPythonFile(filepath.ToSlash(rel)) {

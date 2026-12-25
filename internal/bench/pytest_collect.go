@@ -10,6 +10,8 @@ import (
 type Uncollected struct {
 	File   string `json:"file"`
 	Reason string `json:"reason"`
+	// OutOfScope says the suite that ran leaves the file out; it holds tests another run could judge.
+	OutOfScope bool `json:"-"`
 }
 
 func pytestUncollected(out string) []Uncollected {
