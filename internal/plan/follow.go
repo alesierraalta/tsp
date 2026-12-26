@@ -178,7 +178,8 @@ func rowVerdict(pin string, proven []Proven) (status, reason string, certain boo
 			entryIDs := map[[2]string]bool{}
 			for _, v := range proven {
 				for _, p := range entry {
-					if v.Test != p.Test {
+					// A Go parent passes only when all its subtests pass. When it fails, any of them may be why.
+					if v.Test != p.Test && (v.Status != "fixed" || goParent(p) != v.Test) {
 						continue
 					}
 					if v.File == p.File {
@@ -226,6 +227,21 @@ var (
 	goTestList = regexp.MustCompile(`^(Test|Fuzz|Example)\w*(\s*([;,]|<br>)\s*(Test|Fuzz|Example)\w*)+$`)
 	goTestName = regexp.MustCompile(`(Test|Fuzz|Example)\w*`)
 )
+
+// goSubtest reads `TestX/case`, `TestX / case` and `TestX (subtests a, b)`.
+var goSubtest = regexp.MustCompile(`^((?:Test|Fuzz)\w*)(?:\s*/\s*\S|\s+\(\s*(?i:sub-?tests?)\b)`)
+
+// goParent is the Go test a pinned name is a subtest of, or "" when it is none or names other tests too.
+func goParent(p Proven) string {
+	name := strings.ReplaceAll(p.Test, "`", "")
+	m := goSubtest.FindStringSubmatch(name)
+	if m == nil || !strings.HasSuffix(p.File, "_test.go") || otherGoTest.MatchString(name[len(m[1]):]) {
+		return ""
+	}
+	return m[1]
+}
+
+var otherGoTest = regexp.MustCompile(`[;,\s](Test|Fuzz)[A-Z_]\w*`)
 
 // forms are the ways to read a piece of a cell: as written, and without a pair of backticks wrapping all of it.
 func forms(s string) []string {
