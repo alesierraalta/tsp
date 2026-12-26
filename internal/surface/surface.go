@@ -17,6 +17,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -307,6 +308,7 @@ func analyzeGoFile(rel string, src []byte, changed []gitdiff.Range) ([]Row, stri
 		return nil, goSyntaxReason(err)
 	}
 	whole := gitdiff.WholeFile(changed)
+	usesTime := slices.ContainsFunc(file.Imports, func(spec *ast.ImportSpec) bool { return spec.Path.Value == `"time"` })
 	var rows []Row
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
@@ -318,7 +320,7 @@ func analyzeGoFile(rel string, src []byte, changed []gitdiff.Range) ([]Row, stri
 		if !whole && !overlapsAny(startLine, endLine, changed) {
 			continue
 		}
-		rows = append(rows, analyzeFunc(fset, rel, fn)...)
+		rows = append(rows, analyzeFunc(fset, rel, fn, usesTime)...)
 	}
 	return rows, ""
 }
@@ -372,32 +374,29 @@ func exprTypeName(e ast.Expr) string {
 	return ""
 }
 
-func directInputOrigin(e ast.Expr) (string, string, bool) {
-	var origin, label string
-	ast.Inspect(e, func(n ast.Node) bool {
-		if origin != "" {
-			return false
-		}
-		sel, ok := n.(*ast.SelectorExpr)
-		if !ok {
-			return true
-		}
-		pkg := exprTypeName(sel.X)
-		switch {
-		case pkg == "os" && (sel.Sel.Name == "Getenv" || sel.Sel.Name == "LookupEnv"):
-			origin, label = "env", pkg+"."+sel.Sel.Name
-		case pkg == "os" && sel.Sel.Name == "Args":
-			origin, label = "cli", "os.Args"
-		case pkg == "flag":
-			origin, label = "cli", "flag."+sel.Sel.Name
-		case pkg == "io" && sel.Sel.Name == "ReadAll":
-			origin, label = "io", "io.ReadAll"
-		case sel.Sel.Name == "FormValue" || sel.Sel.Name == "PathValue" || sel.Sel.Name == "Query" || sel.Sel.Name == "Cookie":
-			origin, label = "http", sel.Sel.Name
-		}
-		return true
-	})
-	return origin, label, origin != ""
+func directInputOrigin(e ast.Expr) (string, bool) {
+	if refs := exprTaints(e, nil); len(refs) > 0 {
+		return refs[0].info.origin, true
+	}
+	return "", false
+}
+
+// inputSource is the origin and name of the input a selector reads, or "" when it reads none.
+func inputSource(sel *ast.SelectorExpr) (origin, label string) {
+	pkg, name := exprTypeName(sel.X), sel.Sel.Name
+	switch {
+	case pkg == "os" && (name == "Getenv" || name == "LookupEnv"):
+		return "env", pkg + "." + name
+	case pkg == "os" && name == "Args":
+		return "cli", "os.Args"
+	case pkg == "flag":
+		return "cli", "flag." + name
+	case pkg == "io" && name == "ReadAll":
+		return "io", "io.ReadAll"
+	case name == "FormValue" || name == "PathValue" || name == "Query" || name == "Cookie":
+		return "http", name
+	}
+	return "", ""
 }
 
 // exprTaints returns every distinct tainted variable or inline direct input source referenced by e.
@@ -405,23 +404,18 @@ func exprTaints(e ast.Expr, taint map[string]taintInfo) []taintedRef {
 	var refs []taintedRef
 	seenVars := map[string]bool{}
 	seenDirect := map[string]bool{}
+	var databaseQuery *ast.SelectorExpr // url.URL's Query takes no argument; a database's takes the text
 	ast.Inspect(e, func(n ast.Node) bool {
 		switch x := n.(type) {
-		case *ast.SelectorExpr:
-			pkg := exprTypeName(x.X)
-			var origin, label string
-			switch {
-			case pkg == "os" && (x.Sel.Name == "Getenv" || x.Sel.Name == "LookupEnv"):
-				origin, label = "env", pkg+"."+x.Sel.Name
-			case pkg == "os" && x.Sel.Name == "Args":
-				origin, label = "cli", "os.Args"
-			case pkg == "flag":
-				origin, label = "cli", "flag."+x.Sel.Name
-			case pkg == "io" && x.Sel.Name == "ReadAll":
-				origin, label = "io", "io.ReadAll"
-			case x.Sel.Name == "FormValue" || x.Sel.Name == "PathValue" || x.Sel.Name == "Query" || x.Sel.Name == "Cookie":
-				origin, label = "http", x.Sel.Name
+		case *ast.CallExpr:
+			if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Query" && len(x.Args) > 0 {
+				databaseQuery = sel
 			}
+		case *ast.SelectorExpr:
+			if x == databaseQuery {
+				return true
+			}
+			origin, label := inputSource(x)
 			if origin != "" {
 				key := origin + ":" + label
 				if !seenDirect[key] {

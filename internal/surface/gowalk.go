@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
+	"maps"
+	"slices"
 	"strings"
 )
 
@@ -31,6 +33,7 @@ type goFuncScan struct {
 	fset     *token.FileSet
 	file     string // path reported in every row
 	function string // name reported in every row
+	usesTime bool   // the file imports time, so x.In(y) may set a time zone
 
 	taint         map[string]taintInfo   // variables that currently carry an input
 	guards        map[string][]guardInfo // where each variable is guarded
@@ -41,8 +44,9 @@ type goFuncScan struct {
 	seen map[string]bool // rows already reported
 }
 
-func analyzeFunc(fset *token.FileSet, rel string, fn *ast.FuncDecl) []Row {
+func analyzeFunc(fset *token.FileSet, rel string, fn *ast.FuncDecl, usesTime bool) []Row {
 	s := newGoFuncScan(fset, rel, fn)
+	s.usesTime = usesTime
 	s.walkBlock(fn.Body.List, false)
 	return s.rows
 }
@@ -139,10 +143,42 @@ func (s *goFuncScan) inspectSinks(n ast.Node, inLoop bool) {
 // walkClosure analyzes a closure body with outer taint and guards plus its own parameters.
 func (s *goFuncScan) walkClosure(lit *ast.FuncLit, inLoop bool) {
 	if lit.Type != nil {
+		defer s.hideOuter(lit.Type.Params)()
 		seedParams(lit.Type.Params, s.taint, s.respWriters)
 	}
 	if lit.Body != nil {
 		s.walkBlock(lit.Body.List, inLoop)
+	}
+}
+
+// hideOuter forgets the outer variables that parameters shadow, and returns what brings them back.
+func (s *goFuncScan) hideOuter(params *ast.FieldList) func() {
+	taint, guards, respWriters := maps.Clone(s.taint), maps.Clone(s.guards), maps.Clone(s.respWriters)
+	var names []string
+	if params != nil {
+		for _, field := range params.List {
+			for _, name := range field.Names {
+				names = append(names, name.Name)
+				delete(s.taint, name.Name)
+				delete(s.guards, name.Name)
+				delete(s.respWriters, name.Name)
+			}
+		}
+	}
+	return func() {
+		for _, name := range names {
+			restore(s.taint, taint, name)
+			restore(s.guards, guards, name)
+			restore(s.respWriters, respWriters, name)
+		}
+	}
+}
+
+func restore[V any](into, from map[string]V, name string) {
+	if v, ok := from[name]; ok {
+		into[name] = v
+	} else {
+		delete(into, name)
 	}
 }
 
@@ -165,13 +201,13 @@ func (s *goFuncScan) assignValue(pos token.Pos, name string, rhs ast.Expr, hasEr
 		return
 	}
 	// Never taint an error variable; instead remember which tainted vars a validator checked.
-	if name == "err" || strings.HasSuffix(name, "Err") {
+	if isErrName(name) {
 		s.assignErrorVar(name, rhs)
 		return
 	}
 	// Reassignment invalidates any earlier guard on this variable.
 	delete(s.guards, name)
-	if srcOrigin, _, ok := directInputOrigin(rhs); ok {
+	if srcOrigin, ok := directInputOrigin(rhs); ok {
 		s.taint[name] = taintInfo{root: name, origin: srcOrigin}
 		return
 	}
@@ -299,10 +335,15 @@ func (s *goFuncScan) walkDecl(st *ast.DeclStmt, inLoop bool) {
 		if !ok {
 			continue
 		}
-		for i, val := range vs.Values {
+		for _, val := range vs.Values {
 			s.inspectSinks(val, inLoop)
-			if i < len(vs.Names) {
-				s.assignValue(st.Pos(), vs.Names[i].Name, val, false)
+		}
+		hasErr := slices.ContainsFunc(vs.Names, func(id *ast.Ident) bool { return isErrName(id.Name) })
+		for i, name := range vs.Names {
+			if i < len(vs.Values) {
+				s.assignValue(st.Pos(), name.Name, vs.Values[i], hasErr)
+			} else if len(vs.Values) == 1 {
+				s.assignValue(st.Pos(), name.Name, vs.Values[0], hasErr)
 			}
 		}
 	}
@@ -424,9 +465,11 @@ func seedParams(params *ast.FieldList, taint map[string]taintInfo, respWriters m
 	}
 }
 
+func isErrName(name string) bool { return name == "err" || strings.HasSuffix(name, "Err") }
+
 func lhsHasErr(lhs []ast.Expr) bool {
 	for _, e := range lhs {
-		if id, ok := e.(*ast.Ident); ok && (id.Name == "err" || strings.HasSuffix(id.Name, "Err")) {
+		if id, ok := e.(*ast.Ident); ok && isErrName(id.Name) {
 			return true
 		}
 	}
@@ -483,6 +526,9 @@ func (s *goFuncScan) checkCallSink(call *ast.CallExpr) {
 	}
 
 	kind, args := callSink(pkg, method, call.Args, s.respWriters)
+	if kind == "" && method == "In" && s.usesTime {
+		kind, args = SinkTimezone, call.Args
+	}
 	if refs := argsTaints(args, s.taint); len(refs) > 0 {
 		s.addRows(call.Pos(), refs, kind, full)
 	}
@@ -633,7 +679,7 @@ func isTimezoneSink(pkg, method string) bool {
 			return true
 		}
 	}
-	return method == "In"
+	return false
 }
 
 func isArithOp(op token.Token) bool {
