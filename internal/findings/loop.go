@@ -583,7 +583,48 @@ func settle(r *registry, runs map[string]suiteRun, top string) ([]Item, []string
 	items := unsettled(r.Findings, top)
 	witnesses, notes := witnessSet(r.Findings, runs, top)
 	suiteItems, suiteNotes := settleSuites(r.Loop, runs, witnesses)
+	items, suiteItems, settledNotes := settledElsewhere(r.Findings, runs, witnesses, items, suiteItems)
+	notes = append(notes, settledNotes...)
 	return append(items, suiteItems...), append(notes, suiteNotes...)
+}
+
+// settledElsewhere stops counting a finding its own suite could not judge when the same witness (file, test and
+// body) was fixed or rejected under another suite in this review. A suite that never finished and owes nothing
+// else stops counting with it.
+func settledElsewhere(findings []Finding, runs map[string]suiteRun, witnesses map[string]map[string]bool, items, suiteItems []Item) ([]Item, []Item, []string) {
+	var notes []string
+	settled, held := map[string]bool{}, map[string]bool{}
+	for _, f := range findings {
+		if f.Status != "unknown" {
+			continue
+		}
+		run := runs[f.Suite]
+		passed, ran := run.tests[f.Test]
+		twin := slices.IndexFunc(findings, func(o Finding) bool {
+			// A failure this suite did report disagrees with a pass, but not with a verdict that rejects the test.
+			fixed := o.Status == "fixed" && o.Fingerprint == f.Fingerprint && (!ran || passed)
+			rejected := o.Status == "rejected" && verdictBody(o) == f.Fingerprint
+			return f.Fingerprint != "" && o.File == f.File && o.Test == f.Test && (fixed || rejected)
+		})
+		if twin < 0 {
+			held[f.Suite] = true
+			continue
+		}
+		settled[f.ID] = true
+		notes = append(notes, fmt.Sprintf("not measured: %s %s %s is settled by %s; its own suite `%s` %s",
+			f.ID, f.File, f.Test, findings[twin].ID, f.Suite, suiteDetail(run)))
+	}
+	items = slices.DeleteFunc(items, func(it Item) bool { return settled[it.ID] })
+	suiteItems = slices.DeleteFunc(suiteItems, func(it Item) bool {
+		if it.Status != "suite" || held[it.Test] {
+			return false
+		}
+		// A negative exit is a run that was cut short or never started: it reported no failure a fix could take.
+		run := runs[it.Test]
+		unfinished := run.code < 0 && !slices.ContainsFunc(failingTests(run, witnesses[suiteKey(it.Test)]), func(name string) bool { return name != "suite" })
+		return unfinished && slices.ContainsFunc(findings, func(f Finding) bool { return f.Suite == it.Test && settled[f.ID] })
+	})
+	return items, suiteItems, notes
 }
 
 // witnessSet names the tests settle never reports as unrelated failures: every finding's own test, and a rejected
