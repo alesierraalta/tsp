@@ -377,6 +377,13 @@ func withOwnWorkTree(ctx context.Context, parsed ParsedGitPush) ParsedGitPush {
 		return parsed
 	}
 	gitDir := strings.TrimSpace(out)
+	// Run inside the repository, its own root answers, even when the git directory is kept somewhere else.
+	if here, err := gitCovCtx(ctx, parsed.Dir, "rev-parse", "--absolute-git-dir"); err == nil && strings.TrimSpace(here) == gitDir {
+		if top, err := gitCovCtx(ctx, parsed.Dir, "rev-parse", "--show-toplevel"); err == nil {
+			parsed.WorkTree = strings.TrimSpace(top)
+			return parsed
+		}
+	}
 	// A linked worktree's git directory says where its .git file is.
 	if link, err := os.ReadFile(filepath.Join(gitDir, "gitdir")); err == nil {
 		dotGit := strings.TrimSpace(string(link))

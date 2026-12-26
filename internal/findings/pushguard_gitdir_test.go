@@ -1,6 +1,7 @@
 package findings
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -43,5 +44,26 @@ func TestPushGuardReadsTheGateOfTheRepositoryNamedByGitDir(t *testing.T) {
 				t.Fatalf("PushGuard = (%q, %d), want exit %d", out, code, c.want)
 			}
 		})
+	}
+}
+
+// A git directory kept outside its work tree does not say where that is: the directory the push runs in does.
+func TestPushGuardReadsTheGateOfAWorkTreeWithASeparateGitDir(t *testing.T) {
+	d := failRepo(t, `{"gate":"always"}`)
+	origin := filepath.Join(t.TempDir(), "o.git")
+	failGit(t, d, "init", "-q", "--bare", origin)
+	failGit(t, d, "remote", "add", "origin", origin)
+	failGit(t, d, "push", "-q", "origin", "main")
+	store := filepath.Join(t.TempDir(), ".git")
+	failGit(t, d, "init", "-q", "--separate-git-dir="+store)
+	sub := filepath.Join(d, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, cwd := range []string{d, sub} {
+		t.Chdir(cwd)
+		if out, code := PushGuard([]string{"--git-dir=" + store, "push", "origin", "feat"}); code != ExitPushBlock {
+			t.Errorf("from %s: PushGuard = (%q, %d), want a block", cwd, out, code)
+		}
 	}
 }
