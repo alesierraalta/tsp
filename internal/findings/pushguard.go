@@ -213,314 +213,6 @@ func resolveAlias(ctx context.Context, parsed ParsedGitPush) (ParsedGitPush, err
 	return ParsedGitPush{}, nil
 }
 
-type worktreeBranchMap map[string]string // branch name (without refs/heads/) -> worktree path
-
-func readWorktreeBranchesCtx(ctx context.Context, parsed ParsedGitPush) (worktreeBranchMap, error) {
-	out, err := gitPushExecCtx(ctx, parsed, "worktree", "list", "--porcelain")
-	if err != nil {
-		return nil, err
-	}
-	m := worktreeBranchMap{}
-	var wtPath, wtBranch string
-	prunable := false
-	flush := func() {
-		if wtPath != "" && wtBranch != "" && !prunable {
-			m[wtBranch] = wtPath
-		}
-		wtPath, wtBranch, prunable = "", "", false
-	}
-	for _, line := range strings.Split(out, "\n") {
-		switch {
-		case strings.TrimSpace(line) == "":
-			flush()
-		case strings.HasPrefix(line, "worktree "):
-			wtPath = strings.TrimSpace(strings.TrimPrefix(line, "worktree "))
-		case strings.HasPrefix(line, "branch refs/heads/"):
-			wtBranch = strings.TrimSpace(strings.TrimPrefix(line, "branch refs/heads/"))
-		case strings.HasPrefix(line, "prunable"):
-			prunable = true
-		}
-	}
-	flush()
-	return m, nil
-}
-
-type pushTarget struct {
-	label       string
-	dir         string // worktree dir (for HEAD) or top dir (for branch+commit)
-	branch      string // non-empty when judging a non-HEAD commit against this branch's round
-	commit      string // non-empty commit ref/sha to judge when branch is set
-	localSHA    string // resolved local commit SHA for staleness note comparison
-	trackingRef string // refs/remotes/<remote>/<branch> when known
-	remote      string // effective remote name or URL
-	dstBranch   string // destination branch on that remote
-	unknownWhy  string // non-empty when target cannot be judged against any worktree or round
-}
-
-func configBool(ctx context.Context, parsed ParsedGitPush, key string) bool {
-	out, err := gitPushExecCtx(ctx, parsed, "config", "--bool", "--get", key)
-	if err != nil {
-		return false
-	}
-	return strings.TrimSpace(out) == "true"
-}
-
-func configGet(ctx context.Context, parsed ParsedGitPush, key string) string {
-	out, err := gitPushExecCtx(ctx, parsed, "config", "--get", key)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(out)
-}
-
-func resolveEffectiveRemote(ctx context.Context, parsed ParsedGitPush, headBranch string) string {
-	if parsed.Remote != "" {
-		return parsed.Remote
-	}
-	if headBranch != "" {
-		if r := configGet(ctx, parsed, "branch."+headBranch+".pushRemote"); r != "" {
-			return r
-		}
-	}
-	if r := configGet(ctx, parsed, "remote.pushDefault"); r != "" {
-		return r
-	}
-	if headBranch != "" {
-		if r := configGet(ctx, parsed, "branch."+headBranch+".remote"); r != "" {
-			return r
-		}
-	}
-	return "origin"
-}
-
-func trackingRefFor(remote, branch string) string {
-	if remote == "" || branch == "" || strings.Contains(remote, "/") || strings.Contains(remote, ":") {
-		return ""
-	}
-	return "refs/remotes/" + remote + "/" + branch
-}
-
-func resolvePushTargetsCtx(ctx context.Context, parsed ParsedGitPush, top string) ([]pushTarget, error) {
-	wtBranches, err := readWorktreeBranchesCtx(ctx, parsed)
-	if err != nil {
-		return nil, err
-	}
-	headSHA := ""
-	if out, err := gitPushExecCtx(ctx, parsed, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err == nil {
-		headSHA = strings.TrimSpace(out)
-	} else if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	headBranch := ""
-	if out, err := gitPushExecCtx(ctx, parsed, "symbolic-ref", "--quiet", "--short", "HEAD"); err == nil {
-		headBranch = strings.TrimSpace(out)
-	} else if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	remote := resolveEffectiveRemote(ctx, parsed, headBranch)
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-
-	resolveBranch := func(name, dstBranch string) pushTarget {
-		if dstBranch == "" {
-			dstBranch = name
-		}
-		tRef := trackingRefFor(remote, dstBranch)
-		branchSHA := ""
-		if out, err := gitPushExecCtx(ctx, parsed, "rev-parse", "--verify", "--quiet", "refs/heads/"+name+"^{commit}"); err == nil {
-			branchSHA = strings.TrimSpace(out)
-		}
-		if headBranch != "" && name == headBranch {
-			return pushTarget{label: name, dir: top, localSHA: headSHA, trackingRef: tRef, remote: remote, dstBranch: dstBranch}
-		}
-		if wt, ok := wtBranches[name]; ok {
-			return pushTarget{label: name, dir: wt, localSHA: branchSHA, trackingRef: tRef, remote: remote, dstBranch: dstBranch}
-		}
-		if headSHA != "" && branchSHA == headSHA {
-			return pushTarget{label: name, dir: top, localSHA: headSHA, trackingRef: tRef, remote: remote, dstBranch: dstBranch}
-		}
-		return pushTarget{
-			label:       name,
-			dir:         top,
-			branch:      name,
-			commit:      "refs/heads/" + name,
-			localSHA:    branchSHA,
-			trackingRef: tRef,
-			remote:      remote,
-			dstBranch:   dstBranch,
-		}
-	}
-
-	allBranches := func() ([]pushTarget, error) {
-		out, err := gitPushExecCtx(ctx, parsed, "for-each-ref", "--format=%(refname:short)", "refs/heads")
-		if err != nil {
-			return nil, err
-		}
-		var outTargets []pushTarget
-		for _, line := range strings.Split(out, "\n") {
-			name := strings.TrimSpace(line)
-			if name != "" {
-				outTargets = append(outTargets, resolveBranch(name, name))
-			}
-		}
-		return outTargets, nil
-	}
-
-	resolveRefspecs := func(refspecs []string) ([]pushTarget, error) {
-		var targets []pushTarget
-		for i := 0; i < len(refspecs); i++ {
-			raw := refspecs[i]
-			// Git treats `push <remote> tag <name>` as refs/tags/<name>:refs/tags/<name>.
-			if raw == "tag" && i+1 < len(refspecs) {
-				i++
-				continue
-			}
-			rs := strings.TrimPrefix(raw, "+")
-			src, dst, hasColon := strings.Cut(rs, ":")
-			if hasColon && src == "" {
-				if dst != "" {
-					// Deletion refspec (:dst).
-					continue
-				}
-				// Matching refspec (: or +:) pushes every matching local branch.
-				matched, err := allBranches()
-				if err != nil {
-					return nil, err
-				}
-				targets = append(targets, matched...)
-				continue
-			}
-			dstIsTagOnly := dst == "" || strings.HasPrefix(dst, "refs/tags/")
-			if strings.HasPrefix(src, "refs/tags/") && dstIsTagOnly {
-				continue
-			}
-			dstBranch := ""
-			switch {
-			case strings.HasPrefix(dst, "refs/heads/"):
-				dstBranch = strings.TrimPrefix(dst, "refs/heads/")
-			case dst != "" && !strings.HasPrefix(dst, "refs/"):
-				dstBranch = dst
-			case dst == "":
-				dstBranch = headBranch
-			}
-			if src == "" || src == "HEAD" || src == "@" {
-				targets = append(targets, pushTarget{label: "HEAD", dir: top, localSHA: headSHA, trackingRef: trackingRefFor(remote, dstBranch), remote: remote, dstBranch: dstBranch})
-				continue
-			}
-			if strings.HasPrefix(src, "refs/heads/") {
-				bName := strings.TrimPrefix(src, "refs/heads/")
-				if dst == "" {
-					dstBranch = bName
-				}
-				targets = append(targets, resolveBranch(bName, dstBranch))
-				continue
-			}
-			// Check if it names a local branch or tag.
-			_, isBranchErr := gitPushExecCtx(ctx, parsed, "show-ref", "--verify", "--quiet", "refs/heads/"+src)
-			_, isTagErr := gitPushExecCtx(ctx, parsed, "show-ref", "--verify", "--quiet", "refs/tags/"+src)
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			if isBranchErr == nil {
-				if dst == "" {
-					dstBranch = src
-				}
-				targets = append(targets, resolveBranch(src, dstBranch))
-				continue
-			}
-			if isTagErr == nil && dstIsTagOnly {
-				continue
-			}
-			// Arbitrary revision/commit expression: judge as HEAD if it equals HEAD, or against
-			// the destination branch's recorded round when destination is a branch.
-			if out, err := gitPushExecCtx(ctx, parsed, "rev-parse", "--verify", "--quiet", src+"^{commit}"); err == nil {
-				srcSHA := strings.TrimSpace(out)
-				if headSHA != "" && srcSHA == headSHA {
-					targets = append(targets, pushTarget{label: src, dir: top, localSHA: srcSHA, trackingRef: trackingRefFor(remote, dstBranch), remote: remote, dstBranch: dstBranch})
-					continue
-				}
-				if dstBranch != "" {
-					targets = append(targets, pushTarget{
-						label:       src,
-						dir:         top,
-						branch:      dstBranch,
-						commit:      srcSHA,
-						localSHA:    srcSHA,
-						trackingRef: trackingRefFor(remote, dstBranch),
-						remote:      remote,
-						dstBranch:   dstBranch,
-					})
-					continue
-				}
-			} else if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			targets = append(targets, pushTarget{
-				label:      src,
-				unknownWhy: fmt.Sprintf("refspec %q is not checked out as HEAD in any worktree", src),
-			})
-		}
-		return targets, nil
-	}
-
-	if parsed.All {
-		return allBranches()
-	}
-
-	if len(parsed.Refspecs) == 0 {
-		// Mirror remote pushes all refs.
-		if configBool(ctx, parsed, "remote."+remote+".mirror") {
-			return allBranches()
-		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		// Configured remote.<remote>.push refspecs override push.default.
-		if out, err := gitPushExecCtx(ctx, parsed, "config", "--get-all", "remote."+remote+".push"); err == nil {
-			var specs []string
-			for _, line := range strings.Split(out, "\n") {
-				if s := strings.TrimSpace(line); s != "" {
-					specs = append(specs, s)
-				}
-			}
-			if len(specs) > 0 {
-				return resolveRefspecs(specs)
-			}
-		} else if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		switch strings.ToLower(configGet(ctx, parsed, "push.default")) {
-		case "matching":
-			return allBranches()
-		case "nothing":
-			return nil, nil
-		default:
-			return []pushTarget{{label: "HEAD", dir: top, localSHA: headSHA, trackingRef: trackingRefFor(remote, headBranch), remote: remote, dstBranch: headBranch}}, nil
-		}
-	}
-
-	return resolveRefspecs(parsed.Refspecs)
-}
-
-func staleTrackingNote(ctx context.Context, parsed ParsedGitPush, t pushTarget) string {
-	if t.trackingRef == "" || t.localSHA == "" {
-		return ""
-	}
-	out, err := gitPushExecCtx(ctx, parsed, "rev-parse", "--verify", "--quiet", t.trackingRef+"^{commit}")
-	if err != nil {
-		return ""
-	}
-	if strings.TrimSpace(out) != t.localSHA {
-		return ""
-	}
-	short := t.localSHA
-	if len(short) > 8 {
-		short = short[:8]
-	}
-	return fmt.Sprintf("Note: local tracking ref %s already points to %s, but it may be stale (the remote ref may have been deleted or moved).", t.trackingRef, short)
-}
-
 func deadlineAnswer(top string) (string, int) {
 	reason := fmt.Sprintf("push-guard deadline exceeded (%s)", pushGuardTimeout)
 	if top != "" {
@@ -581,6 +273,12 @@ func coverageOptionsForTarget(ctx context.Context, top string, t pushTarget, run
 	return &coverageOptions{remoteHeld: true, newRemoteBranch: !destExists, remote: t.remote, remoteRefs: refs, remoteBranch: t.dstBranch}, nil
 }
 
+// guardExit is an answer PushGuard gives at once; nil means go on asking.
+type guardExit struct {
+	message string
+	code    int
+}
+
 // PushGuard decides whether a git invocation may proceed based on tsp findings coverage and the
 // repository's gate. It returns the message to write to stderr (empty when silent) and an exit
 // code: ExitPushAllow (0), ExitPushBlock (1) or ExitPushError (2).
@@ -588,22 +286,9 @@ func PushGuard(args []string) (string, int) {
 	ctx, cancel := context.WithTimeout(context.Background(), pushGuardTimeout)
 	defer cancel()
 
-	parsed := ParseGitPushArgs(args)
-	if !parsed.IsPush {
-		if parsed.Subcmd == "" || isCommonGitBuiltin(parsed.Subcmd) {
-			return "", ExitPushAllow
-		}
-		resolved, err := resolveAlias(ctx, parsed)
-		if err != nil {
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return deadlineAnswer("")
-			}
-			return fmt.Sprintf("tsp: publish-guard internal error: %v\n", err), ExitPushError
-		}
-		if !resolved.IsPush {
-			return "", ExitPushAllow
-		}
-		parsed = resolved
+	parsed, exit := pushCommand(ctx, args)
+	if exit != nil {
+		return exit.message, exit.code
 	}
 	if parsed.Skip {
 		return "", ExitPushAllow
@@ -617,17 +302,9 @@ func PushGuard(args []string) (string, int) {
 		return "", ExitPushAllow
 	}
 
-	// If the directory is not a git repository (or cannot be entered), stay silent and let git speak.
-	topOut, err := gitPushExecCtx(ctx, parsed, "rev-parse", "--show-toplevel")
-	if err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return deadlineAnswer("")
-		}
-		return "", ExitPushAllow
-	}
-	top := strings.TrimSpace(topOut)
-	if top == "" {
-		return "", ExitPushAllow
+	top, exit := pushRepository(ctx, parsed)
+	if exit != nil {
+		return exit.message, exit.code
 	}
 
 	targets, err := resolvePushTargetsCtx(ctx, parsed, top)
@@ -641,140 +318,241 @@ func PushGuard(args []string) (string, int) {
 		return "", ExitPushAllow
 	}
 
-	var warnFiles []string
-	warnSeen := map[string]bool{}
-	var warnUnknowns []string
-	warnUnknownSeen := map[string]bool{}
-	var warnCompares []string
-	warnCompareSeen := map[string]bool{}
-	addCompare := func(s string) {
-		if s != "" && !warnCompareSeen[s] {
-			warnCompareSeen[s] = true
-			warnCompares = append(warnCompares, s)
-		}
-	}
-	warnDir := top
-	usePushExec := parsed.GitDir != "" || parsed.WorkTree != "" || os.Getenv("GIT_DIR") != "" || os.Getenv("GIT_WORK_TREE") != ""
-
-	runPushGit := func(_ string, args ...string) (string, error) {
-		return gitPushExecCtx(ctx, parsed, args...)
-	}
-
+	judge := newPushJudge(ctx, parsed, top)
 	for _, t := range targets {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return deadlineAnswer(top)
+		ans, exit := judge.coverage(t)
+		if exit != nil {
+			return exit.message, exit.code
 		}
-		var ans CoverageAnswer
-		switch {
-		case t.unknownWhy != "":
-			gs, gateErr := check.ResolveGate(top, check.Deps{})
-			ans = CoverageAnswer{
-				State:      CoverageUnknown,
-				Gate:       gs.Decision.Level,
-				GateReason: gs.Decision.Reason,
-				OptOut:     gs.OptOut,
-				Reason:     t.unknownWhy,
-			}
-			if gateErr != nil && ans.GateReason == "" {
-				ans.GateReason = gateErr.Error()
-			}
-		default:
-			var targetRun covGitFunc
-			switch {
-			case t.branch != "" && t.commit != "":
-				targetRun = runPushGit
-			case usePushExec && t.dir == top:
-				targetRun = runPushGit
-			default:
-				targetRun = func(d string, args ...string) (string, error) {
-					return gitCovCtx(ctx, d, args...)
-				}
-			}
-			opts, optErr := coverageOptionsForTarget(ctx, top, t, targetRun)
-			if optErr != nil {
-				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-					return deadlineAnswer(top)
-				}
-				return fmt.Sprintf("tsp: publish-guard internal error: %v\n", optErr), ExitPushError
-			}
-			switch {
-			case t.branch != "" && t.commit != "":
-				ans, _ = coverageForRefOptsCtx(ctx, t.dir, t.branch, t.commit, "", opts, runPushGit)
-			case usePushExec && t.dir == top:
-				ans, _ = coverageForRefOptsCtx(ctx, t.dir, "", "HEAD", "", opts, runPushGit)
-			default:
-				ans, _ = coverageForRefOptsCtx(ctx, t.dir, "", "HEAD", "", opts, func(d string, args ...string) (string, error) {
-					return gitCovCtx(ctx, d, args...)
-				})
-			}
-		}
-
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return deadlineAnswer(top)
-		}
-
 		// Fail closed if we already resolved a git repository yet Coverage could not determine its gate.
 		if ans.Gate == "" {
 			return fmt.Sprintf("tsp: publish-guard internal error: %s\n", strings.TrimSpace(ans.Reason)), ExitPushError
 		}
-
-		// Valid waiver or .no-testing-gate on a non-contradicting gate stays silent.
-		if ans.Waiver {
+		if waived(ans) {
 			continue
 		}
-		if ans.OptOut && ans.Gate != check.DecisionRequired {
-			continue
+		if block := judge.blockOrWarn(t, ans); block != "" {
+			return block, ExitPushBlock
 		}
+	}
+	return judge.warnings.message(), ExitPushAllow
+}
 
-		switch ans.State {
-		case CoverageCovered, CoverageNothingToCover:
-			continue
-		case CoverageNotCovered:
-			if ans.Gate == check.DecisionRequired {
-				return formatBlockNotCovered(ans, targetDir(t, top), staleTrackingNote(ctx, parsed, t)), ExitPushBlock
+// pushCommand reads args as a push, following aliases; anything else exits.
+func pushCommand(ctx context.Context, args []string) (ParsedGitPush, *guardExit) {
+	parsed := ParseGitPushArgs(args)
+	if parsed.IsPush {
+		return parsed, nil
+	}
+	if parsed.Subcmd == "" || isCommonGitBuiltin(parsed.Subcmd) {
+		return parsed, &guardExit{"", ExitPushAllow}
+	}
+	resolved, err := resolveAlias(ctx, parsed)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			message, code := deadlineAnswer("")
+			return parsed, &guardExit{message, code}
+		}
+		return parsed, &guardExit{fmt.Sprintf("tsp: publish-guard internal error: %v\n", err), ExitPushError}
+	}
+	if !resolved.IsPush {
+		return parsed, &guardExit{"", ExitPushAllow}
+	}
+	return resolved, nil
+}
+
+// pushRepository is the root of the repository the push comes from.
+func pushRepository(ctx context.Context, parsed ParsedGitPush) (string, *guardExit) {
+	// If the directory is not a git repository (or cannot be entered), stay silent and let git speak.
+	topOut, err := gitPushExecCtx(ctx, parsed, "rev-parse", "--show-toplevel")
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			message, code := deadlineAnswer("")
+			return "", &guardExit{message, code}
+		}
+		return "", &guardExit{"", ExitPushAllow}
+	}
+	top := strings.TrimSpace(topOut)
+	if top == "" {
+		return "", &guardExit{"", ExitPushAllow}
+	}
+	return top, nil
+}
+
+// pushJudge is what judging each target of one push shares.
+type pushJudge struct {
+	ctx         context.Context
+	parsed      ParsedGitPush
+	top         string
+	usePushExec bool // the push names its repository by --git-dir, --work-tree or the environment
+	warnings    pushWarnings
+}
+
+func newPushJudge(ctx context.Context, parsed ParsedGitPush, top string) *pushJudge {
+	return &pushJudge{
+		ctx:         ctx,
+		parsed:      parsed,
+		top:         top,
+		usePushExec: parsed.GitDir != "" || parsed.WorkTree != "" || os.Getenv("GIT_DIR") != "" || os.Getenv("GIT_WORK_TREE") != "",
+		warnings:    pushWarnings{dir: top, seenFile: map[string]bool{}, seenUnknown: map[string]bool{}, seenCompare: map[string]bool{}},
+	}
+}
+
+// pushGit runs git as the push itself would see the repository.
+func (j *pushJudge) pushGit(_ string, args ...string) (string, error) {
+	return gitPushExecCtx(j.ctx, j.parsed, args...)
+}
+
+// worktreeGit runs git in a worktree, free of the repository environment.
+func (j *pushJudge) worktreeGit(d string, args ...string) (string, error) {
+	return gitCovCtx(j.ctx, d, args...)
+}
+
+// coverage answers whether the target's change is covered; a passed deadline or an internal error exits.
+func (j *pushJudge) coverage(t pushTarget) (CoverageAnswer, *guardExit) {
+	if errors.Is(j.ctx.Err(), context.DeadlineExceeded) {
+		return j.deadline()
+	}
+	var ans CoverageAnswer
+	switch {
+	case t.unknownWhy != "":
+		ans = unresolvedAnswer(j.top, t.unknownWhy)
+	default:
+		var targetRun covGitFunc
+		switch {
+		case t.branch != "" && t.commit != "":
+			targetRun = j.pushGit
+		case j.usePushExec && t.dir == j.top:
+			targetRun = j.pushGit
+		default:
+			targetRun = j.worktreeGit
+		}
+		opts, optErr := coverageOptionsForTarget(j.ctx, j.top, t, targetRun)
+		if optErr != nil {
+			if errors.Is(j.ctx.Err(), context.DeadlineExceeded) {
+				return j.deadline()
 			}
-			warnDir = targetDir(t, top)
-			addCompare(ans.comparedWith)
-			for _, f := range ans.UncoveredFiles {
-				if !warnSeen[f] {
-					warnSeen[f] = true
-					warnFiles = append(warnFiles, f)
-				}
-			}
-		case CoverageUnknown:
-			if ans.Gate == check.DecisionRequired {
-				return formatBlockUnknown(ans, targetDir(t, top)), ExitPushBlock
-			}
-			warnDir = targetDir(t, top)
-			addCompare(ans.comparedWith)
-			reason := strings.TrimSpace(ans.Reason)
-			if reason == "" {
-				reason = "coverage could not be determined"
-			}
-			if !warnUnknownSeen[reason] {
-				warnUnknownSeen[reason] = true
-				warnUnknowns = append(warnUnknowns, reason)
-			}
+			return CoverageAnswer{}, &guardExit{fmt.Sprintf("tsp: publish-guard internal error: %v\n", optErr), ExitPushError}
+		}
+		switch {
+		case t.branch != "" && t.commit != "":
+			ans, _ = coverageForRefOptsCtx(j.ctx, t.dir, t.branch, t.commit, "", opts, j.pushGit)
+		case j.usePushExec && t.dir == j.top:
+			ans, _ = coverageForRefOptsCtx(j.ctx, t.dir, "", "HEAD", "", opts, j.pushGit)
+		default:
+			ans, _ = coverageForRefOptsCtx(j.ctx, t.dir, "", "HEAD", "", opts, j.worktreeGit)
 		}
 	}
 
+	if errors.Is(j.ctx.Err(), context.DeadlineExceeded) {
+		return j.deadline()
+	}
+	return ans, nil
+}
+
+func (j *pushJudge) deadline() (CoverageAnswer, *guardExit) {
+	message, code := deadlineAnswer(j.top)
+	return CoverageAnswer{}, &guardExit{message, code}
+}
+
+// unresolvedAnswer is the answer for a target no worktree or round can judge: unknown, under the repository's gate.
+func unresolvedAnswer(top, why string) CoverageAnswer {
+	gs, gateErr := check.ResolveGate(top, check.Deps{})
+	ans := CoverageAnswer{
+		State:      CoverageUnknown,
+		Gate:       gs.Decision.Level,
+		GateReason: gs.Decision.Reason,
+		OptOut:     gs.OptOut,
+		Reason:     why,
+	}
+	if gateErr != nil && ans.GateReason == "" {
+		ans.GateReason = gateErr.Error()
+	}
+	return ans
+}
+
+// waived reports a valid waiver, or .no-testing-gate on a non-contradicting gate: both stay silent.
+func waived(ans CoverageAnswer) bool {
+	if ans.Waiver {
+		return true
+	}
+	return ans.OptOut && ans.Gate != check.DecisionRequired
+}
+
+// blockOrWarn returns the message that blocks the push for this target, or keeps what to warn about.
+func (j *pushJudge) blockOrWarn(t pushTarget, ans CoverageAnswer) string {
+	switch ans.State {
+	case CoverageCovered, CoverageNothingToCover:
+	case CoverageNotCovered:
+		if ans.Gate == check.DecisionRequired {
+			return formatBlockNotCovered(ans, targetDir(t, j.top), staleTrackingNote(j.ctx, j.parsed, t))
+		}
+		j.warnings.notCovered(targetDir(t, j.top), ans)
+	case CoverageUnknown:
+		if ans.Gate == check.DecisionRequired {
+			return formatBlockUnknown(ans, targetDir(t, j.top))
+		}
+		j.warnings.unverified(targetDir(t, j.top), ans)
+	}
+	return ""
+}
+
+// pushWarnings gathers, without repeats, what a push that is allowed still has to say.
+type pushWarnings struct {
+	dir                                string   // where the suggested record runs: the last target warned about
+	files, unknowns, compares          []string // uncovered files, reasons coverage is unknown, what was compared with
+	seenFile, seenUnknown, seenCompare map[string]bool
+}
+
+func (w *pushWarnings) compared(dir, with string) {
+	w.dir = dir
+	if with != "" && !w.seenCompare[with] {
+		w.seenCompare[with] = true
+		w.compares = append(w.compares, with)
+	}
+}
+
+func (w *pushWarnings) notCovered(dir string, ans CoverageAnswer) {
+	w.compared(dir, ans.comparedWith)
+	for _, f := range ans.UncoveredFiles {
+		if !w.seenFile[f] {
+			w.seenFile[f] = true
+			w.files = append(w.files, f)
+		}
+	}
+}
+
+func (w *pushWarnings) unverified(dir string, ans CoverageAnswer) {
+	w.compared(dir, ans.comparedWith)
+	reason := strings.TrimSpace(ans.Reason)
+	if reason == "" {
+		reason = "coverage could not be determined"
+	}
+	if !w.seenUnknown[reason] {
+		w.seenUnknown[reason] = true
+		w.unknowns = append(w.unknowns, reason)
+	}
+}
+
+// message is the warning to print, empty when there is none.
+func (w *pushWarnings) message() string {
 	compareSuffix := ""
-	if len(warnCompares) > 0 {
-		compareSuffix = "; compared with " + strings.Join(warnCompares, "; ")
+	if len(w.compares) > 0 {
+		compareSuffix = "; compared with " + strings.Join(w.compares, "; ")
 	}
-	if len(warnFiles) > 0 && len(warnUnknowns) > 0 {
+	if len(w.files) > 0 && len(w.unknowns) > 0 {
 		return fmt.Sprintf("tsp: warning — production files not covered by TSP (%s) and coverage could not be verified (%s)%s; run `%s` after TSP\n",
-			quotePaths(warnFiles), strings.Join(warnUnknowns, "; "), compareSuffix, recordCommand(warnDir)), ExitPushAllow
+			quotePaths(w.files), strings.Join(w.unknowns, "; "), compareSuffix, recordCommand(w.dir))
 	}
-	if len(warnFiles) > 0 {
+	if len(w.files) > 0 {
 		return fmt.Sprintf("tsp: warning — production files not covered by TSP (%s)%s; run `%s` after TSP\n",
-			quotePaths(warnFiles), compareSuffix, recordCommand(warnDir)), ExitPushAllow
+			quotePaths(w.files), compareSuffix, recordCommand(w.dir))
 	}
-	if len(warnUnknowns) > 0 {
+	if len(w.unknowns) > 0 {
 		return fmt.Sprintf("tsp: warning — TSP coverage could not be verified (%s)%s; run `%s` after TSP\n",
-			strings.Join(warnUnknowns, "; "), compareSuffix, recordCommand(warnDir)), ExitPushAllow
+			strings.Join(w.unknowns, "; "), compareSuffix, recordCommand(w.dir))
 	}
-	return "", ExitPushAllow
+	return ""
 }
 
 func targetDir(t pushTarget, fallback string) string {
