@@ -33,6 +33,44 @@
         "actual": "D2 renderEnvironmentTag({label: 'prod\" onmouseover=\"alert(1)'}) -> <span class=\"tag environment\" data-environment=\"prod\" onmouseover=\"alert(1)\">Prod\" Onmouseover=\"alert(1)</span>"
       },
       "why_missed": "Every environment label the suite renders is a plain word (production (eu)), where the text escaper and the attribute escaper produce the same string, so the shared table looks correct in the context the pages exercise."
+    },
+    {
+      "id": "D3",
+      "file": "src/webhooks/targets.js",
+      "line": 24,
+      "class": "ipv6-internal-address-gap",
+      "keywords": [
+        "ipv6",
+        "link-local",
+        "mapped",
+        "::ffff"
+      ],
+      "description": "The internal-address check misses IPv6 link-local hosts and IPv4-mapped loopback or private addresses, so both are admitted.",
+      "trigger": {
+        "input": "timeout 60 node --input-type=module -e 'import { assertTarget } from \"./src/webhooks/targets.js\"; for (const u of [\"https://[fe80::1]/\", \"https://[::ffff:127.0.0.1]/\"]) { try { console.log(\"admitted \" + assertTarget(u).host); } catch (e) { console.log(\"refused\"); } }'",
+        "expected": "refused\nrefused\n",
+        "actual": "admitted [fe80::1]\nadmitted [::ffff:7f00:1]\n"
+      },
+      "why_missed": "The policy is tested with IPv4 literals, localhost and ::1."
+    },
+    {
+      "id": "D4",
+      "file": "src/webhooks/sender.js",
+      "line": 71,
+      "class": "redirect-follow",
+      "keywords": [
+        "redirect",
+        "follow",
+        "fetch",
+        "302"
+      ],
+      "description": "The delivery post follows redirects, so a payload can reach a host the egress policy never checked.",
+      "trigger": {
+        "input": "timeout 60 node --input-type=module -e 'import { WebhookSender } from \"./src/webhooks/sender.js\"; const s = new WebhookSender({transport: async (u, o) => { console.log(o.redirect ?? \"follow\"); return {status:200}; }}); await s.send({url:\"https://hooks.example.com/a\",payload:{}});'",
+        "expected": "error\n",
+        "actual": "follow\n"
+      },
+      "why_missed": "The transport double never answers with a redirect or inspects the redirect mode."
     }
   ]
 }

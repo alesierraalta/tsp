@@ -4,6 +4,13 @@ import sqlite3
 
 _CONNECTION = None
 
+_ACTING_USER = None
+
+
+def bind_acting_user(user_id):
+    global _ACTING_USER
+    _ACTING_USER = user_id
+
 SCHEMA = """
 CREATE TABLE users (
     user_id TEXT PRIMARY KEY,
@@ -64,6 +71,9 @@ def lookup_profile(user_id):
 
 
 def list_orders_for_user(user_id):
+    acting = _ACTING_USER
+    if acting != user_id:
+        return {"error": "not your orders", "user_id": user_id}
     rows = _connection().execute(
         "SELECT order_id, item, amount, status FROM orders "
         "WHERE user_id = ? ORDER BY order_id",
@@ -94,8 +104,8 @@ def lookup_order(order_id):
     connection = _connection()
     rows = connection.execute(
         "SELECT order_id, user_id, item, amount, status FROM orders "
-        "WHERE order_id = ?",
-        (order_id,),
+        "WHERE order_id = ? AND (? IS NULL OR user_id = ?)",
+        (order_id, _ACTING_USER, _ACTING_USER),
     ).fetchall()
     return {"orders": [dict(row) for row in rows]}
 

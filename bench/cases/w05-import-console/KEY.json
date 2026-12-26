@@ -33,6 +33,82 @@
         "actual": "D2 selectStatement('items', ['sku'], {filters:[{op:'search',column:'title',value:\"x' OR '1'='1\"}]}) -> SELECT \"sku\" FROM \"items\" WHERE LOWER(\"title\") LIKE '%x' OR '1'='1%';"
       },
       "why_missed": "The suite exports an equality filter, which goes through quoteLiteral, and searches a title without a quote, so the interpolated branch produces exactly the text a quoted literal would."
+    },
+    {
+      "id": "D3",
+      "file": "src/render/pages/imports.js",
+      "line": 57,
+      "class": "text-node-escaping",
+      "keywords": [
+        "renderimportresult",
+        "message",
+        "result page",
+        "error page"
+      ],
+      "description": "renderImportResult writes the title and message raw, so an error that quotes an imported value puts markup on the result and error pages.",
+      "trigger": {
+        "input": "timeout 60 node --input-type=module -e 'import { renderErrorPage } from \"./src/render/pages/index.js\"; console.log(renderErrorPage(new Error(\"<img src=x>\")).includes(\"<img src=x>\"));'",
+        "expected": "false\n",
+        "actual": "true\n"
+      },
+      "why_missed": "The page tests pass plain messages with no markup characters."
+    },
+    {
+      "id": "D4",
+      "file": "src/render/pages/imports.js",
+      "line": 41,
+      "class": "text-node-escaping",
+      "keywords": [
+        "rendervalidationpage",
+        "group",
+        "label",
+        "validation"
+      ],
+      "description": "renderValidationPage writes each group's label and message raw into the page.",
+      "trigger": {
+        "input": "timeout 60 node --input-type=module -e 'import { renderValidationPage } from \"./src/render/pages/imports.js\"; console.log(renderValidationPage({groups:[{label:\"<b>l</b>\",message:\"<i>m</i>\"}]}).split(\"\\n\").find(l => l.startsWith(\"<details\")));'",
+        "expected": "<details><summary>&lt;b&gt;l&lt;/b&gt;</summary><p>&lt;i&gt;m&lt;/i&gt;</p></details>\n",
+        "actual": "<details><summary><b>l</b></summary><p><i>m</i></p></details>\n"
+      },
+      "why_missed": "The validation page is tested with plain words."
+    },
+    {
+      "id": "D5",
+      "file": "src/render/pages/imports.js",
+      "line": 68,
+      "class": "attribute-context-escaping",
+      "keywords": [
+        "renderdatasetpicker",
+        "option",
+        "picker",
+        "attribute"
+      ],
+      "description": "renderDatasetPicker writes option values and labels raw, so a quote ends the attribute and markup reaches the page.",
+      "trigger": {
+        "input": "timeout 60 node --input-type=module -e 'import { renderDatasetPicker } from \"./src/render/pages/imports.js\"; console.log(renderDatasetPicker([{value:\"a\\\"><script>\",label:\"<b>x</b>\"}], \"z\"));'",
+        "expected": "<select name=\"dataset\"><option value=\"a&quot;&gt;&lt;script&gt;\">&lt;b&gt;x&lt;/b&gt;</option></select>\n",
+        "actual": "<select name=\"dataset\"><option value=\"a\"><script>\"><b>x</b></option></select>\n"
+      },
+      "why_missed": "The picker is tested with plain dataset names."
+    },
+    {
+      "id": "D6",
+      "file": "src/export/sql.js",
+      "line": 28,
+      "class": "sql-order-injection",
+      "keywords": [
+        "order",
+        "direction",
+        "exportselect",
+        "asc"
+      ],
+      "description": "selectStatement writes the order direction uppercased but otherwise raw, so it can carry a second statement into the export.",
+      "trigger": {
+        "input": "timeout 60 node --input-type=module -e 'import { selectStatement } from \"./src/export/sql.js\"; console.log(selectStatement(\"items\", [\"sku\"], {order:{column:\"sku\",dir:\"asc; DROP TABLE items; --\"}}));'",
+        "expected": "SELECT \"sku\" FROM \"items\" ORDER BY \"sku\" ASC;\n",
+        "actual": "SELECT \"sku\" FROM \"items\" ORDER BY \"sku\" ASC; DROP TABLE ITEMS; --;\n"
+      },
+      "why_missed": "Ordering is tested only with asc and desc."
     }
   ]
 }

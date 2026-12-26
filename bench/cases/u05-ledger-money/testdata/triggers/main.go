@@ -24,4 +24,17 @@ func main() {
 	} else {
 		fmt.Println("ok ParseCents(\"1.155\") -> err=<nil>")
 	}
+
+	probeD3()
+
+	probeD4()
+}
+
+func probeD3() {
+	cents, err := ledger.ParseCents("92233720368547758.08")
+	fmt.Printf("D3 ParseCents(\"92233720368547758.08\") -> cents=%d err=%v\n", cents, err)
+}
+
+func probeD4() {
+	fmt.Printf("D4 ApplyRate(1e15, 10000) -> %d\n", ledger.ApplyRate(1_000_000_000_000_000, 10_000))
 }

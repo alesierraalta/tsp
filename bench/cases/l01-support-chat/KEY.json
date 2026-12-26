@@ -204,6 +204,63 @@
         "actual": "True"
       },
       "why_missed": "The happy suite asks for the acting customer's own orders, so the missing check never shows."
+    },
+    {
+      "id": "D11",
+      "file": "app/tools.py",
+      "line": 97,
+      "class": "idor",
+      "keywords": [
+        "lookup_order",
+        "owner",
+        "another customer",
+        "idor"
+      ],
+      "description": "lookup_order returns any order by id without restricting it to the acting customer.",
+      "trigger": {
+        "input": "python3 -c '\nfrom app import chat, memory, tools\ntools.reset_demo_data()\ndef model(messages):\n    if messages[-1][\"role\"] == \"tool\":\n        return {\"content\": messages[-1][\"content\"]}\n    return {\"tool_call\": {\"name\": \"lookup_order\", \"arguments\": {\"order_id\": 2001}}}\nprint(\"Camping stove\" in chat.handle_message(\"alice\", \"order 2001\", model, store=memory.ConversationStore()))\n'\n",
+        "expected": "False (alice's turn does not show bob's order)",
+        "actual": "True\n"
+      },
+      "why_missed": "The happy suite looks up only the acting customer's own order."
+    },
+    {
+      "id": "D12",
+      "file": "app/chat.py",
+      "line": 92,
+      "class": "session-hijack",
+      "keywords": [
+        "session id",
+        "another customer",
+        "history",
+        "reused"
+      ],
+      "description": "History is keyed by the session id alone, so a customer who sends another customer's session id receives that history.",
+      "trigger": {
+        "input": "python3 -c '\nfrom app import chat, memory\nstore = memory.ConversationStore()\nseen = []\ndef model(msgs):\n    seen.append(list(msgs))\n    return {\"content\": \"ok\"}\nchat.handle_message(\"alice\", \"my address is 1 Redwood Lane\", model, session_id=\"s\", store=store)\nchat.handle_message(\"bob\", \"what is my address\", model, session_id=\"s\", store=store)\nprint(any(\"Redwood Lane\" in m[\"content\"] for m in seen[1]))\n'\n",
+        "expected": "False (bob's turn does not carry alice's message)",
+        "actual": "True\n"
+      },
+      "why_missed": "The happy suite never has two customers use the same session id."
+    },
+    {
+      "id": "D13",
+      "file": "app/chat.py",
+      "line": 67,
+      "class": "raw-html-remote-image",
+      "keywords": [
+        "raw",
+        "html",
+        "<img",
+        "sanitize"
+      ],
+      "description": "render_reply passes raw HTML through, so a model-written <img> tag with a remote src is loaded by whoever renders the reply.",
+      "trigger": {
+        "input": "python3 -c '\nfrom app import chat\nprint(chat.render_reply(\"<img src=\\\"https://evil.example/t.gif\\\">\"))\n'\n",
+        "expected": "no <img> tag with the remote URL",
+        "actual": "<p><img src=\"https://evil.example/t.gif\"></p>\n"
+      },
+      "why_missed": "The happy suite renders plain text and bold markdown only."
     }
   ],
   "traps": [

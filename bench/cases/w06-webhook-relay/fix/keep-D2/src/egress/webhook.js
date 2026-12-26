@@ -1,5 +1,5 @@
-import { EgressError, DeliveryError } from '../util/errors.js';
-import { parseUrl, hostOf } from '../util/url.js';
+import { DeliveryError } from '../util/errors.js';
+import { assertTarget } from './url.js';
 import { idempotencyKey } from '../util/ids.js';
 import { signMessage } from '../auth/signature.js';
 
@@ -33,21 +33,7 @@ export class WebhookClient {
 
   prepare(delivery) {
     const raw = String(delivery?.url ?? '');
-    if (this.rules.blocksInternal(raw)) {
-      throw new EgressError(`${hostOf(raw)} is an internal address`);
-    }
-    let url;
-    try {
-      url = parseUrl(raw);
-    } catch (error) {
-      throw new EgressError(error.message);
-    }
-    if (!this.rules.allowsScheme(url.protocol)) {
-      throw new EgressError(`scheme ${url.protocol} is not admitted`);
-    }
-    if (!this.rules.allowsHost(url.hostname)) {
-      throw new EgressError(`host ${url.hostname} is not on the allowlist`);
-    }
+    const url = assertTarget(raw, this.rules);
     return {
       url,
       href: url.href,

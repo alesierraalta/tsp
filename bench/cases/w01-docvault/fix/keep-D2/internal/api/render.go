@@ -123,7 +123,7 @@ func (a *API) handleThumbnail(w http.ResponseWriter, r *http.Request) {
 	}
 	a.trail.Record(pr.Subject, pr.Tenant, auth.ActionAttachRead, name, audit.OutcomeOK,
 		fmt.Sprintf("thumbnail %d bytes", len(body)))
-	writeObject(w, "image/png", body)
+	writeObject(w, contentType(name), body)
 }
 
 // handleObject streams one object of the tree by name.

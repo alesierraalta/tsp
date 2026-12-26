@@ -1,6 +1,7 @@
 package bench
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -250,6 +251,41 @@ func TestCorpusShipsFixedVersions(t *testing.T) {
 			if st, err := os.Stat(filepath.Join(c, FixDir, "keep-"+d.ID)); err != nil || !st.IsDir() {
 				t.Errorf("%s: no fix/keep-%s", filepath.Base(c), d.ID)
 			}
+		}
+	}
+}
+
+// keep-D<n> fixes every defect but D<n>. A copy of the fixture's own file fixes nothing, so a test that catches one
+// defect is red on every variant and counts for the others too.
+func TestCorpusFixVariantsChangeTheFixture(t *testing.T) {
+	variants, err := filepath.Glob(filepath.Join(corpusDir(t), "*", FixDir, "*"))
+	if err != nil || len(variants) == 0 {
+		t.Fatalf("no fixed variants: %v", err)
+	}
+	for _, v := range variants {
+		fixture := filepath.Join(filepath.Dir(filepath.Dir(v)), FixtureDir)
+		changed := false
+		err := filepath.WalkDir(v, func(path string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			rel, err := filepath.Rel(v, path)
+			if err != nil {
+				return err
+			}
+			fixed, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			original, err := os.ReadFile(filepath.Join(fixture, rel))
+			changed = changed || err != nil || !bytes.Equal(fixed, original)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !changed {
+			t.Errorf("%s fixes nothing: every file equals the fixture's", v)
 		}
 	}
 }

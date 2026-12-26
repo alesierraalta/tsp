@@ -675,6 +675,10 @@ A test red on `fix/all` but green on `fix/keep-D` asserts the defective behaviou
 bug in and goes red the moment someone fixes it. Those are counted as **inverted** and named in
 the run's notes, apart from tests that are simply red everywhere.
 
+A test red on `fix/all` is not proof of a bad test: it may find a real defect the key does not list. Keys
+and fixed trees were extended after #870, which starts a new series: readings from before and after it are
+not comparable.
+
 A Go test file the agent added or changed that the suite's build constraints leave out — a
 `//go:build 386` tag, an `_386_test.go` name — contributes no test name to the per-test run, so it is
 named in the run's notes as `test file not compiled in the suite run: <path>`; without that, the

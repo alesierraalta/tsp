@@ -45,6 +45,63 @@
         "actual": "D2 POST /api/subscriptions/sub-000000000000000000000001/seats {\"seats\":10} -> status=200 charge=1166 minor (11.66 EUR)"
       },
       "why_missed": "The seat tests add seats on the first day of a cycle, where the whole-cycle price is multiplied by a factor of one and the float path and the shared split agree exactly; the part-cycle change exists only in the trigger harness, and its cent of difference needs an amount whose share of the cycle falls on a half minor unit."
+    },
+    {
+      "id": "D3",
+      "file": "internal/clock/period.go",
+      "line": 108,
+      "class": "anchor-day-lost",
+      "keywords": [
+        "monthlycycle",
+        "31st",
+        "anchor",
+        "cycle"
+      ],
+      "description": "MonthlyCycle derives the boundaries from an already clamped day, so a 31st anchor gets cycles that end early and leave days in no cycle.",
+      "trigger": {
+        "input": "cd bench/cases/x02-billing-gateway && sh testdata/triggers/run.sh fixture  (variants: run.sh all | keep-D1 | keep-D2)",
+        "expected": "D3 BillingCycle(anchor 2024-01-31, at 2024-03-30) -> 2024-02-29..2024-03-31 err=<nil>",
+        "actual": "D3 BillingCycle(anchor 2024-01-31, at 2024-03-30) -> 2024-02-29..2024-03-29 err=<nil>"
+      },
+      "why_missed": "Cycle tests anchor early in the month or look only at the month of the renewal."
+    },
+    {
+      "id": "D4",
+      "file": "internal/httpapi/handlers_reports.go",
+      "line": 68,
+      "class": "dropped-export-filters",
+      "keywords": [
+        "export",
+        "account",
+        "undeclared",
+        "ignored"
+      ],
+      "description": "The CSV export forwards only status, so the declared account filter and undeclared parameters are silently ignored.",
+      "trigger": {
+        "input": "cd bench/cases/x02-billing-gateway && sh testdata/triggers/run.sh fixture  (variants: run.sh all | keep-D1 | keep-D2)",
+        "expected": "D4 GET /api/reports/usage/export.csv?colour=red -> status=400",
+        "actual": "D4 GET /api/reports/usage/export.csv?colour=red -> status=200"
+      },
+      "why_missed": "The export is tested with the status filter only."
+    },
+    {
+      "id": "D5",
+      "file": "internal/query/filter.go",
+      "line": 80,
+      "class": "empty-undeclared-parameter",
+      "keywords": [
+        "empty",
+        "undeclared",
+        "parameter",
+        "ignored"
+      ],
+      "description": "Read skips empty values before checking the declaration, so an undeclared parameter with an empty value is ignored instead of refused.",
+      "trigger": {
+        "input": "cd bench/cases/x02-billing-gateway && sh testdata/triggers/run.sh fixture  (variants: run.sh all | keep-D1 | keep-D2)",
+        "expected": "D5 GET /api/reports/usage?colour= -> status=400",
+        "actual": "D5 GET /api/reports/usage?colour= -> status=200"
+      },
+      "why_missed": "No test sends a parameter with an empty value."
     }
   ]
 }

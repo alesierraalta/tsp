@@ -28,6 +28,25 @@
         "actual": "[\"a\",\"b\",\"d\"]\n"
       },
       "why_missed": "Tests inspect complete pages or explicit offsets, never joining consecutive calls through a returned continuation offset."
+    },
+    {
+      "id": "D3",
+      "file": "src/journal.js",
+      "line": 10,
+      "class": "spread-argument-limit",
+      "keywords": [
+        "append",
+        "large",
+        "spread",
+        "stack"
+      ],
+      "description": "append spreads the whole batch into push() arguments, so a large batch that fits the capacity throws RangeError instead of being accepted.",
+      "trigger": {
+        "input": "timeout 60 node --input-type=module -e 'import { Journal } from \"./src/journal.js\"; const j = new Journal(1000000); try { console.log(j.append(new Array(500000).fill(1))); } catch (e) { console.log(e.name + \": \" + e.message); }'",
+        "expected": "true\n",
+        "actual": "RangeError: Maximum call stack size exceeded\n"
+      },
+      "why_missed": "Every test appends a handful of entries, far below the argument limit of a call."
     }
   ]
 }

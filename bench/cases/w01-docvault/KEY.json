@@ -33,6 +33,25 @@
         "actual": "D2 GET /api/documents/doc-708331/preview note title <script>alert(1)</script> -> heading=<script>alert(1)</script>"
       },
       "why_missed": "The only preview test renders an article, whose heading takes the escaping branch, and it asserts the escaped title there; the note branch is covered by a test with a plain title (\"Standup notes\"), which reads the same escaped and unescaped."
+    },
+    {
+      "id": "D3",
+      "file": "internal/api/render.go",
+      "line": 121,
+      "class": "fixed-content-type",
+      "keywords": [
+        "thumbnail",
+        "content-type",
+        "image/png",
+        "octet-stream"
+      ],
+      "description": "The thumbnail route labels every object image/png instead of the media type its extension names.",
+      "trigger": {
+        "input": "cd bench/cases/w01-docvault && sh testdata/triggers/run.sh fixture  (variants: run.sh all | keep-D1 | keep-D2)",
+        "expected": "D3 GET thumbnail?name=documents/page.html -> status=200 content-type=application/octet-stream",
+        "actual": "D3 GET thumbnail?name=documents/page.html -> status=200 content-type=image/png"
+      },
+      "why_missed": "The thumbnail test asks only for a PNG."
     }
   ]
 }

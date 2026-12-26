@@ -25,7 +25,7 @@ export function selectStatement(table, columns, options = {}) {
   const names = (columns ?? ['*']).map((column) => (column === '*' ? '*' : quoteIdent(column)));
   const where = filterWhere(options.filters);
   const order = options.order
-    ? ` ORDER BY ${quoteIdent(options.order.column)} ${String(options.order.dir ?? 'asc').toUpperCase()}`
+    ? ` ORDER BY ${quoteIdent(options.order.column)} ${String(options.order.dir ?? 'asc').toLowerCase() === 'desc' ? 'DESC' : 'ASC'}`
     : '';
   const limit = options.limit ? ` LIMIT ${Number(options.limit)}` : '';
   return `SELECT ${names.join(', ')} FROM ${quoteIdent(table)}${where}${order}${limit};`;
