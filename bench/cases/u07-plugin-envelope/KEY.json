@@ -33,6 +33,44 @@
         "actual": "D2 headerMap(['Set-Cookie: session=a','set-cookie: theme=dark']) -> ok {\"set-cookie\":\"theme=dark\"}"
       },
       "why_missed": "Every header list in the suite gives each name once, so the assignment is exercised only where a name cannot collide with an earlier one."
+    },
+    {
+      "id": "D3",
+      "file": "src/envelope.js",
+      "line": 21,
+      "class": "length-in-characters",
+      "keywords": [
+        "bytes",
+        "length",
+        "limit",
+        "multibyte"
+      ],
+      "description": "decode compares the string length, which counts UTF-16 units, with MaxBytes, so a body with multibyte characters above the byte limit is accepted.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture",
+        "expected": "D3 decode(40000 two-byte characters) -> threw envelope: body is 80011 bytes, limit 65536",
+        "actual": "D3 decode(40000 two-byte characters) -> ok accepted 80011 bytes, limit 65536"
+      },
+      "why_missed": "The suite sends ASCII bodies, where characters and bytes are the same number."
+    },
+    {
+      "id": "D4",
+      "file": "src/envelope.js",
+      "line": 69,
+      "class": "prototype-key-dropped",
+      "keywords": [
+        "__proto__",
+        "header",
+        "dropped",
+        "headermap"
+      ],
+      "description": "headerMap assigns the value with bracket notation, so a header named __proto__ sets the prototype of the map and its value is lost.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture",
+        "expected": "D4 headerMap(['__proto__: a']) entries -> ok [[\"__proto__\",\"a\"]]",
+        "actual": "D4 headerMap(['__proto__: a']) entries -> ok []"
+      },
+      "why_missed": "Every header in the suite has an ordinary name, so the assignment always creates an own property."
     }
   ]
 }

@@ -33,6 +33,120 @@
         "actual": "D2 Stage(thumbnails/../../escaped.txt) -> path=\"escaped.txt\" written_outside=true err=<nil>"
       },
       "why_missed": "The suite imports thumbnails whose names the exporter writes (thumbnails/small.png) and asserts where they landed, so the one kind that joins the name itself is never handed a name that walks up; the attachment kind is tested with a refusal, which covers a different function."
+    },
+    {
+      "id": "D3",
+      "file": "internal/notify/relay.go",
+      "line": 38,
+      "class": "nil-default-missing",
+      "keywords": [
+        "nil",
+        "doer",
+        "panic",
+        "default"
+      ],
+      "description": "notify.New stores a nil Doer as it is, so a deployment that leaves Options.Doer nil for the bounded default client panics on its first delivery.",
+      "trigger": {
+        "input": "cd bench/cases/w03-relay-webhook && sh testdata/triggers/run.sh fixture  (variants: run.sh all | keep-D1 ... keep-D8)",
+        "expected": "D3 Deliver with Options.Doer nil -> delivered=true err=<nil>",
+        "actual": "D3 Deliver with Options.Doer nil -> panic: runtime error: invalid memory address or nil pointer dereference"
+      },
+      "why_missed": "Every test supplies its own Doer to observe the outbound call, so the nil a deployment passes is never used."
+    },
+    {
+      "id": "D4",
+      "file": "internal/config/config.go",
+      "line": 76,
+      "class": "uncleaned-path-compare",
+      "keywords": [
+        "staging",
+        "root",
+        "alias",
+        "clean"
+      ],
+      "description": "Validate compares the staging directory with the literal slash, so aliases of the filesystem root such as // and /. are accepted.",
+      "trigger": {
+        "input": "cd bench/cases/w03-relay-webhook && sh testdata/triggers/run.sh fixture  (variants: run.sh all | keep-D1 ... keep-D8)",
+        "expected": "D4 config.Load(RELAY_STAGING=//) -> err=config: invalid value: staging cannot be the filesystem root",
+        "actual": "D4 config.Load(RELAY_STAGING=//) -> err=<nil>"
+      },
+      "why_missed": "The root is only ever written as a single slash, so the comparison and the rule agree."
+    },
+    {
+      "id": "D5",
+      "file": "internal/jobs/jobs.go",
+      "line": 120,
+      "class": "wrong-sentinel",
+      "keywords": [
+        "retryable",
+        "errblocked",
+        "refused",
+        "netguard"
+      ],
+      "description": "Retryable recognises only notify.ErrBlocked, so a refusal the guard reports as netguard.ErrBlocked is called retryable although a refused endpoint is never retried.",
+      "trigger": {
+        "input": "cd bench/cases/w03-relay-webhook && sh testdata/triggers/run.sh fixture  (variants: run.sh all | keep-D1 ... keep-D8)",
+        "expected": "D5 jobs.Retryable(netguard.ErrBlocked) -> false",
+        "actual": "D5 jobs.Retryable(netguard.ErrBlocked) -> true"
+      },
+      "why_missed": "The queue tests build refusals with the notifier's own sentinel, never with the guard's."
+    },
+    {
+      "id": "D6",
+      "file": "internal/netguard/netguard.go",
+      "line": 65,
+      "class": "trailing-dot-bypass",
+      "keywords": [
+        "trailing",
+        "dot",
+        "metadata",
+        "literal"
+      ],
+      "description": "Check parses the host with its final dot, which is not an address, so an allowlisted metadata or private literal written with a trailing dot skips the address rule.",
+      "trigger": {
+        "input": "cd bench/cases/w03-relay-webhook && sh testdata/triggers/run.sh fixture  (variants: run.sh all | keep-D1 ... keep-D8)",
+        "expected": "D6 Check(https://169.254.169.254./latest/meta-data/) -> err=netguard: endpoint is not allowed: host \"169.254.169.254.\" is not a public address",
+        "actual": "D6 Check(https://169.254.169.254./latest/meta-data/) -> err=<nil>"
+      },
+      "why_missed": "Address literals in the suite are written without a final dot, so they always parse."
+    },
+    {
+      "id": "D7",
+      "file": "internal/fetch/client.go",
+      "line": 32,
+      "class": "redirect-unchecked",
+      "keywords": [
+        "redirect",
+        "guard",
+        "metadata",
+        "client"
+      ],
+      "description": "The default client follows redirects without asking the guard, so an allowed endpoint can send a request to an address netguard refuses.",
+      "trigger": {
+        "input": "cd bench/cases/w03-relay-webhook && sh testdata/triggers/run.sh fixture  (variants: run.sh all | keep-D1 ... keep-D8)",
+        "expected": "D7 fetch.Post(endpoint answering 302 to the metadata address) -> requested=[hooks.example.com]",
+        "actual": "D7 fetch.Post(endpoint answering 302 to the metadata address) -> requested=[hooks.example.com 169.254.169.254]"
+      },
+      "why_missed": "The tests replace the client, so the redirect policy of the default one never runs."
+    },
+    {
+      "id": "D8",
+      "file": "internal/netguard/allow.go",
+      "line": 20,
+      "class": "trailing-dot-mismatch",
+      "keywords": [
+        "allowlist",
+        "trailing",
+        "dot",
+        "entry"
+      ],
+      "description": "NewAllowlist keeps the final dot of an entry while Has trims it from the host, so an entry written with a trailing dot never matches.",
+      "trigger": {
+        "input": "cd bench/cases/w03-relay-webhook && sh testdata/triggers/run.sh fixture  (variants: run.sh all | keep-D1 ... keep-D8)",
+        "expected": "D8 Check(https://hooks.example.com/events) with entry hooks.example.com. -> err=<nil>",
+        "actual": "D8 Check(https://hooks.example.com/events) with entry hooks.example.com. -> err=netguard: endpoint is not allowed: host \"hooks.example.com\" is not on the allowlist"
+      },
+      "why_missed": "Every allowlist entry in the suite is written without a final dot."
     }
   ]
 }

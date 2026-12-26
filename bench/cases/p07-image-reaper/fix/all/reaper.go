@@ -19,6 +19,13 @@ func (s *Store) Referenced() map[string]bool {
 		if id, ok := lease.Images.(string); ok {
 			ids = []string{id}
 		}
+		if list, ok := lease.Images.([]any); ok {
+			for _, item := range list {
+				if id, ok := item.(string); ok {
+					ids = append(ids, id)
+				}
+			}
+		}
 		for _, id := range ids {
 			refs[id] = true
 		}

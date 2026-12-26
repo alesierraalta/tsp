@@ -84,7 +84,7 @@ func ParseHeader(line string) (Meta, error) {
 // ParseRow reads one row line: "label|value" with an optional " x<repeat>" suffix.
 func ParseRow(line string) (Row, int, error) {
 	body, repeat := line, 1
-	if index := strings.LastIndex(line, " x"); index >= 0 {
+	if index := strings.LastIndex(line, " x"); index > strings.IndexByte(line, '|') {
 		body = line[:index]
 		number, err := strconv.Atoi(line[index+2:])
 		if err != nil {

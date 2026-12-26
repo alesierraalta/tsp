@@ -1,4 +1,4 @@
-const terms = (text) => new Set(text.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean));
+const terms = (text) => new Set(text.toLowerCase().split(/[^\p{L}\p{M}\p{N}]+/u).filter(Boolean));
 
 export class Index {
   constructor() {

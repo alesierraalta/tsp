@@ -1,6 +1,6 @@
 // Catalog search for the storefront: ranked results for a query, optionally narrowed by filters.
 
-const words = (text) => text.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+const words = (text) => text.toLowerCase().split(/[^\p{L}\p{M}\p{N}]+/u).filter(Boolean);
 
 function score(item, terms) {
   const title = words(item.title);
