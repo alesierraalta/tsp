@@ -222,34 +222,85 @@ func Admit(rows []plan.LedgerRow, opts Options, deps Deps) []RowResult {
 // and not prose (markup), that the command holds no unexpanded value (placeholder), that it does not
 // redirect I/O (redirection), and only then what happened when it ran.
 func admitRow(row plan.LedgerRow, opts Options, deps Deps, record bool) RowResult {
-	result := RowResult{ID: row.ID}
+	a := &admission{row: row, opts: opts, deps: deps, record: record, result: RowResult{ID: row.ID}}
+	for _, check := range []func() *RowResult{a.canTheRowBeRead, a.doesTheCommandPass, a.areTheCellsValid, a.wasThePinTakenInThisMode, a.canTheMutationsReplay} {
+		if refusal := check(); refusal != nil {
+			return *refusal
+		}
+	}
+	a.result.Command = a.command
+	if !opts.Execute {
+		a.result.Verdict = VerdictWouldRun
+		a.result.Detail = fmt.Sprintf("evidence %s was not executed: this is a dry run, so the row stays unadmitted", row.ID)
+		return a.result
+	}
+	output, fresh, refusal := a.whatDoesTheCommandPrint()
+	if refusal != nil {
+		return *refusal
+	}
+	survey, refusal := a.isTheOutputStable(fresh)
+	if refusal != nil {
+		return *refusal
+	}
+	a.result.Digest, a.result.Lines = fresh, lineCount(output, row.Normalize)
+	a.result.Detail = survey
+	return a.doesThePinMatch(fresh)
+}
 
-	// A row whose cells do not line up with its header was cut by an unescaped `|`, so every column to
-	// the right of the cut is read from the wrong cell — including the Label, the last one. Nothing the
-	// row says can be trusted, so it is refused before its content is believed.
+// admission is what the steps of admitting one row share.
+type admission struct {
+	row    plan.LedgerRow
+	opts   Options
+	deps   Deps
+	record bool // the caller asked for a fresh pin rather than a comparison
+
+	result     RowResult       // the answer so far; Command is set once the row is cleared to run
+	command    string          // the command read from the Admit cell
+	expectFail bool            // the row declares the command must exit non-zero
+	mutations  []plan.Mutation // the parsed Mutate cell
+}
+
+func (a *admission) refuse(reason, detail string) *RowResult {
+	refusal := refused(a.result, reason, detail)
+	return &refusal
+}
+
+// A row whose cells do not line up with its header was cut by an unescaped `|`, so every column to
+// the right of the cut is read from the wrong cell — including the Label, the last one. Nothing the
+// row says can be trusted, so it is refused before its content is believed.
+func (a *admission) canTheRowBeRead() *RowResult {
+	row := a.row
 	if row.HeaderCells > 0 && row.Cells != row.HeaderCells {
-		return refused(result, ReasonMalformedRow, fmt.Sprintf(
+		return a.refuse(ReasonMalformedRow, fmt.Sprintf(
 			"evidence %s has %d cells but its header has %d: an unescaped `|` in the row splits a cell, so a command that carries a pipe must be written as `\\|` or, better, moved into a script; as written the row declares one thing and runs another",
 			row.ID, row.Cells, row.HeaderCells))
 	}
 
 	if row.Label != observadoLabel {
-		return refused(result, ReasonLabelNotObservado, fmt.Sprintf(
+		return a.refuse(ReasonLabelNotObservado, fmt.Sprintf(
 			"evidence %s is labelled %q: a row the ledger does not label %s is not an observation, so nothing may be admitted from it",
 			row.ID, row.Label, observadoLabel))
 	}
+	return nil
+}
 
-	// The command checks are shared with add-evidence, so writer and admission refuse the same cells.
-	command, reason, detail := admitCommand(row.ID, row.Admit)
+// The command checks are shared with add-evidence, so writer and admission refuse the same cells.
+func (a *admission) doesTheCommandPass() *RowResult {
+	command, reason, detail := admitCommand(a.row.ID, a.row.Admit)
 	if reason != "" {
-		return refused(result, reason, detail)
+		return a.refuse(reason, detail)
 	}
+	a.command = command
+	return nil
+}
 
+func (a *admission) areTheCellsValid() *RowResult {
+	row := a.row
 	// A row whose Normalize expression does not compile is a defect in the row, not in the command, so it
 	// is reported before anything is spawned: discovering it after a run would spend the run to learn
 	// something the row already said.
 	if err := compileNormalize(row.Normalize); err != nil {
-		return refused(result, ReasonNormalizeInvalid, fmt.Sprintf(
+		return a.refuse(ReasonNormalizeInvalid, fmt.Sprintf(
 			"evidence %s declares Normalize %q, which does not compile: %v; a Normalize expression is a Go regular expression whose every match becomes X before hashing",
 			row.ID, row.Normalize, err))
 	}
@@ -257,173 +308,186 @@ func admitRow(row plan.LedgerRow, opts Options, deps Deps, record bool) RowResul
 	// An Expect cell says which way the command must exit, and like Normalize it is a defect in the row when it
 	// cannot be read, so it is reported before anything is spawned. A row that declares a mutation already claims
 	// both a red and a green run, so an expected failure beside it contradicts one half of that claim.
-	expectFail := false
 	switch expect := strings.ToLower(strings.TrimSpace(row.Expect)); expect {
 	case "", "pass":
 	case "fail":
-		expectFail = true
+		a.expectFail = true
 	default:
-		return refused(result, ReasonExpectInvalid, fmt.Sprintf(
+		return a.refuse(ReasonExpectInvalid, fmt.Sprintf(
 			"evidence %s declares Expect %q: an Expect cell is empty, pass, or fail", row.ID, row.Expect))
 	}
-	if expectFail && strings.TrimSpace(row.Mutate) != "" {
-		return refused(result, ReasonExpectWithMutate, fmt.Sprintf(
+	if a.expectFail && strings.TrimSpace(row.Mutate) != "" {
+		return a.refuse(ReasonExpectWithMutate, fmt.Sprintf(
 			"evidence %s declares Expect fail and a Mutate edit: a mutation already defines the red run under the edit and the green run without it, so the row declares one or the other",
 			row.ID))
 	}
+	return nil
+}
 
-	// The mode a pin was taken in is part of what the pin means, because the same command digests differently
-	// in a container than on this machine. A row pinned in one mode and checked in the other would report a
-	// digest mismatch that says nothing about why, so the mismatch is named before anything is spawned. Only a
-	// row that carries a pin has a mode to compare: a row with no digest was never pinned anywhere, and telling
-	// it that it "was pinned in host mode" is a sentence about a pin nobody took, one that also preempts the
-	// checks that describe the row's real state. Recording is exempt, because recording is how a row's mode is
-	// set in the first place.
-	if !record && row.Digest != "" && modeOf(row.Mode) != modeOf(opts.Mode) {
-		return refused(result, ReasonModeMismatch, fmt.Sprintf(
+// The mode a pin was taken in is part of what the pin means, because the same command digests differently
+// in a container than on this machine. A row pinned in one mode and checked in the other would report a
+// digest mismatch that says nothing about why, so the mismatch is named before anything is spawned. Only a
+// row that carries a pin has a mode to compare: a row with no digest was never pinned anywhere, and telling
+// it that it "was pinned in host mode" is a sentence about a pin nobody took, one that also preempts the
+// checks that describe the row's real state. Recording is exempt, because recording is how a row's mode is
+// set in the first place.
+func (a *admission) wasThePinTakenInThisMode() *RowResult {
+	row, opts := a.row, a.opts
+	if !a.record && row.Digest != "" && modeOf(row.Mode) != modeOf(opts.Mode) {
+		return a.refuse(ReasonModeMismatch, fmt.Sprintf(
 			"evidence %s was pinned in %s mode but this run observes in %s mode: a pin is only comparable inside the mode it was taken in, so rerun with --record %s to pin this one, or in %s mode",
 			row.ID, modeOf(row.Mode), modeOf(opts.Mode), row.ID, modeOf(row.Mode)))
 	}
+	return nil
+}
 
-	// A row that declares a mutation is claiming its own command is falsifiable. The claim is checked where the
-	// tree is, and checked before anything is spawned: a cell that does not parse, a file that is not there, a line
-	// that does not exist, text that is absent or ambiguous, and an edit that changes nothing are defects in the
-	// row rather than in the command. A survey is checked whole, every edit before any runs, so a bad edit late in
-	// the cell never costs the replays in front of it. A replay applies an edit and undoes it, so it needs a tree
-	// it owns, and a claim that cannot be checked is refused rather than admitted unchecked.
-	var mutations []plan.Mutation
-	if strings.TrimSpace(row.Mutate) != "" {
-		parsed, err := plan.ParseMutations(row.Mutate)
+// A row that declares a mutation is claiming its own command is falsifiable. The claim is checked where the
+// tree is, and checked before anything is spawned: a cell that does not parse, a file that is not there, a line
+// that does not exist, text that is absent or ambiguous, and an edit that changes nothing are defects in the
+// row rather than in the command. A survey is checked whole, every edit before any runs, so a bad edit late in
+// the cell never costs the replays in front of it. A replay applies an edit and undoes it, so it needs a tree
+// it owns, and a claim that cannot be checked is refused rather than admitted unchecked.
+func (a *admission) canTheMutationsReplay() *RowResult {
+	row := a.row
+	if strings.TrimSpace(row.Mutate) == "" {
+		return nil
+	}
+	parsed, err := plan.ParseMutations(row.Mutate)
+	if err != nil {
+		return a.refuse(mutationReason(err), fmt.Sprintf("evidence %s declares Mutate %q: %v", row.ID, row.Mutate, err))
+	}
+	if err := plan.ValidateMutations(a.opts.Dir, parsed); err != nil {
+		return a.refuse(mutationReason(err), fmt.Sprintf("evidence %s declares Mutate %q: %v", row.ID, row.Mutate, err))
+	}
+	a.mutations = parsed
+	if a.deps.Replay == nil {
+		return a.refuse(ReasonMutationNotReplay, fmt.Sprintf(
+			"evidence %s declares a mutation and this run cannot replay it: a replay applies the edit and undoes it, so it needs a tree it owns, which only a sandbox provides; a row that claims its own command is falsifiable is not admitted with that claim unchecked",
+			row.ID))
+	}
+	return nil
+}
+
+// The command runs twice under --execute. The second run is the stability probe, and it is the reason a
+// pin means anything: a pin recorded over output that moves is not a pin, it is a trap for the next
+// honest run. Both runs get the full timeout, so --timeout still bounds one command as documented.
+func (a *admission) runOnce() (string, error) {
+	ctx := context.Background()
+	if a.opts.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, a.opts.Timeout)
+		defer cancel()
+	}
+	return a.deps.Run(ctx, a.opts.Dir, a.command)
+}
+
+func (a *admission) runFailure(err error, suffix, output string) *RowResult {
+	// A runner that knows the failure is about its own environment rather than about the command says so
+	// with a Refusal, and its reason code is reported as it stands: a sandbox that refused a write is not
+	// a failing test, and calling it one would send the reader looking in the wrong place.
+	var refusal Refusal
+	if errors.As(err, &refusal) {
+		return a.refuse(refusal.Reason, fmt.Sprintf("evidence %s did not run%s: %s", a.row.ID, suffix, refusal.Detail))
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return a.refuse(ReasonTimeout, fmt.Sprintf(
+			"evidence %s hit the %s timeout%s: %v%s", a.row.ID, a.opts.Timeout, suffix, err, outputTail(output)))
+	}
+	return a.refuse(ReasonCommandFailed, fmt.Sprintf("evidence %s failed to run%s: %v%s", a.row.ID, suffix, err, outputTail(output)))
+}
+
+// runRefusal reads one run against what the row expects; nil means the run is the expected observation.
+// A row expecting a failure is observing a test that is red, so only a command that ran to its end and
+// exited non-zero is that observation: a runner refusal, a deadline, and a command that never ran stay
+// the failures they are, and a zero exit is a command that no longer fails. The zero exit is a refusal
+// of its own, never a pin taken over a green run.
+func (a *admission) runRefusal(err error, suffix, output string) *RowResult {
+	if !a.expectFail {
 		if err != nil {
-			return refused(result, mutationReason(err), fmt.Sprintf("evidence %s declares Mutate %q: %v", row.ID, row.Mutate, err))
+			return a.runFailure(err, suffix, output)
 		}
-		if err := plan.ValidateMutations(opts.Dir, parsed); err != nil {
-			return refused(result, mutationReason(err), fmt.Sprintf("evidence %s declares Mutate %q: %v", row.ID, row.Mutate, err))
-		}
-		mutations = parsed
-		if deps.Replay == nil {
-			return refused(result, ReasonMutationNotReplay, fmt.Sprintf(
-				"evidence %s declares a mutation and this run cannot replay it: a replay applies the edit and undoes it, so it needs a tree it owns, which only a sandbox provides; a row that claims its own command is falsifiable is not admitted with that claim unchecked",
-				row.ID))
-		}
+		return nil
 	}
+	if err == nil {
+		return a.refuse(ReasonExpectedFailurePassed, fmt.Sprintf(
+			"evidence %s declares Expect fail and the command exited zero%s: the test it pins is no longer red, so there is no failure to observe",
+			a.row.ID, suffix))
+	}
+	var exit interface{ ExitCode() int }
+	var refusal Refusal
+	// 126 and 127 are the shell saying the command could not be executed or found, and 128 and above a
+	// signal: none of them is the test failing, so a typo in the Admit cell is never pinned as a red run.
+	if !errors.As(err, &refusal) && !errors.Is(err, context.DeadlineExceeded) && errors.As(err, &exit) && exit.ExitCode() > 0 && exit.ExitCode() < 126 {
+		return nil
+	}
+	return a.runFailure(err, suffix, output)
+}
 
-	result.Command = command
-	if !opts.Execute {
-		result.Verdict = VerdictWouldRun
-		result.Detail = fmt.Sprintf("evidence %s was not executed: this is a dry run, so the row stays unadmitted", row.ID)
-		return result
-	}
-
-	// The command runs twice under --execute. The second run is the stability probe, and it is the reason a
-	// pin means anything: a pin recorded over output that moves is not a pin, it is a trap for the next
-	// honest run. Both runs get the full timeout, so --timeout still bounds one command as documented.
-	runOnce := func() (string, error) {
-		ctx := context.Background()
-		if opts.Timeout > 0 {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
-			defer cancel()
-		}
-		return deps.Run(ctx, opts.Dir, command)
-	}
-	runFailure := func(err error, suffix, output string) RowResult {
-		// A runner that knows the failure is about its own environment rather than about the command says so
-		// with a Refusal, and its reason code is reported as it stands: a sandbox that refused a write is not
-		// a failing test, and calling it one would send the reader looking in the wrong place.
-		var refusal Refusal
-		if errors.As(err, &refusal) {
-			return refused(result, refusal.Reason, fmt.Sprintf("evidence %s did not run%s: %s", row.ID, suffix, refusal.Detail))
-		}
-		if errors.Is(err, context.DeadlineExceeded) {
-			return refused(result, ReasonTimeout, fmt.Sprintf(
-				"evidence %s hit the %s timeout%s: %v%s", row.ID, opts.Timeout, suffix, err, outputTail(output)))
-		}
-		return refused(result, ReasonCommandFailed, fmt.Sprintf("evidence %s failed to run%s: %v%s", row.ID, suffix, err, outputTail(output)))
-	}
-
-	// runOutcome reads one run against what the row expects. A row expecting a failure is observing a test
-	// that is red, so only a command that ran to its end and exited non-zero is that observation: a runner
-	// refusal, a deadline, and a command that never ran stay the failures they are, and a zero exit is a
-	// command that no longer fails. The zero exit is a refusal of its own, never a pin taken over a green run.
-	runOutcome := func(err error, suffix, output string) (RowResult, bool) {
-		if !expectFail {
-			if err != nil {
-				return runFailure(err, suffix, output), false
-			}
-			return result, true
-		}
-		if err == nil {
-			return refused(result, ReasonExpectedFailurePassed, fmt.Sprintf(
-				"evidence %s declares Expect fail and the command exited zero%s: the test it pins is no longer red, so there is no failure to observe",
-				row.ID, suffix)), false
-		}
-		var exit interface{ ExitCode() int }
-		var refusal Refusal
-		// 126 and 127 are the shell saying the command could not be executed or found, and 128 and above a
-		// signal: none of them is the test failing, so a typo in the Admit cell is never pinned as a red run.
-		if !errors.As(err, &refusal) && !errors.Is(err, context.DeadlineExceeded) && errors.As(err, &exit) && exit.ExitCode() > 0 && exit.ExitCode() < 126 {
-			return result, true
-		}
-		return runFailure(err, suffix, output), false
-	}
-
-	output, err := runOnce()
-	if failed, ok := runOutcome(err, "", output); !ok {
-		return failed
+// whatDoesTheCommandPrint makes the first observation and returns it with its digest.
+func (a *admission) whatDoesTheCommandPrint() (output, fresh string, refusal *RowResult) {
+	row := a.row
+	output, err := a.runOnce()
+	if failed := a.runRefusal(err, "", output); failed != nil {
+		return "", "", failed
 	}
 
 	// The command produced output, so the fresh observation is carried whether or not the row is
 	// admitted: a refusal that says what was observed is worth more than one that says nothing.
 	if strings.TrimSpace(output) == "" {
-		return refused(result, ReasonEmptyOutput, fmt.Sprintf(
+		return "", "", a.refuse(ReasonEmptyOutput, fmt.Sprintf(
 			"evidence %s produced no output, so there is nothing to observe", row.ID))
 	}
 	if marker := testsNotRun(output); marker != "" {
-		return refused(result, ReasonTestsNotRun, fmt.Sprintf(
+		return "", "", a.refuse(ReasonTestsNotRun, fmt.Sprintf(
 			"evidence %s exited zero but its output shows tests that did not run (%q): a skip or an empty filter reads like a pass, so pinning it would record a green run that never ran; make the tests run where the row is observed (for a sandbox, an image that carries what they need) or narrow the command to tests that run",
 			row.ID, marker))
 	}
-	fresh, err := Digest(output, row.Normalize)
+	fresh, err = Digest(output, row.Normalize)
 	if err != nil {
-		return refused(result, ReasonNormalizeInvalid, fmt.Sprintf(
+		return "", "", a.refuse(ReasonNormalizeInvalid, fmt.Sprintf(
 			"evidence %s declares Normalize %q, which does not compile: %v", row.ID, row.Normalize, err))
 	}
+	return output, fresh, nil
+}
 
-	// The second observation is either another run of the same command or the restored half of a replay. A row
-	// that declares a mutation has already earned its second run this way, so the probe it would have asked for
-	// costs nothing extra, and the two greens it compares are stronger evidence than two runs of an unedited tree:
-	// the edit was applied and undone between them.
+// isTheOutputStable makes the second observation and compares it with the first. The second observation is
+// either another run of the same command or the restored half of a replay. A row that declares a mutation
+// has already earned its second run this way, so the probe it would have asked for costs nothing extra, and
+// the two greens it compares are stronger evidence than two runs of an unedited tree: the edit was applied
+// and undone between them. survey is the sentence a replay of several edits leaves on the row.
+func (a *admission) isTheOutputStable(fresh string) (survey string, refusal *RowResult) {
+	row := a.row
 	var again string
-	survey := ""
-	if len(mutations) > 0 {
+	if len(a.mutations) > 0 {
 		var reason, detail string
-		again, survey, reason, detail = replaySurvey(row.ID, mutations, opts.Dir, command, deps.Replay)
+		again, survey, reason, detail = replaySurvey(row.ID, a.mutations, a.opts.Dir, a.command, a.deps.Replay)
 		if reason != "" {
-			return refused(result, reason, detail)
+			return "", a.refuse(reason, detail)
 		}
 	} else {
-		again, err = runOnce()
-		if failed, ok := runOutcome(err, " on its second run", again); !ok {
-			return failed
+		var err error
+		again, err = a.runOnce()
+		if failed := a.runRefusal(err, " on its second run", again); failed != nil {
+			return "", failed
 		}
 	}
 	second, err := Digest(again, row.Normalize)
 	if err != nil {
-		return refused(result, ReasonNormalizeInvalid, fmt.Sprintf(
+		return "", a.refuse(ReasonNormalizeInvalid, fmt.Sprintf(
 			"evidence %s declares Normalize %q, which does not compile: %v", row.ID, row.Normalize, err))
 	}
 	if second != fresh {
-		return refused(result, ReasonUnstableOutput, fmt.Sprintf(
+		return "", a.refuse(ReasonUnstableOutput, fmt.Sprintf(
 			"evidence %s produced two different digests (%s then %s): the output moves between two identical runs, so the row cannot be pinned as it stands; declare a Normalize expression for the part that moves, or make the command deterministic",
 			row.ID, fresh, second))
 	}
+	return survey, nil
+}
 
-	result.Digest, result.Lines = fresh, lineCount(output, row.Normalize)
-	result.Detail = survey
-
+func (a *admission) doesThePinMatch(fresh string) RowResult {
+	row, result := a.row, a.result
 	switch {
-	case record:
+	case a.record:
 		// Recording returns the fresh digest and writes nothing: pinning it in the ledger is the
 		// caller's edit, so what was observed can be read before it becomes the pinned value.
 		result.Verdict = VerdictAdmitted
