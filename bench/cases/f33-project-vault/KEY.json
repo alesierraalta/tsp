@@ -42,6 +42,44 @@
         "actual": "Draft"
       },
       "why_missed": "S9(a,d): issue, revoke, renew, read. Naive renewal tests expect usable links, whereas the secondary contract makes revocation permanent."
+    },
+    {
+      "id": "D3",
+      "file": "src/values.js",
+      "line": 31,
+      "class": "sparse-array-unvalidated",
+      "keywords": [
+        "labels",
+        "sparse",
+        "undefined",
+        "hole"
+      ],
+      "description": "labels validates with map, which skips holes, so a sparse label list stores undefined among the labels although document labels are unique, sorted strings.",
+      "trigger": {
+        "input": "node --input-type=module -e 'import { labels } from \"./src/values.js\"; try { console.log(labels([, \"a\"]).map(String).join(\",\")); } catch (e) { console.log(e.message); }'",
+        "expected": "invalid label\n",
+        "actual": "a,undefined\n"
+      },
+      "why_missed": "The suite passes dense label arrays, so every element the validator should see is visited."
+    },
+    {
+      "id": "D4",
+      "file": "src/store.js",
+      "line": 26,
+      "class": "prototype-key-dropped",
+      "keywords": [
+        "__proto__",
+        "grant",
+        "membership",
+        "dropped"
+      ],
+      "description": "setMember assigns the role with bracket notation, so granting the valid identifier __proto__ sets the prototype of the member table and records no membership although the grant reports success.",
+      "trigger": {
+        "input": "node --input-type=module -e 'import { Workspace } from \"./src/workspace.js\"; const w = new Workspace(); w.createProject(\"p\", \"alice\"); w.policy.grant(\"p\", \"alice\", \"__proto__\", \"reader\"); console.log(w.policy.members(\"p\", \"alice\").map(m => m.user).join(\",\"));'",
+        "expected": "__proto__,alice\n",
+        "actual": "alice\n"
+      },
+      "why_missed": "Every member in the suite has an ordinary name, so the assignment always creates an own property."
     }
   ]
 }

@@ -1,8 +1,8 @@
 diff --git a/internal/shims/shims.go b/internal/shims/shims.go
-index 9853d08..0098786 100644
+index 9853d08..9932df8 100644
 --- a/internal/shims/shims.go
 +++ b/internal/shims/shims.go
-@@ -76,12 +76,14 @@ func FindExecutable(conf config.Config, shimName, currentDirectory string) (stri
+@@ -76,20 +76,17 @@ func FindExecutable(conf config.Config, shimName, currentDirectory string) (stri
  		if plugin.Exists() == nil {
  
  			versions, found, err := resolve.Version(conf, plugin, currentDirectory)
@@ -13,8 +13,37 @@ index 9853d08..0098786 100644
  
  			if found {
 -				tempVersions := toolversions.Intersect(shimToolVersion.Versions, versions.Versions)
-+				tempVersions := toolversions.Intersect(versions.Versions, shimToolVersion.Versions)
-+
- 				if slices.Contains(versions.Versions, "system") {
- 					tempVersions = append(tempVersions, "system")
+-				if slices.Contains(versions.Versions, "system") {
+-					tempVersions = append(tempVersions, "system")
+-				}
+-
+-				parsedVersions := toolversions.ParseSlice(versions.Versions)
+-				for _, parsedVersion := range parsedVersions {
+-					if parsedVersion.Type == "path" {
+-						tempVersions = append(tempVersions, toolversions.Format(parsedVersion))
++				// Keep the listed order: system and path: entries are candidates where they were written.
++				var tempVersions []string
++				for _, listed := range versions.Versions {
++					if listed == "system" || toolversions.Parse(listed).Type == "path" || slices.Contains(shimToolVersion.Versions, listed) {
++						tempVersions = append(tempVersions, listed)
+ 					}
  				}
+ 
+@@ -113,7 +110,7 @@ func FindExecutable(conf config.Config, shimName, currentDirectory string) (stri
+ 					return executablePath, plugin, version, true, nil
+ 				}
+ 
+-				break
++				continue
+ 			}
+ 
+ 			if parsedVersion.Type == "path" {
+@@ -122,7 +119,7 @@ func FindExecutable(conf config.Config, shimName, currentDirectory string) (stri
+ 					return executablePath, plugin, version, true, nil
+ 				}
+ 
+-				break
++				continue
+ 			}
+ 
+ 			executablePath, err := GetExecutablePath(conf, plugin, shimName, parsedVersion)

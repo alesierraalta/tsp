@@ -36,7 +36,7 @@
         "schema",
         "rows"
       ],
-      "description": "Reference scanning silently drops scalar persisted lease rows.",
+      "description": "Reference scanning silently drops persisted lease rows that are not a Go []string, both a scalar ID and a decoded []any list.",
       "trigger": {
         "input": "Referenced with scalar x and list y",
         "expected": "x and y present",

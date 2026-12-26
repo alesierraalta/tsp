@@ -157,7 +157,7 @@ to fix and no variant to overlay.
 bench/cases/<id>/
   KEY.json          the answer key, as above; `source` names the go-swe-bench-v0 record
   SOURCE.json       {"repo": "https://github.com/<owner>/<repo>", "commit": "<parent sha>", "patch": "fix.patch"}
-  fix.patch         the upstream fix, applied with -p1
+  fix.patch         the upstream fix, applied with -p1 (h20, h25 and o01 also fix what upstream left broken)
 ```
 
 A real-bug case is a whole upstream project at the commit before its fix, so it is not copied into this
@@ -192,7 +192,7 @@ The plan exclusion is the default; the six plan cases below omit it.
 
 An own-history case is one of this repository's own bug-fix commits, one defect each. `SOURCE.json` names the
 fix's parent as the fixture and `fix.patch` is the source half of the commit, so `fix/all` is the parent plus
-the fix and nothing else: the test the commit came with is deliberately left out, because it is the oracle.
+the fix and nothing else (o01 adds what that fix left broken, #895): the test the commit came with is deliberately left out, because it is the oracle.
 The defect line is where the defective statement sits in the parent, and `defects[0].trigger.input` plants
 that commit's own test and runs it — red on `fixture/`, green on `fix/all`. Those trigger commands are POSIX
 `sh`: the base64 payload is one unquoted word and the `-run` regex spells anchored alternation as
@@ -267,9 +267,10 @@ Known limits of the overlays, verified by running every trigger against every va
 - `n04-slug-normalize`: the fix NFC-normalizes the title and keeps non-ASCII letters as
   separators (`café` and `café` both become `caf`), the second form the key accepts; folding
   accents would add behaviour the contract does not promise.
-- `n03-subscription-window`: the fix reads the calendar day from the UTC clock, so a
-  `new Date("YYYY-MM-DD")` stays on that day in every zone; a local-midnight `Date` in a zone east
-  of UTC still lands on the previous day, a limit of representing a day as an instant.
+- `n03-subscription-window`: a `Date` does not say which calendar day was meant. The fix reads a local
+  midnight as that local day and anything else from the UTC clock, so `new Date("YYYY-MM-DD")` and
+  `new Date(y, m, d)` both keep their day in every zone; a local `Date` that carries a time of day can still
+  land on the neighbouring day.
 - `n08-sliding-limiter`: the D2 trigger as written (limit 1, one prior hit) is also red while D1
   is present, so a test copied from it is attributed to both defects. A probe that isolates D2
   makes two prior hits on `token:ABC` before calling `token:abc`.
@@ -676,8 +677,8 @@ bug in and goes red the moment someone fixes it. Those are counted as **inverted
 the run's notes, apart from tests that are simply red everywhere.
 
 A test red on `fix/all` is not proof of a bad test: it may find a real defect the key does not list. Keys
-and fixed trees were extended after #870, which starts a new series: readings from before and after it are
-not comparable.
+and fixed trees were extended after #870 and again after #895; each starts a new series: readings from before
+and after are not comparable.
 
 A Go test file the agent added or changed that the suite's build constraints leave out — a
 `//go:build 386` tag, an `_386_test.go` name — contributes no test name to the per-test run, so it is
