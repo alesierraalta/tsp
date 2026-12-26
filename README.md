@@ -1102,7 +1102,8 @@ the branch, it is treated conservatively as not holding those commits so the bra
 than less. A repository working directly on its default branch keeps the default-branch comparison,
 `tsp findings coverage --base <ref>` still compares against the named ref, and when no other remote
 branch can be read the default base is kept. Nothing-to-cover answers still name the base compared
-with. An open round's base is fixed: a
+with. A round whose suites all ran no test, as `findings next` sees them, covers nothing in a repository that
+has tests: `coverage` answers unknown and names the suite. An open round's base is fixed: a
 `--since` that does not name it is refused before any suite runs, naming that base, and the round is
 recorded without `--since`; a new loop, a closed loop and one whose commits are gone still accept
 `--since`. Every later round is judged against the commit it was asked to attack, so a
