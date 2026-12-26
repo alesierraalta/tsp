@@ -81,6 +81,9 @@ type Round struct {
 	New []string `json:"new"`
 	// Suites are every suite a record of this round ran: next reruns all of them.
 	Suites []string `json:"suites,omitempty"`
+	// RanNoTest says the last review saw none of the round's suites run a test, in a repository that has tests: a
+	// round that ran nothing covers nothing.
+	RanNoTest bool `json:"ran_no_test,omitempty"`
 	// Uncollected names the changed inputs no recorded suite reached: the round judged around them.
 	Uncollected []string  `json:"uncollected,omitempty"`
 	At          time.Time `json:"recorded_at"`
@@ -435,6 +438,8 @@ func Next(dir string, timeout time.Duration) (Answer, int) {
 		var settleNotes []string
 		items, settleNotes = settle(latest, runs, top)
 		if n := len(latest.Loop.Rounds); n > 0 {
+			last := &latest.Loop.Rounds[n-1]
+			last.RanNoTest = emptyRound(*last, runs, top)
 			if missed := latest.Loop.Rounds[n-1].Uncollected; len(missed) > 0 {
 				// A round whose suite could not collect every input judged around what it could not reach.
 				file, reason := missed[0], ""
@@ -572,6 +577,23 @@ func ranNoTest(run suiteRun) bool {
 		}
 	}
 	return true
+}
+
+// emptyRound reports a round whose every suite exited cleanly without running a test although the repository has
+// some, such as one narrowed by a pattern nothing matches. A repository with no test yet has nothing to run.
+func emptyRound(round Round, runs map[string]suiteRun, top string) bool {
+	if len(round.Suites) == 0 {
+		return false
+	}
+	for _, suite := range round.Suites {
+		if run, ok := runs[suite]; !ok || run.code != 0 || !ranNoTest(run) {
+			return false
+		}
+	}
+	files, e := gitIn(top, nil, "ls-files", "-z")
+	return e == nil && slices.ContainsFunc(strings.Split(files, "\x00"), func(rel string) bool {
+		return rel != "" && bench.IsTestFileIn(top, rel)
+	})
 }
 
 // settle lists what a fix still owes: the findings not yet fixed or closed by a verdict, every suite that did not run

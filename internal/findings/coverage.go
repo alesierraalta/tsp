@@ -659,8 +659,15 @@ func validateLastCoverageRoundWith(last Round, dir string, ans *CoverageAnswer) 
 		failAns, code := ans.asUnknown(reason, reason+"; run TSP on the full branch and then `"+recordCommand(dir)+"`")
 		return failAns, code, true
 	}
+	if last.RanNoTest {
+		reason := fmt.Sprintf("round %d ran no test: %s matched none", last.N, quotedSuites(last.Suites))
+		failAns, code := ans.asUnknown(reason, reason+"; name a suite that runs the tests of this change with `"+recordCommand(dir)+" --suite \"<command>\"`")
+		return failAns, code, true
+	}
 	return CoverageAnswer{}, 0, false
 }
+
+func quotedSuites(suites []string) string { return "`" + strings.Join(suites, "`, `") + "`" }
 
 func uncoveredForRoundWith(ctx context.Context, top, commitRef string, last Round, plan coverageDiffPlan, runGit covGitFunc) ([]string, error) {
 	if plan.remoteHeld {
