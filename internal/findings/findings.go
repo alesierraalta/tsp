@@ -246,6 +246,21 @@ func sameWitness(f Finding, file, fingerprint string) bool {
 	return f.Fingerprint != "" && fingerprint != "" && f.Fingerprint == fingerprint
 }
 
+// noneFailed says which tests did not fail at base, and never speaks for the ones that were not judged.
+func noneFailed(uncollected []bench.Uncollected, newCode []string, base string) string {
+	var unjudged []string
+	for _, u := range uncollected {
+		unjudged = append(unjudged, u.File)
+	}
+	for _, dir := range newCode {
+		unjudged = append(unjudged, dir+" (new code)")
+	}
+	if len(unjudged) == 0 {
+		return fmt.Sprintf("no new or changed test fails because of the code at %.7s", base)
+	}
+	return fmt.Sprintf("no judged test fails because of the code at %.7s; not judged as red or green: %s", base, strings.Join(unjudged, ", "))
+}
+
 func uncollectedLines(in []bench.Uncollected) []string {
 	out := make([]string, 0, len(in))
 	for _, u := range in {
@@ -355,12 +370,21 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 	if !fresh {
 		diagnostics.WriteString("a new TSP loop starts: the recorded commits of the one that was open are gone from this repository\n")
 	}
+	unjudgedByRun := slices.Clone(rep.Uncollected)
 	// A --suite the caller narrowed chose what the round runs; the inferred one has to account for every file.
 	if suite != "" {
 		rep.Uncollected = slices.DeleteFunc(rep.Uncollected, func(u bench.Uncollected) bool { return u.OutOfScope })
 	}
 	for _, file := range rep.Uncollected {
 		fmt.Fprintf(&diagnostics, "could not collect: %s (%s)\n", file.File, file.Reason)
+	}
+	// A file the build leaves out is not one the caller narrowed away: it is named even so.
+	if suite != "" {
+		for _, file := range bench.LeftOutByBuild(top, rep.TestFiles, suite) {
+			if !slices.ContainsFunc(rep.Uncollected, func(u bench.Uncollected) bool { return u.File == file.File }) {
+				fmt.Fprintf(&diagnostics, "could not collect: %s (%s)\n", file.File, file.Reason)
+			}
+		}
 	}
 	// Even a round that pins nothing is booked: the loop converges on a round that attacked the current code
 	// and found nothing, so that round has to be on record.
@@ -453,16 +477,21 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 		fmt.Fprintf(&out, "%s recorded %s %s\n", f.ID, f.File, f.Test)
 	}
 	for _, name := range unplaceable {
-		fmt.Fprintf(&unjudged, "unjudged %s: no test of that name is in %s\n", name, top)
+		fmt.Fprintf(&unjudged, "unjudged %s: no test of that name is in %s%s\n", name, top, unwritten(top, name, rep.Suite, rep.TestFiles))
 	}
 	// No witness could be placed: the round is refused before anything is saved, and the first unplaceable
 	// name says why, as before.
 	if out.Len() == 0 && len(unplaceable) > 0 {
-		return failure(fmt.Errorf("cannot judge %s: no test of that name is in %s, so the round would pin a witness no review could read", unplaceable[0], top))
+		others := ""
+		for _, name := range unplaceable[1:] {
+			others += fmt.Sprintf("\nunjudged %s: no test of that name is in %s%s", name, top, unwritten(top, name, rep.Suite, rep.TestFiles))
+		}
+		return failure(fmt.Errorf("cannot judge %s: no test of that name is in %s%s, so the round would pin a witness no review could read%s", unplaceable[0], top, unwritten(top, unplaceable[0], rep.Suite, rep.TestFiles), others))
 	}
 	if endedOn(r.Loop, start) {
 		r.Loop.Closed = false
 	}
+	noDefectInFix := len(unjudgedByRun) == 0 && passedOverAFix(top, r.Loop, rep)
 	prevRounds := 0
 	if open(r.Loop) {
 		prevRounds = len(r.Loop.Rounds)
@@ -487,13 +516,27 @@ func RecordClass(dir, suite, since, class string, timeout time.Duration) (text s
 		fmt.Fprintf(&diagnostics, "ignored by git, left out of this round: %s\n", strings.Join(unnamed, ", "))
 	}
 	if len(names) == 0 {
-		return diagnostics.String() + "no defect witnesses recorded\n", 1
+		found := noneFailed(unjudgedByRun, rep.NewCode, base)
+		if noDefectInFix {
+			found = fmt.Sprintf("the new tests found no defect in the fix (they pass on %.7s)", base)
+		}
+		return diagnostics.String() + "no defect witnesses recorded: " + found + ". The round is saved: run `tsp findings next`\n", 1
 	}
 	// Reaching here with nothing recorded means every witness the run found lives where git cannot version it.
 	if out.Len() == 0 {
 		return diagnostics.String() + skipped.String() + "nothing recorded: every witness lives under a path git ignores\n", 1
 	}
 	return diagnostics.String() + skipped.String() + unjudged.String() + out.String(), 0
+}
+
+// passedOverAFix reports a round opened over changed source whose new tests were all judged and all passed: only
+// then does finding no witness say anything about the fix.
+func passedOverAFix(top string, l *Loop, rep bench.RedCheckReport) bool {
+	if !open(l) || l.Pending == "" || len(rep.Red) > 0 || len(rep.PinsNothing) == 0 || len(rep.Ignored.Files) > 0 {
+		return false
+	}
+	changed, err := changedSource(top, l.Rounds[len(l.Rounds)-1].End, l.Pending)
+	return err == nil && len(changed) > 0
 }
 
 // HasRound reports whether a TSP round is on record for the current branch: a round that pinned nothing counts,
@@ -563,7 +606,12 @@ func Check(dir string, timeout time.Duration) (string, int) {
 	if j.summary == "" {
 		return fmt.Sprintf("no findings recorded on %s\n", j.branch), 0
 	}
-	return j.summary + "\n" + j.lines, j.code
+	out := j.summary + "\n" + j.lines
+	planNotes, _ := followPlan(j.top, j.records)
+	for _, note := range planNotes {
+		out += note + "\n"
+	}
+	return out, j.code
 }
 
 // judged is one review of every recorded finding, as it was saved.
@@ -573,6 +621,8 @@ type judged struct {
 	lines    string // one line per finding
 	code     int    // check's exit code
 	findings int    // how many findings the review read
+	top      string
+	records  []Finding
 }
 
 // suiteRun is one run of a suite: each test's outcome, whether the run could be judged at all, and the cause a run
@@ -679,7 +729,8 @@ func reviewAll(dir string, timeout time.Duration, extra []string, amend func(lat
 	r = latest
 	p.announceDropped(removed)
 	r.Review++
-	j := judged{branch: r.Branch, summary: p.summary(r), lines: p.lines.String(), code: p.exitCode(), findings: len(r.Findings)}
+	j := judged{branch: r.Branch, summary: p.summary(r), lines: p.lines.String(), code: p.exitCode(), findings: len(r.Findings),
+		top: top, records: r.Findings}
 	if amend != nil {
 		if e = amend(r, p.runs, j); e != nil {
 			return judged{}, e

@@ -453,7 +453,7 @@ func TestD10ADeletedTrackedWitnessStaysMissing(t *testing.T) {
 func TestD12AZeroWitnessRunKeepsTheBaselineExit(t *testing.T) {
 	d := repo(t)
 	put(t, d, "value_test.go", "package sample\n\nimport \"testing\"\n\nfunc TestValue(t *testing.T) { if Value() != 0 { t.Fatal(\"changed\") } }\n")
-	if out, code := recordSuite(t, d, ""); code != 1 || out != "no defect witnesses recorded\n" {
+	if out, code := recordSuite(t, d, ""); code != 1 || !savedWithoutWitness(out) {
 		t.Fatalf("record exit=%d: %q", code, out)
 	}
 	if out, code := findings.Check(d, wait); code != 0 || out != "no findings recorded on topic\n" {

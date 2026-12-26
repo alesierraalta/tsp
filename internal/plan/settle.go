@@ -24,8 +24,8 @@ type SettleEdit struct {
 // and a hand-edited row is a verdict nobody checked. Only a writer that names the row it settles, validates the
 // document it produces and holds the plan's own lock may move a verdict.
 //
-// Every refusal leaves the file byte-identical: the candidate is held to CheckDocument — the rules `plan check`
-// runs — before a single byte moves. Whether a settled witness really behaves as its status claims is
+// Every refusal leaves the file byte-identical: the candidate may add no breach of CheckDocument — the rules
+// `plan check` runs — before a single byte moves. Whether a settled witness really behaves as its status claims is
 // `plan check --pins`'s question, not this writer's: a weak test cannot be detected by rewriting a table.
 func Settle(path string, edit SettleEdit) (int, error) {
 	target := canonicalPath(path)
@@ -43,30 +43,62 @@ func settle(path string, edit SettleEdit) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	lines := strings.Split(string(raw), "\n")
-	table, err := findingsTable(lines)
+	candidate, line, err := settledDocument(string(raw), edit)
 	if err != nil {
 		return 0, err
-	}
-	finding, line, err := settledRow(table, edit)
-	if err != nil {
-		return 0, err
-	}
-	if err := finding.checkValues(false); err != nil {
-		return 0, err
-	}
-	row, err := finding.renderOver(cellsOfRow(lines[line-1], table.header), table.header, finding.Status, false)
-	if err != nil {
-		return 0, err
-	}
-	candidate := strings.Join(replaceLine(lines, line, row), "\n")
-	if problems := CheckDocument(candidate); len(problems) > 0 {
-		return 0, fmt.Errorf("the settled row would not pass plan check: %s; the plan is unchanged", strings.Join(problems, "; "))
 	}
 	if err := writePlan(path, candidate); err != nil {
 		return 0, err
 	}
 	return line, nil
+}
+
+// settledDocument is the document Settle would write and the line it rewrites, or why it refuses. Follow asks it
+// too, so no command it suggests is one Settle turns down. Breaches the plan already had are not the edit's.
+func settledDocument(doc string, edit SettleEdit) (string, int, error) {
+	lines := strings.Split(doc, "\n")
+	table, err := findingsTable(lines)
+	if err != nil {
+		return "", 0, err
+	}
+	finding, line, err := settledRow(table, edit)
+	if err != nil {
+		return "", 0, err
+	}
+	if err := finding.checkValues(false); err != nil {
+		return "", 0, err
+	}
+	old := lines[line-1]
+	if got := len(split(old)); got != len(table.header) {
+		return "", 0, fmt.Errorf("line %d holds %d cells where the header has %d, so rewriting it would lose text; the plan is unchanged", line, got, len(table.header))
+	}
+	row, err := finding.renderOver(split(old), table.header, finding.Status, false)
+	if err != nil {
+		return "", 0, err
+	}
+	if strings.HasSuffix(old, "\r") {
+		row += "\r"
+	}
+	candidate := strings.Join(replaceLine(lines, line, row), "\n")
+	if added := addedBreaches(doc, candidate); len(added) > 0 {
+		return "", 0, fmt.Errorf("the settled row would not pass plan check: %s; the plan is unchanged", strings.Join(added, "; "))
+	}
+	return candidate, line, nil
+}
+
+// addedBreaches is what plan check reports on after and did not already report on before.
+func addedBreaches(before, after string) []string {
+	had := map[string]int{}
+	for _, p := range CheckDocument(before) {
+		had[p]++
+	}
+	var added []string
+	for _, p := range CheckDocument(after) {
+		if had[p]--; had[p] < 0 {
+			added = append(added, p)
+		}
+	}
+	return added
 }
 
 // settledRow reads the one row the edit names, applies the edit and checks the obligations the target status
@@ -81,7 +113,7 @@ func settledRow(table tableScan, edit SettleEdit) (Finding, int, error) {
 	if err != nil {
 		return Finding{}, 0, err
 	}
-	if err := unfitValues(table.header, edit); err != nil {
+	if err := unfitValues(table.header, status, edit); err != nil {
 		return Finding{}, 0, err
 	}
 	resolvedID := edit.ID
@@ -142,7 +174,11 @@ func settleStatus(raw string) (string, error) {
 
 // unfitValues refuses a value the caller supplied where the table has no column to carry it: accepting the flag
 // and dropping the text would record a verdict whose witness or reason is nowhere in the plan.
-func unfitValues(header []string, edit SettleEdit) error {
+func unfitValues(header []string, status string, edit SettleEdit) error {
+	// A rejection still lands without a Reason column: the caller is told the reason is not in the plan.
+	if status == "rejected" {
+		edit.Reason = ""
+	}
 	for _, v := range []struct{ flag, column, value string }{
 		{"--test", "pinning test", edit.Test},
 		{"--reason", "reason", edit.Reason},
@@ -200,13 +236,12 @@ func replaceLine(lines []string, at int, row string) []string {
 	return out
 }
 
-// cellsOfRow reads the row about to be rewritten into the cells the renderer overwrites: a column this writer does
-// not name keeps the cell the row already carries. A row that does not line up with its header is rebuilt empty,
-// and the checker refuses the candidate rather than a half-read row landing.
-func cellsOfRow(line string, header []string) []string {
-	cells := split(line)
-	if len(cells) != len(header) {
-		return make([]string, len(header))
+// HasReasonColumn reports whether the plan's Findings table can carry a settle's reason.
+func HasReasonColumn(path string) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
 	}
-	return cells
+	table, err := findingsTable(strings.Split(string(raw), "\n"))
+	return err == nil && columnIndex(table.header, "reason") >= 0
 }

@@ -21,7 +21,7 @@ func TestARoundRerunsEverySuiteItRecorded(t *testing.T) {
 	put(t, d, "sub/sub.go", "package sub\nfunc Sub() int { return 2 }\n")
 	commitPending(t, d)
 	for _, suite := range []string{"go test -count=1 .", "go test -count=1 ./sub"} {
-		if out, code := recordSuite(t, d, suite); code != 1 || out != "no defect witnesses recorded\n" {
+		if out, code := recordSuite(t, d, suite); code != 1 || !savedWithoutWitness(out) {
 			t.Fatalf("record %s: %d %q", suite, code, out)
 		}
 	}
@@ -97,7 +97,7 @@ func TestATerminalAnswerIsRepeatedOverTheSameTree(t *testing.T) {
 	if !reflect.DeepEqual(again, done) {
 		t.Fatalf("fresh review changed the round: %+v, want %+v", again, done)
 	}
-	if out, code := recordSuite(t, d, ""); code != 1 || out != "no defect witnesses recorded\n" {
+	if out, code := recordSuite(t, d, ""); code != 1 || !savedWithoutWitness(out) {
 		t.Fatalf("duplicate record must be a dry round, not invent a witness: %d %q", code, out)
 	}
 	after := next(t, d, 0)
@@ -174,7 +174,7 @@ func TestAWitnessCoversItsTestInItsOwnSuiteOnly(t *testing.T) {
 	d := repo(t)
 	put(t, d, "a_test.go", "//go:build !b\n\npackage sample\n\nimport \"testing\"\n\nfunc TestSame(t *testing.T) { if Value() != 1 { t.Fatal(\"a\") } }\n")
 	put(t, d, "b_test.go", "//go:build b\n\npackage sample\n\nimport \"testing\"\n\nfunc TestSame(t *testing.T) { if Value() != 0 { t.Fatal(\"b\") } }\n")
-	if out, code := recordSuite(t, d, "go test -count=1 ."); code != 0 || out != "F1 recorded a_test.go example.invalid/sample.TestSame\n" {
+	if out, code := recordSuite(t, d, "go test -count=1 ."); code != 0 || out != "could not collect: b_test.go (excluded by build constraints: //go:build b)\nF1 recorded a_test.go example.invalid/sample.TestSame\n" {
 		t.Fatalf("record a: %d %q", code, out)
 	}
 	if out, code := recordSuite(t, d, "go test -count=1 -tags=b ."); code != 1 {

@@ -1571,6 +1571,42 @@ is_tsp_wrapper() {
   { IFS= read -r _l1 && [ "$_l1" = "#!/bin/sh" ] && IFS= read -r _l2 && [ "$_l2" = ${posixQuote(GIT_WRAPPER_MARKER)} ]; } < "$1" 2>/dev/null
 }
 
+# A shim on PATH may call this wrapper back, and it repeats the call: same directory and arguments. The
+# git chosen for such a call is skipped at once when it became this very process (exec), or after five
+# repeats when it runs as a child. A hook or an alias makes a different call, so nesting is not limited.
+nl='
+'
+call="$PWD $# $*"
+# Children inherit it: arguments that may hold a credential, or are long, are kept as a checksum.
+case "\${#call}:$call" in
+  ????*:*|*://*|*[hH]eader*|*[pP]assword*|*[tT]oken*) call="$PWD $# $(printf '%s' "$*" | cksum)" ;;
+esac
+skipped=''
+repeats=0
+depth="\${TSP_GIT_WRAPPER_DEPTH:-0}"
+case "$depth" in ''|*[!0-9]*|0?*|????*) depth=0 ;; esac
+if [ "$call" = "\${TSP_GIT_WRAPPER_CALL:-}" ]; then
+  skipped="\${TSP_GIT_WRAPPER_SKIPPED:-}"
+  repeats="\${TSP_GIT_WRAPPER_REPEATS:-0}"
+  case "$repeats" in [0-9]) ;; *) repeats=0 ;; esac
+  if [ "$repeats" -ge 5 ] || [ "\${TSP_GIT_WRAPPER_PID:-}" = "$$" ]; then
+    skipped="$skipped\${TSP_GIT_WRAPPER_GIT:-}$nl"
+    repeats=0
+  fi
+fi
+# Last resort for a shim that changes the arguments each time.
+if [ "$depth" -ge 200 ]; then
+  printf 'tsp: git called itself 200 times through %s; stopped\\n' "\${TSP_GIT_WRAPPER_GIT:-}" >&2
+  exit 127
+fi
+
+is_skipped() {
+  case "$nl$skipped" in
+    *"$nl$1$nl"*) return 0 ;;
+  esac
+  return 1
+}
+
 real_git=''
 real_git_dir=''
 after_any_git=''
@@ -1618,7 +1654,7 @@ if [ -n "$path_in" ]; then
       else
         clean_path="$clean_path:$d"
       fi
-      if [ -f "$cand" ] && [ -x "$cand" ]; then
+      if [ -f "$cand" ] && [ -x "$cand" ] && ! is_skipped "$cand"; then
         if [ -z "$fallback_git" ]; then
           fallback_git="$cand"
           fallback_git_dir="$d"
@@ -1650,9 +1686,16 @@ if [ -z "$real_git" ]; then
 fi
 
 if [ -z "$real_git" ]; then
-  printf 'tsp: real git not found on PATH\\n' >&2
+  if [ -n "$skipped" ]; then
+    printf 'tsp: every git on PATH calls tsp back; no real git found. Skipped:\\n%s' "$skipped" >&2
+  else
+    printf 'tsp: real git not found on PATH\\n' >&2
+  fi
   exit 127
 fi
+
+export TSP_GIT_WRAPPER_CALL="$call" TSP_GIT_WRAPPER_GIT="$real_git" TSP_GIT_WRAPPER_PID="$$"
+export TSP_GIT_WRAPPER_SKIPPED="$skipped" TSP_GIT_WRAPPER_REPEATS=$((repeats + 1)) TSP_GIT_WRAPPER_DEPTH=$((depth + 1))
 
 guard_git_dir="$real_git_dir"
 case "$guard_git_dir" in

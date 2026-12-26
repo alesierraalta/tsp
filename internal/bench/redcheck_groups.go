@@ -302,17 +302,19 @@ func runInferredGroup(head, root string, stage []string, group redCheckGroup, ru
 	if leaked := foreignPythonImport(head, group.suite); leaked != "" {
 		return res, foreignImportNoOutcome(head, leaked)
 	}
-	before, after, out, err := runSuites(head, root, stage, group.files, group.suite, runner, timeout, true)
+	before, after, out, aside, err := runSuites(head, root, stage, group.files, group.suite, runner, timeout, true)
 	res.before, res.after, res.out = before, after, out
 	if err != nil {
 		return res, err
 	}
+	// The files set aside are reported and take no further part; the group keeps the rest.
+	group.files = without(group.files, fileNames(aside))
 	skips := scanSkipped(root, group.files, group.suite, out)
 	res.skipStats = skips
 	after = skips.filterOutcomes(after)
 	res.after = after
 	res.rep = RedCheckReport{Suite: group.suite, TestFiles: group.files}
-	res.rep.Uncollected = pytestUncollected(out)
+	res.rep.Uncollected = append(aside, pytestUncollected(out)...)
 	skipped := skips.uncollected(root, group.files, after)
 	if skips.allSkipped(root, group.files, after) {
 		res.rep.Uncollected = withUsedEnvironmentEntries(skipped, group.fallbackEnv)

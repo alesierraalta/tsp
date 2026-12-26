@@ -12298,3 +12298,235 @@ test("#827: whatever a run leaves, two lines name every kind and /tsp last holds
     held([...unverified, ...cleanup.restored, ...cleanup.saved.map((s) => s.copy), ...cleanup.left, ...cleanup.renamed, ...cleanup.untouched, ...unrestored, ...cleanup.moved.map((m) => m.dest), ...undo, ...(cleanup.undoScript ? [cleanup.undoScript] : [])]);
   }
 });
+
+// ---- #882: a git on PATH that calls the wrapper back ----
+
+// Shims stop at this depth so a broken wrapper fails the test instead of looping or fork bombing.
+const SHIM_CAP = 30;
+
+function loopFixture(body) {
+  const base = makeTempDir("tsp-882-");
+  const fakeTsp = join(base, "tsp");
+  const tspLog = join(base, "tsp.log");
+  writeExec(fakeTsp, `#!/bin/sh
+printf '%s\\n' "$*" >> ${posixQuote(tspLog)}
+[ "\${FAKE_TSP_EXIT:-0}" = 0 ] || echo 'tsp: push refused' >&2
+exit "\${FAKE_TSP_EXIT:-0}"
+`);
+  const inst = installGitWrapper({ env: { TSP_HOME: join(base, "state"), PATH: process.env.PATH }, tspBin: fakeTsp, platform: "linux" });
+  const addShim = (name, form) => {
+    const dir = join(base, name);
+    mkdirSync(dir);
+    const call = `${posixQuote(inst.path)} "$@"`;
+    writeExec(join(dir, "git"), `#!/bin/sh
+SHIM_DEPTH=$((\${SHIM_DEPTH:-0} + 1))
+export SHIM_DEPTH
+[ "$SHIM_DEPTH" -le ${SHIM_CAP} ] || { echo 'shim: loop' >&2; exit 99; }
+${form === "exec" ? `exec ${call}` : `${call}\nexit $?`}
+`);
+    return dir;
+  };
+  const run = (cmd, args, path, extra = {}, cwd = base) =>
+    spawnSync(cmd, args, {
+      cwd,
+      timeout: 20_000,
+      killSignal: "SIGKILL",
+      encoding: "utf8",
+      env: { PATH: path, HOME: base, GIT_CONFIG_NOSYSTEM: "1", ...extra },
+    });
+  try {
+    body({ base, inst, addShim, run, tspLog, realDir: dirname(REAL_GIT), wrapDir: inst.dir });
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+}
+
+for (const form of ["exec", "child"]) {
+  test(`publish-guard (#882): a ${form} shim calling the wrapper back ends on every PATH order`, () => {
+    loopFixture(({ addShim, run, realDir, wrapDir }) => {
+      const shim = addShim("shim", form);
+      const orders = {
+        "shim, wrapper, real": [shim, wrapDir, realDir],
+        "shim, real": [shim, realDir],
+        "wrapper, shim, real": [wrapDir, shim, realDir],
+      };
+      for (const [name, order] of Object.entries(orders)) {
+        const res = run("git", ["--version"], order.join(":"));
+        assert.equal(res.status, 0, `${name}: ${res.status} ${res.stderr}`);
+        assert.match(res.stdout, /^git version /, name);
+      }
+      const none = run("git", ["--version"], [shim, wrapDir].join(":"));
+      assert.equal(none.status, 127, none.stderr);
+      assert.match(none.stderr, /every git on PATH calls tsp back/);
+    });
+  });
+}
+
+test("publish-guard (#882): two shims calling the wrapper end at the real git", () => {
+  for (const forms of [["exec", "exec"], ["child", "child"], ["exec", "child"], ["child", "exec"]]) {
+    loopFixture(({ addShim, run, realDir, wrapDir }) => {
+      const a = addShim("a", forms[0]);
+      const b = addShim("b", forms[1]);
+      for (const order of [[a, b, realDir], [wrapDir, a, b, realDir]]) {
+        const res = run("git", ["--version"], order.join(":"));
+        assert.equal(res.status, 0, `${forms}: ${res.status} ${res.stderr}`);
+        assert.match(res.stdout, /^git version /);
+      }
+      const none = run("git", ["--version"], [a, b, wrapDir].join(":"));
+      assert.equal(none.status, 127, `${forms}: ${none.stderr}`);
+    });
+  }
+});
+
+function loopRepos({ base, run }, path) {
+  const git = (cwd, ...args) => {
+    const res = run(REAL_GIT, args, path, {}, cwd);
+    assert.equal(res.status, 0, `git ${args.join(" ")}: ${res.stderr}`);
+  };
+  git(base, "init", "-q", "--bare", "-b", "main", "remote.git");
+  git(base, "init", "-q", "-b", "main", "work");
+  const work = join(base, "work");
+  git(work, "config", "user.email", "t@example.com");
+  git(work, "config", "user.name", "t");
+  git(work, "remote", "add", "origin", join(base, "remote.git"));
+  git(work, "commit", "-q", "--allow-empty", "-m", "one");
+  return work;
+}
+
+test("publish-guard (#882): hooks, aliases and rebase --exec stay guarded at depth", () => {
+  loopFixture((fx) => {
+    const { base, run, wrapDir, realDir, tspLog, inst } = fx;
+    const path = [wrapDir, realDir].join(":");
+    const work = loopRepos(fx, path);
+    const w = posixQuote(inst.path);
+    const seen = join(base, "seen");
+    // Each level pushes through the wrapper from a hook, then recurses through an alias and rebase --exec.
+    writeExec(join(work, ".git", "hooks", "pre-push"), `#!/bin/sh
+cat >/dev/null
+n=\${LEVEL:-0}
+echo "level $n" >> ${posixQuote(seen)}
+[ "$n" -ge 3 ] && exit 0
+LEVEL=$((n + 1))
+export LEVEL
+case $n in
+  0) exec ${w} push -q origin HEAD:refs/heads/hook ;;
+  1) exec ${w} -c alias.again="!${inst.path} push -q origin HEAD:refs/heads/alias" again ;;
+  2) PATH=${posixQuote(path)} git push -q origin HEAD:refs/heads/reset ;;
+esac
+`);
+    const res = run("git", ["push", "-q", "origin", "main"], path, {}, work);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(readFileSync(seen, "utf8"), "level 0\nlevel 1\nlevel 2\nlevel 3\n");
+    const pushes = readFileSync(tspLog, "utf8").split("\n").filter((l) => l.startsWith("findings push-guard -- push "));
+    assert.equal(pushes.length, 4, pushes.join("|"));
+    writeFileSync(seen, "");
+    const rebase = run("git", ["rebase", "--root", "--force-rebase", "--exec", `${w} push -q -f origin HEAD:refs/heads/rebase`], path, { LEVEL: "3" }, work);
+    assert.equal(rebase.status, 0, rebase.stderr);
+    assert.equal(readFileSync(seen, "utf8"), "level 3\n");
+    const alias = run("git", ["-c", `alias.st=!${inst.path} --version`, "st"], path, {}, work);
+    assert.equal(alias.status, 0, alias.stderr);
+  });
+});
+
+test("publish-guard (#882): a push through a shim is refused or passes, inside and outside a hook", () => {
+  for (const form of ["exec", "child"]) {
+    loopFixture((fx) => {
+      const { base, run, addShim, wrapDir, realDir, tspLog } = fx;
+      const shim = addShim("shim", form);
+      const work = loopRepos(fx, [realDir].join(":"));
+      const remoteHas = () => run(REAL_GIT, ["rev-parse", "--verify", "-q", "refs/heads/main"], realDir, {}, join(base, "remote.git")).status === 0;
+      for (const order of [[shim, wrapDir, realDir], [shim, realDir], [wrapDir, shim, realDir]]) {
+        const res = run("git", ["push", "origin", "main"], order.join(":"), { FAKE_TSP_EXIT: "1" }, work);
+        assert.equal(res.status, 1, `${form}: ${res.stderr}`);
+        assert.match(res.stderr, /push refused/);
+        assert.equal(remoteHas(), false, "a refused push reached the remote");
+      }
+      rmSync(tspLog, { force: true });
+      // A hook that inherits the wrapper's variables and pushes through the shim is still guarded.
+      writeExec(join(work, ".git", "hooks", "post-commit"), `#!/bin/sh
+PATH=${posixQuote(shim)}:$PATH git push -q origin HEAD:refs/heads/hook
+`);
+      const path = [wrapDir, shim, realDir].join(":");
+      const commit = run("git", ["commit", "-q", "--allow-empty", "-m", "two"], path, {}, work);
+      assert.equal(commit.status, 0, commit.stderr);
+      assert.match(readFileSync(tspLog, "utf8"), /push -q origin HEAD:refs\/heads\/hook/);
+      const ok = run("git", ["push", "-q", "origin", "main"], path, {}, work);
+      assert.equal(ok.status, 0, `${form}: ${ok.stderr}`);
+      assert.equal(remoteHas(), true);
+    });
+  }
+});
+
+test("publish-guard (#882): stale wrapper variables never change which git runs", () => {
+  loopFixture(({ base, run, wrapDir, realDir }) => {
+    const first = join(base, "first");
+    mkdirSync(first);
+    writeExec(join(first, "git"), "#!/bin/sh\necho first\n");
+    const path = [wrapDir, first, realDir].join(":");
+    const stale = { TSP_GIT_WRAPPER_GIT: join(first, "git"), TSP_GIT_WRAPPER_SKIPPED: `${join(first, "git")}\n` };
+    for (const extra of [
+      { TSP_GIT_WRAPPER_CALL: `${base} 1 status`, TSP_GIT_WRAPPER_REPEATS: "5", TSP_GIT_WRAPPER_DEPTH: "7" },
+      { TSP_GIT_WRAPPER_CALL: `/elsewhere 1 --version`, TSP_GIT_WRAPPER_REPEATS: "5" },
+      { TSP_GIT_WRAPPER_REPEATS: "08", TSP_GIT_WRAPPER_DEPTH: "08" },
+      { TSP_GIT_WRAPPER_REPEATS: "junk", TSP_GIT_WRAPPER_DEPTH: "a b" },
+    ]) {
+      const res = run("git", ["--version"], path, { ...stale, ...extra });
+      assert.equal(res.stdout, "first\n", `${JSON.stringify(extra)}: ${res.stderr}`);
+      assert.equal(res.status, 0, res.stderr);
+    }
+  });
+});
+
+test("publish-guard (#882): nesting that puts the wrapper back on PATH keeps its git, also when git is a script", () => {
+  loopFixture(({ base, run, wrapDir, realDir }) => {
+    const script = join(base, "script");
+    mkdirSync(script);
+    writeExec(join(script, "git"), `#!/bin/sh\nexec ${posixQuote(REAL_GIT)} "$@"\n`);
+    const nest = 'alias.r=!f() { if [ "$1" -gt 0 ]; then PATH="$ORIG" git r $(($1-1)); else PATH="$ORIG" git --version; fi; }; f';
+    for (const dir of [script, realDir]) {
+      const path = `${wrapDir}:${dir}`;
+      const res = run("git", ["-c", nest, "r", "40"], path, { ORIG: `${path}:/usr/bin:/bin` });
+      assert.match(res.stdout, /^git version /, `${dir}: ${res.stderr}`);
+      assert.equal(res.status, 0, res.stderr);
+    }
+  });
+});
+
+test("publish-guard (#882): a credential in the arguments never reaches the environment of a child", () => {
+  loopFixture(({ base, run, wrapDir, addShim, realDir }) => {
+    const spy = join(base, "spy");
+    mkdirSync(spy);
+    writeExec(join(spy, "git"), "#!/bin/sh\nenv\n");
+    const calls = [["clone", "https://me:s3cret@example.com/x"], ["-c", "http.extraHeader=Authorization: s3cret", "status"], ["status", "s3cret".padStart(5000, "x")]];
+    for (const args of calls) {
+      const res = run("git", args, `${wrapDir}:${spy}:/usr/bin:/bin`);
+      assert.match(res.stdout, /^TSP_GIT_WRAPPER_CALL=/m, res.stderr);
+      assert.doesNotMatch(res.stdout, /s3cret/);
+    }
+    const looped = run("git", ["-c", "http.extraHeader=a", "--version"], `${addShim("child", "child")}:${realDir}`);
+    assert.match(looped.stdout, /^git version /, looped.stderr);
+  });
+});
+
+test("publish-guard (#882): a shim that adds an argument to each call is stopped", () => {
+  loopFixture(({ base, inst, run, realDir }) => {
+    const dir = join(base, "adds");
+    mkdirSync(dir);
+    writeExec(join(dir, "git"), `#!/bin/sh\nexec ${posixQuote(inst.path)} -c a.b=1 "$@"\n`);
+    const res = run("git", ["--version"], `${dir}:${realDir}`);
+    assert.equal(res.status, 127, res.stderr);
+    assert.match(res.stderr, /git called itself 200 times through .*adds\/git/);
+  });
+});
+
+test("publish-guard (#882): a compiled git that calls the wrapper back as a child still ends", () => {
+  loopFixture(({ base, run, inst, wrapDir }) => {
+    const dir = join(base, "bin");
+    mkdirSync(dir);
+    // A shell binary named git: `git -c CMD` runs CMD, which calls the wrapper again as a child.
+    symlinkSync(realpathSync("/bin/sh"), join(dir, "git"));
+    const again = `n=$((\${n:-0} + 1)); export n; [ $n -le 100 ] || exit 99; PATH=$PATH:/nowhere/$n ${posixQuote(inst.path)} -c "$AGAIN"; exit $?`;
+    const res = run("git", ["-c", again], [wrapDir, dir].join(":"), { AGAIN: again });
+    assert.equal(res.status, 127, res.stderr);
+  });
+});
