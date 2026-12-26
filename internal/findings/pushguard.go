@@ -302,6 +302,7 @@ func PushGuard(args []string) (string, int) {
 		return "", ExitPushAllow
 	}
 
+	parsed = withOwnWorkTree(ctx, parsed)
 	top, exit := pushRepository(ctx, parsed)
 	if exit != nil {
 		return exit.message, exit.code
@@ -359,6 +360,38 @@ func pushCommand(ctx context.Context, args []string) (ParsedGitPush, *guardExit)
 		return parsed, &guardExit{"", ExitPushAllow}
 	}
 	return resolved, nil
+}
+
+// withOwnWorkTree names the work tree of a push that gives only its git directory. Git would take the current
+// directory for it, and the guard would read .tsp.json and the changed files there instead of in the repository.
+func withOwnWorkTree(ctx context.Context, parsed ParsedGitPush) ParsedGitPush {
+	onlyGitDir := parsed.GitDir != "" || os.Getenv("GIT_DIR") != ""
+	if !onlyGitDir || parsed.WorkTree != "" || os.Getenv("GIT_WORK_TREE") != "" {
+		return parsed
+	}
+	if configured, err := gitPushExecCtx(ctx, parsed, "config", "core.worktree"); err == nil && strings.TrimSpace(configured) != "" {
+		return parsed // a submodule: git already knows its work tree
+	}
+	out, err := gitPushExecCtx(ctx, parsed, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return parsed
+	}
+	gitDir := strings.TrimSpace(out)
+	// A linked worktree's git directory says where its .git file is.
+	if link, err := os.ReadFile(filepath.Join(gitDir, "gitdir")); err == nil {
+		dotGit := strings.TrimSpace(string(link))
+		if !filepath.IsAbs(dotGit) {
+			dotGit = filepath.Join(gitDir, dotGit)
+		}
+		parsed.WorkTree = filepath.Dir(dotGit)
+		return parsed
+	}
+	bare, err := gitPushExecCtx(ctx, parsed, "config", "--type=bool", "core.bare")
+	if filepath.Base(gitDir) != ".git" || (err == nil && strings.TrimSpace(bare) == "true") {
+		return parsed
+	}
+	parsed.WorkTree = filepath.Dir(gitDir)
+	return parsed
 }
 
 // pushRepository is the root of the repository the push comes from.
