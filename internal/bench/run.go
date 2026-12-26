@@ -976,6 +976,7 @@ func merge(res, scored Result) Result {
 	scored.Suite, scored.Invalid, scored.InvalidReason = res.Suite, res.Invalid, res.InvalidReason
 	scored.Failed, scored.FailReason = res.Failed, res.FailReason
 	scored.FinalMessage = res.FinalMessage
+	scored.RecordNudgeAsked, scored.RecordedAfterNudge = res.RecordNudgeAsked, res.RecordedAfterNudge
 	// A rescore re-reads the plan and the tests, so the notes it produces are the ones the run already
 	// holds. Keeping a note once makes the reading independent of how often it was re-scored.
 	notes := append([]string(nil), res.Notes...)

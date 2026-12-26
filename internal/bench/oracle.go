@@ -111,7 +111,8 @@ type oraclePass struct {
 	unjudged   map[string]bool // cases without a contract
 }
 
-// VerifyOracle never rescaffolds or executes tests and never rewrites the reading's artifacts.
+// VerifyOracle never rescaffolds and never rewrites the reading's artifacts. It runs a suite only to recover, from a
+// kept workspace, the names of red tests the reading stored as a count.
 func VerifyOracle(run string, opts Options) (OracleReport, error) {
 	p := &oraclePass{run: run, opts: opts, report: OracleReport{Verdicts: map[string]int{}}, unjudged: map[string]bool{}}
 	if err := p.openReading(); err != nil {

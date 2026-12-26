@@ -69,6 +69,10 @@ func newUnitRun(caseDir string, key Key, run int, opts Options, queueWait float6
 	unitStarted := phaseNow()
 	name := filepath.Base(caseDir)
 	ws := filepath.Join(opts.Out, name, fmt.Sprint(run), "ws")
+	// `tsp findings` and the agents run inside the workspace, where a path relative to the bench's cwd is lost.
+	if abs, err := filepath.Abs(ws); err == nil {
+		ws = abs
+	}
 	if opts.PinFrom != "" {
 		// The Pinning section the chain wrote is its whole measurement: a workspace thrown away takes the section
 		// with it, so the arm keeps it whether or not the run landed perfectly.
@@ -198,7 +202,7 @@ func (u *unitRun) escalateIfNothingPinned() (Result, bool) {
 	escOpts := u.runOpts
 	escOpts.Model = u.opts.EscalateModel
 	u.res.Escalated = true
-	u.ar, _ = runAgent(u.ws, u.key, escOpts, u.opts, &u.res, u.attempts)
+	u.ar, u.attempts = runAgent(u.ws, u.key, escOpts, u.opts, &u.res, u.attempts)
 	if u.res.Failed || u.res.Invalid {
 		u.res.Seconds = time.Since(u.started).Seconds()
 		if u.res.Failed {
