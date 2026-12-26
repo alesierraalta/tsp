@@ -360,7 +360,7 @@ func recordWaiver(root string, files []string, d Deps) (Result, bool) {
 		err = os.WriteFile(filepath.Join(root, WaiverName), append(body, '\n'), 0o644)
 	}
 	if err != nil {
-		return Result{Exit: 1, Text: "the waiver could not be recorded: " + err.Error()}, false
+		return Result{Exit: 2, Text: "the waiver could not be recorded: " + err.Error()}, false
 	}
 	return Result{Text: "recorded in " + WaiverName + ": " + d.Waive + "\ncommit it with the change so the reviewer sees why there is no test; editing the code again voids it"}, true
 }

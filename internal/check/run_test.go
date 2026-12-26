@@ -28,15 +28,17 @@ func TestRunRefusesAnUnreadableGateDeclarationBesideANamedPlan(t *testing.T) {
 	}
 }
 
-func TestRunReportsAWaiverItCannotWrite(t *testing.T) {
-	root := filepath.Join(t.TempDir(), "gone")
-	repo := &fakeRepo{root: root, status: porcelain(" M src/app.go"), planErr: true}
-	d := repo.deps()
-	d.Waive = "generated"
-	got := Run(root, d)
-	head := "1 production source file(s) changed: src/app.go\nthe waiver could not be recorded: "
-	if got.Exit != 1 || got.ReasonCode != ReasonError || got.Waiver || !strings.HasPrefix(got.Text, head) {
-		t.Fatalf("got exit %d, reason %q, waiver %v, text %q", got.Exit, got.ReasonCode, got.Waiver, got.Text)
+func TestRunReportsAWaiverItCannotWriteAtEveryGateLevel(t *testing.T) {
+	for _, config := range []string{"", `{"gate":"always"}`, `{"gate":"never"}`} {
+		root := filepath.Join(t.TempDir(), "gone")
+		repo := &fakeRepo{root: root, status: porcelain(" M src/app.go"), planErr: true, config: config}
+		d := repo.deps()
+		d.Waive = "generated"
+		got := Run(root, d)
+		head := "1 production source file(s) changed: src/app.go\nthe waiver could not be recorded: "
+		if got.Exit != 2 || got.ReasonCode != ReasonError || got.Waiver || !strings.HasPrefix(got.Text, head) {
+			t.Errorf("config %q: got exit %d, reason %q, waiver %v, text %q", config, got.Exit, got.ReasonCode, got.Waiver, got.Text)
+		}
 	}
 }
 
