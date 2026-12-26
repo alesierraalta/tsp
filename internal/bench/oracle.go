@@ -89,199 +89,286 @@ func (r OracleReport) Summary() string {
 	return fmt.Sprintf("# Oracle verification\n\n| View | Caught defect-runs | Tests red on fixed code | Runs without witness |\n| --- | ---: | ---: | ---: |\n| As recorded | %d | %d | %d |\n| Dropping invented | %d | %d | %d |\n\n%s\nVerifier: %s / %s; cost $%.6f; turns %d.\n%s\nRuns without kept workspaces: %d (unchanged in both views). Runs whose red test names were recovered from the kept workspace: %d. Red tests without recorded names: %d (kept, cannot filter reliably).\n\nUncalibrated bench-only judge; no product gate claimed. Preregistered T3 gate: hard23 + real35 held-out, gpt-6-luna, same window and valid pairs; halve tests red on fixed code while losing at most 2 caught defect-runs per 100.\n", r.Recorded.Caught, r.Recorded.Broken, r.Recorded.NoWitness, r.Filtered.Caught, r.Filtered.Broken, r.Filtered.NoWitness, verdicts, r.Runner, r.Model, r.CostUSD, r.Turns, unjudged, r.Skipped, r.Attributed, r.UnattributedBroken)
 }
 
-// VerifyOracle never rescaffolds or executes tests and never rewrites the reading's artifacts.
+// oracleTask is one added or changed test file waiting for its judge.
+type oracleTask struct {
+	index        int // position of its case-run in the reading
+	ws, contract string
+	names        []string
+	file         OracleFile
+}
+
+// oraclePass is what one VerifyOracle pass over a reading knows so far.
+type oraclePass struct {
+	run    string
+	opts   Options
+	agg    Aggregate
+	report OracleReport
+
+	workspaces []string // per case-run: its kept workspace, "" when there is none
+	caseDirs   []string // per case-run: its materialized case
+	kept       int      // case-runs with a kept workspace
+	tasks      []oracleTask
+	unjudged   map[string]bool // cases without a contract
+}
+
+// VerifyOracle never rescaffolds and never rewrites the reading's artifacts. It runs a suite only to recover, from a
+// kept workspace, the names of red tests the reading stored as a count.
 func VerifyOracle(run string, opts Options) (OracleReport, error) {
-	report := OracleReport{Verdicts: map[string]int{}}
-	if run == "" {
-		return report, errors.New("verify-oracle needs --run <reading directory>")
+	p := &oraclePass{run: run, opts: opts, report: OracleReport{Verdicts: map[string]int{}}, unjudged: map[string]bool{}}
+	if err := p.openReading(); err != nil {
+		return p.report, err
 	}
-	agg, err := readAggregate(run)
+	if err := p.findKeptWorkspaces(); err != nil {
+		return p.report, err
+	}
+	if err := p.chooseVerifier(); err != nil {
+		return p.report, err
+	}
+	if err := p.collectFilesToJudge(); err != nil {
+		return p.report, err
+	}
+	if p.opts.DryRun {
+		fmt.Fprintf(logOf(p.opts), "verify-oracle dry-run: %d files, %d kept runs; no agents or artifacts\n", len(p.tasks), p.kept)
+		return p.report, nil
+	}
+	if err := p.refuseIfNothingCouldBeJudged(); err != nil {
+		return p.report, err
+	}
+	p.judgeFiles()
+	rejected := p.tallyVerdicts()
+	p.recountCases(rejected)
+	return p.report, oracleWriteOutput(run, p.report)
+}
+
+func (p *oraclePass) openReading() error {
+	if p.run == "" {
+		return errors.New("verify-oracle needs --run <reading directory>")
+	}
+	agg, err := readAggregate(p.run)
 	if err != nil {
-		return report, fmt.Errorf("verify-oracle needs a reading with aggregate.json: %w", err)
+		return fmt.Errorf("verify-oracle needs a reading with aggregate.json: %w", err)
 	}
-	if err := oracleCheckOutput(run); err != nil {
-		return report, err
-	}
-	workspaces := make([]string, len(agg.Cases))
-	caseDirs := make([]string, len(agg.Cases))
-	for i, r := range agg.Cases {
-		ws := filepath.Join(run, r.Case, fmt.Sprint(max(r.Run, 1)), "ws")
+	p.agg = agg
+	return oracleCheckOutput(p.run)
+}
+
+// findKeptWorkspaces fails when no case-run kept one.
+func (p *oraclePass) findKeptWorkspaces() error {
+	p.workspaces = make([]string, len(p.agg.Cases))
+	p.caseDirs = make([]string, len(p.agg.Cases))
+	for i, r := range p.agg.Cases {
+		ws := filepath.Join(p.run, r.Case, fmt.Sprint(max(r.Run, 1)), "ws")
 		if r.Workspace != "" {
 			ws = r.Workspace
 		}
 		if st, e := os.Stat(ws); e == nil && st.IsDir() {
-			workspaces[i] = ws
+			p.workspaces[i] = ws
 		}
 	}
-	kept := 0
-	for _, ws := range workspaces {
+	for _, ws := range p.workspaces {
 		if ws != "" {
-			kept++
+			p.kept++
 		}
 	}
-	if kept == 0 {
-		return report, errors.New("reading has no kept workspace; rerun with --keep")
+	if p.kept == 0 {
+		return errors.New("reading has no kept workspace; rerun with --keep")
 	}
-	if opts.Runner == "" {
-		opts.Runner = RunnerPi
+	return nil
+}
+
+// chooseVerifier fills the judge's defaults and records in the report who judges, with which prompt.
+func (p *oraclePass) chooseVerifier() error {
+	if p.opts.Runner == "" {
+		p.opts.Runner = RunnerPi
 	}
-	if !KnownRunner(opts.Runner) {
-		return report, errors.New("unknown verifier runner")
+	if !KnownRunner(p.opts.Runner) {
+		return errors.New("unknown verifier runner")
 	}
-	if opts.Model == "" {
-		opts.Model = DefaultModel(opts.Runner)
+	if p.opts.Model == "" {
+		p.opts.Model = DefaultModel(p.opts.Runner)
 	}
-	if opts.Timeout <= 0 {
-		opts.Timeout = 30 * time.Minute
+	if p.opts.Timeout <= 0 {
+		p.opts.Timeout = 30 * time.Minute
 	}
-	if opts.SuiteTimeout <= 0 {
-		opts.SuiteTimeout = 10 * time.Minute
+	if p.opts.SuiteTimeout <= 0 {
+		p.opts.SuiteTimeout = 10 * time.Minute
 	}
-	if opts.MaxTurns <= 0 {
-		opts.MaxTurns = 70
+	if p.opts.MaxTurns <= 0 {
+		p.opts.MaxTurns = 70
 	}
-	if opts.BenchDir == "" {
-		opts.BenchDir = "bench"
+	if p.opts.BenchDir == "" {
+		p.opts.BenchDir = "bench"
 	}
 	digest := sha256.Sum256([]byte(OraclePrompt))
-	report.Runner = opts.Runner
-	report.Model = opts.Model
-	report.PromptDigest = hex.EncodeToString(digest[:])
-	report.Scorer = buildinfo.Revision()
-	type task struct {
-		index        int
-		ws, contract string
-		names        []string
-		file         OracleFile
-	}
-	var tasks []task
-	unjudged := map[string]bool{}
-	for i, r := range agg.Cases {
-		if workspaces[i] == "" {
-			report.Skipped++
+	p.report.Runner = p.opts.Runner
+	p.report.Model = p.opts.Model
+	p.report.PromptDigest = hex.EncodeToString(digest[:])
+	p.report.Scorer = buildinfo.Revision()
+	return nil
+}
+
+func (p *oraclePass) collectFilesToJudge() error {
+	for i, r := range p.agg.Cases {
+		if p.workspaces[i] == "" {
+			p.report.Skipped++
 			continue
 		}
-		cache := opts.CaseCache
-		if cache == "" {
-			cache = DefaultCaseCache()
-		}
-		// A recorded name addresses exactly one case directory: anything that could escape the corpus is refused
-		// rather than resolved to whatever it names.
-		if r.Case == "" || r.Case == "." || r.Case == ".." || filepath.IsAbs(r.Case) || r.Case != filepath.Base(r.Case) {
-			return report, fmt.Errorf("%q: recorded case name is not a single directory under the case corpus", r.Case)
-		}
-		casePath := filepath.Join(opts.BenchDir, "cases", r.Case)
-		if _, e := os.Stat(casePath); os.IsNotExist(e) {
-			if suffix := regexp.MustCompile(`-[0-9a-f]{12}$`).FindString(r.Case); suffix != "" {
-				candidate := filepath.Join(opts.BenchDir, "cases", strings.TrimSuffix(r.Case, suffix))
-				if sourceReferenced(candidate) {
-					casePath = candidate
-				}
-			}
-		}
-		caseDir, e := MaterializeCase(casePath, cache)
+		caseDir, e := p.materializeRecordedCase(i, r.Case)
 		if e != nil {
-			return report, e
+			return e
 		}
-		caseDirs[i] = caseDir
-		// A source-referenced case materializes under a name carrying its cache suffix. Any other materialized name
-		// than the recorded one means the case or its patch changed, and judging it would score another fixture.
-		if sourceReferenced(casePath) && filepath.Base(caseDir) != r.Case {
-			return report, fmt.Errorf("%s: case changed since the reading", r.Case)
-		}
-		fixture := filepath.Join(caseDir, FixtureDir)
-		if _, e := os.Stat(fixture); e != nil {
-			return report, fmt.Errorf("%s: contract fixture unavailable: %w", r.Case, e)
-		}
-		contract, e := oracleContract(caseDir, opts.Timeout)
+		contract, e := oracleContract(caseDir, p.opts.Timeout)
 		if e != nil {
-			// Without a complete contract a verdict would silently judge part of a case. The case is left
-			// unjudged and named in the report, so one offline case cannot void a whole reading.
-			if !unjudged[r.Case] {
-				unjudged[r.Case] = true
-				report.Unjudged++
-				report.UnjudgedCases = append(report.UnjudgedCases, r.Case)
-			}
-			fmt.Fprintf(logOf(opts), "verify-oracle: %s: no contract, unjudged: %v\n", r.Case, e)
+			p.leaveUnjudged(r.Case, e)
 			continue
 		}
-		files, e := agentTestFiles(fixture, workspaces[i])
+		if e := p.addCaseFiles(i, r, filepath.Join(caseDir, FixtureDir), contract); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+// materializeRecordedCase materializes the case a case-run names, refusing one that changed since the reading.
+func (p *oraclePass) materializeRecordedCase(i int, name string) (string, error) {
+	cache := p.opts.CaseCache
+	if cache == "" {
+		cache = DefaultCaseCache()
+	}
+	// A recorded name addresses exactly one case directory: anything that could escape the corpus is refused
+	// rather than resolved to whatever it names.
+	if name == "" || name == "." || name == ".." || filepath.IsAbs(name) || name != filepath.Base(name) {
+		return "", fmt.Errorf("%q: recorded case name is not a single directory under the case corpus", name)
+	}
+	casePath := filepath.Join(p.opts.BenchDir, "cases", name)
+	if _, e := os.Stat(casePath); os.IsNotExist(e) {
+		if suffix := regexp.MustCompile(`-[0-9a-f]{12}$`).FindString(name); suffix != "" {
+			candidate := filepath.Join(p.opts.BenchDir, "cases", strings.TrimSuffix(name, suffix))
+			if sourceReferenced(candidate) {
+				casePath = candidate
+			}
+		}
+	}
+	caseDir, e := MaterializeCase(casePath, cache)
+	if e != nil {
+		return "", e
+	}
+	p.caseDirs[i] = caseDir
+	// A source-referenced case materializes under a name carrying its cache suffix. Any other materialized name
+	// than the recorded one means the case or its patch changed, and judging it would score another fixture.
+	if sourceReferenced(casePath) && filepath.Base(caseDir) != name {
+		return "", fmt.Errorf("%s: case changed since the reading", name)
+	}
+	if _, e := os.Stat(filepath.Join(caseDir, FixtureDir)); e != nil {
+		return "", fmt.Errorf("%s: contract fixture unavailable: %w", name, e)
+	}
+	return caseDir, nil
+}
+
+// leaveUnjudged names the case in the report: without a complete contract a verdict would silently judge part of
+// a case, and this way one offline case cannot void a whole reading.
+func (p *oraclePass) leaveUnjudged(name string, why error) {
+	if !p.unjudged[name] {
+		p.unjudged[name] = true
+		p.report.Unjudged++
+		p.report.UnjudgedCases = append(p.report.UnjudgedCases, name)
+	}
+	fmt.Fprintf(logOf(p.opts), "verify-oracle: %s: no contract, unjudged: %v\n", name, why)
+}
+
+// addCaseFiles queues each test file the agent added or changed in this case-run.
+func (p *oraclePass) addCaseFiles(i int, r Result, fixture, contract string) error {
+	files, e := agentTestFiles(fixture, p.workspaces[i])
+	if e != nil {
+		return e
+	}
+	for _, file := range files {
+		data, e := oracleRead(p.workspaces[i], file)
 		if e != nil {
-			return report, e
+			return e
 		}
-		for _, file := range files {
-			data, e := oracleRead(workspaces[i], file)
-			if e != nil {
-				return report, e
-			}
-			names := oracleNames(file, data, r.Catch)
-			if len(names) == 0 {
-				return report, fmt.Errorf("%s: cannot identify tests in %s", r.Case, file)
-			}
-			tasks = append(tasks, task{i, workspaces[i], contract, names, OracleFile{Case: r.Case, Run: max(r.Run, 1), File: file}})
+		names := oracleNames(file, data, r.Catch)
+		if len(names) == 0 {
+			return fmt.Errorf("%s: cannot identify tests in %s", r.Case, file)
+		}
+		p.tasks = append(p.tasks, oracleTask{i, p.workspaces[i], contract, names, OracleFile{Case: r.Case, Run: max(r.Run, 1), File: file}})
+	}
+	return nil
+}
+
+// refuseIfNothingCouldBeJudged keeps the previous report when a contract was what every kept run lacked: then
+// the run measured nothing, and an empty report would replace one that did. A kept run with no added or changed
+// test file has nothing to judge for a reason of its own, so it publishes an unchanged view.
+func (p *oraclePass) refuseIfNothingCouldBeJudged() error {
+	if len(p.tasks) != 0 || p.kept == 0 {
+		return nil
+	}
+	contractless := 0
+	for i, r := range p.agg.Cases {
+		if p.workspaces[i] != "" && p.unjudged[r.Case] {
+			contractless++
 		}
 	}
-	if opts.DryRun {
-		fmt.Fprintf(logOf(opts), "verify-oracle dry-run: %d files, %d kept runs; no agents or artifacts\n", len(tasks), kept)
-		return report, nil
+	if contractless == p.kept {
+		return fmt.Errorf("no kept run could be judged: %d kept run(s) without a contract; the previous report is unchanged", p.kept)
 	}
-	if len(tasks) == 0 && kept > 0 {
-		// Nothing was judged. Publishing is refused only when a contract was what every kept run lacked: then
-		// the run measured nothing, and an empty report would replace one that did. A kept run with no added or
-		// changed test file has nothing to judge for a reason of its own, so it publishes an unchanged view.
-		contractless := 0
-		for i, r := range agg.Cases {
-			if workspaces[i] != "" && unjudged[r.Case] {
-				contractless++
-			}
-		}
-		if contractless == kept {
-			return report, fmt.Errorf("no kept run could be judged: %d kept run(s) without a contract; the previous report is unchanged", kept)
-		}
-	}
-	// Each call gets its own directory and config; no test or implementation is shared between judges.
-	realAgent := opts.Agent == nil
-	opts = normalizeOptions(opts)
-	report.Files = make([]OracleFile, len(tasks))
+	return nil
+}
+
+// judgeFiles asks a judge about every file. Each call gets its own directory and config; no test or
+// implementation is shared between judges.
+func (p *oraclePass) judgeFiles() {
+	realAgent := p.opts.Agent == nil
+	p.opts = normalizeOptions(p.opts)
+	p.report.Files = make([]OracleFile, len(p.tasks))
 	jobs := make(chan int)
 	var wg sync.WaitGroup
-	for w := 0; w < min(max(opts.Workers, 1), max(len(tasks), 1)); w++ {
+	for w := 0; w < min(max(p.opts.Workers, 1), max(len(p.tasks), 1)); w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for j := range jobs {
-				task := tasks[j]
-				f := task.file
-				ar, res, e := oracleJudge(task.ws, f.File, task.contract, task.names, opts, realAgent)
-				f.CostUSD = res.CostUSD
-				f.Turns = res.Turns
-				if e == nil {
-					f.Tests, e = oracleParse(ar.Result, task.names)
-					// The answer was this run's own, so the kept tests are a rejected answer, not a legacy verdict.
-					f.AnswerRejected = e != nil
-				}
-				if e != nil {
-					for _, name := range task.names {
-						f.Tests = append(f.Tests, OracleTest{name, "unclear", e.Error()})
-					}
-				}
-				report.Files[j] = f
+				p.report.Files[j] = p.judgeFile(p.tasks[j], realAgent)
 			}
 		}()
 	}
-	for j := range tasks {
+	for j := range p.tasks {
 		jobs <- j
 	}
 	close(jobs)
 	wg.Wait()
-	rejected := make([]map[string]bool, len(agg.Cases))
-	for j, f := range report.Files {
-		i := tasks[j].index
+}
+
+// judgeFile returns the file's verdicts; a judge that fails or answers badly leaves every test unclear.
+func (p *oraclePass) judgeFile(task oracleTask, realAgent bool) OracleFile {
+	f := task.file
+	ar, res, e := oracleJudge(task.ws, f.File, task.contract, task.names, p.opts, realAgent)
+	f.CostUSD = res.CostUSD
+	f.Turns = res.Turns
+	if e == nil {
+		f.Tests, e = oracleParse(ar.Result, task.names)
+		// The answer was this run's own, so the kept tests are a rejected answer, not a legacy verdict.
+		f.AnswerRejected = e != nil
+	}
+	if e != nil {
+		for _, name := range task.names {
+			f.Tests = append(f.Tests, OracleTest{name, "unclear", e.Error()})
+		}
+	}
+	return f
+}
+
+// tallyVerdicts counts verdicts and spend into the report and returns, per case-run, each judged name and
+// whether every answer on it was "invented".
+func (p *oraclePass) tallyVerdicts() []map[string]bool {
+	rejected := make([]map[string]bool, len(p.agg.Cases))
+	for j, f := range p.report.Files {
+		i := p.tasks[j].index
 		if rejected[i] == nil {
 			rejected[i] = map[string]bool{}
 		}
 		for _, test := range f.Tests {
-			report.Verdicts[test.Verdict]++
+			p.report.Verdicts[test.Verdict]++
 			// A judged name carries a verdict only while every answer on it was invented: one contract or
 			// unclear verdict on the same name, from another file or run of this case, keeps it, and false
 			// wins over true so the order the files were judged in cannot decide.
@@ -294,30 +381,34 @@ func VerifyOracle(run string, opts Options) (OracleReport, error) {
 			}
 		}
 		if f.AnswerRejected {
-			report.Unparseable += len(f.Tests)
+			p.report.Unparseable += len(f.Tests)
 		}
-		report.CostUSD += f.CostUSD
-		report.Turns += f.Turns
+		p.report.CostUSD += f.CostUSD
+		p.report.Turns += f.Turns
 	}
-	for i, r := range agg.Cases {
+	return rejected
+}
+
+// recountCases adds up each valid case-run's catch as recorded and with the invented tests dropped.
+func (p *oraclePass) recountCases(rejected []map[string]bool) {
+	for i, r := range p.agg.Cases {
 		if r.Invalid || r.Failed {
 			continue
 		}
 		catch := r.Catch
-		if recovered, ok := oracleAttribute(caseDirs[i], workspaces[i], catch, opts.SuiteTimeout); ok {
+		if recovered, ok := oracleAttribute(p.caseDirs[i], p.workspaces[i], catch, p.opts.SuiteTimeout); ok {
 			catch = recovered
-			report.Attributed++
+			p.report.Attributed++
 		}
 		before, after, unknown := oracleRecount(catch, rejected[i])
-		report.Recorded.Caught += before.Caught
-		report.Recorded.Broken += before.Broken
-		report.Recorded.NoWitness += before.NoWitness
-		report.Filtered.Caught += after.Caught
-		report.Filtered.Broken += after.Broken
-		report.Filtered.NoWitness += after.NoWitness
-		report.UnattributedBroken += unknown
+		p.report.Recorded.Caught += before.Caught
+		p.report.Recorded.Broken += before.Broken
+		p.report.Recorded.NoWitness += before.NoWitness
+		p.report.Filtered.Caught += after.Caught
+		p.report.Filtered.Broken += after.Broken
+		p.report.Filtered.NoWitness += after.NoWitness
+		p.report.UnattributedBroken += unknown
 	}
-	return report, oracleWriteOutput(run, report)
 }
 
 // oracleAttribute names the tests red on the fixed code when a reading stored only their count. A
