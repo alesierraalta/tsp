@@ -11,44 +11,25 @@ metadata:
   auto_invoke: "Any request to test something: find the defects the green suite misses and pin each one with a failing test"
 ---
 
-Goal: find the defects the green suite misses, and leave one test per defect in the suite that is
-RED on today's code and would be GREEN once the defect is fixed. Do not change source code; spend
-every turn on the test file and its run.
+Find the defects the existing suite does not detect, and leave one test per defect in the suite that is
+RED on today's code and GREEN once the defect is fixed. Do not change source code.
 
-1. **Contract in one call.** `cat README.md docs/*.md 2>/dev/null` first, plus a spec file only
-   when the README names one. Never re-read them file by file, never list the repository: the
-   promises are your only oracle. Append the probe to that same shell call:
-   ```sh
-   { if [ -z "$(git status --porcelain 2>/dev/null)" ]; then tsp probe surface --base "$(git rev-parse --verify HEAD^ 2>/dev/null || git hash-object -t tree --stdin </dev/null)"; else tsp probe surface; fi || :; } 2>/dev/null | awk '/ unguarded$/ && ++n <= 30'
-   ```
-   Unguarded rows are candidate targets, not defects; write a test only if step 2's quoted contract warrants it.
-2. **A defect needs a promise you can quote.** Quote the contract sentence (README, spec, docs,
-   issue, or the doc comment of an exported function or type) in the finding; any other code comment, a type, a name or a "reasonable expectation" is not a
-   promise. Where the contract is silent—NaN, an unlisted encoding, an input outside the documented
-   form (a missing argument, an undocumented flag), a status or message it never states—there is no
-   defect: test only what it promises (it was refused; the value did not
-   change). Allowed behaviour is never a defect. A change that breaks no promise has zero
-   findings: an empty finding is valid, so say so and stop.
-3. **A check goes in the test file, never in a probe.** No `node -e`, no `/tmp` script, no
-   throwaway run: the assertion belongs in the test file. Read once the lines a promise lives in,
-   with their tests, and cover the classes it ranges over: empty and zero, the boundary and one
-   past it, Unicode equivalence, malformed input, repetition and idempotence, time zones,
-   concurrency, every rejection path.
-4. **Pin every defect** in the repository's own test files: every test for the quoted promises
-   goes into one test file, one test per defect, each asserting the promised behaviour so it fails
-   now. Assert only what the contract states; where it names no field, type or message, check the
-   weakest observable that proves the promise (it rejects; the error names the item).
-5. **One run.** Run the suite once with the new tests, output through `tail -n 40`, and read each
-   new test's failure output; confirm it fails because
-   the contract is violated—not from a build error, its own setup/mock, a typo, or an assertion
-   stricter than the contract (exact wording, capacity, unpromised ordering). A test that would
-   also fail on a correct fix is wrong. Re-run only to fix a test that failed because the test was
-   wrong; never weaken a test to make the suite green.
-6. **Record, then stop.** In `docs/testing/test-plan.md`, created if absent, write `## Findings`
-   and one row per defect under
-   `| Id | Finding (path:line, one line) | Severity | Data safe? | Evidence id | Pinning test (suite path :: test name) | Status |`,
-   the finding cell opening with `path:line`, the pinning-test cell naming the failing test. Zero
-   defects is zero rows. Then stop: no cleanup, re-greps or re-runs.
+1. **Read the contract and all the code under test.** The contract is the user's request, the README, docs,
+   spec, issue and the doc comment of an exported function or type: every promise in them, one by one, against the code that has to keep it.
+2. **List every suspect** before the first test, not only the first: `path:line`, the promise it breaks, and an
+   input for which the broken code and correct code give different results. Try inputs and run code as often
+   as you need.
+3. **Pin every defect** in the repository's own test files, one failing test each. A defect needs a promise
+   you can quote; where the contract is silent there is no defect. Assert only what that promise says, on an
+   input a caller can really send: no exact wording, format or limit it does not state.
+4. **Run the suite and read each failure**; confirm it fails because
+   the contract is violated, not from its own setup, a build error or a stricter assertion; fix or remove a test that a correct fix would leave red.
+
+**Record.** In `docs/testing/test-plan.md`, created if absent, write `## Findings`
+and one row per defect under
+`| Id | Finding (path:line, one line) | Severity | Data safe? | Evidence id | Pinning test (suite path :: test name) | Status |`,
+the finding cell opening with `path:line`, the pinning-test cell naming the failing test. Zero
+defects is zero rows.
 
 ## References
 
