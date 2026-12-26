@@ -4,7 +4,7 @@ description: "Trigger: haz el TSP, haz TSP, TSP, haz test stragety, haz test str
 license: Apache-2.0
 metadata:
   author: "alesierraalta"
-  version: "0.8.14"
+  version: "0.9.0"
   requires_tsp: "1.1.9"
   requires_tpp: "0.5.1"
   scope: [common]
@@ -15,7 +15,8 @@ Find the defects the existing suite does not detect, and leave one test per defe
 RED on today's code and GREEN once the defect is fixed. Do not change source code.
 
 1. **Read the contract and all the code under test.** The contract is the user's request, the README, docs,
-   spec, issue and the doc comment of an exported function or type: every promise in them, one by one, against the code that has to keep it.
+   spec, issue and the doc comment of an exported function or type: every promise in them, one by one,
+   against the code that has to keep it.
 2. **List every suspect** before the first test, not only the first: `path:line`, the promise it breaks, and an
    input for which the broken code and correct code give different results. Try inputs and run code as often
    as you need.
@@ -23,7 +24,8 @@ RED on today's code and GREEN once the defect is fixed. Do not change source cod
    you can quote; where the contract is silent there is no defect. Assert only what that promise says, on an
    input a caller can really send: no exact wording, format or limit it does not state.
 4. **Run the suite and read each failure**; confirm it fails because
-   the contract is violated, not from its own setup, a build error or a stricter assertion; fix or remove a test that a correct fix would leave red.
+   the contract is violated, not from its own setup, a build error or a stricter assertion; fix or remove a
+   test that a correct fix would leave red.
 
 **Record.** In `docs/testing/test-plan.md`, created if absent, write `## Findings`
 and one row per defect under
