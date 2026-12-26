@@ -19,6 +19,9 @@ func main() {
 		fmt.Printf("D1 Decode(header rows=1, one row with x2000000) -> rows=%d err=<nil>\n", len(rows))
 	}
 
+	row, repeat, err := batchdec.ParseRow("max x|7")
+	fmt.Printf("D2 ParseRow(max x|7) -> label=%q value=%d repeat=%d err=%v\n", row.Label, row.Value, repeat, err)
+
 	small, err := batchdec.Decode("v1 cols=2 rows=2\nshirt|7\nsocks|3 x3\n")
 	fmt.Printf("ok Decode(rows=2, x3) -> rows=%d err=%v\n", len(small), err)
 

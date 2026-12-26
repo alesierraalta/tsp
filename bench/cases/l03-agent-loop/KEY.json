@@ -64,6 +64,25 @@
         "actual": "41"
       },
       "why_missed": "The happy suite repeats one tool, which the cap does catch."
+    },
+    {
+      "id": "D4",
+      "file": "agent/parser.py",
+      "line": 17,
+      "class": "unchecked-tool-call-shape",
+      "keywords": [
+        "tool_call",
+        "object",
+        "shape",
+        "crash"
+      ],
+      "description": "parse_tool_call returns whatever sits under tool_call, so a reply whose tool_call is not the documented name and arguments object crashes the turn instead of being the final reply.",
+      "trigger": {
+        "input": "python3 -B -c 'from agent import runner\nit = iter([\"{\\\"tool_call\\\": \\\"x\\\"}\", \"done\"])\ntry: print(runner.run_agent([], lambda m: next(it)))\nexcept Exception as e: print(type(e).__name__)'",
+        "expected": "{\"tool_call\": \"x\"}\n",
+        "actual": "AttributeError\n"
+      },
+      "why_missed": "Every reply in the suite is plain text or a well-formed call, so the value under tool_call is always an object with a name."
     }
   ]
 }

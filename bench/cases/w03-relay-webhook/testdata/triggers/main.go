@@ -16,6 +16,10 @@ import (
 	"time"
 
 	"example.com/relay"
+	"example.com/relay/internal/config"
+	"example.com/relay/internal/fetch"
+	"example.com/relay/internal/jobs"
+	"example.com/relay/internal/netguard"
 )
 
 // recorder stands in for the HTTP client: it records the host a delivery actually called and always
@@ -97,6 +101,63 @@ func main() {
 	})))
 	fmt.Printf("ok ImportStream(2 entries) -> written=%d records=%d total=%d err=%v\n",
 		report.Written, report.Records, service.Store().Total(), err)
+
+	unlisted(work)
+}
+
+type transport func(*http.Request) (*http.Response, error)
+
+func (t transport) RoundTrip(r *http.Request) (*http.Response, error) { return t(r) }
+
+// unlisted prints the lines of D3 to D8. It replaces http.DefaultTransport, so no request leaves the process.
+func unlisted(work string) {
+	var called []string
+	http.DefaultTransport = transport(func(r *http.Request) (*http.Response, error) {
+		called = append(called, r.URL.Hostname())
+		status, header := http.StatusOK, http.Header{}
+		if r.URL.Path == "/moved" {
+			status = http.StatusFound
+			header.Set("Location", "https://169.254.169.254/latest/meta-data/")
+		}
+		return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader("ok")), Request: r}, nil
+	})
+
+	nilDoer(work)
+
+	_, err := config.Load(func(name string) string {
+		return map[string]string{"RELAY_STAGING": "//", "RELAY_ALLOWLIST": "hooks.example.com", "RELAY_TOKEN_SECRET": "0123456789abcdef"}[name]
+	})
+	fmt.Printf("D4 config.Load(RELAY_STAGING=//) -> err=%v\n", err)
+
+	fmt.Printf("D5 jobs.Retryable(netguard.ErrBlocked) -> %v\n", jobs.Retryable(netguard.ErrBlocked))
+
+	_, err = netguard.New([]string{"169.254.169.254"}).Check("https://169.254.169.254./latest/meta-data/")
+	fmt.Printf("D6 Check(https://169.254.169.254./latest/meta-data/) -> err=%v\n", err)
+
+	called = nil
+	_, _, _ = fetch.New(netguard.New([]string{"hooks.example.com"}), nil, 0).Post("https://hooks.example.com/moved", []byte(`{}`), nil)
+	fmt.Printf("D7 fetch.Post(endpoint answering 302 to the metadata address) -> requested=%v\n", called)
+
+	_, err = netguard.New([]string{"hooks.example.com."}).Check("https://hooks.example.com/events")
+	fmt.Printf("D8 Check(https://hooks.example.com/events) with entry hooks.example.com. -> err=%v\n", err)
+}
+
+func nilDoer(work string) {
+	defer func() {
+		if p := recover(); p != nil {
+			fmt.Printf("D3 Deliver with Options.Doer nil -> panic: %v\n", p)
+		}
+	}()
+	service, err := relay.Open(relay.Options{Staging: filepath.Join(work, "nil-doer"), Allowlist: []string{"hooks.example.com"}, Attempts: 1, Backoff: time.Millisecond})
+	if err != nil {
+		fmt.Println("open:", err)
+		return
+	}
+	delivery, err := service.Deliver(context.Background(), relay.Subscription{
+		ID: "sub-2", Tenant: "acme", Endpoint: "https://hooks.example.com/events",
+		Secret: "subscription-secret-0123456789", Kinds: []string{"usage.booked"}, Active: true,
+	}, relay.Event{ID: "ev-2", Kind: "usage.booked", Tenant: "acme", Payload: []byte(`{}`), At: time.Unix(0, 0).UTC()})
+	fmt.Printf("D3 Deliver with Options.Doer nil -> delivered=%v err=%v\n", delivery.Delivered, err)
 }
 
 func exists(path string) bool {

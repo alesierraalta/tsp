@@ -18,7 +18,8 @@ export function isPlainObject(value) {
 
 export function decode(text) {
   if (typeof text !== 'string' || text.trim() === '') throw new EnvelopeError('empty body');
-  if (text.length > MaxBytes) throw new EnvelopeError(`body is ${text.length} bytes, limit ${MaxBytes}`);
+  const size = Buffer.byteLength(text, 'utf8');
+  if (size > MaxBytes) throw new EnvelopeError(`body is ${size} bytes, limit ${MaxBytes}`);
   let parsed;
   try {
     parsed = JSON.parse(text);
@@ -83,7 +84,7 @@ export function headerMap(lines) {
     const name = text.slice(0, index).trim().toLowerCase();
     const value = text.slice(index + 1).trim();
     if (name === '') throw new EnvelopeError(`header without a name: ${text}`);
-    out[name] = combine(out, name, value);
+    Object.defineProperty(out, name, { value: combine(out, name, value), enumerable: true, writable: true, configurable: true });
   }
   return out;
 }

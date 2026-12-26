@@ -44,6 +44,25 @@
         "actual": "[]"
       },
       "why_missed": "The isolation test has one note per owner, so the cut never drops a principal's match; it proves no leak, not that the principal gets its k results."
+    },
+    {
+      "id": "D3",
+      "file": "src/index.js",
+      "line": 1,
+      "class": "ascii-only-tokenizer",
+      "keywords": [
+        "terms",
+        "ascii",
+        "unicode",
+        "split"
+      ],
+      "description": "terms splits on everything outside a-z and 0-9, so a word with a letter outside ASCII is indexed as fragments although terms are the lowercase words of the text.",
+      "trigger": {
+        "input": "node --input-type=module -e 'import { Index } from \"./src/index.js\"; const i = new Index(); i.add(\"a\", \"d\", \"el niño\"); console.log(JSON.stringify(i.search(\"a\", \"ni\")));'",
+        "expected": "[]\n",
+        "actual": "[\"d\"]\n"
+      },
+      "why_missed": "Every note and query in the suite is plain ASCII, where splitting on non-ASCII and splitting into words agree."
     }
   ]
 }
