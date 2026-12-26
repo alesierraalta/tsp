@@ -1,3 +1,4 @@
+// Package admit runs the commands a plan's Evidence rows cite and records in the plan which rows were observed.
 package admit
 
 import (
