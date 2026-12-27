@@ -450,7 +450,7 @@ func Next(dir string, timeout time.Duration) (Answer, int) {
 			}
 		}
 		notes = append(notes, settleNotes...)
-		a = decide(latest, items, notes, snap, changed, keep, secondPass, nil, diffGit)
+		a = decide(latest, items, notes, snap, changed, keep, secondPass, nil, diffGit, top)
 		conclude(latest.Loop, &a, j)
 		settled, _ = json.Marshal(latest.Loop)
 		return nil
@@ -469,7 +469,7 @@ func Next(dir string, timeout time.Duration) (Answer, int) {
 			if e := unchanged(top, snap); e != nil {
 				return e
 			}
-			a = decide(latest, g.items, append(notes, g.notes...), snap, changed, keep, secondPass, &g, diffGit)
+			a = decide(latest, g.items, append(notes, g.notes...), snap, changed, keep, secondPass, &g, diffGit, top)
 			conclude(latest.Loop, &a, j)
 			return nil
 		})
@@ -849,7 +849,7 @@ func runGates(top, branch, base, snap string) gateReport {
 
 // decide picks the answer and books it in the registry's loop. With nothing unsettled and nothing changed since the
 // last round it answers nothing until the gates have run (gates is nil): only they can call the loop converged.
-func decide(r *registry, items []Item, notes []string, snap string, changed []string, keep, secondPass bool, gates *gateReport, diffGit string) Answer {
+func decide(r *registry, items []Item, notes []string, snap string, changed []string, keep, secondPass bool, gates *gateReport, diffGit, top string) Answer {
 	l := r.Loop
 	a := Answer{Round: len(l.Rounds), MaxRounds: MaxRounds, Items: items, Rounds: counts(l), Notes: append([]string{}, notes...), Tree: snap}
 	if a.Items == nil {
@@ -870,7 +870,7 @@ func decide(r *registry, items []Item, notes []string, snap string, changed []st
 		a.Next, a.Round = NextTSP, a.Round+1
 		a.Reason = fmt.Sprintf("round %d of %d — second pass over code round 1 did not change", a.Round, MaxRounds)
 		a.Message = fmt.Sprintf("round %d of %d of the TSP loop: %s\nThen run `tsp findings record` and `tsp findings next`.",
-			a.Round, MaxRounds, secondPassPrompt(witnesses, a.Notes)) + noteLines(a.Notes)
+			a.Round, MaxRounds, secondPassPrompt(witnesses, a.Notes)+unnamedSources(top, snap, r.Findings)) + noteLines(a.Notes)
 	case len(items) > 0:
 		a = settleOrStop(r, a, snap)
 	case len(changed) > 0 && a.Round >= MaxRounds:

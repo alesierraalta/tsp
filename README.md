@@ -674,9 +674,10 @@ with `tsp feedback --mark-reviewed <token>`. Reports appended after that snapsho
 `tsp feature enable headless-loop`: without a UI, a TSP run then keeps going (fix, round, record, and the commit
 request) up to twice the loop's round limit. It is off by default because the hard23 A/B read flat recall at +91%
 cost. Opt into the one-time second pass with `tsp feature enable second-pass`: after round 1 of a loop,
-`tsp findings next` answers `tsp` once over the unchanged code (listing the open recorded witnesses) before asking for
-any fix and also when round 1 found nothing; it stays off by default because it only pays off when a change hides
-several defects, not with one (see [docs/measurements/second-pass.md](docs/measurements/second-pass.md)). Opt into usage telemetry with `tsp feature enable telemetry`: tsp then appends one local JSON line per
+`tsp findings next` answers `tsp` once over the unchanged code (listing the open recorded witnesses, and up to 40 source
+files of the branch's change, or of the repository when the branch changes none, that no finding names) before asking for
+any fix and also when round 1 found nothing. It stays off by default: it pays off in large changes that hide several
+defects, costs about twice as much and leaves more tests to discard (see [docs/measurements/second-pass.md](docs/measurements/second-pass.md)). Opt into usage telemetry with `tsp feature enable telemetry`: tsp then appends one local JSON line per
 run and per host report to `<state root>/telemetry/events.jsonl` — counts, durations, versions, flag names and
 salted pseudonyms, never code, prompts, finding text, flag values, positional arguments or paths. It is off by
 default, and while it is off nothing is written and no telemetry directory is created. The envelope, every
@@ -1051,7 +1052,7 @@ on the model's judgement. Run it after `tsp findings record`:
   earlier finding is reviewed again anyway, so a regression anywhere still shows. With the opt-in
   `second-pass` feature enabled, `tsp findings next` also answers `tsp` once right after round 1
   (`scope: null`, before any fix and also when round 1 found nothing), listing the open recorded witnesses
-  so the agent looks for defects they do not cover and treats finding none as a valid result.
+  and the source files without a finding, so the agent looks for defects they do not cover and treats finding none as a valid result.
 - `done` (exit 0): the last round ran on exactly the current code, everything it and earlier rounds
   found is settled, every test in the suites the loop ran passes (a witness the user kept as
   `wontfix` is named in the notes instead, and so is a recorded suite that now runs no test), and the
