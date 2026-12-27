@@ -54,6 +54,7 @@ export class WebhookSender {
     try {
       response = await this.transport(plan.href, {
         method: 'POST',
+        redirect: 'error',
         headers: plan.headers,
         body: plan.body,
         signal: AbortSignal.timeout(this.timeoutMs),

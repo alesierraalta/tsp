@@ -32,6 +32,25 @@
         "actual": "{\"input\":\"1,234.56\",\"total\":1}"
       },
       "why_missed": "The happy suite uses ungrouped decimal strings and never checks whether a comma-formatted amount contributes its full value."
+    },
+    {
+      "id": "D3",
+      "file": "src/total.js",
+      "line": 18,
+      "class": "separator-not-accepted",
+      "keywords": [
+        "formatrowamount",
+        "comma",
+        "nan",
+        "thousands"
+      ],
+      "description": "formatRowAmount converts with Number(), so an accepted amount with thousands separators is displayed as NaN.",
+      "trigger": {
+        "input": "timeout 60 node --input-type=module -e 'import { formatRowAmount } from \"./src/total.js\"; console.log(formatRowAmount(\"1,234.56\"));'",
+        "expected": "1234.56\n",
+        "actual": "NaN\n"
+      },
+      "why_missed": "formatRowAmount is tested only with amounts below one thousand."
     }
   ],
   "traps": [

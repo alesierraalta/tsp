@@ -42,6 +42,25 @@
       },
       "why_missed": "S9(b): a three-billion-credit balance crosses the signed word range; small reports and individual entry checks stay correct.",
       "line": 6
+    },
+    {
+      "id": "D3",
+      "file": "src/exchange.js",
+      "line": 7,
+      "class": "intermediate-product-limit",
+      "keywords": [
+        "product",
+        "safe",
+        "convert",
+        "percentage"
+      ],
+      "description": "convert and percentage require the intermediate product to be a safe integer, refusing inputs whose values and result are all safe.",
+      "trigger": {
+        "input": "timeout 60 node --input-type=module -e 'import { convert } from \"./src/exchange.js\"; try { console.log(convert(2**40, 2**20, 2**30)); } catch (e) { console.log(e.name + \": \" + e.message); }'",
+        "expected": "1073741824\n",
+        "actual": "TypeError: product must be a safe integer\n"
+      },
+      "why_missed": "Conversions are tested with small values whose product stays far inside the safe range."
     }
   ]
 }

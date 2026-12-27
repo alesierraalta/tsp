@@ -15,7 +15,8 @@ export function makeRows(count, amount = "0.01") {
 }
 
 export function formatRowAmount(amount) {
-  const rounded = Math.round((Number(amount) + Number.EPSILON) * 100) / 100;
+  const value = Number(String(amount).replaceAll(",", ""));
+  const rounded = Math.round((value + Number.EPSILON) * 100) / 100;
   return rounded.toFixed(2);
 }
 

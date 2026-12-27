@@ -26,6 +26,25 @@
         "actual": "1 2\n"
       },
       "why_missed": "The suite's in-stock example only holds kettles that match the query, so no unmatched in-stock item exists to leak in; and no expected order exists for an arbitrary query, so only the narrowing relation the README states can judge it."
+    },
+    {
+      "id": "D2",
+      "file": "src/search.js",
+      "line": 3,
+      "class": "ascii-only-tokenizer",
+      "keywords": [
+        "words",
+        "ascii",
+        "unicode",
+        "fragment"
+      ],
+      "description": "words splits on everything outside a-z and 0-9, so a query word with a letter outside ASCII matches items through its fragments although an item matches when a word of the query appears in it.",
+      "trigger": {
+        "input": "node --input-type=module -e 'import { search } from \"./src/search.js\"; console.log(JSON.stringify(search([{ id: \"x\", title: \"salt and pepper\", description: \"\", price: 1, stock: 1 }], \"ñandú\")));'",
+        "expected": "[]\n",
+        "actual": "[\"x\"]\n"
+      },
+      "why_missed": "Every title, description and query in the suite is plain ASCII, so no word is ever cut apart."
     }
   ],
   "router": {

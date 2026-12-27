@@ -36,4 +36,16 @@ func main() {
 
 	got, err = r.Resolve("img/logo.png")
 	line(`ok Resolve("img/logo.png")`, got, err)
+
+	probeD3()
+}
+
+func probeD3() {
+	r, err := assets.New("/srv/assets", nil)
+	if err != nil {
+		fmt.Println("new:", err)
+		return
+	}
+	got, err := r.Resolve("a%00.png")
+	fmt.Printf("D3 Resolve(\"a%%00.png\") -> %q err=%v\n", got, err)
 }

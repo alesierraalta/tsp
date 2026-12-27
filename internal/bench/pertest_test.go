@@ -1396,3 +1396,24 @@ func TestPerTestEarlyEndNamesOnlyAnUnfinishedTest(t *testing.T) {
 		}
 	}
 }
+
+func TestRunCutNamesTheTestsThatNeverFinished(t *testing.T) {
+	event := func(action, name string) string {
+		return `{"Action":"` + action + `","Package":"p","Test":"` + name + `"}` + "\n"
+	}
+	const capped = "timed out after 1s"
+	for _, c := range []struct{ name, out, want string }{
+		{"a finished test is not named", event("run", "A") + event("pass", "A") + event("run", "B"), capped + " while running p.B"},
+		{"a parent is named by its unfinished subtest", event("run", "A") + event("run", "A/x"), capped + " while running p.A/x"},
+		{"a parent whose subtests ended is named", event("run", "A") + event("run", "A/x") + event("pass", "A/x"), capped + " while running p.A"},
+		{"a test waiting for its turn is not named", event("run", "A") + event("pause", "A") + event("run", "B"), capped + " while running p.B"},
+		{"the oldest come first, three at most", event("run", "A") + event("run", "B") + event("run", "C") + event("run", "D"), capped + " while running p.A, p.B, p.C and 1 more"},
+		{"every test finished", event("run", "A") + event("fail", "A"), capped},
+		{"another runner's report", "ok 1 - a\n", capped},
+	} {
+		err := runCut(nil, c.out, true, time.Second)
+		if !errors.Is(err, errSuiteTimedOut) || err.Error() != c.want {
+			t.Errorf("%s: err = %v, want %q", c.name, err, c.want)
+		}
+	}
+}

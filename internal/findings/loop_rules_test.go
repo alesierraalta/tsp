@@ -301,7 +301,7 @@ func refusedPytestRound(t *testing.T) string {
 func TestUntestedSourceHoldsTheLoopAtTheCheck(t *testing.T) {
 	d := repo(t)
 	put(t, d, "triple.go", "package sample\nfunc Triple(x int) int { return 3 * x }\n")
-	if out, code := recordSuite(t, d, ""); code != 1 || out != "no defect witnesses recorded\n" {
+	if out, code := recordSuite(t, d, ""); code != 1 || !savedWithoutWitness(out) {
 		t.Fatalf("record: %d %q", code, out)
 	}
 	a := next(t, d, 1)
@@ -371,6 +371,7 @@ func TestAForbiddenImportHoldsTheLoopAtTheArchProbe(t *testing.T) {
 // A gate that cannot measure is named as not measured, never as clean, and never holds the loop.
 func TestAGateThatCannotMeasureIsNamed(t *testing.T) {
 	d := repo(t)
+	put(t, d, ".tsp-arch.json", "{not json")
 	put(t, d, "value_test.go", "package sample\nimport \"testing\"\nfunc TestZero(t *testing.T) { if Value() != 0 { t.Fatal(\"no\") } }\n")
 	if out, code := recordSuite(t, d, ""); code != 1 {
 		t.Fatalf("record: %d %q", code, out)

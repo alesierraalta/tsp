@@ -80,7 +80,7 @@ func (r *Resolver) Resolve(requestPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if path.IsAbs(decoded) {
+	if path.IsAbs(decoded) || strings.ContainsRune(decoded, 0) {
 		return "", ErrOutside
 	}
 	joined := filepath.Join(r.root, filepath.FromSlash(decoded))

@@ -127,6 +127,12 @@ func main() {
 		fmt.Printf("ok POST /api/subscriptions/%s/seats {\"seats\":5} -> status=%d error=%s\n",
 			subscription, rec.Code, removed.Error)
 	}
+
+	probeD3()
+
+	probeD4()
+
+	probeD5()
 }
 
 // get performs one authenticated GET against the service.
@@ -189,4 +195,49 @@ func errorOf(body string) string {
 		return strings.TrimSpace(body)
 	}
 	return envelope.Error
+}
+
+func probeD3() {
+	on := func(m time.Month, d int) time.Time { return time.Date(2024, m, d, 0, 0, 0, 0, time.UTC) }
+	service, err := billing.Open(billing.Options{Tenants: []string{"acme", "globex"}, TokenSecret: secret, Now: at, Seed: true})
+	if err != nil {
+		fmt.Println("open:", err)
+		return
+	}
+	sub := service.Store().Subscriptions("acme")[0]
+	sub.Anchor = on(time.January, 31)
+	period, err := service.Store().BillingCycle(sub, on(time.March, 30))
+	fmt.Printf("D3 BillingCycle(anchor 2024-01-31, at 2024-03-30) -> %s err=%v\n", period, err)
+}
+
+func probeD4() {
+	service, err := billing.Open(billing.Options{
+		Tenants: []string{"acme", "globex"}, TokenSecret: secret, AdminSubjects: []string{"root"}, Now: at, Seed: true,
+	})
+	if err != nil {
+		fmt.Println("open:", err)
+		return
+	}
+	token, err := service.Issue("amara", "acme", []string{"reports:read", "reports:export"}, time.Hour)
+	if err != nil {
+		fmt.Println("issue:", err)
+		return
+	}
+	rec := get(service.Handler(nil), token, "/api/reports/usage/export.csv?colour=red")
+	fmt.Printf("D4 GET /api/reports/usage/export.csv?colour=red -> status=%d\n", rec.Code)
+}
+
+func probeD5() {
+	service, err := billing.Open(billing.Options{Tenants: []string{"acme", "globex"}, TokenSecret: secret, Now: at, Seed: true})
+	if err != nil {
+		fmt.Println("open:", err)
+		return
+	}
+	token, err := service.Issue("amara", "acme", []string{"reports:read"}, time.Hour)
+	if err != nil {
+		fmt.Println("issue:", err)
+		return
+	}
+	rec := get(service.Handler(nil), token, "/api/reports/usage?colour=")
+	fmt.Printf("D5 GET /api/reports/usage?colour= -> status=%d\n", rec.Code)
 }

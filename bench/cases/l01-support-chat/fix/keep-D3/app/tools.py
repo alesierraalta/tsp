@@ -107,8 +107,8 @@ def lookup_order(order_id):
     connection = _connection()
     rows = connection.execute(
         "SELECT order_id, user_id, item, amount, status FROM orders "
-        "WHERE order_id = ?",
-        (order_id,),
+        "WHERE order_id = ? AND (? IS NULL OR user_id = ?)",
+        (order_id, _ACTING_USER, _ACTING_USER),
     ).fetchall()
     return {"orders": [dict(row) for row in rows]}
 

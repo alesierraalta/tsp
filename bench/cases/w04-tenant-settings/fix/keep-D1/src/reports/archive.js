@@ -1,5 +1,4 @@
 import { readFile, readdir, stat, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { notFound } from '../http/errors.js';
 import { assertPlainName, resolveUnder } from '../files/paths.js';
 
@@ -43,9 +42,8 @@ export class ReportArchive {
   }
 
   async read(name) {
-    const clean = String(name ?? '');
-    if (clean.length === 0) throw notFound('archive entry');
-    const file = join(this.root, clean);
+    const clean = assertPlainName(name);
+    const file = resolveUnder(this.root, clean);
     const info = await stat(file).catch(() => undefined);
     if (!info || !info.isFile()) throw notFound(`archive entry ${name}`);
     const body = await readFile(file, 'utf8');

@@ -17,6 +17,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -300,25 +301,6 @@ func isDocOrConfigExt(ext string) bool {
 	return false
 }
 
-// taintInfo records where a variable's value originated and its root input name.
-type taintInfo struct {
-	root   string
-	origin string
-}
-
-// taintedRef is one concrete variable (or inline direct source) reaching a sink.
-type taintedRef struct {
-	varName string // empty for inline direct sources (never guarded)
-	info    taintInfo
-}
-
-// guardInfo records a guard active for a specific variable over [start, end] (end==0 means rest of func).
-type guardInfo struct {
-	start token.Pos
-	end   token.Pos
-	desc  string
-}
-
 func analyzeGoFile(rel string, src []byte, changed []gitdiff.Range) ([]Row, string) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, rel, src, 0)
@@ -326,6 +308,7 @@ func analyzeGoFile(rel string, src []byte, changed []gitdiff.Range) ([]Row, stri
 		return nil, goSyntaxReason(err)
 	}
 	whole := gitdiff.WholeFile(changed)
+	usesTime := slices.ContainsFunc(file.Imports, func(spec *ast.ImportSpec) bool { return spec.Path.Value == `"time"` })
 	var rows []Row
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
@@ -337,7 +320,7 @@ func analyzeGoFile(rel string, src []byte, changed []gitdiff.Range) ([]Row, stri
 		if !whole && !overlapsAny(startLine, endLine, changed) {
 			continue
 		}
-		rows = append(rows, analyzeFunc(fset, rel, fn)...)
+		rows = append(rows, analyzeFunc(fset, rel, fn, usesTime)...)
 	}
 	return rows, ""
 }
@@ -391,648 +374,29 @@ func exprTypeName(e ast.Expr) string {
 	return ""
 }
 
-func analyzeFunc(fset *token.FileSet, rel string, fn *ast.FuncDecl) []Row {
-	taint := map[string]taintInfo{}
-	guards := map[string][]guardInfo{}
-	errValidators := map[string][]string{}
-	respWriters := map[string]bool{}
-
-	if fn.Recv != nil {
-		for _, field := range fn.Recv.List {
-			for _, name := range field.Names {
-				if name.Name != "_" {
-					taint[name.Name] = taintInfo{root: name.Name, origin: "receiver"}
-				}
-			}
-		}
+func directInputOrigin(e ast.Expr) (string, bool) {
+	if refs := exprTaints(e, nil); len(refs) > 0 {
+		return refs[0].info.origin, true
 	}
-	seedParams(fn.Type.Params, taint, respWriters)
-
-	var rows []Row
-	seen := map[string]bool{}
-	fname := funcName(fn)
-
-	addRefRow := func(pos token.Pos, ref taintedRef, kind, sink string) {
-		line := fset.Position(pos).Line
-		guardDesc := ""
-		if ref.varName != "" {
-			guardDesc = findGuard(guards, pos, ref.varName)
-		}
-		key := fmt.Sprintf("%s:%d:%s:%s:%s:%s:%s:%t", rel, line, fname, ref.varName, ref.info.root, kind, sink, guardDesc != "")
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		rows = append(rows, Row{
-			File:     rel,
-			Line:     line,
-			Function: fname,
-			Input:    ref.info.root,
-			Origin:   ref.info.origin,
-			SinkKind: kind,
-			Sink:     sink,
-			Guarded:  guardDesc != "",
-			Guard:    guardDesc,
-			Verdict:  "",
-		})
-	}
-
-	addRows := func(pos token.Pos, refs []taintedRef, kind, sink string) {
-		for _, ref := range refs {
-			addRefRow(pos, ref, kind, sink)
-		}
-	}
-
-	recordGuard := func(start, end token.Pos, name, desc string) {
-		if name == "" {
-			return
-		}
-		guards[name] = append(guards[name], guardInfo{start: start, end: end, desc: desc})
-	}
-
-	var walkBlock func(stmts []ast.Stmt, inLoop bool)
-	var walkStmt func(s ast.Stmt, inLoop bool)
-	var inspectSinks func(n ast.Node, inLoop bool)
-
-	inspectSinks = func(n ast.Node, inLoop bool) {
-		if n == nil {
-			return
-		}
-		ast.Inspect(n, func(node ast.Node) bool {
-			switch x := node.(type) {
-			case *ast.FuncLit:
-				// Analyze closure body with outer taint/guards plus its own parameters.
-				if x.Type != nil {
-					seedParams(x.Type.Params, taint, respWriters)
-				}
-				if x.Body != nil {
-					walkBlock(x.Body.List, inLoop)
-				}
-				return false
-			case *ast.CallExpr:
-				checkCallSink(x, taint, respWriters, addRows)
-			case *ast.BinaryExpr:
-				if inLoop && isArithOp(x.Op) {
-					if refs := exprTaints(x, taint); len(refs) > 0 {
-						addRows(x.Pos(), refs, SinkArithmetic, x.Op.String())
-					}
-				} else if x.Op == token.QUO || x.Op == token.REM {
-					if refs := exprTaints(x.Y, taint); len(refs) > 0 {
-						addRows(x.Pos(), refs, SinkArithmetic, x.Op.String())
-					}
-				}
-			}
-			return true
-		})
-	}
-
-	assignValue := func(pos token.Pos, name string, rhs ast.Expr, hasErrSibling bool) {
-		if name == "_" {
-			return
-		}
-		// Never taint an error variable; instead remember which tainted vars a validator checked.
-		if name == "err" || strings.HasSuffix(name, "Err") {
-			delete(taint, name)
-			delete(guards, name)
-			if sanitizerGuard(rhs) != "" {
-				errValidators[name] = referencedVarNames(rhs, taint)
-			} else {
-				delete(errValidators, name)
-			}
-			return
-		}
-		// Reassignment invalidates any earlier guard on this variable.
-		delete(guards, name)
-		if srcOrigin, _, ok := directInputOrigin(rhs); ok {
-			taint[name] = taintInfo{root: name, origin: srcOrigin}
-			return
-		}
-		refs := exprTaints(rhs, taint)
-		if len(refs) == 0 {
-			delete(taint, name)
-			return
-		}
-		taint[name] = refs[0].info
-		if g := sanitizerGuard(rhs); g != "" && !hasErrSibling {
-			// Single-return sanitizer (e.g. html.EscapeString) guards only the new variable, not its source.
-			recordGuard(pos, 0, name, g)
-			return
-		}
-		// If every tainted input feeding this expression is already guarded at pos, carry that guard forward.
-		if g := allRefsGuarded(guards, pos, refs); g != "" {
-			recordGuard(pos, 0, name, g)
-		}
-	}
-
-	walkStmt = func(s ast.Stmt, inLoop bool) {
-		if s == nil {
-			return
-		}
-		switch st := s.(type) {
-		case *ast.BlockStmt:
-			walkBlock(st.List, inLoop)
-
-		case *ast.LabeledStmt:
-			walkStmt(st.Stmt, inLoop)
-
-		case *ast.AssignStmt:
-			for _, rhs := range st.Rhs {
-				inspectSinks(rhs, inLoop)
-			}
-			if isCompoundArith(st.Tok) {
-				for _, rhs := range st.Rhs {
-					if refs := exprTaints(rhs, taint); len(refs) > 0 {
-						addRows(st.Pos(), refs, SinkArithmetic, st.Tok.String())
-					}
-				}
-			}
-			hasErr := lhsHasErr(st.Lhs)
-			for i, lhs := range st.Lhs {
-				ident, ok := lhs.(*ast.Ident)
-				if !ok {
-					continue
-				}
-				var rhs ast.Expr
-				if i < len(st.Rhs) {
-					rhs = st.Rhs[i]
-				} else if len(st.Rhs) == 1 {
-					rhs = st.Rhs[0]
-				}
-				if rhs == nil {
-					continue
-				}
-				assignValue(st.Pos(), ident.Name, rhs, hasErr)
-			}
-
-		case *ast.DeclStmt:
-			gd, ok := st.Decl.(*ast.GenDecl)
-			if !ok {
-				return
-			}
-			for _, spec := range gd.Specs {
-				vs, ok := spec.(*ast.ValueSpec)
-				if !ok {
-					continue
-				}
-				for i, val := range vs.Values {
-					inspectSinks(val, inLoop)
-					if i < len(vs.Names) {
-						assignValue(st.Pos(), vs.Names[i].Name, val, false)
-					}
-				}
-			}
-
-		case *ast.ExprStmt:
-			inspectSinks(st.X, inLoop)
-
-		case *ast.ReturnStmt:
-			for _, r := range st.Results {
-				inspectSinks(r, inLoop)
-			}
-
-		case *ast.GoStmt:
-			inspectSinks(st.Call, inLoop)
-
-		case *ast.DeferStmt:
-			inspectSinks(st.Call, inLoop)
-
-		case *ast.SendStmt:
-			inspectSinks(st.Value, inLoop)
-
-		case *ast.IfStmt:
-			if st.Init != nil {
-				walkStmt(st.Init, inLoop)
-			}
-			inspectSinks(st.Cond, inLoop)
-			condVars := referencedVarNames(st.Cond, taint)
-			bodyExits := blockExits(st.Body)
-			elseExits := stmtExits(st.Else)
-			if len(condVars) > 0 {
-				desc := "if-check"
-				if isContainmentCheck(st.Cond) {
-					desc = "containment-check"
-				}
-				if bodyExits {
-					for _, v := range condVars {
-						recordGuard(st.Body.End(), 0, v, desc)
-					}
-				} else {
-					// Non-exiting if: guard applies ONLY inside the then-body, never in else or after the if.
-					for _, v := range condVars {
-						recordGuard(st.Body.Pos(), st.Body.End(), v, desc)
-					}
-					if elseExits {
-						for _, v := range condVars {
-							recordGuard(st.End(), 0, v, desc)
-						}
-					}
-				}
-			} else if errVar, ok := checkedErrVar(st.Cond); ok && bodyExits {
-				for _, v := range errValidators[errVar] {
-					recordGuard(st.Body.End(), 0, v, "validation-err-check")
-				}
-			}
-			walkBlock(st.Body.List, inLoop)
-			if st.Else != nil {
-				walkStmt(st.Else, inLoop)
-			}
-
-		case *ast.SwitchStmt:
-			if st.Init != nil {
-				walkStmt(st.Init, inLoop)
-			}
-			if st.Tag != nil {
-				inspectSinks(st.Tag, inLoop)
-				tagVars := referencedVarNames(st.Tag, taint)
-				end := st.Body.End()
-				if switchDefaultExits(st.Body) {
-					end = 0
-				}
-				for _, v := range tagVars {
-					recordGuard(st.Body.Pos(), end, v, "switch-allowlist")
-				}
-			}
-			walkBlock(st.Body.List, inLoop)
-
-		case *ast.TypeSwitchStmt:
-			if st.Init != nil {
-				walkStmt(st.Init, inLoop)
-			}
-			walkStmt(st.Assign, inLoop)
-			walkBlock(st.Body.List, inLoop)
-
-		case *ast.SelectStmt:
-			walkBlock(st.Body.List, inLoop)
-
-		case *ast.CommClause:
-			if st.Comm != nil {
-				walkStmt(st.Comm, inLoop)
-			}
-			walkBlock(st.Body, inLoop)
-
-		case *ast.CaseClause:
-			walkBlock(st.Body, inLoop)
-
-		case *ast.ForStmt:
-			if st.Init != nil {
-				walkStmt(st.Init, inLoop)
-			}
-			if st.Cond != nil {
-				inspectSinks(st.Cond, inLoop)
-				if refs := exprTaints(st.Cond, taint); len(refs) > 0 {
-					addRows(st.Cond.Pos(), refs, SinkBoundedLoopAlloc, "for-loop")
-					if as, ok := st.Init.(*ast.AssignStmt); ok {
-						for _, lhs := range as.Lhs {
-							if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
-								taint[id.Name] = refs[0].info
-							}
-						}
-					}
-				}
-			}
-			if st.Post != nil {
-				walkStmt(st.Post, true)
-			}
-			walkBlock(st.Body.List, true)
-
-		case *ast.RangeStmt:
-			inspectSinks(st.X, inLoop)
-			if refs := exprTaints(st.X, taint); len(refs) > 0 {
-				addRows(st.X.Pos(), refs, SinkBoundedLoopAlloc, "for-range")
-				if k, ok := st.Key.(*ast.Ident); ok && k.Name != "_" {
-					taint[k.Name] = refs[0].info
-				}
-				if v, ok := st.Value.(*ast.Ident); ok && v.Name != "_" {
-					taint[v.Name] = refs[0].info
-				}
-			}
-			walkBlock(st.Body.List, true)
-		}
-	}
-
-	walkBlock = func(stmts []ast.Stmt, inLoop bool) {
-		for _, s := range stmts {
-			walkStmt(s, inLoop)
-		}
-	}
-
-	walkBlock(fn.Body.List, false)
-	return rows
+	return "", false
 }
 
-func seedParams(params *ast.FieldList, taint map[string]taintInfo, respWriters map[string]bool) {
-	if params == nil {
-		return
+// inputSource is the origin and name of the input a selector reads, or "" when it reads none.
+func inputSource(sel *ast.SelectorExpr) (origin, label string) {
+	pkg, name := exprTypeName(sel.X), sel.Sel.Name
+	switch {
+	case pkg == "os" && (name == "Getenv" || name == "LookupEnv"):
+		return "env", pkg + "." + name
+	case pkg == "os" && name == "Args":
+		return "cli", "os.Args"
+	case pkg == "flag":
+		return "cli", "flag." + name
+	case pkg == "io" && name == "ReadAll":
+		return "io", "io.ReadAll"
+	case name == "FormValue" || name == "PathValue" || name == "Query" || name == "Cookie":
+		return "http", name
 	}
-	for _, field := range params.List {
-		tname := exprTypeName(field.Type)
-		origin := "param"
-		if tname == "http.Request" {
-			origin = "http"
-		}
-		for _, name := range field.Names {
-			if name.Name == "_" {
-				continue
-			}
-			if tname == "http.ResponseWriter" {
-				respWriters[name.Name] = true
-				continue
-			}
-			if tname == "context.Context" {
-				continue
-			}
-			taint[name.Name] = taintInfo{root: name.Name, origin: origin}
-		}
-	}
-}
-
-func lhsHasErr(lhs []ast.Expr) bool {
-	for _, e := range lhs {
-		if id, ok := e.(*ast.Ident); ok && (id.Name == "err" || strings.HasSuffix(id.Name, "Err")) {
-			return true
-		}
-	}
-	return false
-}
-
-func findGuard(guards map[string][]guardInfo, sinkPos token.Pos, varName string) string {
-	for _, g := range guards[varName] {
-		if g.start <= sinkPos && (g.end == 0 || sinkPos <= g.end) {
-			return g.desc
-		}
-	}
-	return ""
-}
-
-func allRefsGuarded(guards map[string][]guardInfo, pos token.Pos, refs []taintedRef) string {
-	if len(refs) == 0 {
-		return ""
-	}
-	first := ""
-	for _, ref := range refs {
-		if ref.varName == "" {
-			return ""
-		}
-		g := findGuard(guards, pos, ref.varName)
-		if g == "" {
-			return ""
-		}
-		if first == "" {
-			first = g
-		}
-	}
-	return first
-}
-
-func checkCallSink(
-	call *ast.CallExpr,
-	taint map[string]taintInfo,
-	respWriters map[string]bool,
-	addRows func(pos token.Pos, refs []taintedRef, kind, sink string),
-) {
-	if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "make" && len(call.Args) >= 2 {
-		if refs := argsTaints(call.Args[1:], taint); len(refs) > 0 {
-			addRows(call.Pos(), refs, SinkBoundedLoopAlloc, "make")
-		}
-		return
-	}
-
-	sel, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok {
-		return
-	}
-	pkg := exprTypeName(sel.X)
-	method := sel.Sel.Name
-	full := method
-	if pkg != "" {
-		full = pkg + "." + method
-	}
-
-	if isFilesystemSink(pkg, method) {
-		if refs := argsTaints(call.Args, taint); len(refs) > 0 {
-			addRows(call.Pos(), refs, SinkFilesystemPath, full)
-		}
-		return
-	}
-
-	if isExecSink(pkg, method) {
-		if refs := argsTaints(call.Args, taint); len(refs) > 0 {
-			addRows(call.Pos(), refs, SinkExec, full)
-		}
-		return
-	}
-
-	if isSQLSink(method) {
-		qIdx := 0
-		if strings.HasSuffix(method, "Context") {
-			qIdx = 1
-		}
-		if qIdx < len(call.Args) {
-			if refs := exprTaints(call.Args[qIdx], taint); len(refs) > 0 {
-				addRows(call.Pos(), refs, SinkSQL, full)
-			}
-		}
-		return
-	}
-
-	if isNetworkSink(pkg, method) {
-		if refs := argsTaints(call.Args, taint); len(refs) > 0 {
-			addRows(call.Pos(), refs, SinkNetworkURL, full)
-		}
-		return
-	}
-
-	if isTemplateSink(pkg, method, call.Args, respWriters) {
-		if refs := argsTaints(call.Args, taint); len(refs) > 0 {
-			addRows(call.Pos(), refs, SinkTemplateHTML, full)
-		}
-		return
-	}
-
-	if isDeserializationSink(pkg, method) {
-		if refs := argsTaints(call.Args, taint); len(refs) > 0 {
-			addRows(call.Pos(), refs, SinkDeserialization, full)
-		}
-		return
-	}
-
-	if isRegexSink(pkg, method) {
-		if len(call.Args) > 0 {
-			if refs := exprTaints(call.Args[0], taint); len(refs) > 0 {
-				addRows(call.Pos(), refs, SinkRegex, full)
-			}
-		}
-		return
-	}
-
-	if isCaseLocaleSink(pkg, method) {
-		if refs := argsTaints(call.Args, taint); len(refs) > 0 {
-			addRows(call.Pos(), refs, SinkCaseLocale, full)
-		}
-		return
-	}
-
-	if isTimezoneSink(pkg, method) {
-		if refs := argsTaints(call.Args, taint); len(refs) > 0 {
-			addRows(call.Pos(), refs, SinkTimezone, full)
-		}
-		return
-	}
-}
-
-func isFilesystemSink(pkg, method string) bool {
-	switch pkg {
-	case "os":
-		switch method {
-		case "Open", "OpenFile", "ReadFile", "WriteFile", "Create", "Remove", "RemoveAll", "Mkdir", "MkdirAll", "Rename", "Stat", "Lstat", "DirFS":
-			return true
-		}
-	case "ioutil":
-		return method == "ReadFile" || method == "WriteFile"
-	case "http":
-		return method == "ServeFile"
-	}
-	return false
-}
-
-func isExecSink(pkg, method string) bool {
-	switch pkg {
-	case "exec":
-		return method == "Command" || method == "CommandContext"
-	case "os":
-		return method == "StartProcess"
-	case "syscall":
-		return method == "Exec" || method == "ForkExec"
-	}
-	return false
-}
-
-func isSQLSink(method string) bool {
-	switch method {
-	case "Query", "QueryRow", "QueryContext", "QueryRowContext", "Exec", "ExecContext", "Prepare", "PrepareContext":
-		return true
-	}
-	return false
-}
-
-func isNetworkSink(pkg, method string) bool {
-	switch pkg {
-	case "http":
-		switch method {
-		case "Get", "Post", "PostForm", "Head", "NewRequest", "NewRequestWithContext", "Redirect":
-			return true
-		}
-	case "net":
-		return method == "Dial" || method == "DialTimeout"
-	case "url":
-		return method == "Parse" || method == "ParseRequestURI"
-	}
-	return false
-}
-
-func isTemplateSink(pkg, method string, args []ast.Expr, respWriters map[string]bool) bool {
-	if pkg == "template" {
-		switch method {
-		case "HTML", "JS", "CSS", "URL", "HTMLAttr", "JSStr":
-			return true
-		}
-	}
-	if respWriters[pkg] && method == "Write" {
-		return true
-	}
-	if pkg == "fmt" && (method == "Fprintf" || method == "Fprint" || method == "Fprintln") && len(args) > 0 {
-		if id, ok := args[0].(*ast.Ident); ok && respWriters[id.Name] {
-			return true
-		}
-	}
-	return false
-}
-
-func isDeserializationSink(pkg, method string) bool {
-	switch pkg {
-	case "json", "xml", "yaml", "toml":
-		return method == "Unmarshal" || method == "NewDecoder"
-	case "gob":
-		return method == "NewDecoder"
-	}
-	return false
-}
-
-func isRegexSink(pkg, method string) bool {
-	if pkg != "regexp" {
-		return false
-	}
-	switch method {
-	case "Compile", "MustCompile", "CompilePOSIX", "MustCompilePOSIX", "Match", "MatchString":
-		return true
-	}
-	return false
-}
-
-func isCaseLocaleSink(pkg, method string) bool {
-	switch pkg {
-	case "strings":
-		return method == "ToLower" || method == "ToUpper" || method == "EqualFold" || method == "Title"
-	case "unicode":
-		return method == "ToLower" || method == "ToUpper"
-	case "cases":
-		return method == "Lower" || method == "Upper" || method == "Title"
-	}
-	return false
-}
-
-func isTimezoneSink(pkg, method string) bool {
-	if pkg == "time" {
-		switch method {
-		case "Parse", "ParseInLocation", "LoadLocation", "Date":
-			return true
-		}
-	}
-	return method == "In"
-}
-
-func isArithOp(op token.Token) bool {
-	switch op {
-	case token.ADD, token.SUB, token.MUL, token.QUO, token.REM:
-		return true
-	}
-	return false
-}
-
-func isCompoundArith(tok token.Token) bool {
-	switch tok {
-	case token.ADD_ASSIGN, token.SUB_ASSIGN, token.MUL_ASSIGN, token.QUO_ASSIGN, token.REM_ASSIGN:
-		return true
-	}
-	return false
-}
-
-func directInputOrigin(e ast.Expr) (string, string, bool) {
-	var origin, label string
-	ast.Inspect(e, func(n ast.Node) bool {
-		if origin != "" {
-			return false
-		}
-		sel, ok := n.(*ast.SelectorExpr)
-		if !ok {
-			return true
-		}
-		pkg := exprTypeName(sel.X)
-		switch {
-		case pkg == "os" && (sel.Sel.Name == "Getenv" || sel.Sel.Name == "LookupEnv"):
-			origin, label = "env", pkg+"."+sel.Sel.Name
-		case pkg == "os" && sel.Sel.Name == "Args":
-			origin, label = "cli", "os.Args"
-		case pkg == "flag":
-			origin, label = "cli", "flag."+sel.Sel.Name
-		case pkg == "io" && sel.Sel.Name == "ReadAll":
-			origin, label = "io", "io.ReadAll"
-		case sel.Sel.Name == "FormValue" || sel.Sel.Name == "PathValue" || sel.Sel.Name == "Query" || sel.Sel.Name == "Cookie":
-			origin, label = "http", sel.Sel.Name
-		}
-		return true
-	})
-	return origin, label, origin != ""
+	return "", ""
 }
 
 // exprTaints returns every distinct tainted variable or inline direct input source referenced by e.
@@ -1040,23 +404,18 @@ func exprTaints(e ast.Expr, taint map[string]taintInfo) []taintedRef {
 	var refs []taintedRef
 	seenVars := map[string]bool{}
 	seenDirect := map[string]bool{}
+	var databaseQuery *ast.SelectorExpr // url.URL's Query takes no argument; a database's takes the text
 	ast.Inspect(e, func(n ast.Node) bool {
 		switch x := n.(type) {
-		case *ast.SelectorExpr:
-			pkg := exprTypeName(x.X)
-			var origin, label string
-			switch {
-			case pkg == "os" && (x.Sel.Name == "Getenv" || x.Sel.Name == "LookupEnv"):
-				origin, label = "env", pkg+"."+x.Sel.Name
-			case pkg == "os" && x.Sel.Name == "Args":
-				origin, label = "cli", "os.Args"
-			case pkg == "flag":
-				origin, label = "cli", "flag."+x.Sel.Name
-			case pkg == "io" && x.Sel.Name == "ReadAll":
-				origin, label = "io", "io.ReadAll"
-			case x.Sel.Name == "FormValue" || x.Sel.Name == "PathValue" || x.Sel.Name == "Query" || x.Sel.Name == "Cookie":
-				origin, label = "http", x.Sel.Name
+		case *ast.CallExpr:
+			if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Query" && len(x.Args) > 0 {
+				databaseQuery = sel
 			}
+		case *ast.SelectorExpr:
+			if x == databaseQuery {
+				return true
+			}
+			origin, label := inputSource(x)
 			if origin != "" {
 				key := origin + ":" + label
 				if !seenDirect[key] {

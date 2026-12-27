@@ -10,7 +10,7 @@ function formatCell(column, value, currency) {
 
 function renderLinkCell(column, value, currency) {
   const label = column.label ?? formatCell(column, value, currency) ?? '';
-  const href = escapeText(value ?? '');
+  const href = escapeAttr(escapeUrl(value));
   return `<td class="link"><a href="${href}">${escapeText(label)}</a></td>`;
 }
 

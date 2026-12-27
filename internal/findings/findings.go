@@ -245,6 +245,21 @@ func sameWitness(f Finding, file, fingerprint string) bool {
 	return f.Fingerprint != "" && fingerprint != "" && f.Fingerprint == fingerprint
 }
 
+// noneFailed says which tests did not fail at base, and never speaks for the ones that were not judged.
+func noneFailed(uncollected []bench.Uncollected, newCode []string, base string) string {
+	var unjudged []string
+	for _, u := range uncollected {
+		unjudged = append(unjudged, u.File)
+	}
+	for _, dir := range newCode {
+		unjudged = append(unjudged, dir+" (new code)")
+	}
+	if len(unjudged) == 0 {
+		return fmt.Sprintf("no new or changed test fails because of the code at %.7s", base)
+	}
+	return fmt.Sprintf("no judged test fails because of the code at %.7s; not judged as red or green: %s", base, strings.Join(unjudged, ", "))
+}
+
 func uncollectedLines(in []bench.Uncollected) []string {
 	out := make([]string, 0, len(in))
 	for _, u := range in {
@@ -270,194 +285,14 @@ func suiteKey(suite string) string {
 
 func sameSuite(a, b string) bool { return suiteKey(a) == suiteKey(b) }
 
-// Record records or refreshes precisely the witnesses RedCheck found.
-func Record(dir, suite, since string, timeout time.Duration) (string, int) {
-	return RecordClass(dir, suite, since, "", timeout)
-}
-
-// RecordClass is Record with the defect class the caller declares for the witnesses this round pins. The class is
-// remembered for the repository, never stored on a finding: it is knowledge about the repository, not evidence about
-// a branch. An empty class declares nothing and writes no memory.
-func RecordClass(dir, suite, since, class string, timeout time.Duration) (text string, code int) {
-	// Only a known family is a closed value; a refused class is the caller's own text and stays out.
-	recorded := telemetry.Finding{Action: "record"}
-	defer func() { noteFinding(recorded) }()
-	if class != "" && !knownClass(class) {
-		return failure(unknownClass(class))
+// passedOverAFix reports a round opened over changed source whose new tests were all judged and all passed: only
+// then does finding no witness say anything about the fix.
+func passedOverAFix(top string, l *Loop, rep bench.RedCheckReport) bool {
+	if !open(l) || l.Pending == "" || len(rep.Red) > 0 || len(rep.PinsNothing) == 0 || len(rep.Ignored.Files) > 0 {
+		return false
 	}
-	recorded.Class = class
-	r, path, top, e := load(dir)
-	if e != nil {
-		return failure(e)
-	}
-	if suite != "" && !bench.SupportsPerTest(suite) {
-		return failure(unsupportedRunner)
-	}
-	if dirty, e := dirtyTree(top); e != nil {
-		return failure(e)
-	} else if dirty {
-		return "tsp findings: " + errDirtyRecord.Error() + "\n", 3
-	}
-	// The commit is pinned before judging: a round whose base moved mid-run would compare a fix against code it
-	// never saw, and the gates over the loop's whole change would then read the change as already reviewed.
-	start, e := git(top, "rev-parse", "HEAD")
-	if e != nil {
-		return failure(e)
-	}
-	var fresh bool
-	r.Loop, fresh = alive(top, r.Loop)
-	if !fresh || (r.Loop != nil && r.Loop.Closed && !endedOn(r.Loop, start)) {
-		r.Loop = nil
-	}
-	base := roundBase(r.Loop, start)
-	if since != "" {
-		// The base is the commit --since names, as an id: the round stored is compared with it again on every record.
-		commit, e := git(top, "rev-parse", "--verify", since+"^{commit}")
-		if e != nil {
-			return failure(fmt.Errorf("--since %s is not a commit: %v", since, e))
-		}
-		base = commit
-		if _, e := git(top, "merge-base", "--is-ancestor", base, start); e != nil {
-			return failure(fmt.Errorf("--since %s is not an ancestor of HEAD", since))
-		}
-		if count, e := git(top, "rev-list", "--count", base+".."+start); e == nil && count == "0" {
-			return failure(fmt.Errorf("--since %s has no commits before HEAD", since))
-		}
-		if open(r.Loop) {
-			if openBase := roundBase(r.Loop, start); commit != openBase {
-				return failure(fmt.Errorf("--since %s is not the base of the open TSP round %s: record without --since", since, openBase))
-			}
-		}
-	} else if r.Loop == nil || len(r.Loop.Rounds) == 0 {
-		// The round is the change its commit made: a new loop judges that commit against its parent, and a later
-		// round judges the commits after the one it ended on. Several commits at once would hide all but one.
-		if parent, e := git(top, "rev-parse", "--verify", base+"^"); e == nil && parent != base {
-			base = parent
-		}
-	}
-	rep, e := bench.RedCheckAt(top, suite, base, timeout)
-	if e != nil {
-		return failure(e)
-	}
-	recorded.Count = telemetry.Count(len(rep.Red))
-	if rep.Suite == "" {
-		rep.Suite = suite
-	}
-	if rep.Suite != "" && !bench.SupportsPerTest(rep.Suite) {
-		return failure(unsupportedRunner)
-	}
-	var diagnostics strings.Builder
-	if !fresh {
-		diagnostics.WriteString("a new TSP loop starts: the recorded commits of the one that was open are gone from this repository\n")
-	}
-	for _, file := range rep.Uncollected {
-		fmt.Fprintf(&diagnostics, "could not collect: %s (%s)\n", file.File, file.Reason)
-	}
-	// Even a round that pins nothing is booked: the loop converges on a round that attacked the current code
-	// and found nothing, so that round has to be on record.
-	if dirty, e := dirtyTree(top); e != nil {
-		return failure(e)
-	} else if dirty {
-		return failure(errors.New("the working tree changed while the TSP loop judged the round: record it again"))
-	}
-	if judgedCommitHook != nil {
-		judgedCommitHook(top)
-	}
-	commit, e := git(top, "rev-parse", "HEAD")
-	if e != nil {
-		return failure(e)
-	}
-	if commit != start {
-		return failure(errors.New("the commit changed while the TSP loop judged the round: record it again"))
-	}
-	unlock, e := lockRegistry(path)
-	if e != nil {
-		return failure(e)
-	}
-	defer unlock()
-	r, _, _, e = load(dir)
-	if e != nil {
-		return failure(e)
-	}
-	var stillAlive bool
-	r.Loop, stillAlive = alive(top, r.Loop)
-	if !stillAlive || (r.Loop != nil && r.Loop.Closed && !endedOn(r.Loop, start)) {
-		r.Loop = nil
-	}
-	if open(r.Loop) && roundBase(r.Loop, start) != base {
-		return failure(errors.New("the TSP loop moved while this round was judged: record it again"))
-	}
-	var out, skipped, unjudged strings.Builder
-	created := []string{}
-	witnesses := []classWitness{}
-	unplaceable := []string{}
-	for _, name := range rep.Red {
-		file, fingerprint, promise := locate(top, name, rep.TestFiles)
-		// A witness the tree cannot place is not recorded: a finding with no file reads as debt no review can
-		// settle. It is named on an unjudged line of the round's output instead of refusing the round, so one
-		// unplaceable name — a suite node reports but no test body holds, a name a helper built at runtime —
-		// never hides the witnesses around it. The round is still refused when no witness can be placed at all.
-		if file == "" {
-			unplaceable = append(unplaceable, name)
-			continue
-		}
-		if ignored(top, file) {
-			fmt.Fprintf(&skipped, "skipped %s %s: witness under a git-ignored path\n", file, name)
-			continue
-		}
-		index := -1
-		for i := range r.Findings {
-			if r.Findings[i].Test == name && sameSuite(r.Findings[i].Suite, rep.Suite) && sameWitness(r.Findings[i], file, fingerprint) {
-				index = i
-				break
-			}
-		}
-		if index < 0 {
-			r.Findings = append(r.Findings, Finding{ID: fmt.Sprintf("F%d", r.NextID), Test: name})
-			r.NextID++
-			index = len(r.Findings) - 1
-			created = append(created, r.Findings[index].ID)
-			witnesses = append(witnesses, classWitness{test: name, file: file})
-		}
-		f := &r.Findings[index]
-		// The newest command is the one the loop runs: re-recording a suite with other iterations refreshes it.
-		f.Suite = rep.Suite
-		f.File, f.Fingerprint, f.Promise, f.Commit, f.Time = file, fingerprint, promise, commit, time.Now().UTC()
-		fmt.Fprintf(&out, "%s recorded %s %s\n", f.ID, f.File, f.Test)
-	}
-	for _, name := range unplaceable {
-		fmt.Fprintf(&unjudged, "unjudged %s: no test of that name is in %s\n", name, top)
-	}
-	// No witness could be placed: the round is refused before anything is saved, and the first unplaceable
-	// name says why, as before.
-	if out.Len() == 0 && len(unplaceable) > 0 {
-		return failure(fmt.Errorf("cannot judge %s: no test of that name is in %s, so the round would pin a witness no review could read", unplaceable[0], top))
-	}
-	if endedOn(r.Loop, start) {
-		r.Loop.Closed = false
-	}
-	prevRounds := 0
-	if open(r.Loop) {
-		prevRounds = len(r.Loop.Rounds)
-	}
-	r.Loop = advance(r.Loop, base, start, rep.Suite, created, uncollectedLines(rep.Uncollected))
-	recordCoverage(top, r.Branch, start, base, prevRounds, since != "", r.Loop)
-	if e = save(r, path); e != nil {
-		return failure(e)
-	}
-	if class != "" && len(witnesses) > 0 {
-		if e := rememberClass(top, class, witnesses); e != nil {
-			return failure(fmt.Errorf("the round is recorded but its defect class could not be remembered: %w", e))
-		}
-	}
-	if len(rep.Red) == 0 {
-		return diagnostics.String() + "no defect witnesses recorded\n", 1
-	}
-	// Reaching here with nothing recorded means every witness the run found lives where git cannot version it.
-	if out.Len() == 0 {
-		return diagnostics.String() + skipped.String() + "nothing recorded: every witness lives under a path git ignores\n", 1
-	}
-	return diagnostics.String() + skipped.String() + unjudged.String() + out.String(), 0
+	changed, err := changedSource(top, l.Rounds[len(l.Rounds)-1].End, l.Pending)
+	return err == nil && len(changed) > 0
 }
 
 // HasRound reports whether a TSP round is on record for the current branch: a round that pinned nothing counts,
@@ -527,7 +362,12 @@ func Check(dir string, timeout time.Duration) (string, int) {
 	if j.summary == "" {
 		return fmt.Sprintf("no findings recorded on %s\n", j.branch), 0
 	}
-	return j.summary + "\n" + j.lines, j.code
+	out := j.summary + "\n" + j.lines
+	planNotes, _ := followPlan(j.top, j.records)
+	for _, note := range planNotes {
+		out += note + "\n"
+	}
+	return out, j.code
 }
 
 // judged is one review of every recorded finding, as it was saved.
@@ -537,6 +377,8 @@ type judged struct {
 	lines    string // one line per finding
 	code     int    // check's exit code
 	findings int    // how many findings the review read
+	top      string
+	records  []Finding
 }
 
 // suiteRun is one run of a suite: each test's outcome, whether the run could be judged at all, and the cause a run
@@ -636,12 +478,15 @@ func reviewAll(dir string, timeout time.Duration, extra []string, amend func(lat
 	if e != nil {
 		return judged{}, e
 	}
-	keepComputed(latest, r.Findings, original)
+	if !keepComputed(latest, r.Findings, original) {
+		return judged{}, errFindingChanged
+	}
 	removed := dropWitnesses(latest, p.dropped)
 	r = latest
 	p.announceDropped(removed)
 	r.Review++
-	j := judged{branch: r.Branch, summary: p.summary(r), lines: p.lines.String(), code: p.exitCode(), findings: len(r.Findings)}
+	j := judged{branch: r.Branch, summary: p.summary(r), lines: p.lines.String(), code: p.exitCode(), findings: len(r.Findings),
+		top: top, records: r.Findings}
 	if amend != nil {
 		if e = amend(r, p.runs, j); e != nil {
 			return judged{}, e
@@ -867,17 +712,25 @@ func unjudgedStatus(result suiteRun, file string, ran bool) string {
 	return ""
 }
 
-// keepComputed writes the computed review into the registry saved under the lock, for every finding nobody changed
-// meanwhile.
-func keepComputed(latest *registry, computed, original []Finding) {
+var errFindingChanged = errors.New("a finding changed while it was judged: run it again")
+
+// keepComputed writes the computed review into the registry saved under the lock, and reports false when a finding
+// changed meanwhile into something else: its computed result cannot be saved, so it must not be answered either.
+func keepComputed(latest *registry, computed, original []Finding) bool {
 	for i := range latest.Findings {
 		for j, c := range computed {
-			if latest.Findings[i].ID == c.ID && reflect.DeepEqual(latest.Findings[i], original[j]) {
-				latest.Findings[i] = c
-				break
+			if latest.Findings[i].ID != c.ID {
+				continue
 			}
+			if reflect.DeepEqual(latest.Findings[i], original[j]) {
+				latest.Findings[i] = c
+			} else if !reflect.DeepEqual(latest.Findings[i], c) {
+				return false
+			}
+			break
 		}
 	}
+	return true
 }
 
 // dropWitnesses removes from the registry every dropped witness it still holds, and returns what it really lost.

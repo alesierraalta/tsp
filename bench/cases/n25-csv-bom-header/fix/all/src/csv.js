@@ -5,11 +5,7 @@ export function parseCsv(text) {
     .filter((line) => line.length > 0)
     .map((line) => {
       const values = splitFields(line);
-      const row = {};
-      for (let column = 0; column < headers.length; column += 1) {
-        row[headers[column]] = values[column] ?? '';
-      }
-      return row;
+      return Object.fromEntries(headers.map((header, column) => [header, values[column] ?? '']));
     });
 }
 

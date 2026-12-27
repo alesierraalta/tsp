@@ -25,7 +25,7 @@ func changedTests(ws string) []string {
 			continue
 		}
 		path := strings.Trim(line[3:], `"`)
-		if isTestFile(path) {
+		if isTestFileIn(ws, path) {
 			tests = append(tests, path)
 		}
 	}

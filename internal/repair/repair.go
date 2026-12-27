@@ -5,13 +5,16 @@
 package repair
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 
 	"github.com/alesierraalta/tsp/internal/doctor"
+	"github.com/alesierraalta/tsp/internal/manifest"
 	"github.com/alesierraalta/tsp/internal/sync"
 )
 
@@ -35,8 +38,10 @@ type Report struct {
 	Sync            sync.Report
 	// PiSync carries the re-sync of the opt-in Pi host, present only when its extension needed
 	// repair; the Claude host is the Sync above.
-	PiSync    *sync.Report
-	Remaining []string
+	PiSync *sync.Report
+	// MadeReadable names the Pi extension files nobody could read. A dry run lists them and changes no mode.
+	MadeReadable []string
+	Remaining    []string
 
 	completed bool // the post-repair inspection ran; Remaining is final
 }
@@ -59,32 +64,49 @@ func (r Report) String() string {
 	for _, p := range r.Problems {
 		fmt.Fprintf(&b, "%s  %s\n", prefix, p)
 	}
-	if r.SettingsChanged || len(r.RemovedHooks) > 0 {
-		path := filepath.Join(r.ConfigDir, "settings.json")
-		if r.DryRun {
-			fmt.Fprintf(&b, "%sStop gate would be rewired in %s\n", prefix, path)
-		} else {
-			fmt.Fprintf(&b, "%sStop gate rewired in %s\n", prefix, path)
-		}
-	}
-	for _, h := range r.RemovedHooks {
-		fmt.Fprintf(&b, "%sremoved previous gate hook: %s\n", prefix, h)
-	}
+	r.writeLocalChanges(&b, prefix)
 	b.WriteString(r.Sync.String())
 	if r.PiSync != nil {
 		b.WriteString(r.PiSync.String())
 	}
+	r.writeRemaining(&b)
+	return b.String()
+}
+
+// writeLocalChanges names what repair itself changed, apart from what the two syncs report.
+func (r Report) writeLocalChanges(b *strings.Builder, prefix string) {
+	if r.SettingsChanged || len(r.RemovedHooks) > 0 {
+		path := filepath.Join(r.ConfigDir, "settings.json")
+		if r.DryRun {
+			fmt.Fprintf(b, "%sStop gate would be rewired in %s\n", prefix, path)
+		} else {
+			fmt.Fprintf(b, "%sStop gate rewired in %s\n", prefix, path)
+		}
+	}
+	for _, h := range r.RemovedHooks {
+		fmt.Fprintf(b, "%sremoved previous gate hook: %s\n", prefix, h)
+	}
+	for _, path := range r.MadeReadable {
+		if r.DryRun {
+			fmt.Fprintf(b, "%s%s would be made readable; its content is compared only then\n", prefix, path)
+		} else {
+			fmt.Fprintf(b, "%s made readable\n", path)
+		}
+	}
+}
+
+// writeRemaining closes a real run with what the post-repair inspection still sees.
+func (r Report) writeRemaining(b *strings.Builder) {
 	if r.completed && !r.DryRun {
 		if len(r.Remaining) == 0 {
-			fmt.Fprintf(&b, "after repair: healthy\n")
+			fmt.Fprintf(b, "after repair: healthy\n")
 		} else {
-			fmt.Fprintf(&b, "after repair: %d problem(s) remain:\n", len(r.Remaining))
+			fmt.Fprintf(b, "after repair: %d problem(s) remain:\n", len(r.Remaining))
 			for _, p := range r.Remaining {
-				fmt.Fprintf(&b, "  %s\n", p)
+				fmt.Fprintf(b, "  %s\n", p)
 			}
 		}
 	}
-	return b.String()
 }
 
 // Run inspects opts.ConfigDir with the doctor, re-wires the Stop hook when it is missing or
@@ -131,17 +153,7 @@ func Run(opts Options) (Report, error) {
 	}
 
 	if len(piOwed) > 0 {
-		// The planner reads a destination before it decides, so a copy nobody can read fails the
-		// whole host plan. Repair is the explicit fixer: make it readable first, so the plan can
-		// back up what is there and replace it.
-		if piBefore.ExtensionState == doctor.ExtensionUnreadable {
-			if err := os.Chmod(piBefore.ExtensionPath, 0o644); err != nil {
-				return report, fmt.Errorf("make %s readable: %w", piBefore.ExtensionPath, err)
-			}
-		}
-		piReport, err := sync.SyncHosts([]sync.Host{sync.PiHost(home)}, binPath, sync.Options{DryRun: opts.DryRun, Force: opts.Force})
-		report.PiSync = &piReport
-		if err != nil {
+		if err := repairPi(&report, home, binPath, piBefore.ExtensionPath, opts); err != nil {
 			return report, err
 		}
 	}
@@ -153,6 +165,28 @@ func Run(opts Options) (Report, error) {
 		report.completed = true
 	}
 	return report, nil
+}
+
+// repairPi re-syncs the Pi host. The planner reads a destination before it decides, so a copy nobody can read
+// fails the whole host plan. Repair is the explicit fixer: it makes the file readable first, so the plan can back
+// up what is there and replace it.
+func repairPi(report *Report, home, binPath, entry string, opts Options) error {
+	locked, err := unreadableExtensionFiles(entry)
+	if err != nil {
+		return err
+	}
+	report.MadeReadable = locked
+	if opts.DryRun && len(locked) > 0 {
+		return nil
+	}
+	for _, path := range locked {
+		if err := os.Chmod(path, 0o644); err != nil {
+			return fmt.Errorf("make %s readable: %w", path, err)
+		}
+	}
+	piReport, err := sync.SyncHosts([]sync.Host{sync.PiHost(home)}, binPath, sync.Options{DryRun: opts.DryRun, Force: opts.Force})
+	report.PiSync = &piReport
+	return err
 }
 
 // homeOf is the home directory a config dir lives under, where the opt-in Pi host keeps its
@@ -176,6 +210,22 @@ func piExtension(home, configDir string) *doctor.HostStatus {
 		}
 	}
 	return nil
+}
+
+// unreadableExtensionFiles lists the installed extension files whose permissions keep them from being read.
+func unreadableExtensionFiles(entry string) ([]string, error) {
+	files, err := manifest.ComponentFiles("tpp")
+	if err != nil {
+		return nil, err
+	}
+	var locked []string
+	for _, file := range files {
+		path := filepath.Join(filepath.Dir(entry), filepath.FromSlash(file.Rel))
+		if _, err := os.ReadFile(path); errors.Is(err, fs.ErrPermission) {
+			locked = append(locked, path)
+		}
+	}
+	return locked, nil
 }
 
 // piProblems names what repair owes the Pi host: an extension that is there and wrong, and the

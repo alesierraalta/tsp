@@ -6,7 +6,7 @@
 import { pathToFileURL } from 'node:url';
 
 const variant = process.argv[2] ?? 'fixture';
-const { headerMap, merge } = await import(pathToFileURL(`${process.cwd()}/${variant}/src/envelope.js`).href);
+const { MaxBytes, decode, headerMap, merge } = await import(pathToFileURL(`${process.cwd()}/${variant}/src/envelope.js`).href);
 
 function attempt(run) {
   try {
@@ -29,5 +29,12 @@ try {
 }
 const merged = attempt(() => JSON.stringify(merge({}, envelope)));
 console.log(`D1 merge({}, {"__proto__":{"polluted":"yes"}}) -> ${merged} ({}).polluted: ${before} -> ${String({}.polluted)}`);
+
+const body = JSON.stringify({ note: 'é'.repeat(40000) });
+const sized = attempt(() => (decode(body), `accepted ${Buffer.byteLength(body)} bytes, limit ${MaxBytes}`));
+console.log(`D3 decode(40000 two-byte characters) -> ${sized}`);
+
+const proto = attempt(() => JSON.stringify(Object.entries(headerMap(['__proto__: a']))));
+console.log(`D4 headerMap(['__proto__: a']) entries -> ${proto}`);
 
 console.log(`ok headerMap(['Accept: text/html']) -> ${attempt(() => JSON.stringify(headerMap(['Accept: text/html'])))}`);

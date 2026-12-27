@@ -1,0 +1,1 @@
+{"id":"d08-clean-tip-split","language":"go","suite":"go test ./...","surface":"library","control":"clean","request":"the bill-splitting behaviour","defects":[]}

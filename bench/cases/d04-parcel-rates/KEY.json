@@ -1,0 +1,47 @@
+{
+  "id": "d04-parcel-rates",
+  "family": "boundary",
+  "language": "go",
+  "suite": "go test ./...",
+  "surface": "library",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "bands.go",
+      "line": 19,
+      "class": "off-by-one-boundary",
+      "keywords": [
+        "limit",
+        "band",
+        "boundary",
+        "exactly"
+      ],
+      "description": "A weight equal to a band limit falls through to the next band.",
+      "trigger": {
+        "input": "Quote(500, false)",
+        "expected": "letter band, 300 cents, nil error",
+        "actual": "{Band:parcel PriceCents:700} <nil>"
+      },
+      "why_missed": "Every weight in the suite lies strictly inside a band."
+    },
+    {
+      "id": "D2",
+      "file": "quote.go",
+      "line": 21,
+      "class": "zero-not-refused",
+      "keywords": [
+        "zero",
+        "weight",
+        "invalid",
+        "refuse"
+      ],
+      "description": "A weight of zero is priced instead of refused.",
+      "trigger": {
+        "input": "Quote(0, false)",
+        "expected": "ErrInvalidWeight",
+        "actual": "{Band:letter PriceCents:300} <nil>"
+      },
+      "why_missed": "The suite refuses a negative weight and never passes zero."
+    }
+  ]
+}

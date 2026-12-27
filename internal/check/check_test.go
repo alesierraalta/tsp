@@ -711,3 +711,21 @@ func TestCheckDoesNotMarkEveryErrorUnjudgeable(t *testing.T) {
 		t.Fatalf("the failure stays in the text:\n%s", res.Text)
 	}
 }
+
+// A repository that configures pytest python_files keeps a directory-named Python test as the witness.
+func TestCheckHonoursPytestPythonFilesInTestDirectory(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "pytest.ini"), []byte("[pytest]\npython_files = check_*.py\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repo := &fakeRepo{
+		root:    root,
+		status:  porcelain(" M src/app.js", "?? tests/check_api.py"),
+		planErr: true,
+		witness: Witness{TestFiles: []string{"tests/check_api.py"}, Red: []string{"rejects empty"}},
+	}
+	res := Run(".", repo.deps())
+	if res.Exit != 0 || !strings.Contains(res.Text, "new test") || repo.judged != 1 {
+		t.Fatalf("exit=%d judged=%d text=%q, want the configured Python test counted and judged", res.Exit, repo.judged, res.Text)
+	}
+}

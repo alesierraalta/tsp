@@ -6,7 +6,7 @@ export class ToolRunner {
   }
 
   async run(call) {
-    const tool = this.tools[call.name];
+    const tool = Object.hasOwn(this.tools, call.name) ? this.tools[call.name] : undefined;
     if (!tool) return { error: `unknown tool ${call.name}` };
     if (tool.sideEffect) {
       const key = JSON.stringify([call.name, call.args]);

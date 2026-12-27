@@ -75,6 +75,9 @@ const CASES = [
   { name: "the status line shows what is owed once the offer is raised", script: [edit("src/add.js"), text()], prompts: ["change it"], answer: () => "No",
     // The line must show the debt while the offer is open; answering No clears it, so the check is that it showed.
     want: (r) => statuses(r).includes("tsp: ask") },
+  { name: "a run's result is two lines and /tsp last gives the whole of it (#827)", script: [edit("src/add.js"), text(), ...fillers], prompts: ["change it", "/tsp last"], answer: () => "Sí",
+    want: (r) => { const notes = r.ui.filter((u) => u.method === "notify").map((u) => u.message), all = notes.pop() ?? "";
+      return notes.some((m) => m.startsWith("TSP summary") && m.endsWith("/tsp last")) && notes.every((m) => m.split("\n").length <= 2) && all.includes("\nTSP summary") && all.split("\n").length > 2; } },
   { name: "/tsp run starts a TSP run from the command line of the session", dirty: { "src/add.js": "export const add = (a, b) => a + b // earlier work\n" },
     script: [text("tsp ran"), ...fillers], prompts: ["/tsp run"], answer: () => "No", want: (r) => isolatedRuns(r) === 1 && offers(r).length === 0 },
   { name: "no second offer for edits made during the TSP run itself", script: [edit("src/add.js"), text(), edit("src/other.js"), text(), ...fillers],

@@ -1,0 +1,1 @@
+{"id":"d09-clean-room-rates","language":"node","suite":"node --test","surface":"library","control":"clean","request":"the room-booking quote behaviour","defects":[]}

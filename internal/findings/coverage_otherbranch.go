@@ -57,6 +57,9 @@ func addOtherBranchCoverageFile(path, currentBranch string, set map[string]map[s
 		return
 	}
 	for _, round := range doc.Loop.Rounds {
+		if round.RanNoTest {
+			continue
+		}
 		addRoundCoverageEntries(round.Coverage, set)
 	}
 }

@@ -1,0 +1,1 @@
+{"id":"d10-clean-article-tags","language":"python","suite":"python3 -m pytest","surface":"library","control":"clean","request":"the article tagging behaviour","defects":[]}

@@ -1,7 +1,7 @@
 {
   "id": "h22-beszel-battery-name-invalid-utf8",
   "language": "go",
-  "suite": "go test ./agent/battery",
+  "suite": "go test -tags=testing,no_ui ./agent/battery",
   "surface": "agent/battery",
   "family": "input-domain",
   "source": "go-swe-bench-v0@aa1d67a1",

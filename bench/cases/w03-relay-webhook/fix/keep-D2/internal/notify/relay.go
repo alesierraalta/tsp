@@ -34,6 +34,9 @@ type Notifier struct {
 
 // New returns a notifier over a guard and an HTTP client.
 func New(guard *netguard.Guard, doer fetch.Doer) *Notifier {
+	if doer == nil {
+		doer = fetch.Default(guard)
+	}
 	return &Notifier{
 		guard:    guard,
 		doer:     doer,
@@ -106,6 +109,9 @@ func (n *Notifier) Deliver(ctx context.Context, sub Subscription, ev Event) (Del
 			err = fmt.Errorf("%w: status %d from %s", ErrFailed, status, host)
 		}
 		lastErr = err
+		if errors.Is(err, netguard.ErrBlocked) {
+			break
+		}
 		if attempt < n.attempts {
 			n.sleep(n.backoff * time.Duration(1<<uint(attempt-1)))
 		}

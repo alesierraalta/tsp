@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path"
@@ -80,6 +81,9 @@ type Round struct {
 	New []string `json:"new"`
 	// Suites are every suite a record of this round ran: next reruns all of them.
 	Suites []string `json:"suites,omitempty"`
+	// RanNoTest says the last review saw none of the round's suites run a test, in a repository that has tests: a
+	// round that ran nothing covers nothing.
+	RanNoTest bool `json:"ran_no_test,omitempty"`
 	// Uncollected names the changed inputs no recorded suite reached: the round judged around them.
 	Uncollected []string  `json:"uncollected,omitempty"`
 	At          time.Time `json:"recorded_at"`
@@ -259,11 +263,7 @@ func ignoredPlanPath(top string) (string, error) {
 		return "", err
 	}
 	p = path.Clean(filepath.ToSlash(p))
-	ext := strings.ToLower(path.Ext(p))
-	if ext != ".md" && ext != ".markdown" {
-		return "", nil
-	}
-	if gate.IsProductionSource(p) || bench.IsTestFile(p) {
+	if !plannable(p) {
 		return "", nil
 	}
 	info, err := os.Lstat(filepath.Join(top, filepath.FromSlash(p)))
@@ -271,6 +271,26 @@ func ignoredPlanPath(top string) (string, error) {
 		return "", nil
 	}
 	return p, nil
+}
+
+// plannable is a Markdown document that is neither production source nor a test file.
+func plannable(p string) bool {
+	ext := strings.ToLower(path.Ext(p))
+	return (ext == ".md" || ext == ".markdown") && !gate.IsProductionSource(p) && !bench.IsTestAreaFile(p)
+}
+
+// resolvedInRepo is where the file at the repository path p really lives, or "" when that is outside the repository.
+func resolvedInRepo(top, p string) string {
+	root, rootErr := filepath.EvalSymlinks(top)
+	real, err := filepath.EvalSymlinks(filepath.Join(top, filepath.FromSlash(p)))
+	if rootErr != nil || err != nil {
+		return ""
+	}
+	rel, err := filepath.Rel(root, real)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	return filepath.ToSlash(rel)
 }
 
 // isPlanIgnoredStatus allows only an untracked or modified (including staged add/modify) plan file.
@@ -297,6 +317,14 @@ func dirtyTree(top string) (bool, error) {
 	if e != nil {
 		return false, e
 	}
+	// A plan reached through a symlinked directory shows in git under the file's own path.
+	real := ""
+	if ignore != "" {
+		real = resolvedInRepo(top, ignore)
+		if !plannable(real) {
+			real = ""
+		}
+	}
 	for _, entry := range strings.Split(out, "\x00") {
 		if entry == "" {
 			continue
@@ -308,7 +336,7 @@ func dirtyTree(top string) (bool, error) {
 		if status[0] == 'R' || status[0] == 'C' {
 			return true, nil
 		}
-		if ignore != "" && p == ignore && isPlanIgnoredStatus(status) {
+		if ignore != "" && (p == ignore || p == real) && isPlanIgnoredStatus(status) {
 			continue
 		}
 		return true, nil
@@ -410,6 +438,8 @@ func Next(dir string, timeout time.Duration) (Answer, int) {
 		var settleNotes []string
 		items, settleNotes = settle(latest, runs, top)
 		if n := len(latest.Loop.Rounds); n > 0 {
+			last := &latest.Loop.Rounds[n-1]
+			last.RanNoTest = emptyRound(*last, runs, top)
 			if missed := latest.Loop.Rounds[n-1].Uncollected; len(missed) > 0 {
 				// A round whose suite could not collect every input judged around what it could not reach.
 				file, reason := missed[0], ""
@@ -447,11 +477,21 @@ func Next(dir string, timeout time.Duration) (Answer, int) {
 			return failed(e)
 		}
 	}
+	planNotes, stalePlan := followPlan(top, j.records)
+	if a.Next == NextDone && !stalePlan && !slices.ContainsFunc(a.Notes, unmeasured) {
+		planNotes = append(planNotes, "nothing is owed")
+	}
+	for _, note := range planNotes {
+		a.Notes = append(a.Notes, note)
+		a.Message += "\n" + note
+	}
 	if classes, e := ClassMemory(dir); e == nil {
 		a.Classes = classes
 	}
 	return a, exitOf(a.Next)
 }
+
+func unmeasured(note string) bool { return strings.HasPrefix(note, "not measured:") }
 
 var errChanged = errors.New("the commit changed while next judged it: run next again")
 
@@ -539,6 +579,23 @@ func ranNoTest(run suiteRun) bool {
 	return true
 }
 
+// emptyRound reports a round whose every suite exited cleanly without running a test although the repository has
+// some, such as one narrowed by a pattern nothing matches. A repository with no test yet has nothing to run.
+func emptyRound(round Round, runs map[string]suiteRun, top string) bool {
+	if len(round.Suites) == 0 {
+		return false
+	}
+	for _, suite := range round.Suites {
+		if run, ok := runs[suite]; !ok || run.code != 0 || !ranNoTest(run) {
+			return false
+		}
+	}
+	files, e := gitIn(top, nil, "ls-files", "-z")
+	return e == nil && slices.ContainsFunc(strings.Split(files, "\x00"), func(rel string) bool {
+		return rel != "" && bench.IsTestFileIn(top, rel)
+	})
+}
+
 // settle lists what a fix still owes: the findings not yet fixed or closed by a verdict, every suite that did not run
 // test by test, and every test in the suites the loop ran that fails and is not a finding of that suite. A failure
 // older than the loop counts too, because the loop cannot tell it from one the change caused. While a round is
@@ -548,7 +605,48 @@ func settle(r *registry, runs map[string]suiteRun, top string) ([]Item, []string
 	items := unsettled(r.Findings, top)
 	witnesses, notes := witnessSet(r.Findings, runs, top)
 	suiteItems, suiteNotes := settleSuites(r.Loop, runs, witnesses)
+	items, suiteItems, settledNotes := settledElsewhere(r.Findings, runs, witnesses, items, suiteItems)
+	notes = append(notes, settledNotes...)
 	return append(items, suiteItems...), append(notes, suiteNotes...)
+}
+
+// settledElsewhere stops counting a finding its own suite could not judge when the same witness (file, test and
+// body) was fixed or rejected under another suite in this review. A suite that never finished and owes nothing
+// else stops counting with it.
+func settledElsewhere(findings []Finding, runs map[string]suiteRun, witnesses map[string]map[string]bool, items, suiteItems []Item) ([]Item, []Item, []string) {
+	var notes []string
+	settled, held := map[string]bool{}, map[string]bool{}
+	for _, f := range findings {
+		if f.Status != "unknown" {
+			continue
+		}
+		run := runs[f.Suite]
+		passed, ran := run.tests[f.Test]
+		twin := slices.IndexFunc(findings, func(o Finding) bool {
+			// A failure this suite did report disagrees with a pass, but not with a verdict that rejects the test.
+			fixed := o.Status == "fixed" && o.Fingerprint == f.Fingerprint && (!ran || passed)
+			rejected := o.Status == "rejected" && verdictBody(o) == f.Fingerprint
+			return f.Fingerprint != "" && o.File == f.File && o.Test == f.Test && (fixed || rejected)
+		})
+		if twin < 0 {
+			held[f.Suite] = true
+			continue
+		}
+		settled[f.ID] = true
+		notes = append(notes, fmt.Sprintf("not measured: %s %s %s is settled by %s; its own suite `%s` %s",
+			f.ID, f.File, f.Test, findings[twin].ID, f.Suite, suiteDetail(run)))
+	}
+	items = slices.DeleteFunc(items, func(it Item) bool { return settled[it.ID] })
+	suiteItems = slices.DeleteFunc(suiteItems, func(it Item) bool {
+		if it.Status != "suite" || held[it.Test] {
+			return false
+		}
+		// A negative exit is a run that was cut short or never started: it reported no failure a fix could take.
+		run := runs[it.Test]
+		unfinished := run.code < 0 && !slices.ContainsFunc(failingTests(run, witnesses[suiteKey(it.Test)]), func(name string) bool { return name != "suite" })
+		return unfinished && slices.ContainsFunc(findings, func(f Finding) bool { return f.Suite == it.Test && settled[f.ID] })
+	})
+	return items, suiteItems, notes
 }
 
 // witnessSet names the tests settle never reports as unrelated failures: every finding's own test, and a rejected
@@ -567,12 +665,40 @@ func witnessSet(findings []Finding, runs map[string]suiteRun, top string) (map[s
 		} else if file, _, _ := relocate(top, f, verdictBody(f)); file != "" {
 			// Its explicit removal item already holds the loop; do not also call it an unrelated failure.
 			witnesses[key][f.Test] = true
+			coverSubtests(witnesses[key], f.Test, key, runs)
 		}
+		coverParents(witnesses[key], f.Test, key, runs)
 		if note, ok := wontfixNote(f, runs[f.Suite]); ok {
 			notes = append(notes, note)
 		}
 	}
 	return witnesses, notes
+}
+
+// coverSubtests adds the subtests of a rejected test: removing it removes them.
+func coverSubtests(witnesses map[string]bool, test, key string, runs map[string]suiteRun) {
+	for _, run := range runs {
+		for name := range run.tests {
+			if suiteKey(run.suite) == key && strings.HasPrefix(name, test+"/") {
+				witnesses[name] = true
+			}
+		}
+	}
+}
+
+// coverParents adds the parents of a finding that still fails: they fail because of it. Once it passes, a parent
+// that keeps failing is nobody's finding and is listed.
+func coverParents(witnesses map[string]bool, test, key string, runs map[string]suiteRun) {
+	for _, run := range runs {
+		if passed, ran := run.tests[test]; !ran || passed || suiteKey(run.suite) != key {
+			continue
+		}
+		for name := range run.tests {
+			if strings.HasPrefix(test, name+"/") {
+				witnesses[name] = true
+			}
+		}
+	}
 }
 
 // wontfixNote names a witness the user kept failing with wontfix, with the reason they gave.
@@ -709,7 +835,10 @@ func runGates(top, branch, base, snap string) gateReport {
 		}
 	}
 	if r, e := arch.Run(context.Background(), arch.Options{Cwd: top, Base: base}); e != nil {
-		notMeasured("probe arch", e)
+		// A project with no rules file never asked for this check.
+		if _, missing := os.Lstat(filepath.Join(top, arch.RulesName)); !errors.Is(missing, fs.ErrNotExist) {
+			notMeasured("probe arch", e)
+		}
 	} else {
 		for _, f := range r.Findings {
 			g.items = append(g.items, Item{Status: "arch", File: f.File, Detail: fmt.Sprintf("line %d: %s", f.Line, f.Message)})

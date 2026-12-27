@@ -33,6 +33,44 @@
         "actual": "D2 Split(1000, 3) -> shares=[333 333 333] sum=999 err=<nil>"
       },
       "why_missed": "The only split test divides 1000 by 4, where the quotient is exact and the missing remainder is zero, so the invariant the README states is never checked against a total with a remainder."
+    },
+    {
+      "id": "D3",
+      "file": "money.go",
+      "line": 31,
+      "class": "silent-range-overflow",
+      "keywords": [
+        "parsecents",
+        "overflow",
+        "range",
+        "errformat"
+      ],
+      "description": "ParseCents converts an amount beyond the int64 cent range into a wrong value with no error.",
+      "trigger": {
+        "input": "cd fixture && go run ../testdata/triggers/main.go",
+        "expected": "D3 ParseCents(\"92233720368547758.08\") -> cents=0 err=ledger: malformed amount: \"92233720368547758.08\" is out of range",
+        "actual": "D3 ParseCents(\"92233720368547758.08\") -> cents=-9223372036854775808 err=<nil>"
+      },
+      "why_missed": "Every parsed amount in the tests is small."
+    },
+    {
+      "id": "D4",
+      "file": "money.go",
+      "line": 59,
+      "class": "intermediate-overflow",
+      "keywords": [
+        "applyrate",
+        "overflow",
+        "product",
+        "rate"
+      ],
+      "description": "ApplyRate multiplies in int64, so a large amount overflows before the division and returns a wrong value.",
+      "trigger": {
+        "input": "cd fixture && go run ../testdata/triggers/main.go",
+        "expected": "D4 ApplyRate(1e15, 10000) -> 1000000000000000",
+        "actual": "D4 ApplyRate(1e15, 10000) -> -844674407370955"
+      },
+      "why_missed": "Rates are applied to small amounts only."
     }
   ]
 }

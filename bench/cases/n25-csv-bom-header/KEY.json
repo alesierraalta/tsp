@@ -32,6 +32,25 @@
         "actual": "[{\"name\":\"Ada\",\"note\":\"hello\"},{\"name\":\"world\",\"note\":\"\"}]"
       },
       "why_missed": "The suite contains only single-line, unquoted fields, so every row boundary is also an unquoted record boundary."
+    },
+    {
+      "id": "D3",
+      "file": "src/csv.js",
+      "line": 10,
+      "class": "prototype-key-assignment",
+      "keywords": [
+        "__proto__",
+        "prototype",
+        "header",
+        "key"
+      ],
+      "description": "Records are filled by plain property assignment, so a __proto__ header sets the prototype instead of a key and its column is lost.",
+      "trigger": {
+        "input": "timeout 60 node --input-type=module -e 'import { parseCsv } from \"./src/csv.js\"; console.log(JSON.stringify(parseCsv(\"__proto__,age\\nx,1\")));'",
+        "expected": "[{\"__proto__\":\"x\",\"age\":\"1\"}]\n",
+        "actual": "[{\"age\":\"1\"}]\n"
+      },
+      "why_missed": "The tests use ordinary header names."
     }
   ],
   "traps": [

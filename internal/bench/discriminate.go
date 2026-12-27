@@ -46,7 +46,7 @@ func (c CatchResult) Count() int {
 }
 
 var (
-	testPathRe    = regexp.MustCompile(`(^|/)(tests?|__tests__|spec)/|(_test\.go|\.(test|spec)\.[cm]?[jt]sx?|_spec\.rb|(^|/)test_[^/]*\.py|(^|/)test\.[cm]?js|[-_]test\.[cm]?js|(^|/)test-[^/]*\.[cm]?js)$`)
+	testPathRe    = regexp.MustCompile(`(^|/)(tests?|__tests__|spec)/|(_test\.go|_test\.py|\.(test|spec)\.[cm]?[jt]sx?|_spec\.rb|(^|/)test_[^/]*\.py|(^|/)test\.[cm]?js|[-_]test\.[cm]?js|(^|/)test-[^/]*\.[cm]?js)$`)
 	ignoredPathRe = regexp.MustCompile(`(^|/)(\.git|node_modules|vendor|\.atl|\.claude|docs|testdata|\.venv|venv|__pycache__|\.pytest_cache|site-packages|dist-packages|__pypackages__)(/|$)`)
 	// scratchPathRe matches the trees a benchmark writes inside the repository: its result directories
 	// and the agent config it stages beside them. They hold test files an agent wrote for a measurement,
@@ -76,15 +76,6 @@ func gitKnownFiles(ws string) map[string]bool {
 	}
 	return known
 }
-
-func isTestFile(rel string) bool {
-	rel = filepath.ToSlash(rel)
-	return !ignoredPathRe.MatchString(rel) && !scratchPathRe.MatchString(rel) && testPathRe.MatchString(rel)
-}
-
-// IsTestFile reports whether a repository-relative path holds a test, for callers outside this package
-// that must tell a change's test apart from its source with the same rules the bench judges by.
-func IsTestFile(rel string) bool { return isTestFile(rel) }
 
 // Discriminate runs the check for one agent workspace against the case's fixed versions.
 func Discriminate(caseDir, ws string, key Key, timeout time.Duration) CatchResult {
@@ -322,7 +313,7 @@ func changedTest(path string, info os.FileInfo, fixture, ws string) (bool, bool,
 	if info.IsDir() {
 		return false, staysOutOf(path, rel), nil
 	}
-	if !isTestFile(rel) {
+	if !isTestAreaFile(rel) && !isTestFileIn(ws, filepath.ToSlash(rel)) {
 		return false, false, nil
 	}
 	got, err := os.ReadFile(path)
@@ -358,12 +349,21 @@ func testsOn(fixture, overlay, ws string, tests []string, suite string, timeout 
 
 // testsOnWithRunner is testsOn with the runner a wrapper executes declared, so its output is read test by test.
 func testsOnWithRunner(fixture, overlay, ws string, tests []string, suite, runner string, timeout time.Duration) (map[string]bool, int, string, error) {
-	dir, err := stage(fixture, overlay, ws, tests)
+	return testsOnWithRunnerMode(fixture, overlay, ws, tests, suite, runner, timeout, false)
+}
+
+func testsOnWithRunnerMode(fixture, overlay, ws string, tests []string, suite, runner string, timeout time.Duration, inferred bool) (map[string]bool, int, string, error) {
+	return testsOnWithRunnerStage(fixture, overlay, ws, tests, tests, suite, runner, timeout, inferred)
+}
+
+// testsOnWithRunnerStage stages every changed test support file and asks the suite to judge only the testFiles.
+func testsOnWithRunnerStage(fixture, overlay, ws string, stageFiles, testFiles []string, suite, runner string, timeout time.Duration, inferred bool) (map[string]bool, int, string, error) {
+	dir, err := stage(fixture, overlay, ws, stageFiles)
 	if err != nil {
 		return nil, -1, "", err
 	}
 	defer os.RemoveAll(dir)
-	return perTestWithRunner(dir, suite, runner, timeout, tests...)
+	return perTestWithRunnerMode(dir, suite, runner, timeout, inferred, testFiles...)
 }
 
 // linkDependencies gives an extracted tree the dependency directory the worktree installed. A base tree

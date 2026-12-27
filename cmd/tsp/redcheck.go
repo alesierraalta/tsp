@@ -9,6 +9,7 @@ import (
 
 	"github.com/alesierraalta/tsp/internal/bench"
 	"os"
+	"slices"
 	"strings"
 	"time"
 )
@@ -65,10 +66,13 @@ func runRedcheck(args []string) int {
 		fmt.Println("tsp redcheck:", err)
 		return 2
 	}
+	recordable := len(rep.Red)
+	rep = rep.Listed()
+	code := redcheckCode(rep, recordable)
 	if *asJSON {
-		return printRedcheckJSON(rep)
+		return printRedcheckJSON(rep, code)
 	}
-	if len(rep.TestFiles) == 0 {
+	if len(rep.TestFiles) == 0 && len(rep.Uncollected) == 0 {
 		fmt.Printf("tsp redcheck: no test file was added or changed since %s, so no defect is pinned.\n", base)
 		return 1
 	}
@@ -80,28 +84,56 @@ func runRedcheck(args []string) int {
 		fmt.Println("passes on the unmodified code:", name)
 	}
 	for _, u := range rep.Uncollected {
-		fmt.Printf("could not collect: %s (%s)\n", u.File, u.Reason)
+		if !slices.Contains(rep.Ignored.Files, u.File) {
+			fmt.Printf("could not collect: %s (%s)\n", u.File, u.Reason)
+		}
+	}
+	if len(rep.Ignored.Files) > 0 {
+		fmt.Println("ignored by git, so not covered by any round:", strings.Join(rep.Ignored.Files, ", "))
+	}
+	// The conclusion speaks only for what was judged; the lines above name the rest.
+	scope := "new"
+	if len(rep.Uncollected) > len(rep.Ignored.Files) || len(rep.NewCode) > 0 {
+		scope = "judged"
 	}
 	switch {
+	case code == 2:
+		if rep.Hidden != "" {
+			fmt.Println(rep.Hidden)
+		}
+		fmt.Println("nothing was judged, so no defect is pinned.")
+		return 2
+	case len(rep.TestFiles) == 0:
+		fmt.Println("no changed test file was judged, so no defect is pinned.")
+		return 1
 	case len(rep.Red) == 0 && len(rep.PinsNothing) == 0:
 		fmt.Println("no new test was found in the changed files, so no defect is pinned.")
 		return 1
 	case len(rep.Red) == 0:
-		fmt.Println("no new test fails on the unmodified code, so none of them pins a defect: change the input or setup until a test fails for the reason the contract names, or report the defect as unconfirmed.")
+		fmt.Println("no " + scope + " test fails on the unmodified code, so none of them pins a defect: change the input or setup until a test fails for the reason the contract names, or report the defect as unconfirmed.")
 		return 1
 	case len(rep.PinsNothing) > 0:
 		fmt.Printf("%d new test(s) pass on the unmodified code: keep them only as checks of promises the code keeps; they are not evidence of a defect.\n", len(rep.PinsNothing))
 		return 0
 	}
-	fmt.Println("every new test fails on the unmodified code.")
+	fmt.Println("every " + scope + " test fails on the unmodified code.")
 	return 0
 }
 
-func printRedcheckJSON(rep bench.RedCheckReport) int {
-	code := 0
-	if len(rep.TestFiles) == 0 || len(rep.Red) == 0 {
-		code = 1
+// redcheckCode is 0 with a witness a round can record, 2 when no changed test was judged, and 1 otherwise.
+func redcheckCode(rep bench.RedCheckReport, recordable int) int {
+	switch {
+	case recordable > 0:
+		return 0
+	case rep.NothingRan, len(rep.NewCode) == 0 && len(rep.Uncollected) > rep.Unselected && !slices.ContainsFunc(rep.TestFiles, func(file string) bool {
+		return !slices.ContainsFunc(rep.Uncollected, func(u bench.Uncollected) bool { return u.File == file })
+	}):
+		return 2
 	}
+	return 1
+}
+
+func printRedcheckJSON(rep bench.RedCheckReport, code int) int {
 	payload := struct {
 		TestFiles   []string            `json:"test_files"`
 		Red         []string            `json:"red"`

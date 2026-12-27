@@ -91,7 +91,7 @@ func recordingOwed(d Deps, root, planRel string, edited []string) (string, bool)
 			continue
 		}
 		rel = filepath.ToSlash(rel)
-		if !bench.IsTestFile(rel) || recordsTest(rows, rel) {
+		if !bench.IsTestFileIn(root, rel) || recordsTest(rows, rel) {
 			continue
 		}
 		return "tsp: this session edited " + rel + " and no Findings row records it, so the defect that test pins is lost to every reader of " +

@@ -38,15 +38,18 @@ func runUninstall(args []string) int {
 	}
 	// The flag carries a default for --help, but only an explicit value may override what state
 	// recorded: the default would unwire ~/.claude while the gate lives wherever sync installed it.
-	explicitConfigDir := ""
+	explicitConfigDir, home := "", ""
 	if flagSet(fs, "config-dir") {
 		explicitConfigDir = *configDir
+	} else if dir, err := os.UserHomeDir(); err == nil {
+		home = dir
 	}
 	report, err := sync.Uninstall(sync.UninstallOptions{
 		DryRun:    *dryRun,
 		Orphans:   *orphans,
 		Force:     *force,
 		ConfigDir: explicitConfigDir,
+		Home:      home,
 	})
 	fmt.Print(report.String())
 	if err != nil {

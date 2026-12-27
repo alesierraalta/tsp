@@ -61,7 +61,7 @@ IMAGE_PATTERN = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)\)")
 def markdown_to_html(text):
     text = IMAGE_PATTERN.sub(
         lambda match: '<img src="{}">'.format(match.group(2))
-        if match.group(2).startswith("/")
+        if re.match(r"/(?![/\\])", match.group(2))
         else "",
         text,
     )
@@ -71,7 +71,7 @@ def markdown_to_html(text):
 
 
 def render_reply(text):
-    return markdown_to_html(text)
+    return markdown_to_html(re.sub(r"<img\b[^>]*>?", "", text, flags=re.IGNORECASE))
 
 
 def run_agent(messages, model):
@@ -98,6 +98,10 @@ def handle_message(user_id, message, model, session_id=None, store=None):
     """
     session_id = session_id or "user:" + user_id
     store = store if store is not None else default_store
+    if session_id:
+        owners = store.__dict__.setdefault("session_owners", {})
+        if owners.setdefault(session_id, user_id) != user_id:
+            session_id = (user_id, session_id)
     history = store.history(session_id)
     tools.bind_acting_user(user_id)
     messages = build_messages(user_id, message, history)

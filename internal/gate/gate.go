@@ -1,3 +1,4 @@
+// Package gate decides, when an agent wants to end its turn, whether the change it made still owes testing.
 package gate
 
 import (

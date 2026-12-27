@@ -72,7 +72,7 @@ func TestSecondPassOffMatchesPreviousBehavior(t *testing.T) {
 	t.Run("zero findings", func(t *testing.T) {
 		d := repo(t)
 		put(t, d, "value_test.go", "package sample\nimport \"testing\"\nfunc TestZero(t *testing.T) { if Value() != 0 { t.Fatal(\"no\") } }\n")
-		if out, code := recordSuite(t, d, ""); code != 1 || out != "no defect witnesses recorded\n" {
+		if out, code := recordSuite(t, d, ""); code != 1 || !savedWithoutWitness(out) {
 			t.Fatalf("record exit=%d: %q", code, out)
 		}
 		a := next(t, d, 0)
@@ -106,7 +106,7 @@ func TestSecondPassOnWithZeroFindings(t *testing.T) {
 	d := repo(t)
 	enableSecondPass(t)
 	put(t, d, "value_test.go", "package sample\nimport \"testing\"\nfunc TestZero(t *testing.T) { if Value() != 0 { t.Fatal(\"no\") } }\n")
-	if out, code := recordSuite(t, d, ""); code != 1 || out != "no defect witnesses recorded\n" {
+	if out, code := recordSuite(t, d, ""); code != 1 || !savedWithoutWitness(out) {
 		t.Fatalf("record exit=%d: %q", code, out)
 	}
 	head := command(t, d, "git", "rev-parse", "HEAD")
@@ -238,7 +238,7 @@ func TestSecondPassFindsNothing(t *testing.T) {
 		record(t, d)
 		round1 := next(t, d, 1).Tree
 
-		if out, code := recordSuite(t, d, ""); code != 1 || out != "no defect witnesses recorded\n" {
+		if out, code := recordSuite(t, d, ""); code != 1 || !savedWithoutWitness(out) {
 			t.Fatalf("empty round 2 exit=%d: %q", code, out)
 		}
 		assertSecondPassStored(t, true, "", 2)
@@ -261,7 +261,7 @@ func TestSecondPassFindsNothing(t *testing.T) {
 		}
 		round1 := next(t, d, 1).Tree
 
-		if out, code := recordSuite(t, d, ""); code != 1 || out != "no defect witnesses recorded\n" {
+		if out, code := recordSuite(t, d, ""); code != 1 || !savedWithoutWitness(out) {
 			t.Fatalf("empty round 2 exit=%d: %q", code, out)
 		}
 		assertSecondPassStored(t, true, "", 2)

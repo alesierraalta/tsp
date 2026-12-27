@@ -32,6 +32,11 @@ emit_overlay() {
 		if [ "$first" -eq 1 ]; then first=0; else printf ','; fi
 		printf '"%s/%s":"%s/fix/%s/%s"' "$case_dir" "$file" "$case_dir" "$variant" "$rel"
 	done
+	# The harness is overlaid inside the module, so it may import the internal packages.
+	if [ "$run_tests" != "--test" ]; then
+		if [ "$first" -eq 0 ]; then printf ','; fi
+		printf '"%s/fixture/cmd/trigger/main.go":"%s/testdata/triggers/main.go"' "$case_dir" "$case_dir"
+	fi
 	printf '}}\n'
 }
 
@@ -45,4 +50,4 @@ cd "$case_dir/fixture"
 if [ "$run_tests" = "--test" ]; then
 	exec go test -overlay "$overlay" ./...
 fi
-exec go run -overlay "$overlay" ../testdata/triggers/main.go
+exec go run -overlay "$overlay" ./cmd/trigger

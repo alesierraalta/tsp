@@ -12,7 +12,7 @@ export interface RegisteredTool {
 
 export type TppDispatch =
   | { kind: "check"; rest: string[] } | { kind: "feedback-summary" }
-  | { kind: "doctor"; mode: "auto" | "gentle" } | { kind: "run" } | { kind: "help"; reason: string };
+  | { kind: "doctor"; mode: "auto" | "gentle" } | { kind: "run" } | { kind: "last" } | { kind: "help"; reason: string };
 
 // The Gentle-owned tools registered by gentle-pi, by exact name — not any gentle_* prefix.
 const GENTLE_TOOLS = new Set(["gentle_odd_phase", "gentle_review", "gentle_review_capture", "gentle_review_capture_group", "gentle_review_scope"]);
@@ -24,7 +24,7 @@ export function observesGentleSession(tools: readonly RegisteredTool[]): boolean
   return tools.some((t) => GENTLE_TOOLS.has(t.name) || (t.sourceInfo?.path ?? "").split(/[\\/]+/).some((s) => GENTLE_DIRS.has(s)));
 }
 
-const HELP = "Usage: /tsp run · /tsp check [--path <plan.md>] [--suite \"<test command>\"] [--no-test-needed \"<reason>\"] · /tsp feedback --summary · /tsp doctor [--mode auto|gentle]";
+const HELP = "Usage: /tsp run · /tsp check [--path <plan.md>] [--suite \"<test command>\"] [--no-test-needed \"<reason>\"] · /tsp feedback --summary · /tsp doctor [--mode auto|gentle] · /tsp last";
 
 /** Splits arguments on whitespace, keeping a single- or double-quoted span as one word; null when a quote is left open. */
 function splitArgs(raw: string): string[] | null {
@@ -59,6 +59,7 @@ export function parseTppCommand(rawArgs: string): TppDispatch {
   switch (head) {
     case undefined: return { kind: "help", reason: "no subcommand" };
     case "check": return { kind: "check", rest };
+    case "last": return rest.length === 0 ? { kind: "last" } : { kind: "help", reason: "last takes no arguments" };
     case "run": return rest.length === 0 ? { kind: "run" } : { kind: "help", reason: "run takes no arguments" };
     case "feedback":
       return rest.length === 1 && rest[0] === "--summary" ? { kind: "feedback-summary" } : { kind: "help", reason: "feedback supports only --summary" };
@@ -123,6 +124,7 @@ export interface TppDeps {
   notify: (message: string, type?: "info" | "warning" | "error") => void;
   setStatus?: (text: string | undefined) => void; // status-bar writer; called only when hasUI
   startRun?: () => void | Promise<void>; // `/tsp run`: the same isolated run the offer performs when it is accepted
+  last?: () => readonly string[]; // `/tsp last`: the full text of what was shortened
   show?: (text: string | undefined) => void; // panel writer for a report a toast cannot hold
 }
 
@@ -134,6 +136,11 @@ export async function runTppCommand(rawArgs: string, deps: TppDeps): Promise<voi
   const d = parseTppCommand(rawArgs);
   if (d.kind === "help") {
     if (deps.hasUI) deps.notify(`${d.reason}. ${HELP}`, "warning");
+    return;
+  }
+  if (d.kind === "last") {
+    const cut = deps.last?.() ?? [];
+    if (deps.hasUI) deps.notify(cut.length > 0 ? cut.join("\n\n") : "tsp last: nothing was shortened in this session", "info");
     return;
   }
   if (d.kind === "run") {

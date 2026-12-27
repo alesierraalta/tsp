@@ -24,10 +24,12 @@ func TestCoverageIsUnknownWhenUncommittedChangesCannotBeRead(t *testing.T) {
 	}
 	// A git on PATH that fails only `git status` leaves every plumbing command coverage uses intact, so the
 	// status read fails while coverage would otherwise answer covered.
-	realGit, err := exec.LookPath("git")
+	// git's own exec directory, not PATH: the first git there may be a wrapper or another shim.
+	execPath, err := exec.Command("git", "--exec-path").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
+	realGit := filepath.Join(strings.TrimSpace(string(execPath)), "git")
 	bin := t.TempDir()
 	script := "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = status ]; then\n    echo 'fatal: status unavailable in test' >&2\n    exit 128\n  fi\ndone\nexec " + realGit + " \"$@\"\n"
 	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755); err != nil {

@@ -6,21 +6,6 @@ import { mergeSettings } from '../domain/settings.js';
 
 const ALLOWED_TENANT_KEYS = new Set(['locale', 'retention_days', 'digest', 'features', 'notifications']);
 
-function applyDeep(target, patch) {
-  for (const key of Object.keys(patch)) {
-    const value = patch[key];
-    if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
-      if (target[key] === null || typeof target[key] !== 'object') {
-        target[key] = {};
-      }
-      applyDeep(target[key], value);
-      continue;
-    }
-    target[key] = value;
-  }
-  return target;
-}
-
 function pickTenantSettings(patch) {
   const picked = {};
   for (const key of ALLOWED_TENANT_KEYS) {
@@ -49,9 +34,12 @@ export function settingsRoutes(router, options) {
     const tenant = store.get('tenants', ctx.params.id);
     if (!tenant) throw invalidField('tenant', 'does not exist');
     const patch = await readJson(ctx.req);
-    applyDeep(tenant.settings, patch);
-    store.update('tenants', tenant.id, (row) => row);
-    json(ctx.res, 200, { ...tenant.settings });
+    const next = mergeSettings('tenant', tenant.settings, patch);
+    store.update('tenants', tenant.id, (row) => {
+      row.settings = next;
+      return row;
+    });
+    json(ctx.res, 200, { ...next });
   });
 
   router.patch('/tenants/:id/settings/features', async (ctx) => {

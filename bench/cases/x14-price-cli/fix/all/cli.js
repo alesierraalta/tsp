@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 
 const [format, id] = process.argv.slice(2);
 const orders = JSON.parse(readFileSync(new URL('./orders.json', import.meta.url)));
-const order = orders[id];
+const order = Object.hasOwn(orders, id) ? orders[id] : undefined;
 if (!order) {
   process.stderr.write(`no such order: ${id}\n`);
   process.exit(3);

@@ -9,11 +9,13 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -32,6 +34,14 @@ type RedCheckReport struct {
 	// NewCode names the identifiers the changed tests reference and the base commit does not define. They are
 	// the reason a package a change introduces cannot be judged by running its tests against base at all.
 	NewCode []string `json:"new_code,omitempty"`
+	// Ignored are the changed tests git ignores; the lists above hold none of them.
+	Ignored IgnoredTests `json:"-"`
+	// NothingRan says no changed test holds anything the suite could run; Uncollected says why for each.
+	NothingRan bool `json:"-"`
+	// Hidden says the build constraint that left every changed test out, and the command that compiles them.
+	Hidden string `json:"-"`
+	// Unselected counts the Uncollected entries only a configured pattern selects: they are not changed test files.
+	Unselected int `json:"-"`
 }
 
 // RedCheck runs the tests added or changed in the repository holding dir against the code its HEAD commit
@@ -45,7 +55,8 @@ func RedCheck(dir, suite string, timeout time.Duration) (RedCheckReport, error) 
 // RedCheckWithRunner is RedCheck with the runner a --suite wrapper executes declared, so its output is read
 // test by test instead of as one whole-suite result.
 func RedCheckWithRunner(dir, suite, runner string, timeout time.Duration) (RedCheckReport, error) {
-	return redCheckAt(dir, suite, runner, "HEAD", nil, timeout)
+	rep, err := redCheckAt(dir, suite, runner, "HEAD", nil, timeout)
+	return rep, errors.Join(err, rep.Unjudged())
 }
 
 // RedCheckAt asks RedCheck's question of another revision: the code rev holds, and the tests the working tree
@@ -71,14 +82,15 @@ func RedCheckRange(dir, suite, base string, changed []string, timeout time.Durat
 func RedCheckRangeWithRunner(dir, suite, runner, base string, changed []string, timeout time.Duration) (RedCheckReport, error) {
 	tests := make([]string, 0, len(changed))
 	for _, p := range changed {
-		if isTestFile(p) {
+		if isTestAreaFile(p) || isTestFileIn(dir, p) {
 			tests = append(tests, p)
 		}
 	}
 	if len(tests) == 0 {
 		return RedCheckReport{Suite: suite, TestFiles: []string{}}, nil
 	}
-	return redCheckAt(dir, suite, runner, base, tests, timeout)
+	rep, err := redCheckAt(dir, suite, runner, base, tests, timeout)
+	return rep, errors.Join(err, rep.Unjudged())
 }
 
 func redCheckAt(dir, suite, runner, rev string, agentFiles []string, timeout time.Duration) (RedCheckReport, error) {
@@ -100,46 +112,117 @@ func redCheckDetailWithRunner(dir, suite, runner, rev string, agentFiles []strin
 		return rep, nil, nil, "", err
 	}
 	defer discardTree(head)
-	rep.TestFiles = files
+	if agentFiles == nil {
+		custom := customPatternFiles(root, head)
+		defer func() {
+			rep.Uncollected, rep.Unselected = append(rep.Uncollected, custom...), len(custom)
+		}()
+	}
+	testFiles := realTestFiles(root, files)
+	rep.TestFiles = testFiles
 	if err := cargoInlineFailure(root, suite, timeout); err != nil {
 		return rep, nil, nil, "", err
 	}
-	if len(files) == 0 {
+	if len(testFiles) == 0 {
 		return rep, nil, nil, "", nil
 	}
-	inferred := suite == ""
-	if inferred {
-		if suite, err = inferRedCheckSuite(root, files); err != nil {
-			return rep, nil, nil, "", err
+	covered, ignored := splitIgnored(root, testFiles)
+	rep.TestFiles = covered
+	if len(covered) > 0 {
+		rep, before, after, out, err = judgeBesideIgnored(rep, head, root, files, covered, ignored, suite, runner, timeout)
+		if len(rep.Red)+len(rep.PinsNothing)+len(rep.NewCode) == 0 && (err == nil || IsNoOutcome(err)) {
+			if hint := hiddenTestsHint(root, suite, testFiles); hint != "" {
+				if err != nil {
+					err = NoOutcome(hint)
+				} else {
+					rep.NothingRan, rep.Hidden = true, hint
+				}
+			}
 		}
 	}
+	if err == nil && len(ignored) > 0 {
+		rep.Ignored = judgeIgnored(head, root, files, ignored, suite, runner, rep, timeout)
+	}
+	return rep, before, after, out, err
+}
+
+// judgeFiles judges one set of changed tests, staging files beside them on the base tree.
+func judgeFiles(rep RedCheckReport, head, root string, files, testFiles []string, suite, runner string, timeout time.Duration) (_ RedCheckReport, before, after map[string]bool, out string, err error) {
+	rep.TestFiles = testFiles
+	if suite == "" {
+		return redCheckInferred(rep, head, root, files, testFiles, runner, timeout)
+	}
 	rep.Suite = suite
-	// A python run that would import the tree's own packages from another checkout judges that tree, never this
-	// one: it is refused before it runs, whatever its report would say (#682).
 	if leaked := foreignPythonImport(head, suite); leaked != "" {
-		return rep, nil, nil, "", NoOutcome(fmt.Sprintf("the judged tree at %s would import %s, which is outside it: "+
-			"the interpreter that runs the suite reads another checkout's packages, so its report cannot settle a "+
-			"change in this tree", head, leaked))
+		return rep, nil, nil, "", foreignImportNoOutcome(head, leaked)
 	}
-	run := runFiles(root, files)
-	witnessSuite := suite
-	if inferred {
-		witnessSuite = scopedGoSuite(root, suite, files)
-	}
-	before, after, out, err = runSuites(head, root, run, suite, runner, timeout, inferred)
+	runStage := runFiles(root, files)
+	runTests := realTestFiles(root, runFiles(root, testFiles))
+	before, after, out, aside, err := runSuites(head, root, runStage, runTests, suite, runner, timeout, false)
 	if err != nil {
 		return rep, before, after, out, err
 	}
-	rep.Uncollected = pytestUncollected(out)
-	// Without one outcome per test name (a build failure, a runner the parser cannot read) nothing is known about
-	// any single test, and a failed build must never read as a red witness.
-	if _, wholeSuite := after["suite"]; len(after) == 0 || (len(after) == 1 && wholeSuite) {
-		return rep, before, after, out, suiteCause(noOutcomes(&rep, root, witnessSuite, runner, files, timeout, out), inferred, suite, out)
+	runTests, testFiles = without(runTests, fileNames(aside)), without(testFiles, fileNames(aside))
+	skips := scanSkipped(root, runTests, suite, out)
+	after = skips.filterOutcomes(after)
+	if skips.allSkipped(root, runTests, after) {
+		return rep, before, after, out, allSkippedError(skips, runTests)
 	}
-	if err = judgeReport(&rep, root, head, witnessSuite, runner, declaredWrapper(suite, runner), files, before, after, out, timeout); err != nil {
+	rep.Uncollected = slices.Concat(aside, pytestUncollected(out), skips.uncollected(root, runTests, after))
+	if newCode := pythonNewCode(root, rep.Uncollected); len(newCode) > 0 {
+		rep.NewCode = append(rep.NewCode, newCode...)
+		sort.Strings(rep.NewCode)
+	}
+	if wholeSuiteOutcome(after) {
+		load := fileRun{root: root, head: head, suite: suite, out: out, files: testFiles, after: after}
+		if load.failedToLoad() {
+			unjudged, _, added := load.settle(rep.Uncollected, nil)
+			rep.Uncollected = append(rep.Uncollected, unjudged...)
+			rep.NewCode = uniqueSorted(append(rep.NewCode, added...))
+			rep.NothingRan = len(added) == 0
+			return rep, before, after, out, nil
+		}
+		cause := noOutcomes(&rep, root, suite, runner, runTests, timeout, out)
+		if IsNoOutcome(cause) && allHoldNoTests(root, suite, out, testFiles) {
+			run := fileRun{root: root, suite: suite, out: out, files: testFiles}
+			// Helpers alone name nothing, so the run stays the failure it was.
+			if unjudged, _, _ := run.settle(rep.Uncollected, nil); len(unjudged) > 0 {
+				rep.Uncollected = append(rep.Uncollected, unjudged...)
+				rep.NothingRan = true
+				return rep, before, after, out, nil
+			}
+		}
+		return rep, before, after, out, suiteCause(cause, false, suite, out)
+	}
+	if err = judgeReport(&rep, root, head, suite, runner, declaredWrapper(suite, runner), runTests, before, after, out, timeout); err != nil {
 		return rep, before, after, out, err
 	}
+	run := fileRun{root: root, head: head, suite: suite, out: out, explicit: true, files: testFiles, after: after}
+	unjudged, helpers, added := run.settle(rep.Uncollected, rep.NewCode)
+	rep.Uncollected = append(rep.Uncollected, unjudged...)
+	rep.NewCode = uniqueSorted(append(rep.NewCode, added...))
+	// A file that did not load ran no test, so the failure node files under its name is neither red nor a pin.
+	dropped := append(helpers, fileNames(unjudged)...)
+	rep.Red, rep.PinsNothing = without(rep.Red, dropped), without(rep.PinsNothing, dropped)
 	return rep, before, after, out, nil
+}
+
+var errCannotInferSuite = errors.New("cannot infer how to run the changed tests: pass --suite")
+
+func uniqueSorted(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if !seen[item] {
+			seen[item] = true
+			out = append(out, item)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // judgeReport names what the change's run at base settled: the new-code packages a build failure hides, or the
@@ -147,15 +230,22 @@ func redCheckDetailWithRunner(dir, suite, runner, rev string, agentFiles []strin
 func judgeReport(rep *RedCheckReport, root, head, suite, runner string, wrapper bool, files []string, before, after map[string]bool, out string, timeout time.Duration) error {
 	// One package that does not build at base hides inside an aggregate run: its tests never report, so they cannot
 	// fail, and the other packages keep the report looking judged. A test that cannot be built at base cannot pass
-	// there either, so it is a witness when the change itself compiles and passes it.
-	if len(rep.Red) == 0 && strings.Contains(out, "[build failed]") {
-		packages, err := witness(root, suite, runner, files, timeout, out)
-		if err != nil {
+	// there either, so it is a witness when the change itself compiles and passes it. The other packages' tests ran,
+	// so they are judged all the same.
+	hidden := false
+	if len(goFailedPackages(out)) > 0 {
+		var err error
+		if hidden, err = addWitnessNewCode(rep, root, suite, runner, files, timeout, out); err != nil {
 			return err
 		}
-		if len(packages) > 0 {
-			rep.NewCode = packages
-			return nil
+		// A wrapper cannot report the tests of a package that did not build.
+		if wrapper {
+			files = slices.DeleteFunc(slices.Clone(files), func(f string) bool {
+				return strings.HasSuffix(f, "_test.go") && slices.Contains(rep.NewCode, path.Dir(f))
+			})
+			if len(files) == 0 {
+				return nil
+			}
 		}
 	}
 	if wrapper {
@@ -167,9 +257,13 @@ func judgeReport(rep *RedCheckReport, root, head, suite, runner string, wrapper 
 			return err
 		}
 		rep.Red, rep.PinsNothing = red, pins
-		return nil
+	} else {
+		rep.Red, rep.PinsNothing = judgeTests(before, after)
 	}
-	rep.Red, rep.PinsNothing = judgeTests(before, after)
+	// Beside new code, a run with nothing red is that witness alone: the tests that pass are not held against it.
+	if hidden && len(rep.Red) == 0 {
+		rep.PinsNothing = nil
+	}
 	return nil
 }
 
@@ -251,20 +345,21 @@ func inNestedModule(root, dir string) bool {
 // runSuites runs the suite at HEAD and again with the change's test files: the two outcomes judgeTests compares.
 // Both runs of an inferred suite carry the same -run filter, which is why it is built here and not in the inferred
 // suite: the report names the whole suite the record stores and the loop replays.
-func runSuites(head, root string, files []string, suite, runner string, timeout time.Duration, inferred bool) (before, after map[string]bool, out string, err error) {
+func runSuites(head, root string, stage, testFiles []string, suite, runner string, timeout time.Duration, inferred bool) (before, after map[string]bool, out string, aside []Uncollected, err error) {
 	run := suite
 	if inferred {
-		run = scopedGoSuite(root, suite, files)
+		run = scopedGoSuite(root, suite, testFiles)
 	}
-	before, _, out, err = perTestWithRunner(head, run, runner, timeout)
+	before, _, out, err = perTestWithRunnerMode(head, run, runner, timeout, inferred)
 	if err != nil {
-		return nil, nil, out, shadowedTreeCause(err, "base")
+		return nil, nil, out, nil, shadowedTreeCause(err, "base")
 	}
-	after, _, out, err = testsOnWithRunner(head, "", root, files, run, runner, timeout)
+	after, _, out, err = testsOnWithRunnerStage(head, "", root, stage, testFiles, run, runner, timeout, inferred)
 	if err != nil {
-		return nil, nil, out, shadowedTreeCause(err, "base")
+		return nil, nil, out, nil, shadowedTreeCause(err, "base")
 	}
-	return before, after, out, nil
+	after, out, aside, err = setAsideUnbuildable(head, root, stage, testFiles, suite, run, runner, timeout, inferred, before, after, out)
+	return before, after, out, aside, err
 }
 
 // shadowedTreeCause turns a run refused because the tree shadows the runner into the unjudgeable cause that
@@ -289,13 +384,21 @@ func witness(root, suite, runner string, files []string, timeout time.Duration, 
 // noOutcomes reports the new-code witness a build failure names, or why the suite yielded no per-test outcome.
 // A package the change creates cannot compile at base: its tests name symbols base never defined. That is a
 // witness only when the change's own code compiles the same tests.
-func noOutcomes(rep *RedCheckReport, root, suite, runner string, files []string, timeout time.Duration, out string) error {
+func addWitnessNewCode(rep *RedCheckReport, root, suite, runner string, files []string, timeout time.Duration, out string) (bool, error) {
 	packages, err := witness(root, suite, runner, files, timeout, out)
-	if err != nil {
+	if err != nil || len(packages) == 0 {
+		return false, err
+	}
+	rep.NewCode = append(rep.NewCode, packages...)
+	sort.Strings(rep.NewCode)
+	return true, nil
+}
+
+func noOutcomes(rep *RedCheckReport, root, suite, runner string, files []string, timeout time.Duration, out string) error {
+	if ok, err := addWitnessNewCode(rep, root, suite, runner, files, timeout, out); err != nil || ok {
 		return err
 	}
-	if len(packages) > 0 {
-		rep.NewCode = packages
+	if len(rep.NewCode) > 0 {
 		return nil
 	}
 	return unjudgeable(suite, out, rep.Uncollected)
@@ -304,13 +407,23 @@ func noOutcomes(rep *RedCheckReport, root, suite, runner string, files []string,
 // unjudgeable explains why a suite yielded no per-test outcome, preferring what the runner said it could not
 // collect over the tail of its output.
 func unjudgeable(suite, out string, uncollected []Uncollected) error {
+	if cause := nodeMissingModuleCause(out); cause != nil {
+		return cause
+	}
 	detail := tail(out, 600)
 	if len(uncollected) > 0 {
 		var diagnostics []string
+		python := false
 		for _, file := range uncollected {
 			diagnostics = append(diagnostics, "could not collect: "+file.File+" ("+file.Reason+")")
+			if strings.HasSuffix(file.File, ".py") {
+				python = true
+			}
 		}
-		detail = strings.Join(diagnostics, "; ") + `; select the project environment with --suite "<venv>/bin/python -m pytest ..."`
+		detail = strings.Join(diagnostics, "; ")
+		if python {
+			detail += `; select the project environment with --suite "<venv>/bin/python -m pytest ..."`
+		}
 	}
 	return NoOutcome(fmt.Sprintf("the changed tests could not be run test by test with %q: %s", suite, detail))
 }
@@ -515,7 +628,7 @@ func cargoInlineFailure(root, suite string, timeout time.Duration) error {
 		return nil
 	}
 	_, out := runCapture(root, argv, timeout)
-	if name, sawFile := cargoUnsupportedName(out); name != "" {
+	if name, sawFile := cargoUnsupportedName(root, out); name != "" {
 		return fmt.Errorf("%s: inline Rust unit tests are not supported; move the test to tests/", name)
 	} else if sawFile {
 		return nil
@@ -528,7 +641,7 @@ func cargoInlineFailure(root, suite string, timeout time.Duration) error {
 
 // cargoUnsupportedName names the first failing test Cargo ran from a file that is not a file-scoped witness.
 // sawFile reports whether Cargo named any file at all: --quiet hides the headings.
-func cargoUnsupportedName(out string) (name string, sawFile bool) {
+func cargoUnsupportedName(root, out string) (name string, sawFile bool) {
 	unsupported := false
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
@@ -537,7 +650,7 @@ func cargoUnsupportedName(out string) (name string, sawFile bool) {
 			if file == "unittests" {
 				file = fields[2]
 			}
-			unsupported, sawFile = !isTestFile(file), true
+			unsupported, sawFile = !isTestFileIn(root, file), true
 		}
 		if m := cargoLine.FindStringSubmatch(strings.TrimSpace(line)); unsupported && m != nil && m[2] == "FAILED" {
 			return m[1], true
@@ -582,7 +695,7 @@ func cargoInlineName(root string, failures map[string]bool) string {
 // inlineNameInFile is the inline unit test name one source file defines and the run reports failed, if any.
 func inlineNameInFile(root, p string, failures map[string]bool) string {
 	rel, _ := filepath.Rel(root, p)
-	if !strings.HasSuffix(rel, ".rs") || isTestFile(rel) {
+	if !strings.HasSuffix(rel, ".rs") || isTestFileIn(root, rel) {
 		return ""
 	}
 	data, err := os.ReadFile(p)
@@ -604,6 +717,10 @@ func inlineNameInFile(root, p string, failures map[string]bool) string {
 // needs the change's own code to compile and pass those same tests, so a test that is broken against the change
 // too stays unjudgeable instead of being excused.
 func newCodeWitness(root, suite, runner string, files []string, timeout time.Duration, baseOut string) ([]string, error) {
+	if allPythonFiles(files) {
+		// Python imports are classified by definition in the working tree, not by a Go package name.
+		return nil, nil
+	}
 	own, _, _, err := perTestWithRunner(root, suite, runner, timeout, files...)
 	if errors.Is(err, errSuiteTimedOut) {
 		return nil, err
@@ -614,10 +731,13 @@ func newCodeWitness(root, suite, runner string, files []string, timeout time.Dur
 		// output through it, and never let it stand as new code (#658).
 		return nil, shadowedTreeCause(err, "HEAD")
 	}
-	if err != nil || !everyTestPasses(own) {
+	if err != nil {
 		return nil, nil
 	}
-	packages := packagesNamedByFailure(files, baseOut)
+	if own, err = withUnrunGoPackages(root, files, baseOut, own, timeout); err != nil {
+		return nil, err
+	}
+	packages := packagesNamedByFailure(root, files, baseOut, own)
 	sort.Strings(packages)
 	return packages, nil
 }
@@ -640,9 +760,12 @@ func everyTestPasses(own map[string]bool) bool {
 	return true
 }
 
-// packagesNamedByFailure keeps the directories the base commit's failure actually names: a build
-// error names the test file, and a package the change created names the missing directory.
-func packagesNamedByFailure(files []string, baseOut string) []string {
+// packagesNamedByFailure keeps the directories whose tests the base commit could not run and the change's own
+// code passes. A Go package must be one the go command failed to build or load: an ordinary test failure also
+// mentions its package and files. Other runners name the test file or the missing directory.
+func packagesNamedByFailure(root string, files []string, baseOut string, own map[string]bool) []string {
+	failed := goFailedPackages(baseOut)
+	others := everyTestPasses(own)
 	seen := map[string]bool{}
 	var packages []string
 	for _, file := range files {
@@ -651,11 +774,95 @@ func packagesNamedByFailure(files []string, baseOut string) []string {
 			continue
 		}
 		seen[dir] = true
-		if failureNames(dir, file, baseOut) {
+		if strings.HasSuffix(file, "_test.go") {
+			if ran, passed := goPackageOutcomes(root, file, own); ran && passed && goPackageFailed(root, file, failed) {
+				packages = append(packages, dir)
+			}
+		} else if others && failureNames(dir, file, baseOut) {
 			packages = append(packages, dir)
 		}
 	}
 	return packages
+}
+
+var goFailedLine = regexp.MustCompile(`^FAIL\s+(\S+).*\[(?:build|setup) failed\]`)
+
+// goFailedPackages names what go test reported it could not build or load, from its text or -json output.
+func goFailedPackages(out string) []string {
+	var failed []string
+	for _, line := range strings.Split(out, "\n") {
+		var ev struct{ Output string }
+		if json.Unmarshal([]byte(line), &ev) == nil {
+			line = ev.Output
+		}
+		if m := goFailedLine.FindStringSubmatch(line); m != nil {
+			failed = append(failed, m[1])
+		}
+	}
+	return failed
+}
+
+func goPackageFailed(root, file string, failed []string) bool {
+	// The base tree may lack a go.mod the change adds, so the root module can be the one that names the package.
+	names := []string{goPackagePath(root, file), goPackagePath(root, "go.mod")}
+	if names[1] != "" {
+		names[1] = path.Join(names[1], path.Dir(file))
+	}
+	return slices.ContainsFunc(failed, func(name string) bool {
+		return slices.Contains(names, name) || path.Clean(name) == path.Dir(file)
+	})
+}
+
+// goPackageOutcomes reports whether a run has tests of the file's package, and whether all of them passed.
+func goPackageOutcomes(root, file string, outcomes map[string]bool) (ran, passed bool) {
+	prefix := goPackagePath(root, file) + "."
+	passed = true
+	for name, ok := range outcomes {
+		test, found := strings.CutPrefix(name, prefix)
+		if test, _, _ = strings.Cut(test, "/"); !found || strings.Contains(test, ".") {
+			continue
+		}
+		ran, passed = true, passed && ok
+	}
+	return ran, passed
+}
+
+// withUnrunGoPackages adds to the change's own outcomes those of each package that failed on the base and that
+// the suite leaves out or cannot reach from the root module, so it is never called new code unbuilt.
+func withUnrunGoPackages(root string, files []string, baseOut string, own map[string]bool, timeout time.Duration) (map[string]bool, error) {
+	all := map[string]bool{}
+	maps.Copy(all, own)
+	failed := goFailedPackages(baseOut)
+	for _, file := range files {
+		if ran, _ := goPackageOutcomes(root, file, all); ran || !strings.HasSuffix(file, "_test.go") || !goPackageFailed(root, file, failed) {
+			continue
+		}
+		dir := path.Dir(file)
+		module := dir
+		for module != "." {
+			if _, err := os.Stat(filepath.Join(root, module, "go.mod")); err == nil {
+				break
+			}
+			module = path.Dir(module)
+		}
+		rel, err := filepath.Rel(module, dir)
+		if err != nil {
+			return nil, err
+		}
+		var tests []string
+		for _, f := range files {
+			if path.Dir(f) == dir {
+				tests = append(tests, f)
+			}
+		}
+		suite := scopedGoSuite(root, "go test -count=1 ./"+filepath.ToSlash(rel), tests)
+		alone, _, _, err := perTest(filepath.Join(root, module), suite, timeout)
+		if errors.Is(err, errSuiteTimedOut) {
+			return nil, err
+		}
+		maps.Copy(all, alone)
+	}
+	return all, nil
 }
 
 // failureNames reports whether the failure output mentions this file or its directory.
@@ -708,6 +915,18 @@ func allPlainJavaScript(files []string) bool {
 		switch path.Ext(f) {
 		case ".js", ".mjs", ".cjs":
 		default:
+			return false
+		}
+	}
+	return true
+}
+
+func allPythonFiles(files []string) bool {
+	if len(files) == 0 {
+		return false
+	}
+	for _, f := range files {
+		if !strings.HasSuffix(f, ".py") {
 			return false
 		}
 	}
@@ -803,7 +1022,7 @@ func goTestNames(root string, files []string) []string {
 				continue
 			}
 			name := fn.Name.Name
-			if strings.HasPrefix(name, "Test") && name != "TestMain" && !seen[name] {
+			if isGoTestName(name) && name != "TestMain" && !seen[name] {
 				seen[name] = true
 				names = append(names, name)
 			}
@@ -874,56 +1093,6 @@ func nodeRunner(data []byte) (string, bool) {
 		return "npx vitest run", true
 	}
 	return "", false
-}
-
-// pytestInterpreter uses the nearest repository environment, keeping its absolute path
-// because the red check runs against extracted trees without the environment itself.
-func pytestInterpreter(root string, files []string) string {
-	best, bestDistance := "", int(^uint(0)>>1)
-	_ = filepath.WalkDir(root, func(p string, entry os.DirEntry, err error) error {
-		if err != nil || !entry.IsDir() {
-			return nil
-		}
-		rel, _ := filepath.Rel(root, p)
-		depth := 0
-		if rel != "." {
-			depth = len(strings.Split(rel, string(filepath.Separator)))
-		}
-		if entry.Name() == ".git" || entry.Name() == "node_modules" || depth > 3 {
-			return filepath.SkipDir
-		}
-		if _, err := os.Stat(filepath.Join(p, "pyvenv.cfg")); err != nil {
-			return nil
-		}
-		for _, binary := range []string{"bin/python", "Scripts/python.exe"} {
-			candidate := filepath.Join(p, filepath.FromSlash(binary))
-			if st, err := os.Stat(candidate); err != nil || st.IsDir() {
-				continue
-			}
-			distance := int(^uint(0) >> 1)
-			for _, file := range files {
-				r, err := filepath.Rel(filepath.Dir(filepath.Join(root, file)), p)
-				if err != nil {
-					continue
-				}
-				d := 0
-				if r != "." {
-					d = len(strings.Split(r, string(filepath.Separator)))
-				}
-				if d < distance {
-					distance = d
-				}
-			}
-			if distance < bestDistance || (distance == bestDistance && (best == "" || candidate < best)) {
-				best, bestDistance = candidate, distance
-			}
-		}
-		return filepath.SkipDir
-	})
-	if best == "" {
-		return "python3"
-	}
-	return "\"" + strings.ReplaceAll(strings.ReplaceAll(best, "\\", "\\\\"), "\"", "\\\"") + "\""
 }
 
 // RepoFreeEnv drops the inherited variables that name a repository's state — its directory, work tree, index,

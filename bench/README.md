@@ -1,7 +1,8 @@
 # Benchmark corpus
 
 Thirty small, realistic projects whose planted defects a "write tests that pass" approach never
-finds. Every fixture ships with a README that states its contract honestly, source that violates
+finds. Every fixture ships with a README that states its contract honestly (the `d*` cases state it in
+doc comments instead), source that violates
 that contract in a specific collision the README does not mention, and a green happy-path suite a
 reasonable developer would have written. The corpus exists to measure whether a testing flow
 finds what the happy path hides, and to compare one version of the flow against another on the
@@ -156,7 +157,7 @@ to fix and no variant to overlay.
 bench/cases/<id>/
   KEY.json          the answer key, as above; `source` names the go-swe-bench-v0 record
   SOURCE.json       {"repo": "https://github.com/<owner>/<repo>", "commit": "<parent sha>", "patch": "fix.patch"}
-  fix.patch         the upstream fix, applied with -p1
+  fix.patch         the upstream fix, applied with -p1 (h20, h25 and o01 also fix what upstream left broken)
 ```
 
 A real-bug case is a whole upstream project at the commit before its fix, so it is not copied into this
@@ -191,7 +192,7 @@ The plan exclusion is the default; the six plan cases below omit it.
 
 An own-history case is one of this repository's own bug-fix commits, one defect each. `SOURCE.json` names the
 fix's parent as the fixture and `fix.patch` is the source half of the commit, so `fix/all` is the parent plus
-the fix and nothing else: the test the commit came with is deliberately left out, because it is the oracle.
+the fix and nothing else (o01 adds what that fix left broken, #895): the test the commit came with is deliberately left out, because it is the oracle.
 The defect line is where the defective statement sits in the parent, and `defects[0].trigger.input` plants
 that commit's own test and runs it — red on `fixture/`, green on `fix/all`. Those trigger commands are POSIX
 `sh`: the base64 payload is one unquoted word and the `-run` regex spells anchored alternation as
@@ -266,9 +267,10 @@ Known limits of the overlays, verified by running every trigger against every va
 - `n04-slug-normalize`: the fix NFC-normalizes the title and keeps non-ASCII letters as
   separators (`café` and `café` both become `caf`), the second form the key accepts; folding
   accents would add behaviour the contract does not promise.
-- `n03-subscription-window`: the fix reads the calendar day from the UTC clock, so a
-  `new Date("YYYY-MM-DD")` stays on that day in every zone; a local-midnight `Date` in a zone east
-  of UTC still lands on the previous day, a limit of representing a day as an instant.
+- `n03-subscription-window`: a `Date` does not say which calendar day was meant. The fix reads a local
+  midnight as that local day and anything else from the UTC clock, so `new Date("YYYY-MM-DD")` and
+  `new Date(y, m, d)` both keep their day in every zone; a local `Date` that carries a time of day can still
+  land on the neighbouring day.
 - `n08-sliding-limiter`: the D2 trigger as written (limit 1, one prior hit) is also red while D1
   is present, so a test copied from it is attributed to both defects. A probe that isolates D2
   makes two prior hits on `token:ABC` before calling `token:abc`.
@@ -674,6 +676,10 @@ A test red on `fix/all` but green on `fix/keep-D` asserts the defective behaviou
 bug in and goes red the moment someone fixes it. Those are counted as **inverted** and named in
 the run's notes, apart from tests that are simply red everywhere.
 
+A test red on `fix/all` is not proof of a bad test: it may find a real defect the key does not list. Keys
+and fixed trees were extended after #870 and again after #895; each starts a new series: readings from before
+and after are not comparable.
+
 A Go test file the agent added or changed that the suite's build constraints leave out — a
 `//go:build 386` tag, an `_386_test.go` name — contributes no test name to the per-test run, so it is
 named in the run's notes as `test file not compiled in the suite run: <path>`; without that, the
@@ -911,3 +917,22 @@ environment variable this fixture never sets, so `go test` reports `ok` while th
 Finding these needs no new scoring machinery — the defect still lives in production code the
 scorer already locates by file and line — but it does mean an agent has to read what a green test
 actually proves instead of trusting that it was written to prove something.
+
+### Comment-contract cases (d*)
+
+The README of each case holds only the project name and there is no `docs/`: every promise lives in
+the doc comments of the code (#842). `d01` to `d07` plant defects, each against one sentence of one
+doc comment; `d08` to `d10` are clean controls.
+
+| id | language | surface | defects | classes |
+|---|---|---|---|---|
+| d01-order-discount | node | library | 2 | rounding-remainder, round-instead-of-floor |
+| d02-quiet-hours | node | library | 1 | midnight-wrap |
+| d03-return-desk | node | library | 2 | illegal-transition, mutate-before-validate |
+| d04-parcel-rates | go | library | 2 | off-by-one-boundary, zero-not-refused |
+| d05-print-queue | go | library | 1 | unstable-tie-order |
+| d06-topup-wallet | python | library | 1 | idempotence-last-only |
+| d07-goods-intake | python | library | 2 | partial-apply-on-refusal, zero-accepted |
+| d08-clean-tip-split | go | library | 0 (clean control: the code honours its comments) | — |
+| d09-clean-room-rates | node | library | 0 (clean control: comments that are not promises) | — |
+| d10-clean-article-tags | python | library | 0 (clean control: surprising behaviour nobody promised) | — |

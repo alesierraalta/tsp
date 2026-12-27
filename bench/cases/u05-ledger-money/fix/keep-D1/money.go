@@ -4,6 +4,8 @@ package ledger
 import (
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"strconv"
 	"strings"
 )
@@ -27,6 +29,9 @@ func ParseCents(decimal string) (int64, error) {
 	units, err := strconv.ParseFloat(text, 64)
 	if err != nil {
 		return 0, fmt.Errorf("%w: %q", ErrFormat, decimal)
+	}
+	if !(math.Abs(units*100) < math.MaxInt64) {
+		return 0, fmt.Errorf("%w: %q is out of range", ErrFormat, decimal)
 	}
 	return int64(units * 100), nil
 }
@@ -64,12 +69,9 @@ func Split(total int64, parts int) ([]int64, error) {
 
 // ApplyRate applies a basis-point rate and rounds half away from zero.
 func ApplyRate(cents int64, bps int64) int64 {
-	product := cents * bps
-	half := int64(10_000) / 2
-	if product < 0 {
-		return -((-product + half) / 10_000)
-	}
-	return (product + half) / 10_000
+	product := new(big.Int).Mul(big.NewInt(cents), big.NewInt(bps))
+	product.Add(product, big.NewInt(int64(product.Sign())*5_000))
+	return product.Quo(product, big.NewInt(10_000)).Int64()
 }
 
 // Sum adds amounts.

@@ -285,7 +285,7 @@ func walkTree(src, root, dst string, skipRepo bool) error {
 			if err != nil {
 				return err
 			}
-			if !linkStaysInside(root, p, link) {
+			if !chainStaysInside(root, p, link) {
 				return nil
 			}
 			if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
@@ -322,6 +322,45 @@ func linkStaysInside(root, p, target string) bool {
 	if filepath.IsAbs(target) {
 		return false
 	}
-	rel, err := filepath.Rel(root, filepath.Join(filepath.Dir(p), target))
+	return within(root, filepath.Join(filepath.Dir(p), target))
+}
+
+func within(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// maxHops is how many links one chain may follow before it is read as a cycle, as Linux does.
+const maxHops = 40
+
+// chainStaysInside holds every link that the link at p passes through to linkStaysInside, and where the chain ends
+// to the same tree. A path the source does not hold ends the chain, as a single dangling link does.
+func chainStaysInside(root, p, target string) bool {
+	hops := 0
+	var follow func(p, target string) (string, bool)
+	follow = func(p, target string) (string, bool) {
+		if hops++; hops > maxHops || !linkStaysInside(root, p, target) {
+			return "", false
+		}
+		at := filepath.Dir(p)
+		for _, part := range strings.Split(filepath.ToSlash(target), "/") {
+			// Join resolves ".." against at, which by now holds no link.
+			at = filepath.Join(at, part)
+			if info, err := os.Lstat(at); part == ".." || err != nil || info.Mode()&fs.ModeSymlink == 0 {
+				continue
+			}
+			link, err := os.Readlink(at)
+			if err != nil {
+				return "", false
+			}
+			end, ok := follow(at, link)
+			if !ok {
+				return "", false
+			}
+			at = end
+		}
+		return at, within(root, at)
+	}
+	_, ok := follow(p, target)
+	return ok
 }

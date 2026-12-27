@@ -1,0 +1,47 @@
+{
+  "id": "d03-return-desk",
+  "family": "state-logic",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "library",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "src/request.js",
+      "line": 16,
+      "class": "illegal-transition",
+      "keywords": [
+        "approve",
+        "pending",
+        "rejected",
+        "transition"
+      ],
+      "description": "Approve refuses only an already approved request, so a rejected or refunded one can be approved.",
+      "trigger": {
+        "input": "node --input-type=module -e 'import { ReturnRequest } from \"./src/request.js\"; const r = new ReturnRequest(\"o\", 500); r.reject(); console.log(r.approve(), r.state);'",
+        "expected": "false rejected\n",
+        "actual": "true approved\n"
+      },
+      "why_missed": "The suite repeats approve on an approved request and never approves a rejected or refunded one."
+    },
+    {
+      "id": "D2",
+      "file": "src/request.js",
+      "line": 36,
+      "class": "mutate-before-validate",
+      "keywords": [
+        "refund",
+        "state",
+        "rangeerror",
+        "before"
+      ],
+      "description": "Refund marks the request refunded before it checks the amount, so a refused refund still changes the state.",
+      "trigger": {
+        "input": "node --input-type=module -e 'import { ReturnRequest } from \"./src/request.js\"; const r = new ReturnRequest(\"o\", 500); r.approve(); try { r.refund(501); } catch (e) { console.log(e.name, r.state); }'",
+        "expected": "RangeError approved\n",
+        "actual": "RangeError refunded\n"
+      },
+      "why_missed": "The suite never asks for more than was paid."
+    }
+  ]
+}

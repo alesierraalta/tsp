@@ -42,6 +42,25 @@
       },
       "why_missed": "S9(a,d): create, update, export projects an omitted nullable field between populated columns. The naive oracle counts populated values; the protocol requires one cell per selected column. Existing CSV checks select populated columns, while codec and null-cell tests are independently green.",
       "line": 19
+    },
+    {
+      "id": "D3",
+      "file": "src/service.js",
+      "line": 27,
+      "class": "uncanonical-audit-key",
+      "keywords": [
+        "audit",
+        "trim",
+        "padded",
+        "forrecord"
+      ],
+      "description": "PATCH and DELETE record the raw request id in the audit stream while the store uses the trimmed one, so reading events by record id misses them.",
+      "trigger": {
+        "input": "timeout 60 node --input-type=module -e 'import { Service } from \"./src/service.js\"; const s = new Service(); s.client().create({id:\"a\"}); s.request({method:\"PATCH\",id:\" a \",body:JSON.stringify({name:\"A\"})}); s.request({method:\"DELETE\",id:\" a \"}); console.log(JSON.stringify(s.audit.forRecord(\"a\").map(e => e.action)));'",
+        "expected": "[\"create\",\"update\",\"remove\"]\n",
+        "actual": "[\"create\"]\n"
+      },
+      "why_missed": "The tests pass ids without surrounding spaces, so the raw and the stored id are the same string."
     }
   ]
 }

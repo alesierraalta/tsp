@@ -480,6 +480,9 @@ func runPlanSettle(root, effectivePath string, opts *planOptions) int {
 	}
 	notePlan("settle", effectivePath, nil)
 	fmt.Printf("settled %s in %s at line %d\n", opts.id, effectivePath, line)
+	if reason := strings.TrimSpace(opts.reason); reason != "" && !plan.HasReasonColumn(effectivePath) {
+		fmt.Printf("the Findings table has no Reason column, so the plan does not hold the reason: %s\n", reason)
+	}
 	return 0
 }
 

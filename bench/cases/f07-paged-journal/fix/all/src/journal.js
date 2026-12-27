@@ -7,7 +7,7 @@ export class Journal {
 
   append(entries) {
     if (this.entries.length + entries.length > this.capacity) return false;
-    this.entries.push(...entries);
+    for (const entry of entries) this.entries.push(entry);
     return true;
   }
 

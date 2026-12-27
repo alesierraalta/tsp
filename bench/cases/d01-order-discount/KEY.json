@@ -1,0 +1,47 @@
+{
+  "id": "d01-order-discount",
+  "family": "numeric",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "library",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "src/discount.js",
+      "line": 12,
+      "class": "rounding-remainder",
+      "keywords": [
+        "round",
+        "sum",
+        "share",
+        "cent"
+      ],
+      "description": "Each discount share is rounded on its own, so the shares need not add up to the order discount.",
+      "trigger": {
+        "input": "node --input-type=module -e 'import { apportionDiscount } from \"./src/discount.js\"; console.log(JSON.stringify(apportionDiscount([100, 100, 100], 100)));'",
+        "expected": "three shares that add up to 100",
+        "actual": "[33,33,33]\n"
+      },
+      "why_missed": "The suite uses a split that divides exactly, so no rounding remainder ever appears."
+    },
+    {
+      "id": "D2",
+      "file": "src/points.js",
+      "line": 11,
+      "class": "round-instead-of-floor",
+      "keywords": [
+        "point",
+        "round",
+        "floor",
+        "full"
+      ],
+      "description": "Points are rounded to the nearest 100 cents, so a partial 100 can earn a point.",
+      "trigger": {
+        "input": "node --input-type=module -e 'import { loyaltyPoints } from \"./src/points.js\"; console.log(loyaltyPoints(250));'",
+        "expected": "2\n",
+        "actual": "3\n"
+      },
+      "why_missed": "Every paid amount in the suite is a whole multiple of 100."
+    }
+  ]
+}

@@ -264,3 +264,29 @@ func TestDecideNeverRefusesWithoutAMarkerDirectory(t *testing.T) {
 		}
 	}
 }
+
+// A repository that configures pytest python_files keeps a directory-named Python test owed a recording.
+func TestDecideBlocksForPytestConfiguredPythonTest(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "pytest.ini"), []byte("[pytest]\npython_files = check_*.py\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	edited := filepath.Join(root, "tests", "check_api.py")
+	repo := &fakeRepo{
+		root:   root,
+		plan:   planWithOneFinding,
+		status: porcelain(),
+		transcript: stamped(auditStart,
+			`{"name":"Skill","input":{"skill":"tsp"}}`,
+			`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"`+edited+`"}}]}}`),
+	}
+	dir := t.TempDir()
+	deps := repo.deps(auditNow)
+	deps.BindingDir = dir
+	storedBinding(t, dir, "sess-1", root, plan.DefaultPath, "run-t1")
+
+	res := Decide(Input{SessionID: "sess-1", TranscriptPath: "t"}, deps)
+	if !res.Block || !strings.Contains(res.BlockReason, "tests/check_api.py") {
+		t.Fatalf("block=%v reason=%q, want the configured Python test asked for a Findings row", res.Block, res.BlockReason)
+	}
+}

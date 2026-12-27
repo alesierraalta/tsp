@@ -317,6 +317,15 @@ func layersGaps(g *Gaps, layers tableScan, run string) bool {
 	return matched
 }
 
+var doubleQuotes = regexp.MustCompile(`["“”„‟«»]`)
+
+// A single quote is removed only as one of a pair around a name, so an apostrophe stays.
+var singleQuoted = regexp.MustCompile(`\B['‘‚]([^'‘’‚]*)['’]\B`)
+
+func unquoted(s string) string {
+	return singleQuoted.ReplaceAllString(doubleQuotes.ReplaceAllString(s, ""), "$1")
+}
+
 // layerRowGaps reads one Layer matrix row into the report: n/a does not count towards the sweep, done counts as
 // swept, and anything else is owed with the line it sits on and the owner beside it — plus the value itself when
 // the status cell is not a status at all.
@@ -334,7 +343,7 @@ func layerRowGaps(g *Gaps, r row, iSkill, iStatus int) {
 	name := label
 	// Every backtick goes, not only the outer pair: a cell naming two owners wraps each in its own, and quote turns
 	// any it is left into a quote mark. No skill name carries one.
-	if owner := quote(strings.ReplaceAll(cell(r.cells, iSkill), "`", "")); owner != "[empty]" {
+	if owner := quote(unquoted(strings.ReplaceAll(cell(r.cells, iSkill), "`", ""))); owner != "[empty]" {
 		name += " (" + owner + ")"
 	}
 	g.UnsweptLayers = append(g.UnsweptLayers, fmt.Sprintf("(line %d): %s", r.line, name))
