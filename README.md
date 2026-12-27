@@ -1142,6 +1142,9 @@ tests are not re-run by it.
 
 `breakcheck` is an explicitly invoked bounded adversarial campaign for one candidate between the Verifier and RDD; it reports evidence and a readiness disposition, not a score.
 
+`ci-speedup` shortens a slow CI one pull request at a time: it measures real runs, ranks each improvement by time saved
+and risk, and proves that the same tests still run and that a broken one still blocks the merge.
+
 ## Development
 
 ```sh
