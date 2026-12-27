@@ -59,8 +59,8 @@ jobs:
 
   # `go test ./...` is 88-93% of a round (#379), so the suite runs as a matrix of cells instead of one
   # step. scripts/ci-shard.sh owns the split: the same tree always yields the same cells, and every
-  # package lands in exactly one of them. Packages are the unit here, except cmd/tsp and internal/bench,
-  # which are too heavy to be one cell and are sliced by test name in the jobs below. The matrix list is
+  # package lands in exactly one of them. Packages are the unit here, except the three the jobs below slice,
+  # which are too heavy to be one cell: cmd/tsp, internal/findings and internal/bench. The matrix list is
   # the shard count — the split is computed from `strategy.job-total`, so a shard cannot quietly run a
   # list that omits another shard's packages.
   shard:
@@ -83,8 +83,8 @@ jobs:
         with:
           node-version: 22
       # A package the split cannot place would never run, and no shard would report it. Every shard
-      # proves the split covers `go list ./...` less internal/bench before it trusts the list it was
-      # given; internal/bench proves its own slices in the job below.
+      # proves the split covers `go list ./...` less the sliced packages before it trusts the list it
+      # was given; each sliced package proves its own slices in its job below.
       - name: prove the shards cover go list ./...
         run: ./scripts/ci-shard.sh verify-packages "${{ strategy.job-total }}"
       # The corpus fixture check runs the suite of every corpus case on every fix variant: ~95 s of a ~195 s round,
@@ -130,6 +130,32 @@ jobs:
           names=$(./scripts/ci-shard.sh slice-run github.com/alesierraalta/tsp/cmd/tsp "${{ matrix.slice }}" "${{ strategy.job-total }}") || exit 1
           go test ./cmd/tsp -count=1 -timeout 20m -skip '^TestCorpusSuitesAreGreenOnEveryVariant$' -run "$names"
 
+  # internal/findings measured 292 to 366 s of a 402 s shard, and every other job ended in 162 s or less:
+  # it decided how long a round took. Its test names are the unit, by the same hash and the same proof.
+  findings:
+    name: test findings ${{ matrix.slice }}
+    runs-on: ubuntu-latest
+    # Above Go's own `-timeout 20m`, so a hung test is reported by go test before the job is cancelled.
+    timeout-minutes: 25
+    strategy:
+      matrix:
+        slice: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: prove the slices cover every internal/findings test
+        run: ./scripts/ci-shard.sh verify-slice github.com/alesierraalta/tsp/internal/findings "${{ strategy.job-total }}"
+      - name: test
+        run: |
+          names=$(./scripts/ci-shard.sh slice-run github.com/alesierraalta/tsp/internal/findings "${{ matrix.slice }}" "${{ strategy.job-total }}") || exit 1
+          go test ./internal/findings -count=1 -timeout 20m -run "$names"
+
   # internal/bench measured 7m10s of a 7m15s round, 96% of the critical path, and no package shard can
   # shorten it: a package is not a fine enough unit. One test inside it, measured at 272.8 s of the next
   # round's 5m15s (87% of it), runs 22 corpus cases whose measured cost spans two orders of magnitude
@@ -172,7 +198,7 @@ jobs:
   # answers for all of them: green only when every job above is green. `always()` makes it run when a
   # cell was skipped, cancelled or failed, where it then fails instead of reporting nothing.
   test:
-    needs: [checks, shard, tsp, bench]
+    needs: [checks, shard, tsp, findings, bench]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -186,5 +212,5 @@ jobs:
         run: |
           echo "$NEEDED" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           echo "$NEEDED" | jq -e '
-            (keys | sort) == ["bench", "checks", "shard", "tsp"]
+            (keys | sort) == ["bench", "checks", "findings", "shard", "tsp"]
             and (to_entries | map(.value.result) | all(. == "success"))'
