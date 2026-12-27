@@ -24,19 +24,11 @@ func followPlan(top string, records []Finding) (notes []string, stale bool) {
 		case "regressed":
 			status = "open"
 		}
-		test := f.Test
-		// Go and pytest ids are recorded qualified by what the file already says; plans name the function.
-		if i := strings.LastIndex(test, ".Test"); i >= 0 && strings.HasSuffix(f.File, "_test.go") {
-			test = test[i+1:]
-		}
-		if path, name, ok := strings.Cut(test, "::"); ok && strings.HasSuffix(path, ".py") {
-			test = name
-		}
 		reason := ""
 		if f.Verdict != nil {
 			reason = f.Verdict.Reason
 		}
-		proven = append(proven, plan.Proven{File: f.File, Test: test, Status: status, Reason: reason})
+		proven = append(proven, plan.Proven{File: f.File, Test: planTestName(f), Status: status, Reason: reason})
 	}
 	// `plan settle` refuses to write a plan git ignores, so no command is suggested for one.
 	hidden := ignored(top, path)
@@ -63,6 +55,18 @@ func followPlan(top string, records []Finding) (notes []string, stale bool) {
 		notes = append(notes, note)
 	}
 	return notes, len(left) > 0
+}
+
+// planTestName is the name a plan gives the finding's test: Go and pytest ids are recorded qualified by what the file
+// already says, and plans name the function.
+func planTestName(f Finding) string {
+	if i := strings.LastIndex(f.Test, ".Test"); i >= 0 && strings.HasSuffix(f.File, "_test.go") {
+		return f.Test[i+1:]
+	}
+	if path, name, ok := strings.Cut(f.Test, "::"); ok && strings.HasSuffix(path, ".py") {
+		return name
+	}
+	return f.Test
 }
 
 // rowsByStatus reads as "F1, F2 fixed; F3 open", in the order the plan holds them.

@@ -70,7 +70,7 @@ var declarations = []Feature{
 		ID:      SecondPassID,
 		Title:   "Second pass",
 		Prompt:  "¿Quieres que el bucle haga una segunda pasada sobre el código sin cambiar antes de pedir arreglos?",
-		Help:    "After round 1, runs one more pass over unchanged code (listing round 1's witnesses) before asking for any fix; costs an extra round.",
+		Help:    "After round 1, runs one more pass over unchanged code (listing round 1's witnesses and the source files no finding names) before asking for any fix; finds more in large changes, costs about twice as much and leaves more tests to discard.",
 		Preview: "On, tsp findings next answers tsp once after round 1 — before any fix and also when round 1 found nothing — listing the recorded witnesses and asking for defects they do not cover. It happens at most once per loop, counts as a round, respects MaxRounds, and is skipped if production source already changed. Off, the loop keeps today's behaviour.",
 		Default: false,
 	},

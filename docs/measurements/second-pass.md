@@ -81,6 +81,36 @@ Reading 2 (`off` -> `on`):
   where one of them applied, but findings registries were not stored, so this cannot be fully
   excluded.
 
+## Reading 3: naming the files without a finding (#917)
+
+Measured 2026-12-26 and 2026-12-27 with `openai-codex/gpt-6-luna` on tsp 1.2.0. The rules were written before the runs.
+
+In large code the agent opens 6 to 19 files, pins one or two defects and stops. On 57 tuning cases, 2 runs each, 1.2.0
+caught 88% of the planted defects under 150 source lines, 64% from 150 to 1500 and 36% above.
+
+"Real" adds the planted defects caught and the distinct real ones the case keys do not list. "Unfounded" tests stay red on
+the fixed code and ask for something no document promises, or are wrong. A blind judge read each red test three times.
+
+| 8 large tuning cases, 3 runs | Real | Unfounded | Cost |
+| --- | --- | --- | --- |
+| Off | 53 | 2 | x1 |
+| Second pass that names the files and asks for the broken sentence | 73 | 5 | x2.5 |
+
+Not in the table, each against its own pairs: the old message added 8 unfounded tests against 2 and few defects; naming the
+files without asking for the sentence left 29; naming 12 files instead of 40 lost most of the gain.
+
+| 18 other large cases, 2 runs (32 pairs with defects) | Real | Unfounded | Cost |
+| --- | --- | --- | --- |
+| Off | 50 | 4 | x1 |
+| Same second pass | 58 | 15 | x2.1 |
+
+The second table is the one that counts, and it did not pass its rule: p = 0.057 where the rule asked for less than 0.05,
+and 0.34 more unfounded tests per run where it allowed 0.3. The four runs on defect-free cases reported nothing. Most of
+the unfounded tests ask for sensible checks that no document promises, such as refusing an incomplete header.
+
+It ships inside this optional feature by the maintainer's decision, not as a proven gain. The runs tested whole projects;
+naming only the files of a branch's change was added for real use and has not been measured.
+
 ## Decision
 
 Keep `second-pass` off by default. Turn it on with `tsp feature enable second-pass` for large or
