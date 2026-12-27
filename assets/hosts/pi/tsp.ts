@@ -5418,7 +5418,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): ((ctx: ExtensionCo
       }
       // The outcome alone lets the agent close the turn with a bare status, so the closing line asks it to
       // report what the run found, what it changed and what remains (#706).
-      const report = "Tell the user what this TSP run found, what it changed, and what remains.";
+      const report = "Tell the user what this TSP run found, what it changed, and what remains. If a type check, linter or build you ran reported errors, say that too, even if you think they are false.";
       tellAgent(outcome.endsWith(".")
         ? `The TSP run finished: ${outcome} ${report}`
         : `The TSP run finished: ${outcome}. ${report}`);

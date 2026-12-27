@@ -85,6 +85,10 @@ func (a CoverageAnswer) Text() string {
 	if a.Message != "" && a.Message != a.Reason {
 		fmt.Fprintf(&b, "%s\n", a.Message)
 	}
+	// Read just before a push, "covered" passes for a general approval, and errors of other checks went unsaid.
+	if a.State == CoverageCovered {
+		b.WriteString("This is about tests only. If a type check, linter or build you ran reported errors, tell the user, even if you think they are false.\n")
+	}
 	return b.String()
 }
 
