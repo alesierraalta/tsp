@@ -135,6 +135,9 @@ func TestCoverageStatesAndZeroWitnessAndTestsDocs(t *testing.T) {
 	if code != findings.ExitNotCovered || ans.State != findings.CoverageNotCovered || !slices.Equal(ans.UncoveredFiles, []string{"a.go"}) {
 		t.Fatalf("no run: exit=%d ans=%+v", code, ans)
 	}
+	if strings.Contains(ans.Text(), "about tests only") {
+		t.Fatalf("only a covered answer needs its scope: %q", ans.Text())
+	}
 	if !strings.Contains(ans.Message, "tsp findings record") {
 		t.Fatalf("message must name next command: %q", ans.Message)
 	}
@@ -148,6 +151,11 @@ func TestCoverageStatesAndZeroWitnessAndTestsDocs(t *testing.T) {
 	ans, code = askCoverage(t, d, "")
 	if code != findings.ExitCovered || ans.State != findings.CoverageCovered || ans.Round != 1 {
 		t.Fatalf("after zero-witness round: exit=%d ans=%+v", code, ans)
+	}
+	// "covered" is about tests: the reader is told so, and the JSON message stays as it was.
+	const scope = "\nThis is about tests only. If a type check, linter or build you ran reported errors, tell the user, even if you think they are false.\n"
+	if !strings.HasSuffix(ans.Text(), scope) || ans.Message != "covered by round 1" {
+		t.Fatalf("covered answer: message=%q text=%q", ans.Message, ans.Text())
 	}
 
 	// Test-only and doc-only commits keep it covered.
