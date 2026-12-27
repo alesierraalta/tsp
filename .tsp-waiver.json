@@ -1,9 +1,11 @@
 {
-  "fingerprint": "sha256:03ff0db2c3432dfaf6b856b56f490476c8e22c6bdd60d74809df7c8b187f73a7",
+  "fingerprint": "sha256:45056cd7f3e281e9623cdf6a0f953331588378d5b2824fa8701bd2b3803ce2a9",
   "files": [
-    "cmd/tsp/bench.go",
-    "cmd/tsp/bench_run.go"
+    "assets/hosts/pi/tsp.ts",
+    "assets/hosts/pi/tsp/limits.ts",
+    "assets/hosts/pi/tsp/protocol.ts",
+    "assets/hosts/pi/tsp/telemetry.ts"
   ],
-  "reason": "behavior-preserving split of runBenchRun into a dispatcher plus named steps (named return and deferred cleanup kept); the 10 new tests characterize existing flag guards and pass on origin/main by design; the full cmd/tsp suite passes",
-  "recorded": "2026-12-21T16:50:05Z"
+  "reason": "move-only: protocol, telemetry and limits leave tsp.ts for their own modules; all 341 top-level declarations match origin/main apart from the export keyword, so no new test can fail there; the 501 extension tests pass; waiver authorized once by the maintainer for PR #846",
+  "recorded": "2026-12-27T21:58:48Z"
 }
