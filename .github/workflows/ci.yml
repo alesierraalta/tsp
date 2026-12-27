@@ -149,6 +149,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+          cache-dependency-path: go.mod
       - uses: actions/setup-node@v4
         with:
           node-version: 22
