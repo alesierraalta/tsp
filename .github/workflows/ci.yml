@@ -31,6 +31,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+          cache-dependency-path: go.mod
       # The bench drives `node --test` for the JavaScript corpus. Without node those tests skip, and a
       # silent skip is a green run that verified less than it claims.
       - uses: actions/setup-node@v4
@@ -77,6 +78,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+          cache-dependency-path: go.mod
       # The bench drives `node --test` for the JavaScript corpus. Without node those tests skip, and a
       # silent skip is a green run that verified less than it claims.
       - uses: actions/setup-node@v4
@@ -120,6 +122,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+          cache-dependency-path: go.mod
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -178,6 +181,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+          cache-dependency-path: go.mod
       # The bench drives `node --test` for the JavaScript corpus. Without node those tests skip, and a
       # silent skip is a green run that verified less than it claims.
       - uses: actions/setup-node@v4
