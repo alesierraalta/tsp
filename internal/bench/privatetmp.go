@@ -46,9 +46,17 @@ func underTmp(dir string) bool {
 }
 
 // suiteArgv is the command a suite actually runs in dir: wrapped in a private /tmp when the kernel allows
-// it and dir is not itself under /tmp, else unchanged.
+// it and dir is not itself under /tmp, else unchanged. A program that does not exist stays unwrapped: the
+// wrapper would start in its place and turn "could not start" into a red suite.
 func suiteArgv(dir string, argv []string) []string {
 	if len(argv) == 0 || underTmp(dir) || !privateTmpAvailable() {
+		return argv
+	}
+	program := argv[0]
+	if strings.Contains(program, "/") && !filepath.IsAbs(program) {
+		program = filepath.Join(dir, program)
+	}
+	if _, err := exec.LookPath(program); err != nil {
 		return argv
 	}
 	return append(append([]string{}, privateTmpPrefix...), argv...)

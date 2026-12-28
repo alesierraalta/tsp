@@ -132,3 +132,25 @@ func TestStageBuildsOutsideTmp(t *testing.T) {
 		t.Fatalf("fixture not copied: %v", err)
 	}
 }
+
+// Inside the wrapper a missing program is exit 127 of a suite that seems to have run, so it has to fail by itself.
+func TestSuiteArgvLeavesAMissingProgramUnwrapped(t *testing.T) {
+	available := privateTmpAvailable()
+	privateTmpOK = true
+	t.Cleanup(func() { privateTmpOK = available })
+	for _, tc := range []struct {
+		program string
+		wrapped bool
+	}{
+		{"definitely-not-a-real-command-653", false},
+		{"./definitely-not-a-real-command-653", false},
+		{"sh", true},
+		{"./env", true},
+		{"/usr/bin/env", true},
+	} {
+		got := suiteArgv("/usr/bin", []string{tc.program, "arg"})
+		if wrapped := got[0] == privateTmpPrefix[0]; wrapped != tc.wrapped {
+			t.Errorf("suiteArgv(%q) = %q, want wrapped = %v", tc.program, got, tc.wrapped)
+		}
+	}
+}
