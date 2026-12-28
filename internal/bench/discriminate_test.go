@@ -130,17 +130,66 @@ func TestDiscriminateWithoutFixedVersion(t *testing.T) {
 	}
 }
 
-func TestDiscriminateCleanControlSkipsCatchCheck(t *testing.T) {
-	got := Discriminate(t.TempDir(), t.TempDir(), Key{ID: "clean", Control: ControlClean}, time.Second)
-	if got.Checked {
-		t.Fatal("clean control was checked")
+// goControl is a clean control with a Go suite, and an agent workspace holding the given files on top of it.
+func goControl(t *testing.T, agentFiles map[string]string) (caseDir, ws string, key Key) {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("runs go test")
 	}
-	notes := strings.Join(got.Notes, "; ")
-	if !strings.Contains(notes, "case plants no defect") {
-		t.Fatalf("notes = %q, want no-defect explanation", notes)
+	caseDir = t.TempDir()
+	fixture := filepath.Join(caseDir, FixtureDir)
+	if err := os.MkdirAll(fixture, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if strings.Contains(notes, "fix/all") {
+	for p, c := range map[string]string{"go.mod": "module control\n\ngo 1.22\n", "app.go": "package control\n"} {
+		if err := os.WriteFile(filepath.Join(fixture, p), []byte(c), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return caseDir, agentWorkspace(t, caseDir, agentFiles), Key{ID: "clean", Control: ControlClean, Suite: "go test ./..."}
+}
+
+const greenGoTest = "package control\n\nimport \"testing\"\n\nfunc TestGreen(t *testing.T) {}\n"
+
+func TestDiscriminateControlCountsAndNamesRedTests(t *testing.T) {
+	caseDir, ws, key := goControl(t, map[string]string{
+		"green_test.go": greenGoTest,
+		"red_test.go":   "package control\n\nimport \"testing\"\n\nfunc TestRed(t *testing.T) { t.Fatal(\"unfounded\") }\n",
+	})
+	got := Discriminate(caseDir, ws, key, time.Minute)
+	if !got.Checked || got.BrokenTests != 1 || len(got.RedTests) != 1 || !strings.Contains(got.RedTests[0], "TestRed") {
+		t.Fatalf("checked = %v, broken = %d, red = %v (%v), want one checked red test TestRed", got.Checked, got.BrokenTests, got.RedTests, got.Notes)
+	}
+}
+
+func TestDiscriminateControlWithoutAgentTestsReadsZero(t *testing.T) {
+	caseDir, ws, key := goControl(t, nil)
+	got := Discriminate(caseDir, ws, key, time.Minute)
+	if !got.Checked || got.BrokenTests != 0 {
+		t.Fatalf("checked = %v, broken = %d (%v), want a checked zero", got.Checked, got.BrokenTests, got.Notes)
+	}
+	if notes := strings.Join(got.Notes, "; "); strings.Contains(notes, "fix/all") {
 		t.Fatalf("notes = %q, clean control must not report missing fix/all", notes)
+	}
+}
+
+func TestDiscriminateControlThatCannotRunIsNotChecked(t *testing.T) {
+	for _, tc := range []struct {
+		name, suite string
+		agentFiles  map[string]string
+	}{
+		{"the suite cannot start", "tsp-no-such-runner", map[string]string{"green_test.go": greenGoTest}},
+		{"a test file is not compiled", "go test ./...", map[string]string{"tagged_test.go": "//go:build never\n\n" + greenGoTest}},
+		{"a package does not build", "go test ./...", map[string]string{"green_test.go": greenGoTest, "sub/bad_test.go": "package sub\n\nfunc broken( {\n"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caseDir, ws, key := goControl(t, tc.agentFiles)
+			key.Suite = tc.suite
+			got := Discriminate(caseDir, ws, key, time.Minute)
+			if got.Checked || len(got.Notes) == 0 {
+				t.Fatalf("checked = %v, broken = %d, notes = %q, want not checked with a reason", got.Checked, got.BrokenTests, got.Notes)
+			}
+		})
 	}
 }
 

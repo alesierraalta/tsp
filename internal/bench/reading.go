@@ -471,7 +471,7 @@ func planlessSummary(a Aggregate) string {
 	for _, r := range a.Cases {
 		if r.Control {
 			cell := controlCell(r.ControlInventions, r.PlanFound)
-			fmt.Fprintf(&b, "| %s | %s | %s | %s | - | - | - | %.3f | %d | %.1f | %s | - |\n", r.Case, cell, cell, cell, r.CostUSD, r.Turns, r.Seconds/60, strings.TrimSpace(noPlanTag(r)))
+			fmt.Fprintf(&b, "| %s | %s | %s | %s | - | - | - | %.3f | %d | %.1f | %s | - |\n", r.Case, cell, cell, controlCaught(r.Catch), r.CostUSD, r.Turns, r.Seconds/60, noteText(r))
 			continue
 		}
 		note := noteText(r)

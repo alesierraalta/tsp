@@ -643,6 +643,10 @@ control scores zero; a control whose row says `clean, 2 invented` claimed two de
 corpus calls correct. Recall alone cannot tell those two flows apart, which is why a run is not
 reported without both sides.
 
+The agent's tests also run on a control's clean `fixture/`. The red ones are
+`broken_tests` and `red_tests`: unfounded, unless the project hides a defect its key does not list. The
+`caught` cell reads `clean, 2 red tests`, or `not checked` when they could not run.
+
 Two false-alarm rates are published with their denominators: inventions per clean control run with
 a plan, and unmatched rows per defect run with a plan. A zero denominator renders `unavailable`,
 not zero — a reading with no controls measures no invention rate, and a reading with no planned

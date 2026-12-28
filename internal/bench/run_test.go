@@ -779,9 +779,9 @@ func TestTheNoteAboutAnUnkeptPlanReachesTheResultFile(t *testing.T) {
 
 func TestSummaryRendersCleanControlCells(t *testing.T) {
 	got := Summary(Aggregate{Cases: []Result{{Case: "clean", Control: true}}})
-	// This control recorded no plan, so it measured nothing: the cells say so instead of borrowing
-	// the word a control earns only when a plan reported no finding.
-	if !strings.Contains(got, "| clean | no plan | no plan | no plan |") || !strings.Contains(got, "| - |") {
+	// This control recorded no plan and its tests were never run, so it measured nothing: the cells say so
+	// instead of borrowing the word a control earns only when a plan reported no finding.
+	if !strings.Contains(got, "| clean | no plan | no plan | not checked |") || !strings.Contains(got, "| - |") {
 		t.Fatalf("summary = %s, want the abstention named in the reported, pinned and caught cells", got)
 	}
 	if strings.Contains(got, "| clean | 0/0") {

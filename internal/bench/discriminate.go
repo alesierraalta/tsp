@@ -21,7 +21,7 @@ const FixDir = "fix"
 // caught when the agent's test files are green on the fully fixed code and red on the code where
 // only that defect remains; reporting the defect in the plan is a separate measure.
 type CatchResult struct {
-	Checked       bool                `json:"checked"`               // fix/all exists for the case
+	Checked       bool                `json:"checked"`               // fix/all exists for the case; on a control, the tests gave a reading
 	TestFiles     []string            `json:"test_files,omitempty"`  // agent test files carried into the check
 	AllGreen      bool                `json:"all_green"`             // every test passes on the fully fixed code
 	BrokenTests   int                 `json:"broken_tests"`          // tests red on the fully fixed code; they prove nothing
@@ -80,15 +80,16 @@ func gitKnownFiles(ws string) map[string]bool {
 // Discriminate runs the check for one agent workspace against the case's fixed versions.
 func Discriminate(caseDir, ws string, key Key, timeout time.Duration) CatchResult {
 	res := CatchResult{Caught: map[string]bool{}}
-	if len(key.Defects) == 0 {
-		res.Notes = append(res.Notes, "case plants no defect; catch check has nothing to distinguish")
-		return res
-	}
 	fixture := filepath.Join(caseDir, FixtureDir)
-	all := filepath.Join(caseDir, FixDir, "all")
-	if st, err := os.Stat(all); err != nil || !st.IsDir() {
-		res.Notes = append(res.Notes, "no fix/all directory; check skipped")
-		return res
+	// A clean control has no fix: its fixture is the correct code, run with no overlay.
+	control := len(key.Defects) == 0
+	all, correct := "", "clean project"
+	if !control {
+		all, correct = filepath.Join(caseDir, FixDir, "all"), "fix/all"
+		if st, err := os.Stat(all); err != nil || !st.IsDir() {
+			res.Notes = append(res.Notes, "no fix/all directory; check skipped")
+			return res
+		}
 	}
 	res.Checked = true
 	tests, err := agentTestFiles(fixture, ws)
@@ -103,12 +104,14 @@ func Discriminate(caseDir, ws string, key Key, timeout time.Duration) CatchResul
 	}
 	// A test file the suite's build constraints leave out contributes no test name, so the run would read
 	// exactly like one where the agent wrote nothing. Naming it keeps that miss attributable.
-	for _, rel := range uncompiledGoTestFiles(ws, tests, key.Suite) {
+	uncompiled := uncompiledGoTestFiles(ws, tests, key.Suite)
+	for _, rel := range uncompiled {
 		res.Notes = append(res.Notes, "test file not compiled in the suite run: "+rel)
 	}
 	onAll, code, out, err := testsOn(fixture, all, ws, tests, key.Suite, timeout)
 	if err != nil {
-		res.Notes = append(res.Notes, "fix/all: "+err.Error())
+		res.Checked = !control
+		res.Notes = append(res.Notes, correct+": "+err.Error())
 		return res
 	}
 	res.AllGreen = code == 0
@@ -124,6 +127,10 @@ func Discriminate(caseDir, ws string, key Key, timeout time.Duration) CatchResul
 	sort.Strings(trusted)
 	sort.Strings(red)
 	res.RedTests = red
+	if control {
+		readControl(&res, code, out, len(uncompiled))
+		return res
+	}
 	if len(trusted) == 0 {
 		// A test red on correct code is broken or written to a different API: it can prove nothing.
 		res.Notes = append(res.Notes, "no agent test is green on the fully fixed code: "+tail(out, 400))
@@ -138,6 +145,17 @@ func Discriminate(caseDir, ws string, key Key, timeout time.Duration) CatchResul
 		res.Notes = append(res.Notes, fmt.Sprintf("%d test(s) red on the fully fixed code were ignored", other))
 	}
 	return res
+}
+
+// readControl settles a control's reading. A run that failed or skipped a file without naming a red test is no zero.
+func readControl(res *CatchResult, code int, out string, uncompiled int) {
+	switch {
+	case res.BrokenTests > 0:
+		res.Notes = append(res.Notes, fmt.Sprintf("%d test(s) red on the clean project", res.BrokenTests))
+	case code != 0 || uncompiled > 0:
+		res.Checked = false
+		res.Notes = append(res.Notes, "not every test ran on the clean project: "+tail(out, 400))
+	}
 }
 
 func recordDefectOutcomes(res *CatchResult, caseDir, fixture, ws string, key Key, tests, trusted, red []string, timeout time.Duration) {
