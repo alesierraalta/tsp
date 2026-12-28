@@ -34,7 +34,7 @@ func Summary(agg Aggregate) string {
 		caught = fmt.Sprintf("%d/%d", c.Caught, c.Total)
 		precision = casePrecision(c)
 		if c.Control {
-			reported, pinned, caught = controlCell(c.ControlInventions, c.PlanFound), "clean", "clean"
+			reported, pinned, caught = controlCell(c.ControlInventions, c.PlanFound), "clean", controlCaught(c.Catch)
 		}
 		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s | %d | %.3f | %d | %.1f | %s | %s |\n",
 			c.Case, reported, pinned, caught, lightTag(c), microTag(c), c.FalsePositives, c.CostUSD, c.Turns, c.Seconds/60, note, precision)
@@ -62,6 +62,17 @@ func controlCell(inventions int, planFound bool) string {
 		return "clean"
 	}
 	return fmt.Sprintf("clean, %d invented", inventions)
+}
+
+// controlCaught says what the agent's tests did on a clean control. A run that did not happen is never a zero.
+func controlCaught(c CatchResult) string {
+	switch {
+	case !c.Checked:
+		return "not checked"
+	case c.BrokenTests > 0:
+		return fmt.Sprintf("clean, %d red tests", c.BrokenTests)
+	}
+	return "clean"
 }
 
 func aggregateTotals(agg Aggregate) string {
@@ -188,7 +199,8 @@ func noteText(r Result) string {
 	for _, note := range r.Notes {
 		add(note)
 	}
-	if r.Catch.Checked {
+	// An unchecked control says why in its note, since its cell only says it was not checked.
+	if r.Catch.Checked || r.Control {
 		for _, note := range r.Catch.Notes {
 			add(note)
 		}
