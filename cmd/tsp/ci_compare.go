@@ -99,39 +99,21 @@ type ciRunHead struct {
 	Conclusion string    `json:"conclusion"`
 }
 
-// side reads every attempt of the runs asked for: a number is one run, anything else a branch.
+// side reads every attempt of the runs asked for. A run named twice counts once.
 func (h ciHistory) side(workflow, asked string) (ciSide, error) {
 	s := ciSide{Side: ci.Side{Asked: asked}, ids: map[int64]bool{}}
 	var heads []ciRunHead
-	for _, word := range strings.Split(asked, ",") {
-		word = strings.TrimSpace(word)
-		if word == "" {
-			continue
-		}
-		var found []ciRunHead
-		if id, err := strconv.ParseInt(word, 10, 64); err == nil {
-			var one ciRunHead
-			if err := h.get(&one, fmt.Sprintf("runs/%d", id)); err != nil {
-				return s, err
-			}
-			found = append(found, one)
-		} else {
-			var list struct {
-				Runs []ciRunHead `json:"workflow_runs"`
-			}
-			if err := h.get(&list, fmt.Sprintf("workflows/%s/runs?branch=%s&per_page=100", workflow, url.QueryEscape(word))); err != nil {
-				return s, err
-			}
-			if len(list.Runs) == 0 {
-				return s, fmt.Errorf("%s has no run of %s", word, workflow)
-			}
-			found = list.Runs
+	for word := range strings.SplitSeq(asked, ",") {
+		found, err := h.heads(workflow, strings.TrimSpace(word))
+		if err != nil {
+			return s, err
 		}
 		for _, r := range found {
-			if !s.ids[r.ID] {
-				s.ids[r.ID] = true
-				heads = append(heads, r)
+			if s.ids[r.ID] {
+				continue
 			}
+			s.ids[r.ID] = true
+			heads = append(heads, r)
 			if s.first.IsZero() || r.Created.Before(s.first) {
 				s.first = r.Created
 			}
@@ -139,6 +121,28 @@ func (h ciHistory) side(workflow, asked string) (ciSide, error) {
 	}
 	h.attempts(&s, heads)
 	return s, nil
+}
+
+// heads finds the runs a word names: a number is one run, anything else a branch.
+func (h ciHistory) heads(workflow, word string) ([]ciRunHead, error) {
+	if word == "" {
+		return nil, nil
+	}
+	if id, err := strconv.ParseInt(word, 10, 64); err == nil {
+		var one ciRunHead
+		err := h.get(&one, fmt.Sprintf("runs/%d", id))
+		return []ciRunHead{one}, err
+	}
+	var list struct {
+		Runs []ciRunHead `json:"workflow_runs"`
+	}
+	if err := h.get(&list, fmt.Sprintf("workflows/%s/runs?branch=%s&per_page=100", workflow, url.QueryEscape(word))); err != nil {
+		return nil, err
+	}
+	if len(list.Runs) == 0 {
+		return nil, fmt.Errorf("%s has no run of %s", word, workflow)
+	}
+	return list.Runs, nil
 }
 
 // attempts times every attempt of the runs. One that did not end well, or could not be read, is left out by name.
