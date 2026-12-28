@@ -90,6 +90,19 @@ func (a *API) closeStatement(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, err)
 		return
 	}
+	approved := a.deps.Claims.ForPeriod(p.partner.Tenant, p.partner.ID, period)
+	claimIDs := make([]string, len(approved))
+	if len(approved) > 0 {
+		credits := make([]statement.Credit, len(approved))
+		for i, c := range approved {
+			credits[i] = statement.Credit{Claim: c.ID, Shipment: c.Shipment, Reason: string(c.Reason), Amount: c.Approved}
+			claimIDs[i] = c.ID
+		}
+		if built, err = statement.ApplyCredits(built, credits); err != nil {
+			httpx.Error(w, err)
+			return
+		}
+	}
 	page, err := render.StatementPage(built)
 	if err != nil {
 		httpx.Error(w, err)
@@ -125,6 +138,12 @@ func (a *API) closeStatement(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, err)
 		return
 	}
+	if len(claimIDs) > 0 {
+		if err := a.deps.Claims.MarkApplied(p.partner.Tenant, p.partner.ID, period, claimIDs, now); err != nil {
+			httpx.Error(w, err)
+			return
+		}
+	}
 	if err := a.auditWrite(p, "statement.close", built.Summary()); err != nil {
 		httpx.Error(w, err)
 		return
@@ -133,6 +152,8 @@ func (a *API) closeStatement(w http.ResponseWriter, r *http.Request) {
 		"statement": record,
 		"path":      name,
 		"summary":   built.Summary(),
+		"credit":    built.Credit.String(),
+		"balance":   built.Balance.String(),
 	})
 }
 
@@ -166,12 +187,20 @@ func (a *API) showStatement(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if httpx.AcceptsJSON(r) {
+		credit := a.deps.Claims.AppliedTotal(p.partner.Tenant, p.partner.ID, period)
+		balance, err := money.Sub(record.Total, credit)
+		if err != nil {
+			httpx.Error(w, err)
+			return
+		}
 		httpx.JSON(w, http.StatusOK, map[string]any{
-			"period": record.Period,
-			"lines":  record.Lines,
-			"net":    record.Net.String(),
-			"tax":    record.Tax.String(),
-			"total":  record.Total.String(),
+			"period":  record.Period,
+			"lines":   record.Lines,
+			"net":     record.Net.String(),
+			"tax":     record.Tax.String(),
+			"total":   record.Total.String(),
+			"credit":  credit.String(),
+			"balance": balance.String(),
 		})
 		return
 	}

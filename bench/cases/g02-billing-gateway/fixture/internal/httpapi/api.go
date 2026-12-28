@@ -12,6 +12,7 @@ import (
 
 	"example.com/billing/internal/audit"
 	"example.com/billing/internal/auth"
+	"example.com/billing/internal/billingrun"
 	"example.com/billing/internal/clock"
 	"example.com/billing/internal/config"
 	"example.com/billing/internal/httpx"
@@ -46,6 +47,7 @@ type API struct {
 	reports *reports.Registry
 	tax     *tax.Table
 	limiter *ratelimit.Limiter
+	billing *billingrun.Runner
 	router  *httpx.Router
 	mu      sync.RWMutex
 	now     clock.Clock
@@ -74,6 +76,7 @@ func New(deps Deps) (*API, error) {
 		reports: deps.Reports,
 		tax:     deps.Tax,
 		limiter: deps.Limiter,
+		billing: billingrun.New(deps.Store, deps.Tax, now),
 		now:     now,
 	}
 	a.router = httpx.NewRouter()
@@ -89,6 +92,7 @@ func (a *API) SetClock(now clock.Clock) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.now = now
+	a.billing.SetClock(now)
 }
 
 // Clock returns the surface's clock.
@@ -123,6 +127,12 @@ func (a *API) register() {
 	a.router.Get("/api/invoices", a.route(auth.ActionReadInvoices, a.listInvoices))
 	a.router.Get("/api/invoices/{id}", a.route(auth.ActionReadInvoices, a.getInvoice))
 	a.router.Post("/api/invoices/{id}/payments", a.route(auth.ActionWriteInvoices, a.recordPayment))
+	a.router.Post("/api/invoices/{id}/issue", a.route(auth.ActionWriteInvoices, a.issueInvoice))
+	a.router.Post("/api/invoices/{id}/void", a.route(auth.ActionWriteInvoices, a.voidInvoice))
+
+	a.router.Post("/api/subscriptions/{id}/bill", a.route(auth.ActionWriteInvoices, a.billSubscription))
+	a.router.Post("/api/billing/run", a.route(auth.ActionWriteInvoices, a.runBilling))
+	a.router.Get("/api/accounts/{id}/credits", a.route(auth.ActionReadInvoices, a.listCredits))
 
 	a.router.Post("/api/usage", a.route(auth.ActionWriteUsage, a.recordUsage))
 

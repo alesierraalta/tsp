@@ -62,6 +62,14 @@ func StatementPage(s statement.Statement) (string, error) {
 	var body strings.Builder
 	body.WriteString(Breadcrumb([]string{"partners", s.Partner.ID, "statements", s.Period.String()}))
 	body.WriteString(Section("Statement", facts+lines.HTML()+totals.HTML()))
+	if len(s.Credits) > 0 {
+		rows := make([][]string, len(s.Credits))
+		for i, c := range s.Credits {
+			rows[i] = []string{c.Claim, c.Shipment, c.Reason, c.Amount.String()}
+		}
+		t := Table{Caption: "Approved credits", Headers: []string{"Claim", "Shipment", "Reason", "Credit"}, Rows: rows, Numeric: []bool{false, false, false, true}}
+		body.WriteString(Section("Credits", t.HTML()+DefinitionList([][2]string{{"Credits", s.Credit.String()}, {"Balance due", s.Balance.String()}})))
+	}
 	if s.Partner.Name != "" {
 		body.WriteString(Section("Billed to", `<p class="partner">`+Escape(s.Partner.Name)+`</p>`))
 	}

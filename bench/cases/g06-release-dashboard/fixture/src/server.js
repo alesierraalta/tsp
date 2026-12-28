@@ -27,8 +27,10 @@ import { webhookRoutes } from './routes/webhooks.js';
 import { dashboardRoutes, readinessRoutes, createEnvironmentRegistry } from './routes/dashboards.js';
 import { incidentRoutes } from './routes/incidents.js';
 import { adminRoutes, freezeRoutes } from './routes/admin.js';
+import { trainRoutes } from './routes/trains.js';
 import { FreezeCalendar } from './domain/freeze.js';
 import { PolicyBook } from './domain/policies.js';
+import { TrainBook } from './domain/trains.js';
 import { configFromEnv, describeConfig } from './config.js';
 
 export function createApp(options = {}) {
@@ -54,6 +56,7 @@ export function createApp(options = {}) {
   const environments = createEnvironmentRegistry({ labels: options.environmentLabels });
   const freezes = new FreezeCalendar({ clock });
   const policies = new PolicyBook({});
+  const trains = new TrainBook({ clock });
 
   const router = new Router();
   router.use(timing());
@@ -102,6 +105,7 @@ export function createApp(options = {}) {
     environments,
     freezes,
     policies,
+    trains,
     allowedHosts,
     maxBodyBytes: options.maxBodyBytes ?? config.maxBodyBytes ?? 512 * 1024,
     config,
@@ -119,6 +123,7 @@ export function createApp(options = {}) {
   incidentRoutes(router, services);
   adminRoutes(router, services);
   freezeRoutes(router, services);
+  trainRoutes(router, services);
 
   const handler = async (req, res) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
@@ -160,6 +165,7 @@ export function createApp(options = {}) {
     environments,
     freezes,
     policies,
+    trains,
     services,
     config,
     logger,

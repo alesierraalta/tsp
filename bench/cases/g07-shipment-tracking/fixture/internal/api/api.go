@@ -16,6 +16,7 @@ import (
 
 	"example.com/shiptrack/internal/audit"
 	"example.com/shiptrack/internal/auth"
+	"example.com/shiptrack/internal/claim"
 	"example.com/shiptrack/internal/clock"
 	"example.com/shiptrack/internal/config"
 	"example.com/shiptrack/internal/httpx"
@@ -35,6 +36,7 @@ type Deps struct {
 	Directory *identity.Directory
 	Book      *tariff.Book
 	Store     *store.Store
+	Claims    *claim.Ledger
 	Trail     *audit.Trail
 	Workspace *workspace.Workspace
 	Renderer  *labels.Runner
@@ -55,7 +57,7 @@ type API struct {
 // panicking on the first request that needed it.
 func New(deps Deps) (*API, error) {
 	if deps.Config == nil || deps.Directory == nil || deps.Book == nil || deps.Store == nil ||
-		deps.Trail == nil || deps.Workspace == nil || deps.Issuer == nil || deps.Sessions == nil {
+		deps.Claims == nil || deps.Trail == nil || deps.Workspace == nil || deps.Issuer == nil || deps.Sessions == nil {
 		return nil, fmt.Errorf("api: incomplete wiring")
 	}
 	now := time.Now
@@ -77,6 +79,10 @@ func (a *API) routes() {
 	r.Handle(http.MethodGet, "/api/shipments", a.require(auth.ActionReadShipments, a.listShipments))
 	r.Handle(http.MethodGet, "/api/shipments/{id}", a.require(auth.ActionReadShipments, a.showShipment))
 	r.Handle(http.MethodPost, "/api/shipments/{id}/label", a.require(auth.ActionWriteShipments, a.renderLabel))
+	r.Handle(http.MethodPost, "/api/claims", a.require(auth.ActionWriteClaims, a.submitClaim))
+	r.Handle(http.MethodGet, "/api/claims", a.require(auth.ActionReadClaims, a.listClaims))
+	r.Handle(http.MethodGet, "/api/claims/{id}", a.require(auth.ActionReadClaims, a.showClaim))
+	r.Handle(http.MethodPost, "/api/claims/{id}/decision", a.require(auth.ActionApproveClaims, a.decideClaim))
 	r.Handle(http.MethodPost, "/api/close", a.require(auth.ActionWriteClose, a.closeStatement))
 	r.Handle(http.MethodGet, "/api/statements", a.require(auth.ActionReadStatements, a.listStatements))
 	r.Handle(http.MethodGet, "/api/statements/{period}", a.require(auth.ActionReadStatements, a.showStatement))

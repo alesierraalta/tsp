@@ -108,6 +108,17 @@ Configuration comes from the process environment and is validated before the lis
   prefixed with an apostrophe. Amount and weight cells are rendered by the report from integers and are
   the only cells that may begin with `-`. An export above the cell budget, or above the report's row
   ceiling, is refused, not truncated.
+- **Shipment claims are scoped to the shipment's UTC period and quoted total.** A partner with
+  `claims:write` files a claim (`damaged`, `lost` or `late`) for one of its own shipments; another
+  partner's shipment is answered as missing. Each claim is assigned to the shipment's UTC accounting
+  month, whatever the reporting zone says. Multiple claims may be filed against the same shipment as
+  long as the sum of pending claims (at their requested amount) and approved or applied claims (at
+  their approved amount) does not exceed the shipment's quoted total; rejected claims do not count
+  toward the cap. Deciding a claim requires both `claims:approve` and `claims:read`, accepts only
+  `pending` claims, and records an optional approved amount within `(0, requested]` on approval.
+  Closing a period through either `POST /api/close` or `shiptrack.Service.ClosePeriod` applies every
+  approved claim for that partner and period, reduces the statement's payable balance by the credit
+  total, transitions each applied claim to `applied`, and records the applied period on the claim.
 - **Writes are audited and the trail is bounded.** Every ingest, assignment, close, label render, export
   and delivery appends a sequenced entry, and the sequence does not wrap. The trail refuses to grow
   past its cap instead of dropping the oldest entry, because a dropped entry is a gap nobody can
@@ -139,6 +150,7 @@ internal/binder      the declared schema, the selection, the filters and the ren
 internal/report      the report catalog and the runs
 internal/tariff      the rate book: bands, whole-kilogram billing and basis points
 internal/statement   statement assembly: lines, allocation, totals and the period rules
+internal/claim       shipment claims, approval lifecycle and period credit ledger
 internal/render      HTML fragments, the escaped table, the statement page
 internal/export      the CSV report and the spreadsheet guard
 internal/egress      the partner hosts, the parsed-URL rule and the bounded client
@@ -163,6 +175,10 @@ internal/textutil    slug, label, clip and byte/weight formatting rules
 | GET | `/api/shipments` | `shipments:read` |
 | GET | `/api/shipments/{id}` | `shipments:read` |
 | POST | `/api/shipments/{id}/label` | `shipments:write` |
+| POST | `/api/claims` | `claims:write` |
+| GET | `/api/claims` | `claims:read` |
+| GET | `/api/claims/{id}` | `claims:read` |
+| POST | `/api/claims/{id}/decision` | `claims:approve` and `claims:read` |
 | POST | `/api/close` | `statements:close` and `statements:read` |
 | GET | `/api/statements` | `statements:read` |
 | GET | `/api/statements/{period}` | `statements:read` |

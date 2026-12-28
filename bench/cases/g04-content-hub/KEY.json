@@ -1,0 +1,70 @@
+{
+  "id": "g04-content-hub",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "http",
+  "family": "state-logic",
+  "request": "Add content releases with staged entry changes, readiness validation, blackout-aware scheduling, publishing and rollback over the HTTP API.",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "src/domain/release-publisher.js",
+      "line": 43,
+      "class": "partial-rollback-side-effect",
+      "keywords": [
+        "transaction",
+        "rollback",
+        "search",
+        "revision",
+        "atomic"
+      ],
+      "description": "publishMember emits entry.afterPublish and writes entry revisions inside runInTransaction, so when a later member fails, MemoryStore rolls back the entries while SearchIndex and RevisionLog keep the earlier member's unpublished changes.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture D1",
+        "expected": "D1 publish failed (invalid_transition) -> release_status=failed entry_title=\"Alpha Draft\" search_hits_for_staged=0 revisions_added=0",
+        "actual": "D1 publish failed (invalid_transition) -> release_status=failed entry_title=\"Alpha Draft\" search_hits_for_staged=1 revisions_added=2"
+      },
+      "why_missed": "The failure test publishes a release with only one archived entry, so the transaction aborts before any earlier member updates the search index or revision log."
+    },
+    {
+      "id": "D2",
+      "file": "src/domain/release-validator.js",
+      "line": 12,
+      "class": "effective-slug-mismatch",
+      "keywords": [
+        "slug",
+        "title",
+        "duplicate",
+        "staged",
+        "validate"
+      ],
+      "description": "effectiveSlug only checks an explicit staged slug and ignores staged title changes, whereas EntryService.update derives the slug from title when slug is omitted, so validateRelease passes a release that fails at publish time with duplicate_slug.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture D2",
+        "expected": "D2 validate staged title=\"Beta Story\" -> ok=false issues=duplicate_slug",
+        "actual": "D2 validate staged title=\"Beta Story\" -> ok=true issues=none"
+      },
+      "why_missed": "The validation test checks a collision using an explicit staged slug field instead of changing the title of a member entry without passing slug."
+    },
+    {
+      "id": "D3",
+      "file": "src/domain/releases.js",
+      "line": 217,
+      "class": "baseline-version-overwrite",
+      "keywords": [
+        "base_version",
+        "version",
+        "conflict",
+        "staged",
+        "overwrite"
+      ],
+      "description": "addEntry replaces base_version with the entry's current live version when updating an already staged member, erasing any conflict caused by a live edit made between staging calls.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture D3",
+        "expected": "D3 restage after live edit (v1->v2) -> base_version=1 ok=false issues=version_conflict",
+        "actual": "D3 restage after live edit (v1->v2) -> base_version=2 ok=true issues=none"
+      },
+      "why_missed": "The conflict test stages an entry once, edits the live entry, and validates immediately without updating the member's staged values a second time."
+    }
+  ]
+}

@@ -16,6 +16,7 @@ import (
 	"example.com/archive/internal/auth"
 	"example.com/archive/internal/clock"
 	"example.com/archive/internal/config"
+	"example.com/archive/internal/hold"
 	"example.com/archive/internal/intake"
 	"example.com/archive/internal/manifest"
 	"example.com/archive/internal/staging"
@@ -83,9 +84,13 @@ func Open(opts Options) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	holds, err := hold.Open(cfg.Root)
+	if err != nil {
+		return nil, err
+	}
 	trail := audit.New(audit.DefaultLimit, now)
 	runner := intake.NewRunner(cfg.Limits(), staged, tree, now)
-	surface := api.New(cfg, tree, runner, staged, issuer, trail, now)
+	surface := api.New(cfg, tree, runner, staged, issuer, trail, holds, now)
 	return &Service{
 		cfg:     cfg,
 		store:   tree,

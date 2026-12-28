@@ -13,6 +13,7 @@ import (
 	"example.com/archive/internal/auth"
 	"example.com/archive/internal/clock"
 	"example.com/archive/internal/config"
+	"example.com/archive/internal/hold"
 	"example.com/archive/internal/httpx"
 	"example.com/archive/internal/intake"
 	"example.com/archive/internal/search"
@@ -29,6 +30,7 @@ type API struct {
 	staging  *staging.Manager
 	issuer   *auth.Issuer
 	trail    *audit.Trail
+	holds    *hold.Registry
 	sessions *auth.Sessions
 	index    *search.Index
 	now      clock.Clock
@@ -36,7 +38,7 @@ type API struct {
 }
 
 // New wires the surface over an open store, an intake runner and a staging tree.
-func New(cfg config.Config, s *store.Store, runner *intake.Runner, st *staging.Manager, issuer *auth.Issuer, trail *audit.Trail, now clock.Clock) *API {
+func New(cfg config.Config, s *store.Store, runner *intake.Runner, st *staging.Manager, issuer *auth.Issuer, trail *audit.Trail, holds *hold.Registry, now clock.Clock) *API {
 	a := &API{
 		cfg:      cfg,
 		lim:      cfg.Limits(),
@@ -45,6 +47,7 @@ func New(cfg config.Config, s *store.Store, runner *intake.Runner, st *staging.M
 		staging:  st,
 		issuer:   issuer,
 		trail:    trail,
+		holds:    holds,
 		sessions: auth.NewSessions(64, now),
 		index:    search.New(),
 		now:      now,
@@ -122,6 +125,10 @@ func (a *API) router() *httpx.Router {
 	r.Get("/api/admin/console", a.handleConsole)
 	r.Get("/api/admin/verify", a.handleVerify)
 	r.Post("/api/admin/sweep", a.handleSweep)
+
+	r.Post("/api/holds", a.handleHoldCreate)
+	r.Get("/api/holds", a.handleHoldList)
+	r.Delete("/api/holds/{id}", a.handleHoldRelease)
 	return r
 }
 

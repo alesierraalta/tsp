@@ -22,6 +22,7 @@ import (
 	"example.com/artifacts/internal/netguard"
 	"example.com/artifacts/internal/notify"
 	"example.com/artifacts/internal/packaging"
+	"example.com/artifacts/internal/releases"
 	"example.com/artifacts/internal/storage"
 )
 
@@ -56,20 +57,21 @@ type Options struct {
 
 // Service is one open artifact server.
 type Service struct {
-	cfg    config.Config
-	root   string
-	layout *storage.Layout
-	store  *artifacts.Store
-	guard  *netguard.Guard
-	relay  *notify.Relay
-	packer *packaging.Packer
-	issuer *auth.Issuer
-	policy *auth.Policy
-	trail  *audit.Trail
-	api    *httpapi.API
-	mu     sync.RWMutex
-	now    clock.Clock
-	subs   map[string][]notify.Subscription
+	cfg      config.Config
+	root     string
+	layout   *storage.Layout
+	store    *artifacts.Store
+	guard    *netguard.Guard
+	relay    *notify.Relay
+	releases *releases.Store
+	packer   *packaging.Packer
+	issuer   *auth.Issuer
+	policy   *auth.Policy
+	trail    *audit.Trail
+	api      *httpapi.API
+	mu       sync.RWMutex
+	now      clock.Clock
+	subs     map[string][]notify.Subscription
 }
 
 // Open validates the options and builds the service.
@@ -104,6 +106,10 @@ func Open(opts Options) (*Service, error) {
 	relay := notify.New(guard, client)
 	relay.SetRetries(1, time.Millisecond)
 	relay.SetSleep(func(time.Duration) {})
+	relStore, err := releases.Open(now, releases.DefaultMaxHistory)
+	if err != nil {
+		return nil, fmt.Errorf("artifacts: %w", err)
+	}
 	packer := packaging.NewPacker(nil)
 	issuer, err := auth.NewIssuer(cfg.TokenSecret, cfg.SessionTTL, now)
 	if err != nil {
@@ -111,13 +117,14 @@ func Open(opts Options) (*Service, error) {
 	}
 	service := &Service{
 		cfg: cfg, root: layout.Root(), layout: layout, store: store, guard: guard,
-		relay: relay, packer: packer, issuer: issuer, policy: auth.DefaultPolicy(),
+		relay: relay, releases: relStore, packer: packer, issuer: issuer, policy: auth.DefaultPolicy(),
 		trail: audit.New(1024, now), now: now,
 		subs: make(map[string][]notify.Subscription, len(cfg.Projects)),
 	}
 	api, err := httpapi.New(httpapi.Deps{
 		Config: cfg, Store: store, Layout: layout, Packer: packer, Relay: relay,
-		Issuer: issuer, Policy: service.policy, Trail: service.trail,
+		Releases: relStore,
+		Issuer:   issuer, Policy: service.policy, Trail: service.trail,
 		Subscriptions:   service.subscriptionsOf,
 		AddSubscription: service.addSubscription,
 		Now:             now,
@@ -164,6 +171,7 @@ func (s *Service) SetClock(at time.Time) {
 	s.now = fixed
 	s.mu.Unlock()
 	s.store.SetClock(fixed)
+	s.releases.SetClock(fixed)
 	s.issuer.SetClock(fixed)
 	s.trail.SetClock(fixed)
 	s.api.SetClock(fixed)
@@ -182,6 +190,9 @@ func (s *Service) Verify(token string) (auth.Claims, error) { return s.issuer.Ve
 
 // Store returns the record store.
 func (s *Service) Store() *artifacts.Store { return s.store }
+
+// Releases returns the release channel store.
+func (s *Service) Releases() *releases.Store { return s.releases }
 
 // Layout returns the tree.
 func (s *Service) Layout() *storage.Layout { return s.layout }

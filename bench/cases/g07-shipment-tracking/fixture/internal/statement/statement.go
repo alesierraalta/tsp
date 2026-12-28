@@ -58,17 +58,28 @@ type Line struct {
 	Total    money.Amount
 }
 
+// Credit is one approved claim applied against a closed statement's payable balance.
+type Credit struct {
+	Claim    string
+	Shipment string
+	Reason   string
+	Amount   money.Amount
+}
+
 // Statement is one partner's statement for one period.
 type Statement struct {
 	Tenant   string
 	Partner  identity.Partner
 	Period   clock.Period
 	Lines    []Line
+	Credits  []Credit
 	Base     money.Amount
 	Fuel     money.Amount
 	Net      money.Amount
 	Tax      money.Amount
 	Total    money.Amount
+	Credit   money.Amount
+	Balance  money.Amount
 	Currency string
 	Built    time.Time
 }
@@ -199,9 +210,49 @@ func Build(partner identity.Partner, period clock.Period, items []Item, taxBasis
 		Net:      net,
 		Tax:      tax,
 		Total:    total,
+		Balance:  total,
 		Currency: "EUR",
 		Built:    built.UTC(),
 	}, nil
+}
+
+// ApplyCredits attaches approved claim credits to a built statement and reduces its payable balance
+// by their sum. Credits are sorted by shipment then claim id for stable output, and a credit total
+// above the statement total is refused rather than producing a negative balance.
+func ApplyCredits(s Statement, credits []Credit) (Statement, error) {
+	if len(credits) == 0 {
+		s.Balance = s.Total
+		return s, nil
+	}
+	ordered := append([]Credit(nil), credits...)
+	sort.Slice(ordered, func(i, j int) bool {
+		if ordered[i].Shipment != ordered[j].Shipment {
+			return ordered[i].Shipment < ordered[j].Shipment
+		}
+		return ordered[i].Claim < ordered[j].Claim
+	})
+	var creditTotal money.Amount
+	for i, c := range ordered {
+		if c.Claim == "" || c.Shipment == "" || !c.Amount.Positive() {
+			return Statement{}, fmt.Errorf("%w: credit %d", ErrInvalid, i)
+		}
+		sum, err := money.Add(creditTotal, c.Amount)
+		if err != nil {
+			return Statement{}, fmt.Errorf("%w: credits: %v", ErrTotals, err)
+		}
+		creditTotal = sum
+	}
+	if creditTotal > s.Total {
+		return Statement{}, fmt.Errorf("%w: credits %s exceed total %s", ErrTotals, creditTotal, s.Total)
+	}
+	balance, err := money.Sub(s.Total, creditTotal)
+	if err != nil {
+		return Statement{}, fmt.Errorf("%w: balance: %v", ErrTotals, err)
+	}
+	s.Credits = ordered
+	s.Credit = creditTotal
+	s.Balance = balance
+	return s, nil
 }
 
 // CheckCloseable refuses a period a close may not run for. The period must be valid, must be over by
@@ -225,8 +276,12 @@ func (s Statement) LineCount() int { return len(s.Lines) }
 
 // Summary renders the statement's totals for a page header.
 func (s Statement) Summary() string {
-	return fmt.Sprintf("%s %s: %d lines, net %s, tax %s, total %s",
+	base := fmt.Sprintf("%s %s: %d lines, net %s, tax %s, total %s",
 		s.Partner.ID, s.Period, len(s.Lines), s.Net, s.Tax, s.Total)
+	if s.Credit.Positive() {
+		return fmt.Sprintf("%s, credit %s, balance %s", base, s.Credit, s.Balance)
+	}
+	return base
 }
 
 // Describe renders one line for a console row.

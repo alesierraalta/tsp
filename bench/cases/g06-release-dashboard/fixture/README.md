@@ -101,6 +101,27 @@ element text goes through `escapeText`, and **every attribute goes through `esca
 attribute. `src/views/*.js` build the pages; no view writes an unescaped value, and `{{{…}}}`-style raw output
 does not exist here.
 
+## Release trains
+
+A release train batches releases targeting one environment inside a scheduled window (`cut_at` to `ship_at`,
+with a non-negative `bake_minutes` period). A train moves through
+`open → locked → baking → shipping → shipped`, or `aborted` from any non-terminal state; an empty train cannot
+be locked, and leaving `baking` requires the bake duration to have elapsed unless `force: true` is supplied.
+At most one active train may share a tenant, name and environment, and each train accepts at most one release
+per service.
+
+A train's readiness report checks every attached release against its status, open blocking incidents for its
+service in production, the environment's deploy policy (defaulting `role` to `releaser`), and any active
+change freeze covering the train's scheduled `ship_at` instant. Advancing a train from `baking` to `shipping`
+starts one deployment per attached release and is all-or-nothing: if any attached release cannot start
+deploying (for example, its service already has an active deployment in that environment), the request fails
+with `409`, the train remains in `baking`, and no deployments are started.
+
+Routes are tenant-scoped: `GET /trains` (filters: `environment`, `status`, `service`; HTML when accepted),
+`POST /trains`, `GET /trains/export?format=csv|ndjson|json`, `GET /trains/:id` (HTML when accepted),
+`POST /trains/:id/releases`, `DELETE /trains/:id/releases/:releaseId`, `GET /trains/:id/readiness`,
+`POST /trains/:id/advance` and `POST /trains/:id/abort`. Train views follow the dashboard's escaping rules.
+
 ## Storage and jobs
 
 `MemoryStore` holds named collections keyed by id; `EventLog` records `release.created`,

@@ -23,6 +23,9 @@ const (
 	ActionReadReports    = "reports:read"
 	ActionExportReports  = "reports:export"
 	ActionWriteDelivery  = "deliveries:write"
+	ActionReadClaims     = "claims:read"
+	ActionWriteClaims    = "claims:write"
+	ActionApproveClaims  = "claims:approve"
 	ActionOperate        = "admin:operate"
 	ActionReadAudit      = "audit:read"
 )
@@ -40,6 +43,9 @@ var policy = map[string][]string{
 	ActionReadReports:    {"reports:read"},
 	ActionExportReports:  {"reports:export", "reports:read"},
 	ActionWriteDelivery:  {"deliveries:write"},
+	ActionReadClaims:     {"claims:read"},
+	ActionWriteClaims:    {"claims:write"},
+	ActionApproveClaims:  {"claims:approve", "claims:read"},
 	ActionOperate:        {"admin:operate"},
 	ActionReadAudit:      {"audit:read"},
 }

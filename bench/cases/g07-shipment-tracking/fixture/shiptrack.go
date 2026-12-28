@@ -15,6 +15,7 @@ import (
 	"example.com/shiptrack/internal/api"
 	"example.com/shiptrack/internal/audit"
 	"example.com/shiptrack/internal/auth"
+	"example.com/shiptrack/internal/claim"
 	"example.com/shiptrack/internal/clock"
 	"example.com/shiptrack/internal/config"
 	"example.com/shiptrack/internal/egress"
@@ -39,6 +40,7 @@ type Service struct {
 	directory *identity.Directory
 	book      *tariff.Book
 	store     *store.Store
+	claims    *claim.Ledger
 	trail     *audit.Trail
 	issuer    *auth.Issuer
 	sessions  *auth.Sessions
@@ -71,6 +73,10 @@ func Open(cfg *config.Config) (*Service, error) {
 		}
 	}
 	records, err := store.New(cfg.Caps.MaxEvents, cfg.Caps.MaxShipments)
+	if err != nil {
+		return nil, err
+	}
+	claims, err := claim.New(cfg.Caps.MaxShipments)
 	if err != nil {
 		return nil, err
 	}
@@ -112,6 +118,7 @@ func Open(cfg *config.Config) (*Service, error) {
 		directory: identity.NewDirectory(),
 		book:      book,
 		store:     records,
+		claims:    claims,
 		trail:     trail,
 		issuer:    issuer,
 		sessions:  sessions,
@@ -124,6 +131,7 @@ func Open(cfg *config.Config) (*Service, error) {
 		Directory: service.directory,
 		Book:      book,
 		Store:     records,
+		Claims:    claims,
 		Trail:     trail,
 		Workspace: tree,
 		Renderer:  renderer,
@@ -159,6 +167,9 @@ func (s *Service) Workspace() *workspace.Workspace { return s.workspace }
 
 // Store is the service's record of what it ingested and closed.
 func (s *Service) Store() *store.Store { return s.store }
+
+// Claims is the service's ledger of shipment claims and approved credits.
+func (s *Service) Claims() *claim.Ledger { return s.claims }
 
 // Book is the rate book.
 func (s *Service) Book() *tariff.Book { return s.book }
@@ -262,6 +273,16 @@ func (s *Service) ClosePeriod(ctx context.Context, partner identity.Partner, per
 	built, err := statement.Build(partner, period, items, s.book.TaxBasisPoints(), now)
 	if err != nil {
 		return statement.Statement{}, err
+	}
+	approved := s.claims.ForPeriod(partner.Tenant, partner.ID, period)
+	if len(approved) > 0 {
+		credits := make([]statement.Credit, len(approved))
+		for i, c := range approved {
+			credits[i] = statement.Credit{Claim: c.ID, Shipment: c.Shipment, Reason: string(c.Reason), Amount: c.Approved}
+		}
+		if built, err = statement.ApplyCredits(built, credits); err != nil {
+			return statement.Statement{}, err
+		}
 	}
 	page, err := render.StatementPage(built)
 	if err != nil {

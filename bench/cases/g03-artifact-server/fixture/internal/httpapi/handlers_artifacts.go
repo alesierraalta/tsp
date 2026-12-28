@@ -18,26 +18,32 @@ import (
 
 // artifactView is one artifact as a response carries it.
 type artifactView struct {
-	ID      string `json:"id"`
-	Project string `json:"project"`
-	Job     string `json:"job"`
-	Name    string `json:"name"`
-	Kind    string `json:"kind"`
-	Digest  string `json:"digest"`
-	Bytes   int64  `json:"bytes"`
-	Status  string `json:"status"`
-	Archive string `json:"archive,omitempty"`
-	Created string `json:"created"`
-	Updated string `json:"updated"`
+	ID        string `json:"id"`
+	Project   string `json:"project"`
+	Job       string `json:"job"`
+	Name      string `json:"name"`
+	Kind      string `json:"kind"`
+	Digest    string `json:"digest"`
+	Bytes     int64  `json:"bytes"`
+	Status    string `json:"status"`
+	Archive   string `json:"archive,omitempty"`
+	Created   string `json:"created"`
+	Updated   string `json:"updated"`
+	Published string `json:"published,omitempty"`
 }
 
 // newArtifactView renders an artifact record.
 func newArtifactView(record artifacts.Record) artifactView {
+	var published string
+	if !record.Published.IsZero() {
+		published = clock.Format(record.Published)
+	}
 	return artifactView{
 		ID: record.ID, Project: record.Project, Job: record.Job, Name: record.Name,
 		Kind: record.Kind, Digest: record.Digest, Bytes: record.Bytes,
 		Status: string(record.Status), Archive: record.Archive,
 		Created: clock.Format(record.Created), Updated: clock.Format(record.Updated),
+		Published: published,
 	}
 }
 
@@ -257,6 +263,12 @@ func (a *API) deleteArtifact(w http.ResponseWriter, r *http.Request, principal a
 	if err != nil {
 		a.record(principal, "artifacts.write", target, audit.OutcomeRefused, err.Error())
 		httpx.FailError(w, httpx.NotFoundError("no such artifact"))
+		return
+	}
+	if channels := a.releases.ActiveChannels(project, record.ID); len(channels) > 0 {
+		msg := "artifact is active in release channel " + strings.Join(channels, ", ")
+		a.record(principal, "artifacts.write", target, audit.OutcomeRefused, msg)
+		httpx.FailError(w, httpx.Conflict(msg))
 		return
 	}
 	if _, err := a.store.Delete(record.ID); err != nil {

@@ -13,7 +13,25 @@ The period must be finished and inside `SHIPTRACK_CLOSE_WINDOW`. A close of a pe
 running is refused because the month has not finished receiving shipments; a close of a period before the
 window is refused because that statement was delivered already. A close can be run again, and the second
 run replaces the statement and appends its own trail entry. `shiptrack.Service.ClosePeriod` runs the same
-close a script needs; the route and the method share the period rules, the rate book and the assembly.
+close a script needs; the route and the method share the period rules, the rate book, the assembly and
+claim application (attaching approved credits, transitioning applied claims to `applied` and recording
+the applied period on each claim).
+
+## Shipment claims and credits
+
+A partner files a claim against one of its shipments via `POST /api/claims` with a `reason` (`damaged`,
+`lost` or `late`), a positive decimal `amount` and an optional `note`. Each claim is assigned to the
+shipment's UTC accounting month so closing that month applies approved credits to the same statement
+that billed the shipment. Multiple claims may be filed against the same shipment as long as the sum of
+pending claims (at their requested amount) and approved or applied claims (at their approved amount)
+does not exceed the shipment's quoted total; rejected claims do not count toward the cap.
+
+Decisions are posted to `POST /api/claims/{id}/decision` (requiring `claims:approve` and `claims:read`).
+Approving without `approved_amount` approves the full requested amount; supplying `approved_amount`
+records a partial or full approval within `(0, requested]`. Rejecting must omit `approved_amount`.
+Only `pending` claims can be decided. When a period closes, approved claims for that partner and period
+reduce the statement's payable balance (`balance = total - credit`) and are marked `applied` with their
+`applied_period` set so re-closing the period produces the same credits.
 
 ## The rate book
 

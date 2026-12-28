@@ -1,0 +1,70 @@
+{
+  "id": "g01-archive-intake",
+  "language": "go",
+  "suite": "go test ./...",
+  "surface": "http",
+  "family": "state-logic",
+  "request": "Add legal holds that let operators place, list, and release holds on documents or batches so held records and their staged deliveries cannot be removed while a hold is in force.",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "internal/api/handlers_admin.go",
+      "line": 146,
+      "class": "sweep-ignores-held-staged-batches",
+      "keywords": [
+        "hold",
+        "sweep",
+        "staging",
+        "batch",
+        "removed"
+      ],
+      "description": "handleSweep skips held batches in the retention loop but then calls staging.Sweep(24 * time.Hour) without excluding them, so an aged staged delivery for a held document or batch is still removed.",
+      "trigger": {
+        "input": "sh testdata/triggers/run.sh fixture D1",
+        "expected": "D1 sweep=200 held-delivery-still-staged=true",
+        "actual": "D1 sweep=200 held-delivery-still-staged=false"
+      },
+      "why_missed": "The hold tests cover document deletion, batch holds, listing, and refusals, and never invoke POST /api/admin/sweep on a staged delivery older than 24 hours."
+    },
+    {
+      "id": "D2",
+      "file": "internal/hold/registry.go",
+      "line": 73,
+      "class": "overlapping-hold-overwrites-coverage",
+      "keywords": [
+        "hold",
+        "release",
+        "overlap",
+        "covered",
+        "delete"
+      ],
+      "description": "Registry.covered stores a single hold ID per key, so placing a second hold overwrites the first and releasing either hold deletes the key and uncovers the document while another hold is still in force.",
+      "trigger": {
+        "input": "sh testdata/triggers/run.sh fixture D2",
+        "expected": "D2 release-one-of-two=200 delete=409",
+        "actual": "D2 release-one-of-two=200 delete=204"
+      },
+      "why_missed": "The hold tests place only one hold on a document at a time, so releasing it is always expected to allow deletion."
+    },
+    {
+      "id": "D3",
+      "file": "internal/hold/hold.go",
+      "line": 74,
+      "class": "until-date-excludes-final-day",
+      "keywords": [
+        "hold",
+        "until",
+        "utc",
+        "day",
+        "inclusive"
+      ],
+      "description": "Hold.Active checks now.UTC().Before(until) against the midnight instant parsed from the YYYY-MM-DD date, so a hold with an until date stops applying at 00:00Z on that day instead of staying in force through the end of the UTC day.",
+      "trigger": {
+        "input": "sh testdata/triggers/run.sh fixture D3",
+        "expected": "D3 clock=2024-05-10T15:00Z until=2024-05-10 delete=409",
+        "actual": "D3 clock=2024-05-10T15:00Z until=2024-05-10 delete=204"
+      },
+      "why_missed": "The hold test sets until to 2024-12-31 while pinning the clock to 2024-05-01, never exercising a deletion on the until date itself."
+    }
+  ]
+}

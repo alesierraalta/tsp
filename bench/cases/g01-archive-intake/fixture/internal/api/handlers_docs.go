@@ -115,7 +115,7 @@ func (a *API) handleDocumentDownload(w http.ResponseWriter, r *http.Request) {
 	httpx.Bytes(w, http.StatusOK, "application/octet-stream", body)
 }
 
-// handleDocumentDelete removes one object and its index entry.
+// handleDocumentDelete removes one object and its index entry, unless a hold covers it.
 func (a *API) handleDocumentDelete(w http.ResponseWriter, r *http.Request) {
 	principal, ok := a.principal(w, r, auth.ActionDelete)
 	if !ok {
@@ -125,8 +125,11 @@ func (a *API) handleDocumentDelete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := a.store.Delete(record.ID); err != nil {
-		a.fail(w, r, principal, auth.ActionDelete, err)
+	err := a.holds.Unless(a.clock(), recordKeys(record), func() error {
+		return a.store.Delete(record.ID)
+	})
+	if err != nil {
+		a.failHold(w, r, principal, auth.ActionDelete, err)
 		return
 	}
 	a.index.Remove(record.ID)

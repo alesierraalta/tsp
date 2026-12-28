@@ -44,6 +44,13 @@ tenant may be listed twice, and the token secret must be at least sixteen bytes.
 - **An invoice totals its lines.** The store refuses an invoice whose lines do not add to its total and
   one whose paid amount exceeds it. A subscription is billed once per cycle, and an event is billed
   once: an event already carried by an invoice is not charged by a second one.
+- **Cycle billing isolates usage, credits and mid-cycle charges.** A subscription is billed at most
+  once per cycle; voided invoices and mid-cycle seat-change invoices do not block billing the cycle.
+  Only recorded (unbilled) usage events in the cycle are charged on a cycle invoice; events that are
+  already billed or archived are excluded. Account credits are applied after tax up to the invoice
+  total, and `GET /api/accounts/{id}/credits` lists the account's credits with each remaining
+  unapplied amount and its total unapplied balance. Voiding an unpaid draft or open invoice restores
+  any credits allocated to it and returns its billed usage events to `recorded`.
 - **A payment settles an invoice, never more.** A payment above what an invoice owes is refused;
   money the invoice does not ask for is a credit to issue separately. Recording the payment that
   covers the total moves the invoice to `paid`.
@@ -71,6 +78,7 @@ internal/clock         the service's clock, UTC days, cycles and period arithmet
 internal/money         the minor-unit amount, the shared split, proration and formatting
 internal/proration     what a change part way through a cycle costs or is worth
 internal/invoicing     the lines of an invoice, its totals and its collection schedule
+internal/billingrun    cycle billing, credit application and invoice issue/void transitions
 internal/metering      the totals a set of usage events carries, quotas and overage
 internal/tax           the rate table, applied in basis points
 internal/reconcile     the books checked against themselves
@@ -99,9 +107,14 @@ internal/csvx         the CSV writer
 | GET | `/api/subscriptions/{id}` | `billing.read` |
 | POST | `/api/subscriptions/{id}/seats` | `billing.write` |
 | POST | `/api/subscriptions/{id}/cancel` | `billing.write` |
+| POST | `/api/subscriptions/{id}/bill` | `invoices.write` |
+| POST | `/api/billing/run` | `invoices.write` |
+| GET | `/api/accounts/{id}/credits` | `invoices.read` |
 | GET | `/api/invoices` | `invoices.read` |
 | GET | `/api/invoices/{id}` | `invoices.read` |
 | POST | `/api/invoices/{id}/payments` | `invoices.write` |
+| POST | `/api/invoices/{id}/issue` | `invoices.write` |
+| POST | `/api/invoices/{id}/void` | `invoices.write` |
 | POST | `/api/usage` | `usage.write` |
 | GET | `/api/reports` | `reports.read` |
 | GET | `/api/reports/{name}` | `reports.read` |

@@ -6,6 +6,8 @@ import { defineContentType } from './domain/content-types.js';
 import { EntryService } from './domain/entries.js';
 import { PublishWorkflow } from './domain/publishing.js';
 import { LocaleSet } from './domain/locales.js';
+import { ReleaseService } from './domain/releases.js';
+import { ReleasePublisher } from './domain/release-publisher.js';
 import { MediaStore } from './media/store.js';
 import { planVariants } from './media/variants.js';
 import { imageSize } from './media/images.js';
@@ -35,6 +37,7 @@ import { pluginRoutes } from './routes/plugins.js';
 import { searchRoutes } from './routes/search.js';
 import { exportRoutes } from './routes/exports.js';
 import { adminRoutes } from './routes/admin.js';
+import { releaseRoutes } from './routes/releases.js';
 
 export function createApp(options = {}) {
   const clock = options.clock ?? (() => new Date());
@@ -47,6 +50,12 @@ export function createApp(options = {}) {
   const entries = new EntryService({ store, clock, revisions });
   const workflow = new PublishWorkflow({ entries, clock });
   const locales = new LocaleSet(options.locales);
+  const releases = new ReleaseService({
+    store,
+    entries,
+    clock,
+    blackoutWindows: options.blackoutWindows,
+  });
   const registry = new PluginRegistry();
   const bus = new HookBus({ registry, logger });
   const plugins = new PluginHost({ root: options.pluginRoot, registry, bus, logger });
@@ -60,6 +69,16 @@ export function createApp(options = {}) {
   const queue = new JobQueue({ clock });
   const jobs = new JobRunner({ queue, entries, renderer, exporters, search, plugins });
   const scheduler = new Scheduler({ clock });
+  const releasePublisher = new ReleasePublisher({
+    store,
+    releases,
+    entries,
+    workflow,
+    schemas,
+    revisions,
+    bus,
+    clock,
+  });
   const router = new Router();
 
   bus.on('entry.afterCreate', async ({ entry }) => {
@@ -121,6 +140,8 @@ export function createApp(options = {}) {
     entries,
     workflow,
     locales,
+    releases,
+    releasePublisher,
     registry,
     bus,
     plugins,
@@ -148,6 +169,7 @@ export function createApp(options = {}) {
   searchRoutes(router, services);
   exportRoutes(router, services);
   adminRoutes(router, services);
+  releaseRoutes(router, services);
 
   const handler = async (req, res) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
@@ -179,6 +201,8 @@ export function createApp(options = {}) {
     entries,
     workflow,
     locales,
+    releases,
+    releasePublisher,
     registry,
     bus,
     plugins,

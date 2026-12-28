@@ -69,6 +69,18 @@ whose manifest asked to be pinned is kept too. A batch whose objects are still i
 not removed, so a sweep cannot leave objects that nothing explains. The staged trees older than 24
 hours are discarded by the same call: they are deliveries nobody finished.
 
+## Legal holds
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" -d '{"matter":"Assessor appeal","batches":["bat-..."],"until":"2027-03-31"}' \
+  http://localhost:8080/api/holds
+```
+
+A hold names documents (`documents`), whole batches (`batches`) or both, all of the token's tenant.
+`until` is the last day the hold is in force and is optional. `DELETE /api/holds/{id}` releases a
+hold; the record stays under `<root>/holds/` with the instant of release. A removal a hold forbids is
+answered with `409` and audited, and a sweep lists the batches it kept under `held`.
+
 ## Integrity
 
 `GET /api/admin/verify` walks the metadata and the blobs and reports three things: a record whose

@@ -127,10 +127,11 @@ func (a *API) handleSweep(w http.ResponseWriter, r *http.Request) {
 		candidates = append(candidates, retention.Candidate{ID: record.Batch, Closed: record.CommittedAt()})
 	}
 	verdicts := retention.Sweep(candidates, policy, now)
+	held := a.heldBatches(now)
 	removed := 0
 	failed := 0
 	for _, verdict := range verdicts {
-		if !verdict.Remove {
+		if !verdict.Remove || held[verdict.ID] {
 			continue
 		}
 		layout, err := a.staging.Layout(verdict.ID)
@@ -153,6 +154,7 @@ func (a *API) handleSweep(w http.ResponseWriter, r *http.Request) {
 		"removed":        removed,
 		"staged_removed": staged,
 		"failed":         failed,
+		"held":           heldNames(held),
 		"policy":         policy.Describe(),
 		"verdicts":       verdicts,
 	})

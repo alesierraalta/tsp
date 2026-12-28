@@ -47,6 +47,11 @@ tenant. See [docs/operations.md](docs/operations.md) for what an operator runs.
   never opened.
 - **Writes are audited.** Every mutating handler appends to the trail, including the refusals, and
   the trail is readable only with the audit scope.
+- **A legal hold stops removal.** While a hold is in force, a document it covers is not deleted, and
+  the delivery its batch arrived in stays staged: the delete endpoint, the batch abort endpoint and
+  the sweep all leave it in place. A document stays covered for as long as any hold in force names it
+  or its batch. A hold with an `until` date is in force through that day (UTC); without one it lasts
+  until it is released.
 - **Retention works in whole UTC days.** A closed batch is removed when its commit day is before the
   configured window's horizon; the most recent batches and the pinned ones are kept whatever their
   age. Instants are stored in UTC and only the operator pages render the reporting zone.
@@ -60,6 +65,7 @@ internal/config       environment loading, validation and the request caps
 internal/manifest     the batch description: schema, parsing, the rules it is held to
 internal/staging      the batch working tree: layout, page index, quota, listing
 internal/intake       the pipeline: stage, scan, extract, classify, commit, resume, report
+internal/hold         legal holds: what they cover and when they are in force
 internal/store        the committed objects: metadata, content-addressed blobs, text, queries
 internal/render       the HTML fragments: escape, page, table, index, object, report, console
 internal/httpx        the segment router, responses, middleware, bounded readers, pagination
@@ -101,6 +107,9 @@ internal/textutil     slug, label, tag and byte/duration formatting rules
 | GET | `/api/admin/console` | `admin:operate` |
 | GET | `/api/admin/verify` | `admin:operate` |
 | POST | `/api/admin/sweep` | `admin:operate` |
+| POST | `/api/holds` | `admin:operate` |
+| GET | `/api/holds` | `admin:operate` |
+| DELETE | `/api/holds/{id}` | `admin:operate` |
 
 A token names one subject and one tenant; the tenant of a request is the tenant of its token and is
 never read from a request body or a manifest. The upload convention of `POST /api/batches` is the

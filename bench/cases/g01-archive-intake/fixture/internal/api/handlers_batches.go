@@ -137,8 +137,11 @@ func (a *API) handleBatchAbort(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := a.runner.Abort(state.Batch); err != nil {
-		a.fail(w, r, principal, auth.ActionBatchRun, err)
+	err := a.holds.Unless(a.clock(), a.batchKeys(state.Batch), func() error {
+		return a.runner.Abort(state.Batch)
+	})
+	if err != nil {
+		a.failHold(w, r, principal, auth.ActionBatchRun, err)
 		return
 	}
 	a.record(principal, auth.ActionBatchRun, state.Batch, audit.OutcomeOK, "aborted")

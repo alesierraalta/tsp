@@ -28,6 +28,8 @@ type Store struct {
 	events        map[string]UsageEvent
 	credits       map[string]Credit
 	payments      map[string]Payment
+	creditAllocs  []CreditAllocation
+	billedEvents  map[string][]string
 }
 
 // Open returns an empty store. The caps are validated here, because a store built with a page size of
@@ -51,6 +53,7 @@ func Open(limits config.Limits, now clock.Clock) (*Store, error) {
 		events:        make(map[string]UsageEvent),
 		credits:       make(map[string]Credit),
 		payments:      make(map[string]Payment),
+		billedEvents:  make(map[string][]string),
 	}
 	if err := s.createTables(); err != nil {
 		return nil, err

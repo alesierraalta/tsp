@@ -57,12 +57,40 @@ A delivery is signed with the subscription's own secret: `X-Artifact-Signature` 
 of the body it travels with, so a receiver that verifies it has the bytes it verifies. A response never
 carries the secret.
 
+## Release channels
+
+`POST /api/channels/{channel}/promote` promotes an artifact of the caller's project into `{channel}`
+and assigns a monotonically increasing sequence number starting at `1`. Channel names are trimmed,
+lowercased, and validated against `[a-z][a-z0-9_-]{0,31}`. An artifact that is already active at the
+head of that channel is refused with `409 Conflict`, and expired artifacts are refused with `422`.
+Promoting an artifact marks it `published` (and stamps `Published` if unset) only after the channel
+advances, so a refused promotion leaves both the channel and the artifact unchanged.
+
+The optional `expected_seq` field enforces optimistic concurrency on promotion: when omitted, the
+promotion is unconditional; when provided (including `0` to assert that the channel has no releases
+yet), promotion fails with `409 Conflict` if the channel's current sequence does not match.
+
+`GET /api/channels` lists the project's channels, `GET /api/channels/{channel}` returns the active
+release, `GET /api/channels/{channel}/history` returns up to 200 recent entries newest-first with
+optional `limit`, and `GET /api/channels/{channel}/content` downloads the active artifact's bytes
+with `X-Release-Channel`, `X-Release-Seq`, `X-Artifact-ID`, `X-Artifact-Digest`, and `ETag` headers.
+
+`POST /api/channels/{channel}/rollback` restores the immediately preceding release (or an explicit
+older `seq` when provided) as a new sequence entry whose `rolled_back_from` records the replaced
+sequence. An empty body is accepted. Rollbacks return `409 Conflict` when there is no prior entry,
+when `seq` is not older than the current sequence, or when the target artifact or blob is no longer
+stored. Promotions and rollbacks emit `release.promoted` and `release.rolled_back` events through
+the guarded webhook relay.
+
 ## Retention
 
 `POST /api/admin/sweep` removes the artifacts past `ARTIFACTS_RETENTION_DAYS`, measured from publication
 (or from creation for an artifact that was never published), and keeps the project's newest
-`ARTIFACTS_KEEP_LAST` whatever their age, so a sweep cannot leave a project with nothing. A blob is
-dropped only when no remaining record names the same digest.
+`ARTIFACTS_KEEP_LAST` whatever their age, so a sweep cannot leave a project with nothing. An artifact
+currently active in any release channel is protected from `POST /api/admin/sweep` regardless of its
+age and cannot be deleted with `DELETE /api/artifacts/{id}` (`409 Conflict`). Once superseded in all
+channels, it becomes eligible for retention sweeps and deletion again. A blob is dropped only when no
+remaining record names the same digest.
 
 ## Audit and the console
 

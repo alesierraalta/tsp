@@ -36,6 +36,10 @@ they declare.
 | GET | `/search?q=&type=&locale=`, `/search/suggest`, `/search/stats` | any valid token |
 | POST | `/search/reindex` | editor, admin |
 | GET/POST | `/exports`, `/imports`, `/imports/validate` | any valid token, editor and admin write |
+| GET | `/releases`, `/releases/due`, `/releases/:id` | any valid token |
+| POST/PATCH/DELETE | `/releases`, `/releases/:id`, `/releases/:id/entries`, `/releases/:id/entries/:entryId` | editor, admin |
+| POST | `/releases/:id/validate`, `/releases/:id/schedule`, `/releases/:id/cancel`, `/releases/:id/publish` | editor, admin |
+| POST | `/releases/run-due`, `/releases/:id/rollback` | admin |
 | GET | `/admin/*` | any valid token, mutations for admin |
 
 Bodies are JSON objects of at most 512 KiB; a larger body is refused with `413 payload_too_large`.
@@ -77,6 +81,28 @@ Post-render transforms and the export pipeline run the local tools in `bin/` thr
 validates every argument and spawns the tool with an argument vector and no shell, so a slug, a template name
 or a file name reaches the tool as exactly one argument. `bin/render.mjs`, `bin/checksum.mjs` and
 `bin/resize.mjs` are those tools.
+
+## Releases
+
+A release groups one or more entries into a named bundle with status `draft`, `scheduled`, `published`,
+`failed`, `cancelled` or `rolled_back`. A release may carry optional `staged_values` per member entry so
+edits are held until launch without changing the live entry. An entry may belong to at most one active
+(`draft` or `scheduled`) release at a time.
+
+Adding an entry to a release records the entry's current `version` as `base_version` so later live edits
+are detected as conflicts before publishing; updating an entry's staged values inside the release preserves
+its original `base_version` until the entry is removed and re-added.
+
+A release can be scheduled for a `publish_at` instant once it holds at least one entry and the instant lies
+outside any configured blackout window. Validating a release checks every member entry against the same
+schema, status-transition, locale, baseline-version and per-(type, locale) slug-uniqueness rules that
+`EntryService` and `PublishWorkflow` enforce when publishing, catching conflicts against existing entries
+and among members of the same release.
+
+Publishing a release is atomic: if any member entry fails to update or publish, no entry in the store,
+search index or revision log is changed by the release, and the release remains un-published (`failed`)
+with its error recorded. Rolling back a `published` release restores each member entry to its pre-release
+snapshot and re-indexes the restored entries.
 
 ## Running it
 

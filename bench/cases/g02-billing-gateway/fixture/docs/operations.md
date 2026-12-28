@@ -69,6 +69,28 @@ Recording a payment applies it to the invoice. When the payments cover the total
 `paid`; a payment above the total is refused, because money the invoice does not ask for is a credit to
 issue, not a correction to hide inside a paid bill.
 
+## Cycle billing and credits
+
+`POST /api/subscriptions/{id}/bill` generates the cycle invoice for one subscription, and
+`POST /api/billing/run` runs the same operation across every active subscription of the caller's
+tenant, skipping subscriptions already billed for the cycle or with nothing to bill. Both accept an
+optional JSON body with `period` (`YYYY-MM-DD`, defaulting to the service clock), `tax_region`
+(omitted means 0%; otherwise it must exist in the deployment's tax table), `apply_credits` (defaults
+to `true`), `due_days` (`1..365`, defaults to `14`), and `issue` (defaults to `false`, leaving the
+invoice in `draft`).
+
+A mid-cycle seat-change invoice carries its own proration line and never blocks the cycle's regular
+invoice, and voiding a cycle invoice lets that cycle be billed again. Cycle billing sums only events
+with status `recorded` inside the cycle period; events already `billed` or `archived` are never
+charged again. Once the invoice is stored, the recorded events in that cycle move to `billed`.
+
+Account credits are applied after tax up to the full invoice total, leaving zero owed when credits
+cover the whole bill. Issuing a `draft` invoice with `POST /api/invoices/{id}/issue` moves it to
+`open` (or directly to `paid` when its total is zero). The account credit balance returned by
+`GET /api/accounts/{id}/credits` reflects only the unapplied remainder of each credit after invoice
+allocations. `POST /api/invoices/{id}/void` voids an unpaid `draft` or `open` invoice, restores any
+credits allocated to it, and returns its billed usage events to `recorded`.
+
 ## Collection
 
 `POST /api/admin/sweep` moves the tenant's invoices past their grace period (`BILLING_GRACE_DAYS`, seven

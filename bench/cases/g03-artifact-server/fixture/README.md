@@ -51,6 +51,15 @@ be listed twice, and the token secret must be at least sixteen bytes. See
   readable only with the audit scope.
 - **A subscription's secret never travels.** A response never carries the secret a delivery is signed
   with, and a delivery is signed per subscription over the body it carries.
+- **Release channels protect active artifacts and advance atomically.** Channel names are
+  case-insensitive (`[a-z][a-z0-9_-]{0,31}`). Promoting an artifact marks it `published` (and stamps
+  `Published` if unset) only after the channel advances, so a refused promotion leaves both the
+  channel and the artifact unchanged. `expected_seq` enforces optimistic concurrency on promotion: when
+  omitted, the promotion is unconditional; when provided (including `0` to assert that the channel has
+  no releases yet), promotion returns `409 Conflict` if the channel's current sequence does not match.
+  An artifact currently active in any release channel is protected from `POST /api/admin/sweep`
+  regardless of its age and cannot be deleted with `DELETE /api/artifacts/{id}` (`409 Conflict`); once
+  superseded in all channels, it is eligible for retention sweeps and deletion again.
 
 ## Layout
 
@@ -62,6 +71,7 @@ internal/clock         the service's clock, UTC days and windows
 internal/ids           the prefixed identifiers the service mints
 internal/storage       the tree: containment, content-addressed blobs, layout, quota
 internal/artifacts     the artifact and job records and the retention window
+internal/releases      release channels, promotion history, rollback and event helpers
 internal/packaging     the tar, zip and bundle archives and the pack manifest
 internal/execx         the allowlisted tools and the argument checks
 internal/notify        subscriptions, the guarded delivery, the broadcast and the signature
@@ -85,6 +95,12 @@ internal/httpapi      the routes, the handlers and the views
 | POST | `/api/artifacts/{id}/pack?kind=tar\|zip\|bundle` | `artifacts.write` |
 | POST | `/api/artifacts/{id}/repackage` | `artifacts.write` |
 | DELETE | `/api/artifacts/{id}` | `artifacts.write` |
+| GET | `/api/channels` | `artifacts.read` |
+| GET | `/api/channels/{channel}` | `artifacts.read` |
+| GET | `/api/channels/{channel}/history` | `artifacts.read` |
+| GET | `/api/channels/{channel}/content` | `artifacts.read` |
+| POST | `/api/channels/{channel}/promote` | `artifacts.write` |
+| POST | `/api/channels/{channel}/rollback` | `artifacts.write` |
 | GET | `/api/jobs` | `jobs.read` |
 | GET | `/api/jobs/{id}` | `jobs.read` |
 | GET | `/api/subscriptions` | `webhooks.read` |

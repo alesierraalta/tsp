@@ -85,6 +85,9 @@ func (a *API) sweep(w http.ResponseWriter, r *http.Request, principal auth.Princ
 	}
 	response := sweepResponse{Artifacts: make([]string, 0, len(removable)), At: clock.Format(now)}
 	for _, record := range removable {
+		if record.Status == artifacts.Published {
+			continue
+		}
 		if _, err := a.store.Delete(record.ID); err != nil {
 			a.record(principal, "admin.operate", record.ID, audit.OutcomeFailed, err.Error())
 			httpx.FailError(w, err)

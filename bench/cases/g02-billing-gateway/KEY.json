@@ -1,0 +1,70 @@
+{
+  "id": "g02-billing-gateway",
+  "language": "go",
+  "suite": "go test ./...",
+  "surface": "http",
+  "family": "state-logic",
+  "request": "Add cycle billing to generate and issue subscription invoices with account credit application and tax-region lookup, plus invoice voiding, an account credits listing endpoint, and a tenant billing run endpoint.",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "internal/billingrun/runner.go",
+      "line": 242,
+      "class": "mid-cycle-invoice-blocks-cycle-bill",
+      "keywords": [
+        "cycle",
+        "proration",
+        "seats",
+        "already",
+        "billed"
+      ],
+      "description": "existingCycleInvoice checks only subscription, non-void status, and Period.Start without excluding proration-only mid-cycle seat-change invoices, so adding seats mid-cycle causes cycle billing for that same period to fail with 409.",
+      "trigger": {
+        "input": "sh testdata/triggers/run.sh fixture D1",
+        "expected": "D1 bill after mid-cycle seat add: status=201 invoice_status=\"draft\"",
+        "actual": "D1 bill after mid-cycle seat add: status=409 invoice_status=\"\""
+      },
+      "why_missed": "The cycle billing tests bill a subscription once, confirm a second bill returns 409, and void then rebill without ever calling POST /api/subscriptions/{id}/seats in the same cycle."
+    },
+    {
+      "id": "D2",
+      "file": "internal/store/billing.go",
+      "line": 173,
+      "class": "usage-total-includes-non-recorded-events",
+      "keywords": [
+        "usage",
+        "recorded",
+        "billed",
+        "archived",
+        "status"
+      ],
+      "description": "Store.CycleUsage delegates to Store.UsageTotal, which sums all usage events in the period regardless of status, so already-billed and archived events are charged on the cycle invoice.",
+      "trigger": {
+        "input": "sh testdata/triggers/run.sh fixture D2",
+        "expected": "D2 usage overage on cycle bill: qty=1000 amount_minor=2000",
+        "actual": "D2 usage overage on cycle bill: qty=1400 amount_minor=2800"
+      },
+      "why_missed": "The billingrun unit test inserts only recorded usage events, and the HTTP test bills the globex subscription whose combined recorded and archived usage stays below its included quota."
+    },
+    {
+      "id": "D3",
+      "file": "internal/httpapi/handlers_billing.go",
+      "line": 174,
+      "class": "credits-endpoint-returns-gross-balance",
+      "keywords": [
+        "credits",
+        "balance",
+        "unapplied",
+        "remaining",
+        "allocated"
+      ],
+      "description": "listCredits calls Store.CreditBalance instead of Store.AvailableCreditBalance, so the top-level balance continues to report the gross sum of all issued credits after credits have been allocated to an invoice.",
+      "trigger": {
+        "input": "sh testdata/triggers/run.sh fixture D3",
+        "expected": "D3 account credits after bill: balance_minor=0 remaining_minor=0",
+        "actual": "D3 account credits after bill: balance_minor=5000 remaining_minor=0"
+      },
+      "why_missed": "The credits endpoint test adds a credit and inspects GET /api/accounts/{id}/credits before any billing runs, and the billing tests check the invoice credit line without re-reading the account balance afterward."
+    }
+  ]
+}
