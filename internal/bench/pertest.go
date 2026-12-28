@@ -938,6 +938,11 @@ func parseTAP(out string) map[string]bool {
 	return res
 }
 
+var tapSkipped = regexp.MustCompile(`(?m)^ *ok \d+ - .*? # SKIP.*\n`)
+
+// TAPExecuted reads a TAP report without its skipped tests, which parseTAP counts as passed.
+func TAPExecuted(out string) map[string]bool { return parseTAP(tapSkipped.ReplaceAllString(out, "")) }
+
 // tapOutcomeType reads the YAML block node prints under a TAP line — the block that opens with `---` indented
 // deeper than the line itself and closes with `...` — and reports the outcome's type ('test' or 'suite') and its
 // failureType. Only the block's own fields count: a block scalar such as a multi-line error message or a stack

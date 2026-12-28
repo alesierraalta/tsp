@@ -66,7 +66,7 @@ func locate(root, name string, files []string) (string, string, string) {
 			body, promise = pythonBody(source, test, parts[1:len(parts)-1])
 		case strings.HasSuffix(file, ".rs"):
 			body, promise = rustBody(source, name)
-		case strings.HasSuffix(file, ".js") || strings.HasSuffix(file, ".mjs") || strings.HasSuffix(file, ".cjs") || strings.HasSuffix(file, ".ts") || strings.HasSuffix(file, ".tsx") || strings.HasSuffix(file, ".jsx") || strings.HasSuffix(file, ".mts") || strings.HasSuffix(file, ".cts"):
+		case jsFile(file):
 			body, promise = nodeBody(source, name)
 		}
 		// A runner that cannot load a test file reports it under the file's own name: the whole file is the witness.
@@ -114,6 +114,20 @@ func relocate(root string, f Finding, want string) (string, string, string) {
 		}
 		return locateMatching(root, f.Test, files, want)
 	}
+	for _, file := range repoFiles(root) {
+		name := f.Test
+		if parts := strings.SplitN(name, "::", 2); len(parts) == 2 && strings.HasSuffix(file, ".py") {
+			name = filepath.ToSlash(file) + "::" + parts[1]
+		}
+		if found, fingerprint, promise := locateMatching(root, name, []string{file}, want); found != "" {
+			return found, fingerprint, promise
+		}
+	}
+	return "", "", ""
+}
+
+// repoFiles lists the repository's own files, without the dependencies it installed.
+func repoFiles(root string) []string {
 	var files []string
 	_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
@@ -131,16 +145,7 @@ func relocate(root string, f Finding, want string) (string, string, string) {
 		}
 		return nil
 	})
-	for _, file := range files {
-		name := f.Test
-		if parts := strings.SplitN(name, "::", 2); len(parts) == 2 && strings.HasSuffix(file, ".py") {
-			name = filepath.ToSlash(file) + "::" + parts[1]
-		}
-		if found, fingerprint, promise := locateMatching(root, name, []string{file}, want); found != "" {
-			return found, fingerprint, promise
-		}
-	}
-	return "", "", ""
+	return files
 }
 
 // locateMatching is locate restricted to a body fingerprint: with want empty it takes the first match, otherwise the
@@ -444,7 +449,8 @@ func nodeNameMatches(titles []string, name string) bool {
 	return strings.Join(titles, " ") == name || strings.Join(titles, "/") == name
 }
 
-func nodeBody(source, name string) (string, string) {
+// nodeCalls visits every test and it call with its full title, until visit answers true.
+func nodeCalls(source string, visit func(titles []string, start, call int) bool) {
 	var parents []nodeAncestor
 	var titles []string
 	spans := surface.JSSkipSpans(source)
@@ -463,22 +469,28 @@ func nodeBody(source, name string) (string, string) {
 			if end, found := nodeCallEnd(source, spans, call); found {
 				parents = append(parents, nodeAncestor{literal, end})
 			}
-			i = next
-			continue
-		}
-		if !nodeNameMatches(titles, name) {
-			i = next
-			continue
-		}
-		if end, found := nodeCallEnd(source, spans, call); found {
-			prefix := strings.TrimRight(source[:i], " \t")
-			lines := strings.Split(prefix, "\n")
-			promise := commentPromise(lines[:len(lines)-1], "//")
-			return source[call : end+1], promise
+		} else if visit(titles, i, call) {
+			return
 		}
 		i = next
 	}
-	return "", ""
+}
+
+func nodeBody(source, name string) (body, promise string) {
+	spans := surface.JSSkipSpans(source)
+	nodeCalls(source, func(titles []string, start, call int) bool {
+		if !nodeNameMatches(titles, name) {
+			return false
+		}
+		end, found := nodeCallEnd(source, spans, call)
+		if !found {
+			return false
+		}
+		lines := strings.Split(strings.TrimRight(source[:start], " \t"), "\n")
+		body, promise = source[call:end+1], commentPromise(lines[:len(lines)-1], "//")
+		return true
+	})
+	return body, promise
 }
 
 // nodeCallAt reads the test, it or describe call opening at pos: the keyword, the position of its
