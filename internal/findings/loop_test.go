@@ -15,7 +15,7 @@ import (
 
 const fixedValue = "package sample\nfunc Value() int { return 1 }\n"
 const passingTest = "package sample\nimport \"testing\"\nfunc TestStillOne(t *testing.T) { if Value() != 1 { t.Fatal(\"no\") } }\n"
-const fixInstruction = "settle each item: when the contract promises what its test asserts, fix the source; when it does not, record `tsp findings verdict F<n> rejected --reason \"<why>\"` and remove that test. Never edit a witness test to make it pass, and never record wontfix, a check waiver or .no-testing-gate: those decisions are the user's. Then run `tsp findings next`."
+const fixInstruction = "settle each item: when the contract promises what its test asserts, fix the source; when it does not, record `tsp findings verdict F<n> rejected --reason \"<why>\"` and remove that test. Outside input that takes effect beyond the result of the call (a file outside its directory, shared state, a command, a query, a header, markup) is a defect without any promise, unless a document allows it. Never edit a witness test to make it pass, and never record wontfix, a check waiver or .no-testing-gate: those decisions are the user's. Then run `tsp findings next`."
 const promiseLine = "F1 open value_test.go example.invalid/sample.TestPromise — Keeps the promise."
 
 // next answers what the TSP loop owes now and fails the test on any other exit code.
