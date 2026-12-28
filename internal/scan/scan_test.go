@@ -164,3 +164,126 @@ func TestScanWithoutSemgrepSaysOnlySecretsWereRead(t *testing.T) {
 		t.Fatalf("notes = %v, want the missing-engine note", report.Notes)
 	}
 }
+
+// Arbitrary JSON that is not a SARIF document must fail as unusable rather than look like a clean scan.
+func TestSarifRejectsNonSarifJSON(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"empty object", `{}`},
+		{"unrelated object", `{"ok": true}`},
+		{"null runs", `{"version":"2.1.0","runs":null}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "bad.sarif")
+			if err := os.WriteFile(path, []byte(tc.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, err := ReadSarif(path, []string{"app/main.py"})
+			if !errors.Is(err, ErrUnusable) {
+				t.Fatalf("err = %v, want ErrUnusable for non-SARIF JSON %s", err, tc.body)
+			}
+		})
+	}
+}
+
+// Semgrep omits result.level and declares severity on rules[].defaultConfiguration.level; honoring
+// that default keeps --level error from silently passing error findings as warnings.
+func TestSarifHonorsRuleDefaultConfigurationLevel(t *testing.T) {
+	const reportBody = `{
+	  "version": "2.1.0",
+	  "runs": [{
+	    "tool": {
+	      "driver": {
+	        "name": "Semgrep OSS",
+	        "rules": [
+	          {"id": "certificate-policy", "defaultConfiguration": {"level": "error"}},
+	          {"id": "info-hint", "defaultConfiguration": {"level": "note"}}
+	        ]
+	      }
+	    },
+	    "results": [
+	      {"ruleId": "certificate-policy",
+	       "message": {"text": "Certificate verification required"},
+	       "locations": [{"physicalLocation": {"artifactLocation": {"uri": "app/main.py"}, "region": {"startLine": 2}}}]},
+	      {"ruleId": "info-hint", "ruleIndex": 1,
+	       "message": {"text": "informational note"},
+	       "locations": [{"physicalLocation": {"artifactLocation": {"uri": "app/main.py"}, "region": {"startLine": 5}}}]}
+	    ]
+	  }]
+	}`
+	path := filepath.Join(t.TempDir(), "semgrep.sarif")
+	if err := os.WriteFile(path, []byte(reportBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := ReadSarif(path, []string{"app/main.py"})
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if len(rep.Findings) != 2 {
+		t.Fatalf("findings = %+v, want 2", rep.Findings)
+	}
+	if rep.Findings[0].Level != "error" {
+		t.Fatalf("finding[0].Level = %q, want error from rule defaultConfiguration", rep.Findings[0].Level)
+	}
+	if rep.Findings[1].Level != "note" {
+		t.Fatalf("finding[1].Level = %q, want note from ruleIndex defaultConfiguration", rep.Findings[1].Level)
+	}
+	if !rep.Blocking("error") {
+		t.Fatal("error finding from rule defaultConfiguration must block at level error")
+	}
+}
+
+// When gitleaks is absent but semgrep is installed, Run still scans rules and notes that secrets were not scanned.
+func TestScanRunsSemgrepWithoutGitleaks(t *testing.T) {
+	report, err := Run(context.Background(), Options{
+		Cwd:  "/repo",
+		Base: "base",
+		Deps: Deps{
+			Git: fakeGit("app/main.py\n"),
+			LookPath: func(name string) (string, error) {
+				if name == "gitleaks" {
+					return "", errors.New("missing")
+				}
+				return "/usr/bin/" + name, nil
+			},
+			Run: scanFake(t),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run failed when semgrep was available: %v", err)
+	}
+	if report.Engine != "semgrep" {
+		t.Fatalf("engine = %q, want semgrep", report.Engine)
+	}
+	if len(report.Findings) != 1 {
+		t.Fatalf("findings = %+v, want 1 semgrep finding", report.Findings)
+	}
+	if len(report.Notes) != 1 || !strings.Contains(report.Notes[0], "secrets were not scanned") {
+		t.Fatalf("notes = %v, want missing-gitleaks note", report.Notes)
+	}
+}
+
+// If semgrep is the only installed engine and it fails to produce a report, the scan is unusable, not clean.
+func TestScanWithOnlySemgrepFailingIsUnusable(t *testing.T) {
+	_, err := Run(context.Background(), Options{
+		Cwd:  "/repo",
+		Base: "base",
+		Deps: Deps{
+			Git: fakeGit("app/main.py\n"),
+			LookPath: func(name string) (string, error) {
+				if name == "gitleaks" {
+					return "", errors.New("missing")
+				}
+				return "/usr/bin/" + name, nil
+			},
+			Run: func(context.Context, string, string, ...string) (string, error) {
+				return "", errors.New("semgrep failed")
+			},
+		},
+	})
+	if !errors.Is(err, ErrUnusable) {
+		t.Fatalf("err = %v, want ErrUnusable when the only installed scanner fails", err)
+	}
+}
