@@ -69,6 +69,7 @@ registerHooks({
 });
 const { default: tppExtension,
   COMMIT_LEAD,
+  commitRequest,
   FEEDBACK_LEAD,
   FIX_LEAD,
   GENTLE_OBSERVATION_ENV,
@@ -4792,6 +4793,17 @@ test("a timeout touches only the test files the run wrote; another process's sta
   } finally {
     run.cleanup();
   }
+});
+
+test("the commit request keeps drafts and other people's files out of the commit, and never asks to delete one (#935)", () => {
+  const sent = commitRequest("the tree is dirty", ["src/a_test.go", "scratch/k 01.py"]);
+  assert.match(sent, /Of these paths, commit only the ones that are part of this work: src\/a_test\.go, scratch\/k 01\.py\./);
+  assert.match(sent, /git add -- 'src\/a_test\.go' 'scratch\/k 01\.py'/, "the ready command stays, for the usual case");
+  assert.match(sent, /a scratch file you created: move it out of the repository/);
+  assert.match(sent, /a file you did not write: leave it where it is and tell the user/);
+  assert.match(sent, /Never delete a file to clean the tree/);
+  assert.match(sent, /Never `git add -A` or `git commit -a`/);
+  assert.ok(!/Commit exactly these paths/.test(sent), "it never orders the commit of every pending path");
 });
 
 function extractBackupPath(summary) {

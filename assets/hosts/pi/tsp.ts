@@ -837,8 +837,9 @@ export function commitRequest(refused: string, paths: readonly string[]): string
   // would put an untracked secret beside the work into the instruction, and a blanket add into the commit.
   const named = paths.length === 0
     ? "Commit the tests this run wrote together with the source changes they pin, and nothing else."
-    : `Commit exactly these paths, and nothing else: ${paths.join(", ")}. Run \`git add -- ${paths.map(shellQuote).join(" ")}\` and then \`git commit -m "<why>"\`.`;
-  return `${COMMIT_LEAD} ${named} Never \`git add -A\` or \`git commit -a\`, and leave every other file untouched. ` +
+    : `Of these paths, commit only the ones that are part of this work: ${paths.join(", ")}. Run \`git add -- ${paths.map(shellQuote).join(" ")}\` and then \`git commit -m "<why>"\`, taking out of the command first: ` +
+      "a scratch file you created: move it out of the repository; a file you did not write: leave it where it is and tell the user.";
+  return `${COMMIT_LEAD} ${named} Never delete a file to clean the tree. Never \`git add -A\` or \`git commit -a\`, and leave every other file untouched. ` +
     `The loop judges commits: once committed, it runs \`tsp findings record\` and asks next. (${refused.replace(/\s+/g, " ").trim()})`;
 }
 
