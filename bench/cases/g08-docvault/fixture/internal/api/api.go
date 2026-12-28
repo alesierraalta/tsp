@@ -12,6 +12,7 @@ import (
 	"example.com/docvault/internal/auth"
 	"example.com/docvault/internal/config"
 	"example.com/docvault/internal/httpx"
+	"example.com/docvault/internal/share"
 	"example.com/docvault/internal/vault"
 )
 
@@ -24,6 +25,7 @@ type API struct {
 	policy   *auth.Policy
 	resolver *auth.Resolver
 	trail    *audit.Trail
+	shares   *share.Store
 	router   *httpx.Router
 	now      func() time.Time
 }
@@ -37,6 +39,7 @@ func New(cfg config.Config, v *vault.Vault, issuer *auth.Issuer) *API {
 		policy:   auth.NewPolicy(),
 		resolver: auth.NewResolver(issuer, auth.NewPolicy()),
 		trail:    audit.New(),
+		shares:   share.NewStore(nil),
 		router:   httpx.NewRouter(),
 		now:      func() time.Time { return time.Now().UTC() },
 	}
@@ -48,11 +51,15 @@ func New(cfg config.Config, v *vault.Vault, issuer *auth.Issuer) *API {
 func (a *API) SetClock(now func() time.Time) {
 	if now != nil {
 		a.now = now
+		a.shares.SetClock(now)
 	}
 }
 
 // Trail is the audit trail of the instance.
 func (a *API) Trail() *audit.Trail { return a.trail }
+
+// Shares is the share-link store of the instance.
+func (a *API) Shares() *share.Store { return a.shares }
 
 // Vault is the tree the instance serves.
 func (a *API) Vault() *vault.Vault { return a.vault }
@@ -89,6 +96,13 @@ func (a *API) routes() {
 	a.router.Post("/api/attachments/{name}", a.handleAttachmentUpload)
 
 	a.router.Get("/api/export.csv", a.handleExport)
+	a.router.Post("/api/documents/{id}/shares", a.handleShareCreate)
+	a.router.Get("/api/documents/{id}/shares", a.handleDocShares)
+	a.router.Get("/api/shares", a.handleShares)
+	a.router.Get("/api/shares.csv", a.handleSharesExport)
+	a.router.Post("/api/shares/{id}/revoke", a.handleShareRevoke)
+	a.router.Get("/s/{token}", a.handleShareView)
+	a.router.Get("/s/{token}/download", a.handleShareDownload)
 	a.router.Get("/api/admin/stats", a.handleStats)
 	a.router.Post("/api/admin/reindex", a.handleReindex)
 	a.router.Post("/api/admin/purge", a.handlePurge)

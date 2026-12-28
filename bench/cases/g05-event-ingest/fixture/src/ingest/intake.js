@@ -12,6 +12,7 @@ export class Intake {
     this.schemas = options.schemas;
     this.dedupe = options.dedupe;
     this.series = options.series;
+    this.suppressions = options.suppressions;
     this.clock = options.clock ?? (() => new Date());
     this.batches = 0;
   }
@@ -50,6 +51,10 @@ export class Intake {
         continue;
       }
       const normalised = this.normalise(tenant, event);
+      if (this.suppressions?.isSuppressed(tenant, normalised.context?.user)) {
+        rejected.push({ index, problems: ['user is suppressed'] });
+        continue;
+      }
       if (this.dedupe?.seen(tenant, normalised.id)) {
         rejected.push({ index, problems: ['duplicate event id'] });
         continue;

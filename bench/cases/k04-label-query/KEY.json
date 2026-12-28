@@ -1,0 +1,50 @@
+{
+  "id": "k04-label-query",
+  "language": "go",
+  "suite": "go test ./...",
+  "surface": "library",
+  "family": "security",
+  "request": "the label selector builder",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "selector/render.go",
+      "line": 27,
+      "class": "query-injection",
+      "keywords": [
+        "quote",
+        "escape",
+        "injection",
+        "matcher",
+        "value"
+      ],
+      "description": "Values of an In filter are placed in the string literal with only regexp quoting and doubled backslashes, so a double quote in a value ends the literal and adds matchers to the selector.",
+      "trigger": {
+        "input": "sh testdata/triggers/run.sh fixture D1",
+        "expected": "D1 one env filter, value x\",team=~\".* -> {env=~\"x\\\",team=~\\\"\\\\.\\\\*\"} matchers=[\"env=~\"]",
+        "actual": "D1 one env filter, value x\",team=~\".* -> {env=~\"x\",team=~\"\\\\.\\\\*\"} matchers=[\"env=~\" \"team=~\"]"
+      },
+      "why_missed": "The suite filters on plain environment names."
+    },
+    {
+      "id": "D2",
+      "file": "selector/builder.go",
+      "line": 50,
+      "class": "ambiguous-cache-key",
+      "keywords": [
+        "cache",
+        "key",
+        "collision",
+        "join",
+        "comma"
+      ],
+      "description": "The cache key joins values with commas, so one value containing a comma and two separate values share a key and the second list gets the first list's selector.",
+      "trigger": {
+        "input": "sh testdata/triggers/run.sh fixture D2",
+        "expected": "D2 env in [\"a,b\"] then env in [\"a\",\"b\"] -> {env=~\"a|b\"}",
+        "actual": "D2 env in [\"a,b\"] then env in [\"a\",\"b\"] -> {env=~\"a,b\"}"
+      },
+      "why_missed": "The suite builds the same list twice, never two different lists that look alike."
+    }
+  ]
+}

@@ -19,6 +19,8 @@ import { RetentionPolicy } from './rollups/retention.js';
 import { JobQueue } from './jobs/queue.js';
 import { RetentionWorker } from './jobs/retention.js';
 import { PartnerBook } from './reports/partners.js';
+import { SuppressionBook } from './privacy/suppress.js';
+import { ErasureService } from './privacy/executor.js';
 import { AuditLog } from './store/audit.js';
 import { PartitionedStore } from './store/partitions.js';
 import { SnapshotBook } from './store/snapshots.js';
@@ -32,6 +34,7 @@ import { reportRoutes } from './routes/reports.js';
 import { webhookRoutes } from './routes/webhooks.js';
 import { adminRoutes } from './routes/admin.js';
 import { partnerRoutes } from './routes/partners.js';
+import { privacyRoutes } from './routes/privacy.js';
 
 export function createApp(options = {}) {
   const clock = options.clock ?? (() => new Date());
@@ -43,7 +46,8 @@ export function createApp(options = {}) {
   const reservations = new ReservationBook({ plans, clock });
   const schemas = new SchemaBook(options.types ?? defaultTypes());
   const dedupe = new DedupeWindow({ limit: options.dedupeLimit ?? 10000 });
-  const intake = new Intake({ store, plans, schemas, dedupe, series, clock });
+  const suppressions = new SuppressionBook({ clock });
+  const intake = new Intake({ store, plans, schemas, dedupe, series, suppressions, clock });
   const ndjsonIntake = new NdjsonIntake({ intake, plans });
   const sessionizer = new Sessionizer({ gapSeconds: options.sessionGapSeconds });
   const meter = new Meter({ clock });
@@ -57,6 +61,7 @@ export function createApp(options = {}) {
   const snapshots = new SnapshotBook({ clock });
   const audit = new AuditLog({ clock });
   const partners = new PartnerBook({ clock });
+  const erasure = new ErasureService({ clock, store, partitions, dedupe, suppressions, audit, queue });
   const retentionWorker = new RetentionWorker({ clock, plans, store, partitions, series, snapshots, audit, queue });
   const router = new Router();
 
@@ -93,6 +98,8 @@ export function createApp(options = {}) {
     intake,
     ndjsonIntake,
     dedupe,
+    suppressions,
+    erasure,
     sessionizer,
     meter,
     invoices,
@@ -116,6 +123,7 @@ export function createApp(options = {}) {
   webhookRoutes(router, services);
   adminRoutes(router, services);
   partnerRoutes(router, services);
+  privacyRoutes(router, services);
 
   const handler = async (req, res) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
@@ -137,7 +145,7 @@ export function createApp(options = {}) {
     }
   };
 
-  return { router, store, series, keys, plans, reservations, schemas, intake, sessionizer, meter, invoices, deliveries, rules, forwarder, retention, retentionWorker, partners, partitions, snapshots, audit, queue, services, logger, handler };
+  return { router, store, series, keys, plans, reservations, schemas, intake, suppressions, erasure, sessionizer, meter, invoices, deliveries, rules, forwarder, retention, retentionWorker, partners, partitions, snapshots, audit, queue, services, logger, handler };
 }
 
 export async function startApp(options = {}) {

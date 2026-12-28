@@ -40,3 +40,16 @@ An object is served with the media type its extension names, and an extension th
 know is served as `application/octet-stream`. A stored `.html` object is therefore downloaded, never
 rendered: the preview page is the only place document text reaches a browser as markup, and it
 escapes it.
+
+## Share links
+
+`POST /api/documents/{id}/shares` creates an expiring read-only link for a document in the caller's
+tenant. Omitting `ttl_seconds` defaults to 24 hours (maximum 30 days); omitting `max_uses` leaves
+uses unlimited (maximum 1000). A tenant may hold up to 500 active share links at a time. The raw
+token is returned only once in the creation response; the store retains only its SHA-256 digest.
+
+Deleting a document revokes all of its share links so an old URL cannot continue serving content
+after deletion. `GET /s/{token}` renders an escaped HTML view, and `GET /s/{token}/download`
+streams the object as an attachment when `allow_download` is true, supporting byte ranges and
+following the content-type rule above. `GET /api/shares.csv` exports the tenant's share inventory
+with spreadsheet formulas neutralized.

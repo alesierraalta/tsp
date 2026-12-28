@@ -161,7 +161,12 @@ func (a *API) handleDelete(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, r, err)
 		return
 	}
-	a.trail.Record(pr.Subject, pr.Tenant, auth.ActionDelete, doc.Key, audit.OutcomeOK, "deleted")
+	revoked := a.shares.RevokeByDoc(doc.Key, pr.Tenant)
+	detail := "deleted"
+	if revoked > 0 {
+		detail = fmt.Sprintf("deleted (revoked %d shares)", revoked)
+	}
+	a.trail.Record(pr.Subject, pr.Tenant, auth.ActionDelete, doc.Key, audit.OutcomeOK, detail)
 	w.WriteHeader(http.StatusNoContent)
 }
 

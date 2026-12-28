@@ -1,0 +1,50 @@
+{
+  "id": "k02-invite-mailer",
+  "language": "go",
+  "suite": "go test ./...",
+  "surface": "library",
+  "family": "security",
+  "request": "the team invitation e-mail feature",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "mailer/address.go",
+      "line": 21,
+      "class": "email-header-injection",
+      "keywords": [
+        "header",
+        "crlf",
+        "injection",
+        "newline",
+        "from"
+      ],
+      "description": "The inviter's display name is quoted into the From header without removing line breaks, so a name containing CRLF adds headers of its own to the message.",
+      "trigger": {
+        "input": "sh testdata/triggers/run.sh fixture D1",
+        "expected": "D1 inviter \"Ana\\r\\nBcc: other@example.com...\" -> Bcc header: \"\"",
+        "actual": "D1 inviter \"Ana\\r\\nBcc: other@example.com...\" -> Bcc header: \"other@example.com\""
+      },
+      "why_missed": "The suite composes with an ordinary two-word name."
+    },
+    {
+      "id": "D2",
+      "file": "invites/invites.go",
+      "line": 80,
+      "class": "expiry-from-creation",
+      "keywords": [
+        "expire",
+        "resend",
+        "sent",
+        "created",
+        "lifetime"
+      ],
+      "description": "Expiry is counted from when the invitation was created, not from when it was last sent, so a resent link dies early.",
+      "trigger": {
+        "input": "sh testdata/triggers/run.sh fixture D2",
+        "expected": "D2 invite day 0, resend day 5, accept day 9 -> accepted: true",
+        "actual": "D2 invite day 0, resend day 5, accept day 9 -> accepted: false"
+      },
+      "why_missed": "The expiry test never resends before the deadline."
+    }
+  ]
+}

@@ -103,5 +103,29 @@ their event and their attempt count; `retry` bumps the attempt count of a record
 `PartitionedStore` buckets events by tenant and UTC day and can compact a day or drop the days before an
 instant. `SeriesStore` keeps hourly points per tenant, metric and dimension, and can prune or compact them to
 days. `SnapshotBook` keeps a bounded set of named snapshots. `AuditLog` records plan changes, key changes,
-issued invoices, retention sweeps and partner exports, and a prune keeps the rows at or after the instant it
-is given.
+issued invoices, retention sweeps, partner exports and erasure requests, and a prune keeps the rows at or
+after the instant it is given.
+
+## Erasure and suppression
+
+`POST /v1/erasure` creates a tenant-scoped erasure request for a `user` (`admin` scope): `mode` is `delete`
+(default) or `redact`, `suppress` defaults to `true`, and optional `after` / `before` timestamps limit the
+request to an inclusive window. Passing `dry_run: true` reports the matching counts without storing the
+request or changing any rows; passing `run: true` executes it immediately. `GET /v1/erasure` and
+`GET /v1/erasure/:id` list and inspect the tenant's requests (`reports:read`), `POST /v1/erasure/:id/run`
+executes or dry-runs a pending request (`admin`), and `POST /v1/erasure/:id/cancel` cancels a pending request
+(`admin`). Every submission, cancellation and completion writes an audit row (`erasure.requested`,
+`erasure.cancelled`, `erasure.completed`).
+
+When a request carries `after` or `before`, only events inside that inclusive timestamp window are deleted or
+redacted, in both the event store and the day partitions; events outside the window stay untouched. In
+`delete` mode, removed event ids are also cleared from the deduplication window. In `redact` mode,
+`context.user`, `context.referrer`, `context.session` and any extra `fields` are replaced with `[redacted]`
+without mutating the input row. When `pseudonymize` is enabled, `context.user` is replaced with a
+deterministic per-tenant token (`sub_...`) so counts for the same user stay linked across repeated redaction
+passes.
+
+`POST /v1/suppressions`, `GET /v1/suppressions` and `DELETE /v1/suppressions/:user` manage the tenant's
+suppression list. Ingest rejects events whose `context.user` has an active suppression before recording them
+in the deduplication window or event store. A suppression holds indefinitely unless `expires_at` or `ttl_days`
+is set; once the clock reaches `expires_at`, the entry is inactive and no longer blocks ingest.

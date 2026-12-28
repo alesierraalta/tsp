@@ -14,6 +14,7 @@ const (
 	ActionWrite      = "documents:write"
 	ActionDelete     = "documents:delete"
 	ActionExport     = "documents:export"
+	ActionShare      = "documents:share"
 	ActionAdmin      = "admin:operate"
 	ActionAttachRead = "attachments:read"
 	ActionAuditView  = "audit:read"
@@ -69,6 +70,7 @@ func NewPolicy() *Policy {
 		ActionWrite:      {"documents:write"},
 		ActionDelete:     {"documents:delete"},
 		ActionExport:     {"documents:export", "documents:read"},
+		ActionShare:      {"documents:share"},
 		ActionAdmin:      {"admin:operate"},
 		ActionAttachRead: {"attachments:read"},
 		ActionAuditView:  {"audit:read"},

@@ -1,7 +1,7 @@
 import { newId } from '../util/ids.js';
 import { nowIso } from '../util/time.js';
 
-export const AUDITED = ['batch.accepted', 'batch.rejected', 'plan.changed', 'key.issued', 'key.revoked', 'retention.swept', 'invoice.issued', 'partner.exported', 'webhook.replayed'];
+export const AUDITED = ['batch.accepted', 'batch.rejected', 'plan.changed', 'key.issued', 'key.revoked', 'retention.swept', 'invoice.issued', 'partner.exported', 'webhook.replayed', 'erasure.requested', 'erasure.completed', 'erasure.cancelled'];
 
 export class AuditLog {
   constructor(options = {}) {

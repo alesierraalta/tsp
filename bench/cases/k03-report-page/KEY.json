@@ -1,0 +1,50 @@
+{
+  "id": "k03-report-page",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "library",
+  "family": "security",
+  "request": "the grouped HTML report",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "src/report.js",
+      "line": 26,
+      "class": "stored-xss",
+      "keywords": [
+        "xss",
+        "escape",
+        "html",
+        "heading",
+        "group"
+      ],
+      "description": "The group heading inserts the row's grouping value into the page without escaping it, so markup in the data becomes live elements.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture D1",
+        "expected": "D1 group value \"<img src=x onerror=alert(1)>\" -> live <img> element in page: false",
+        "actual": "D1 group value \"<img src=x onerror=alert(1)>\" -> live <img> element in page: true"
+      },
+      "why_missed": "The suite groups by plain team names."
+    },
+    {
+      "id": "D2",
+      "file": "src/groups.js",
+      "line": 14,
+      "class": "total-of-unrounded-values",
+      "keywords": [
+        "total",
+        "round",
+        "sum",
+        "decimal",
+        "cents"
+      ],
+      "description": "Totals add the raw amounts while each row shows its own rounded value, so a total can differ from the sum of the amounts listed above it.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture D2",
+        "expected": "D2 costs 0.004 x3 -> rows 0.00 + 0.00 + 0.00, total 0.00",
+        "actual": "D2 costs 0.004 x3 -> rows 0.00 + 0.00 + 0.00, total 0.01"
+      },
+      "why_missed": "Every amount in the suite already has at most two decimals."
+    }
+  ]
+}

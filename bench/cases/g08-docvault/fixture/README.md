@@ -34,6 +34,12 @@ one tenant, and tenant ids are lowercase.
   service knows; a nested or unknown name is refused.
 - **Writes are audited.** Every mutating handler appends to the audit trail, including the
   refusals, and the trail is readable only with the audit scope.
+- **Share links are scoped, bounded, and revocable.** Minting or revoking a share link requires
+  `documents:share` and matches the caller's tenant exactly. The raw bearer token is returned only
+  when a link is created; later reads and listings omit it. A link expires at its `expires_at`
+  instant, enforces `max_uses` when non-zero, and allows downloads only when `allow_download` is
+  set. A refused request (missing, expired, revoked, exhausted, or a download on a view-only link)
+  does not count against a link's `max_uses`. Deleting a document revokes all of its share links.
 
 ## Layout
 
@@ -46,6 +52,7 @@ internal/htmlx        the HTML fragments: escape, page, table, link
 internal/httpx        the segment router, responses, middleware, body decoding
 internal/api          the HTTP surface: handlers, error mapping, the audit records
 internal/report       the index page, the per-document summary and the CSV export
+internal/share        expiring, revocable read-only share links and their store
 internal/audit        the append-only trail
 ```
 
@@ -67,6 +74,13 @@ internal/audit        the append-only trail
 | GET | `/api/attachments/{name}` | `attachments:read` |
 | POST | `/api/attachments/{name}` | `documents:write` |
 | GET | `/api/export.csv` | `documents:export` and `documents:read` |
+| POST | `/api/documents/{id}/shares` | `documents:share` |
+| GET | `/api/documents/{id}/shares` | `documents:read` |
+| GET | `/api/shares` | `documents:read` |
+| GET | `/api/shares.csv` | `documents:export` and `documents:read` |
+| POST | `/api/shares/{id}/revoke` | `documents:share` |
+| GET | `/s/{token}` | share token |
+| GET | `/s/{token}/download` | share token |
 | GET | `/api/admin/stats` | `admin:operate` |
 | POST | `/api/admin/reindex` | `admin:operate` |
 | POST | `/api/admin/purge` | `admin:operate` |
