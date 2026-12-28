@@ -18,6 +18,9 @@ type jsLexer struct {
 	record bool
 	spans  []JSSpan
 	interp int
+	// parens holds, per open paren, whether it opens the head of a control statement.
+	parens     []bool
+	headClosed bool
 }
 
 // JSSpan is a half-open byte range [Start, End) of source text that is not code.
@@ -127,6 +130,17 @@ func (l *jsLexer) lex(inInterpolation bool) bool {
 			l.push(tokNumber, l.src[start:l.pos], l.line)
 		case inInterpolation && c == '}' && depth == 0:
 			return true
+		case c == '(':
+			l.parens = append(l.parens, l.opensControlHead())
+			l.push(tokPunct, "(", l.line)
+			l.pos++
+		case c == ')':
+			l.headClosed = false
+			if n := len(l.parens); n > 0 {
+				l.headClosed, l.parens = l.parens[n-1], l.parens[:n-1]
+			}
+			l.push(tokPunct, ")", l.line)
+			l.pos++
 		case c == '{':
 			depth++
 			l.push(tokPunct, "{", l.line)
@@ -306,10 +320,29 @@ func (l *jsLexer) regexAllowed() bool {
 		return false
 	case tokPunct:
 		switch last.text {
-		case ")", "]", "}", "++", "--":
+		case ")":
+			return l.headClosed
+		case "]", "}", "++", "--":
 			return false
 		}
 		return true
+	}
+	return false
+}
+
+// opensControlHead reports whether the next paren follows a control keyword that is not a property name.
+func (l *jsLexer) opensControlHead() bool {
+	i := len(l.toks) - 1
+	if i >= 0 && l.toks[i].text == "await" {
+		i--
+		return i >= 0 && l.toks[i].text == "for"
+	}
+	if i < 0 || l.toks[i].kind != tokIdent {
+		return false
+	}
+	switch l.toks[i].text {
+	case "if", "for", "while", "switch", "catch", "with":
+		return i == 0 || (l.toks[i-1].text != "." && l.toks[i-1].text != "?." && l.toks[i-1].text != "#")
 	}
 	return false
 }
