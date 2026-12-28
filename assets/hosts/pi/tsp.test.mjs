@@ -4693,8 +4693,12 @@ function probeTimeoutRun({ restore } = {}) {
     writeFileSync(join(dir, "src/user_test.go"), "package src // user after child\n");
     files = new Map([...files, ["src/a_test.go", "2"], ["src/user_test.go", "u2"]]);
   };
+  const reset = () => {
+    rmSync(join(dir, "src/a_test.go"), { force: true });
+    files = new Map([["src/a.go", "1"], ["src/user_test.go", "u1"]]);
+  };
   const cleanup = () => rmSync(dir, { recursive: true, force: true });
-  return { cwd: dir, probe, restored, childWrites, cleanup };
+  return { cwd: dir, probe, restored, childWrites, reset, cleanup };
 }
 
 test("the child timeout is configurable by TSP_CHILD_TIMEOUT_MS and the summary honours the value used (#701 S1-S4)", async () => {
@@ -4764,6 +4768,29 @@ test("a timeout whose restore is impossible or fails prints the exact undo comma
     } finally {
       run.cleanup();
     }
+  }
+});
+
+test("a timeout touches only the test files the run wrote; another process's stay and are named (#934)", async () => {
+  const run = probeTimeoutRun({ restore: (paths) => paths });
+  const mine = [["src/a_test.go", true], [join(run.cwd, "src/a_test.go"), true], ["src/other_test.go", false]];
+  try {
+    for (const [path, own] of mine) {
+      const at = run.restored.length;
+      const h = offerHarness({
+        cwd: run.cwd,
+        probe: run.probe,
+        spawnPi: async () => { run.childWrites(); return { code: null, timedOut: true, aborted: false, written: new Set([path]) }; },
+      });
+      await h.run("change a", [["edit", "src/a.go"]]);
+      assert.deepEqual(run.restored.slice(at).flatMap((r) => r.paths), own ? ["src/a_test.go"] : [], path);
+      assert.match(h.sent[0], /test files left unverified: .*src\/a_test\.go/, "it is reported either way");
+      assert.equal(/not known to be this run's, left in place: src\/a_test\.go/.test(h.sent[0]), !own);
+      if (!own) assert.ok(!h.sent[0].includes("undo with"), "no command to undo somebody else's file");
+      run.reset();
+    }
+  } finally {
+    run.cleanup();
   }
 });
 
@@ -6493,6 +6520,33 @@ process.stdout.write(${JSON.stringify(stream + "\n")});
       tokens: { input: 6, output: 8, cache_read: 7, cache_write: 8 },
       cost_usd: 0.25,
     });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("spawnPiChild reports the files the child's write and edit tools named, also on a timeout (#934)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tsp-written-"));
+  try {
+    const start = (toolName, args) => JSON.stringify({ type: "tool_execution_start", toolCallId: "c", toolName, args });
+    const stream = [
+      start("write", { path: "a_test.go", content: "x" }),
+      start("edit", { path: "/abs/b_test.go", edits: [] }),
+      start("read", { path: "read_test.go" }),
+      start("bash", { command: "touch bash_test.go" }),
+      start("write", {}),
+      start("write", null),
+    ].join("\n");
+    writeFileSync(join(dir, "pi"), `#!${process.execPath}
+process.stdout.write(${JSON.stringify(stream + "\n")});
+if (process.argv.includes("hang")) setTimeout(() => {}, 60000);
+`, { mode: 0o755 });
+    const env = { ...process.env, PATH: `${dir}:${process.env.PATH ?? ""}` };
+    for (const [argv, timeoutMs] of [[["-p"], 5000], [["-p", "hang"], 1500]]) {
+      const result = await spawnPiChild({ argv, cwd: dir, env, timeoutMs });
+      assert.equal(result.timedOut, argv.includes("hang"));
+      assert.deepEqual([...result.written], ["a_test.go", "/abs/b_test.go"]);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
