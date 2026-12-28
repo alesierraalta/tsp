@@ -24,8 +24,8 @@ func fakeActions(t *testing.T) (env []string, calls string) {
 		if i >= 13 {
 			end = "10:03:20"
 		}
-		jobs := fmt.Sprintf(`{"jobs":[{"name":"unit","conclusion":"success","started_at":"2026-01-%02[1]dT10:00:00Z","completed_at":"2026-01-%02[1]dT%[2]sZ","steps":[]},
-{"name":"deploy","conclusion":"skipped","started_at":"2026-01-%02[1]dT23:00:00Z","completed_at":"2026-01-%02[1]dT23:00:00Z","steps":[]}]}`, i+1, end)
+		jobs := fmt.Sprintf(`{"jobs":[{"id":%[3]d,"name":"unit","conclusion":"success","started_at":"2026-01-%02[1]dT10:00:00Z","completed_at":"2026-01-%02[1]dT%[2]sZ","steps":[]},
+{"name":"deploy","conclusion":"skipped","started_at":"2026-01-%02[1]dT23:00:00Z","completed_at":"2026-01-%02[1]dT23:00:00Z","steps":[]}]}`, i+1, end, 9000+i)
 		if err := os.WriteFile(filepath.Join(dir, fmt.Sprint(100+i)), []byte(jobs), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -39,6 +39,8 @@ for last; do :; done
 case "$last" in
   */actions/workflows\?*) echo '{"workflows":[{"path":".github/workflows/ci.yml","state":"active"},{"path":".github/workflows/old.yml","state":"disabled_manually"}'"$MORE"']}' ;;
   */workflows/ci.yml/runs*) cat ` + dir + `/runs ;;
+  */jobs/90*/logs) [ -z "$NO_LOGS" ] || { echo "HTTP 410: Gone" >&2; exit 1; }
+    printf '2026-01-01T10:00:00.1Z Cache not found for input keys: npm-%s\r\n2026-01-01T10:00:00.2Z \342\234\224 waits for the mail (90000.5ms)\r\n' "$last" ;;
   */runs/105/*) echo "HTTP 502: bad gateway" >&2; exit 1 ;;
   */attempts/2/jobs*) id=${last#*/runs/}; cat ` + dir + `/${id%%/*} ;;
   *) echo "HTTP 404: Not Found" >&2; exit 1 ;;
@@ -73,6 +75,26 @@ func TestCIReadsTheHistoryAndOnlyAsks(t *testing.T) {
 	text, code := runCLIEnv(t, bin, env, "ci", "--workflow", "ci.yml")
 	if code != 0 || !strings.Contains(text, "not read: 1 runs whose jobs GitHub did not return: 105") || !strings.Contains(text, "became slower on 2026-01-14") {
 		t.Fatalf("exit %d: %s", code, text)
+	}
+}
+
+func TestCIReadsTheLogsOfTheJobThatDecidesTheWait(t *testing.T) {
+	bin := buildCLI(t)
+	env, calls := fakeActions(t)
+	out, code := runCLIEnv(t, bin, env, "ci")
+	if code != 0 || !strings.Contains(out, `slow test: "waits for the mail" takes 1 min 30 s, 45% of "unit" (run 123)`) ||
+		!strings.Contains(out, `useless cache: "unit" restored nothing in the last 3 runs: Cache not found for input keys: npm-`) {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	log, _ := os.ReadFile(calls)
+	if n := strings.Count(string(log), "/logs"); n != 3 || !strings.Contains(string(log), "jobs/9023/logs") {
+		t.Fatalf("%d logs read, want the last 3:\n%s", n, log)
+	}
+
+	out, code = runCLIEnv(t, bin, append(env, "NO_LOGS=1"), "ci")
+	if code != 0 || !strings.Contains(out, "logs not read, so slow tests and useless caches are not judged") || !strings.Contains(out, "HTTP 410: Gone") ||
+		strings.Contains(out, "slow test:") || !strings.Contains(out, "became slower") {
+		t.Fatalf("without logs, exit %d: %s", code, out)
 	}
 }
 
