@@ -20,6 +20,7 @@ function normalise(input, clock) {
     created_at: input.created_at ?? now,
     updated_at: now,
     last_error: input.last_error ?? null,
+    ...(input.subscription !== undefined ? { subscription: String(input.subscription) } : {}),
   };
 }
 

@@ -23,6 +23,23 @@ trails, and the reports the console downloads.
 | POST | `/tenants/:id/settings/reset` | tenant admins |
 | POST | `/tenants/:id/settings/validate` | members |
 | GET | `/tenants/:id/settings/public` | members |
+| GET | `/tenants/:id/settings/revisions` | members |
+| GET | `/tenants/:id/settings/revisions/:version` | members |
+| GET | `/tenants/:id/settings/diff?from=&to=` | members |
+| POST | `/tenants/:id/settings/revisions/:version/rollback` | tenant admins |
+| GET | `/tenants/:id/settings/export` | members |
+| GET | `/tenants/:id/settings/schedules` | tenant admins |
+| POST | `/tenants/:id/settings/schedules` | tenant admins |
+| GET | `/settings/presets` | any valid token |
+| POST | `/settings/presets` | platform |
+| GET | `/settings/presets/:id` | any valid token |
+| PUT | `/settings/presets/:id` | platform |
+| DELETE | `/settings/presets/:id` | platform |
+| POST | `/settings/presets/:id/preview` | members of `tenant_id` |
+| POST | `/settings/presets/:id/apply` | tenant admins of `tenant_id` |
+| POST | `/settings/presets/:id/apply-many` | platform |
+| DELETE | `/settings/schedules/:id` | tenant admins of that tenant |
+| POST | `/settings/schedules/run` | platform |
 | GET | `/tenants/:id/users?role=&limit=&offset=&sort=&dir=` | members |
 | POST | `/tenants/:id/users` | tenant admins |
 | GET | `/users/:id` | self, or a tenant admin |
@@ -54,6 +71,10 @@ Every settings write is filtered by `mergeSettings`: only keys the schema declar
 objects are merged key by key, and the keys `__proto__`, `constructor` and `prototype` are refused at any
 depth with `400 invalid_field`. A patch that names an undeclared key is refused the same way, so a write
 can add settings but never a field the console does not render.
+
+Tenant settings writes through the gateway also record immutable revision history, support diffs,
+rollbacks, reusable presets, bundle exports, and scheduled changes. See
+[docs/settings-history.md](docs/settings-history.md) for details.
 
 ## Files
 

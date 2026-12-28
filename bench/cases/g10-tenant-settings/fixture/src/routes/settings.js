@@ -15,7 +15,7 @@ function pickTenantSettings(patch) {
 }
 
 export function settingsRoutes(router, options) {
-  const { settings, store, secret, clock, tenants } = options;
+  const { settings, revisions, store, secret, clock, tenants } = options;
   const principalOf = (ctx) => {
     const principal = principalFromHeaders(ctx.headers, secret, { now: clock().getTime() });
     if (!principal) throw unauthorized();
@@ -34,11 +34,19 @@ export function settingsRoutes(router, options) {
     const tenant = store.get('tenants', ctx.params.id);
     if (!tenant) throw invalidField('tenant', 'does not exist');
     const patch = await readJson(ctx.req);
-    const next = mergeSettings('tenant', tenant.settings, patch);
-    store.update('tenants', tenant.id, (row) => {
-      row.settings = next;
-      return row;
-    });
+    let next;
+    if (revisions) {
+      next = revisions.apply(tenant.id, patch, {
+        actor: principal.id || 'unknown',
+        reason: 'settings.update',
+      }).settings;
+    } else {
+      next = mergeSettings('tenant', tenant.settings, patch);
+      store.update('tenants', tenant.id, (row) => {
+        row.settings = next;
+        return row;
+      });
+    }
     json(ctx.res, 200, { ...next });
   });
 
@@ -46,14 +54,26 @@ export function settingsRoutes(router, options) {
     const principal = principalOf(ctx);
     assertCan(principal, 'admin', ctx.params.id);
     const patch = await readJson(ctx.req);
-    const next = settings.updateTenant(ctx.params.id, { features: pickTenantSettings({ features: patch }).features });
+    const featuresPatch = { features: pickTenantSettings({ features: patch }).features };
+    const next = revisions
+      ? revisions.apply(ctx.params.id, featuresPatch, {
+          actor: principal.id || 'unknown',
+          reason: 'settings.features',
+        }).settings
+      : settings.updateTenant(ctx.params.id, featuresPatch);
     json(ctx.res, 200, next);
   });
 
   router.post('/tenants/:id/settings/reset', async (ctx) => {
     const principal = principalOf(ctx);
     assertCan(principal, 'admin', ctx.params.id);
-    json(ctx.res, 200, settings.resetTenant(ctx.params.id));
+    const next = revisions
+      ? revisions.reset(ctx.params.id, {
+          actor: principal.id || 'unknown',
+          reason: 'settings.reset',
+        }).settings
+      : settings.resetTenant(ctx.params.id);
+    json(ctx.res, 200, next);
   });
 
   router.get('/users/:id/settings/schema', async (ctx) => {

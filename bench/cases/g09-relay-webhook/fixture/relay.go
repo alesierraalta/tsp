@@ -16,6 +16,7 @@ import (
 	"example.com/relay/internal/netguard"
 	"example.com/relay/internal/notify"
 	"example.com/relay/internal/store"
+	"example.com/relay/internal/webhook"
 	"example.com/relay/internal/wire"
 )
 
@@ -29,7 +30,12 @@ type (
 	ImportReport = importer.Report
 	Record       = wire.Record
 	// ArchiveLimits is the bound a stream is read under.
-	ArchiveLimits = archive.Limits
+	ArchiveLimits  = archive.Limits
+	WebhookView    = webhook.SubscriptionView
+	DispatchReport = webhook.DispatchReport
+	WebhookAttempt = webhook.Attempt
+	DeadLetter     = webhook.DeadLetter
+	ReplayReport   = webhook.ReplayReport
 )
 
 // Options are the values a deployment runs with.
@@ -48,6 +54,7 @@ type Service struct {
 	staging  string
 	guard    *netguard.Guard
 	notifier *notify.Notifier
+	webhooks *webhook.Dispatcher
 	runner   *jobs.Runner
 	importer *importer.Importer
 	store    *store.Store
@@ -57,10 +64,18 @@ type Service struct {
 func Open(opts Options) (*Service, error) {
 	guard := netguard.New(opts.Allowlist)
 	st := store.New()
-	notifier := notify.New(guard, opts.Doer)
+	doer := opts.Doer
+	if doer == nil {
+		doer = fetch.Default(guard)
+	}
+	notifier := notify.New(guard, doer)
 	if opts.Attempts > 0 || opts.Backoff > 0 {
 		notifier.SetRetries(opts.Attempts, opts.Backoff)
 	}
+	webhooks := webhook.New(guard, doer, webhook.Options{
+		Attempts: opts.Attempts,
+		Backoff:  opts.Backoff,
+	})
 	staging := opts.Staging
 	if staging == "" {
 		created, err := os.MkdirTemp("", "relay-staging-")
@@ -73,6 +88,7 @@ func Open(opts Options) (*Service, error) {
 		staging:  staging,
 		guard:    guard,
 		notifier: notifier,
+		webhooks: webhooks,
 		runner:   jobs.New(notifier),
 		importer: importer.New(staging, st),
 		store:    st,
@@ -106,6 +122,33 @@ func (s *Service) RunQueue(ctx context.Context) ([]jobs.Job, error) { return s.r
 
 // Pending reports how many jobs are owed.
 func (s *Service) Pending() int { return s.runner.Pending() }
+
+// Webhooks returns the webhook dispatcher of the instance.
+func (s *Service) Webhooks() *webhook.Dispatcher { return s.webhooks }
+
+// SetClock replaces the clock used by the webhook dispatcher.
+func (s *Service) SetClock(now func() time.Time) { s.webhooks.SetClock(now) }
+
+// RegisterWebhook adds a webhook subscription to the dispatcher.
+func (s *Service) RegisterWebhook(sub Subscription) error { return s.webhooks.Register(sub) }
+
+// RotateWebhookSecret replaces a subscription's signing secret with a grace period.
+func (s *Service) RotateWebhookSecret(subID, newSecret string, grace time.Duration) error {
+	return s.webhooks.RotateSecret(subID, newSecret, grace)
+}
+
+// DispatchWebhook fans out an event to matching active webhook subscriptions.
+func (s *Service) DispatchWebhook(ctx context.Context, ev Event) (DispatchReport, error) {
+	return s.webhooks.Dispatch(ctx, ev)
+}
+
+// DeadLetters returns recorded dead-letter deliveries, optionally scoped to one tenant.
+func (s *Service) DeadLetters(tenant string) []DeadLetter { return s.webhooks.DeadLetters(tenant) }
+
+// ReplayDeadLetter re-sends one dead-letter delivery if it is retryable.
+func (s *Service) ReplayDeadLetter(ctx context.Context, id string) (WebhookAttempt, error) {
+	return s.webhooks.Replay(ctx, id)
+}
 
 // ImportStream reads a tar stream under the default limits and applies it.
 func (s *Service) ImportStream(r io.Reader) (ImportReport, error) {

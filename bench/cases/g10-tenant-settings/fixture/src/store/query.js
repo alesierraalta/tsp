@@ -4,6 +4,15 @@ const SCHEMA = {
   tenants: { fields: ['id', 'slug', 'name', 'plan', 'settings', 'created_at', 'updated_at'] },
   users: { fields: ['id', 'tenant_id', 'email', 'name', 'roles', 'settings', 'created_at', 'updated_at'] },
   audits: { fields: ['id', 'tenant_id', 'actor', 'action', 'target', 'at'] },
+  settings_revisions: {
+    fields: ['id', 'tenant_id', 'version', 'settings', 'actor', 'reason', 'rolled_back_from', 'created_at', 'updated_at'],
+  },
+  settings_presets: {
+    fields: ['id', 'slug', 'name', 'description', 'patch', 'created_by', 'created_at', 'updated_at'],
+  },
+  settings_schedules: {
+    fields: ['id', 'tenant_id', 'patch', 'effective_at', 'status', 'actor', 'reason', 'applied_version', 'applied_at', 'cancelled_at', 'created_at', 'updated_at'],
+  },
 };
 
 export function schemaFor(name) {

@@ -41,6 +41,35 @@ four characters.
 spawns the script with `node <script> <args>` and no shell, so a name that carries a space, a semicolon
 or a path separator is refused instead of being interpreted.
 
+## Subscriptions, circuit breakers and rate limits
+
+`SubscriptionRegistry` (`src/subscriptions/registry.js`) stores named webhook subscriptions with a
+target URL, event list (exact names or `*`), topic, optional headers and `maxPerMinute` limit. Every
+subscription URL is validated against the relay's egress rules when created or updated.
+
+`FanoutService` (`src/subscriptions/fanout.js`) publishes an event through `relay.publish(event,
+entityId, payload)` to every active matching subscription. Each active subscription matching a
+published event receives its own queued delivery, including multiple subscriptions on the same host
+with different URL paths. Publishing the same event, entity and topic again while a subscription's
+delivery is still queued records that subscription as `duplicate` rather than queuing a second
+copy. `relay.replaySubscription(name)` requeues failed deliveries for that subscription.
+
+The dispatcher guards each endpoint (`row.subscription`, or `row.target` when unsubscribed) with a
+`CircuitBreaker` (`src/subscriptions/breaker.js`) and a `RateLimiter`
+(`src/subscriptions/limiter.js`):
+
+- A circuit breaker opens only after `failureThreshold` consecutive failures (default `3`); any
+  successful delivery resets the failure count. While open, deliveries are deferred for `cooldownMs`
+  (default `30000`). Once the cooldown elapses, a single `half-open` probe delivery is admitted: a
+  success closes the breaker, while a failure reopens it for another full cooldown.
+- Each subscription's token bucket holds up to `maxPerMinute` tokens (default `60`) and refills
+  continuously at `maxPerMinute / 60` tokens per second. Deferred deliveries do not consume a batch
+  slot, so healthy endpoints continue draining.
+
+`relay.subscribe(spec)`, `relay.updateSubscription(name, patch)`, `relay.pauseSubscription(name)`,
+`relay.resumeSubscription(name)`, `relay.unsubscribe(name)`, `relay.previewPublish(event, entityId)`
+and `relay.subscriptionStatus(name)` expose the full lifecycle.
+
 ## Running it
 
 ```sh

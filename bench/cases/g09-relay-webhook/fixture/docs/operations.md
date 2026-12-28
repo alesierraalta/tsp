@@ -37,3 +37,30 @@ dropped.
 `X-Relay-Signature` carries `v1=<hex hmac-sha256>`, computed with the subscription's own secret over
 the exact body sent. A receiver that rejects a signature can call `notify.Analyse` to learn whether
 the version prefix, the secret or the body is the problem, without printing the secret.
+
+## Webhook dispatch and secret rotation
+
+`Service.Webhooks()` manages webhook subscriptions with redacted views (`Get`, `List`), lifecycle
+controls (`Pause`, `Resume`, `UpdateEndpoint`), secret rotation (`RotateSecret`), idempotent
+fan-out (`Dispatch`), and a dead-letter inbox (`DeadLetters`, `Replay`, `ReplayAll`). Endpoints are
+validated by `netguard` at delivery time, matching `notify.Subscription.Validate`.
+
+When a secret is rotated with a positive grace period, the previous secret remains valid strictly
+before the rotation deadline (`now.Before(graceUntil)`). At most one previous secret is retained at
+a time; a zero grace period retires the previous secret immediately. During the grace period, both
+dispatches and dead-letter replays send `X-Relay-Signature` computed with the current secret and
+`X-Relay-Signature-Previous` computed with the previous secret. `VerifySignature` accepts the
+current secret and, while inside the grace period, the previous secret.
+
+## Dead-letter inbox and replay
+
+A delivery that fails during `Dispatch` is recorded in the dead-letter inbox and remains eligible if
+the same event is dispatched again later. A subsequent successful dispatch or replay for that
+`(subscription, event)` pair resolves the open dead letter and updates `LookupDelivery` to
+`Delivered: true`.
+
+Entries rejected by the outbound policy (`netguard.ErrBlocked`), `notify.ErrInvalid`, or
+`notify.ErrNotWanted` are marked `Retryable: false`. `Replay` returns `ErrNotRetryable` for those
+entries without calling the endpoint, and `ReplayAll` skips them. Replaying a delivery for a paused
+subscription returns `ErrInactive`. A failed retryable replay updates `Retryable`, `ReplayCount`,
+`Attempts`, and `LastError` on the existing open dead letter rather than creating a duplicate entry.

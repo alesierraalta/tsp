@@ -30,6 +30,17 @@ must be at least 16 bytes.
 - **Money is integer cents.** `Split` divides a total into shares whose sum is exactly the total.
 - **A signature is per subscription.** A delivery is signed with the subscription's own secret, and
   a signature covers the body it travels with.
+- **Webhook dispatch is idempotent per accepted delivery.** An event is delivered at most once per
+  subscription for a given event id: a repeat dispatch skips subscriptions that already accepted the
+  event, while a subscription whose delivery failed remains eligible on a later dispatch.
+- **Secret rotation applies to every delivery.** Rotating a subscription's secret keeps the replaced
+  secret valid during the grace period (while now is before rotation time plus grace); both
+  dispatches and dead-letter replays sign `X-Relay-Signature` with the current secret and include
+  `X-Relay-Signature-Previous` signed with the previous secret while the grace period is active.
+- **Non-retryable dead letters are never replayed.** A delivery refused by the outbound policy
+  (`netguard.ErrBlocked`), invalid subscription rules, or an unwanted event kind is stored with
+  `Retryable: false`; `Replay` refuses it with `ErrNotRetryable` and `ReplayAll` skips it without
+  contacting the endpoint or re-signing.
 
 ## Layout
 
@@ -39,6 +50,7 @@ relay.go              the wiring: guard, notifier, queue, importer, store
 internal/netguard     the outbound policy: allowlist, URL parsing, private ranges
 internal/fetch        the bounded HTTP client, for callers that are not deliveries
 internal/notify       subscriptions, the delivery loop, the signature
+internal/webhook      webhook fan-out, secret rotation, dead-letter inbox and replay
 internal/archive      the tar reader and the staging path rule
 internal/importer     the pipeline: classify an entry, stage it or store it
 internal/wire         the record decoder and its limits

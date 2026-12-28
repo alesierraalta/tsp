@@ -5,6 +5,9 @@ import { DocumentStore } from './files/documents.js';
 import { ReportCatalog } from './reports/catalog.js';
 import { ReportArchive } from './reports/archive.js';
 import { SettingsService } from './domain/settings.js';
+import { RevisionService } from './domain/revisions.js';
+import { PresetService } from './domain/presets.js';
+import { ScheduleService } from './domain/schedules.js';
 import { TenantService } from './domain/tenants.js';
 import { UserService } from './domain/users.js';
 import { Router } from './router.js';
@@ -16,6 +19,7 @@ import { principalFromHeaders } from './auth/principal.js';
 import { tenantRoutes } from './routes/tenants.js';
 import { userRoutes } from './routes/users.js';
 import { settingsRoutes } from './routes/settings.js';
+import { historyRoutes } from './routes/history.js';
 import { reportRoutes } from './routes/reports.js';
 import { newId } from './util/ids.js';
 
@@ -26,6 +30,9 @@ export function createApp(options = {}) {
   const store = options.store ?? new MemoryStore({ clock });
   const snapshots = options.snapshotDir ? new SnapshotStore({ dir: options.snapshotDir, clock }) : undefined;
   const settings = new SettingsService({ store, clock });
+  const revisions = new RevisionService({ store, settings, clock });
+  const presets = new PresetService({ store, settings, revisions, clock });
+  const schedules = new ScheduleService({ store, settings, revisions, clock });
   const tenants = new TenantService({ store, settings, clock });
   const users = new UserService({ store, settings, clock, tenants });
   const router = new Router();
@@ -71,10 +78,11 @@ export function createApp(options = {}) {
     });
   });
 
-  const context = { store, settings, tenants, users, secret, clock, logger };
+  const context = { store, settings, revisions, presets, schedules, tenants, users, secret, clock, logger };
   tenantRoutes(router, { ...context, users, audit: store });
   userRoutes(router, context);
   settingsRoutes(router, context);
+  historyRoutes(router, context);
 
   if (options.dataRoot) {
     const catalog = new ReportCatalog({ root: options.dataRoot });
@@ -105,7 +113,7 @@ export function createApp(options = {}) {
     }
   };
 
-  return { router, store, settings, tenants, users, secret, logger, snapshots, handler };
+  return { router, store, settings, revisions, presets, schedules, tenants, users, secret, logger, snapshots, handler };
 }
 
 export async function startApp(options = {}) {

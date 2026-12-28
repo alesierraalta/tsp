@@ -14,6 +14,10 @@ import { AuditLog } from './observability/audit.js';
 import { reportFor, digestSummary } from './observability/report.js';
 import { Metrics } from './observability/metrics.js';
 import { envelope, assertPayloadSize } from './webhook/payload.js';
+import { SubscriptionRegistry } from './subscriptions/registry.js';
+import { CircuitBreaker } from './subscriptions/breaker.js';
+import { RateLimiter } from './subscriptions/limiter.js';
+import { FanoutService } from './subscriptions/fanout.js';
 import { loadConfig } from './config.js';
 import { silentLogger } from './util/log.js';
 import { notFound } from './util/errors.js';
@@ -33,6 +37,13 @@ export class Relay {
     this.clock = options.clock ?? (() => new Date());
     this.logger = options.logger ?? silentLogger();
     this.metrics = options.metrics ?? new Metrics();
+    this.subscriptions =
+      options.subscriptions ??
+      new SubscriptionRegistry({ rules: this.rules, topics: this.topics, clock: this.clock });
+    this.breaker = options.breaker ?? new CircuitBreaker({ clock: this.clock });
+    this.limiter = options.limiter ?? new RateLimiter({ clock: this.clock });
+    this.fanout =
+      options.fanout ?? new FanoutService({ registry: this.subscriptions, relay: this });
   }
 
   enqueue(input) {
@@ -48,6 +59,7 @@ export class Relay {
       entity_id: input.entity_id,
       payload: envelope(input.event ?? topic.event, payload, { topic: topic.name, now: this.clock() }),
       headers: input.headers,
+      subscription: input.subscription,
     });
     this.metrics.increment('deliveries.queued');
     this.audit.record('queued', { delivery_id: row.id, host: url.hostname });
@@ -112,7 +124,60 @@ export class Relay {
       offsets: this.offsets.count(),
       audit: this.audit.counts(),
       rotation: this.rotation(),
+      subscriptions: this.subscriptions.count(),
+      open_circuits: this.breaker.openKeys(this.clock()).length,
       metrics: this.metrics.snapshot(),
+    };
+  }
+
+  subscribe(spec) {
+    const sub = this.subscriptions.add(spec);
+    this.limiter.configure(sub.name, sub.maxPerMinute, this.clock());
+    return sub;
+  }
+
+  updateSubscription(name, patch) {
+    const sub = this.subscriptions.update(name, patch);
+    if (Object.hasOwn(patch, 'maxPerMinute')) {
+      this.limiter.configure(sub.name, sub.maxPerMinute, this.clock());
+    }
+    return sub;
+  }
+
+  pauseSubscription(name) {
+    return this.subscriptions.pause(name);
+  }
+
+  resumeSubscription(name) {
+    return this.subscriptions.resume(name);
+  }
+
+  unsubscribe(name) {
+    const removed = this.subscriptions.remove(name);
+    this.breaker.reset(removed.name);
+    this.limiter.remove(removed.name);
+    return removed;
+  }
+
+  publish(event, entityId, payload = {}, options = {}) {
+    return this.fanout.publish(event, entityId, payload, options);
+  }
+
+  previewPublish(event, entityId) {
+    return this.fanout.preview(event, entityId);
+  }
+
+  replaySubscription(name, options = {}) {
+    return this.fanout.replay(name, options);
+  }
+
+  subscriptionStatus(name) {
+    const sub = this.subscriptions.get(name);
+    const now = this.clock();
+    return {
+      subscription: sub,
+      breaker: this.breaker.status(sub.name, now),
+      rate_limit: this.limiter.status(sub.name, now),
     };
   }
 
@@ -160,6 +225,7 @@ export class Relay {
       config: this.config,
       hooks: this.hooks.describe(),
       topics: this.topics.describe(),
+      subscriptions: this.subscriptions.describe(),
       audit: this.audit.tail(5),
     };
   }
@@ -188,11 +254,25 @@ export function createRelay(options = {}) {
       clock,
       timeoutMs: config.timeoutMs,
     });
-  const dispatcher = new Dispatcher({ store, client, rules, config, clock, logger, metrics });
   const hooks = options.hooks ?? new HookRegistry();
   const topics = options.topics ?? new TopicRegistry(DEFAULT_TOPICS);
   const audit = options.audit ?? new AuditLog({ clock });
   const offsets = new OffsetStore();
+  const subscriptions =
+    options.subscriptions ?? new SubscriptionRegistry({ rules, topics, clock });
+  const breaker = options.breaker ?? new CircuitBreaker({ clock, ...(options.breakerOptions ?? {}) });
+  const limiter = options.limiter ?? new RateLimiter({ clock, ...(options.limiterOptions ?? {}) });
+  const dispatcher = new Dispatcher({
+    store,
+    client,
+    rules,
+    config,
+    clock,
+    logger,
+    metrics,
+    breaker,
+    limiter,
+  });
   return new Relay({
     store,
     rules,
@@ -207,6 +287,9 @@ export function createRelay(options = {}) {
     clock,
     logger,
     metrics,
+    subscriptions,
+    breaker,
+    limiter,
   });
 }
 

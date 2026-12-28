@@ -42,6 +42,22 @@ when it holds the delimiter, a quote or a newline, and doubles the quotes it wra
 validation, result, report) into a complete HTML document. `renderPage` is called from `src/pipeline.js`,
 which also tracks the import history and serves the exports.
 
+## Batches and reconciliation
+
+`src/batch` adds staged CSV imports with diffs, reconciliation, exports, and rollback through
+`createPipeline()` (`stageCsv`, `applyBatch`, `rejectBatch`, `rollbackBatch`, `reconcileBatch`,
+`batchOf`, `listBatches`, `exportBatch`, `batchPage`). See [docs/reconciliation.md](docs/reconciliation.md)
+for details.
+
+- `datasetDigest(dataset)` produces a content digest for a dataset so `applyBatch` refuses a stale
+  batch if any row or money total changed since staging.
+- `rollbackBatch(batchId)` restores every row and money total of the dataset to the exact state it
+  held before the most recently applied batch was staged.
+- `exportBatch(batchId, 'sql' | 'csv' | 'tsv' | 'manifest')` writes the delta through
+  `src/query/builder.js` and `src/export/csv.js`.
+- `batchPage(batchId)` renders a complete HTML reconciliation page, including a link when
+  `batch.sourceUrl` is provided, following the rendering rules above.
+
 ## Running it
 
 ```sh
