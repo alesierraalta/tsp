@@ -82,11 +82,17 @@ func printScanReport(report scan.Report, asJSON bool) int {
 	}
 	if len(report.Findings) == 0 {
 		fmt.Printf("tsp scan: %s scanned the change and reported nothing\n", report.Engine)
+		for _, note := range report.Notes {
+			fmt.Printf("  note: %s\n", note)
+		}
 		return 0
 	}
 	fmt.Printf("tsp scan: %d finding(s) from %s in %s\n", len(report.Findings), report.Engine, report.Elapsed.Round(time.Millisecond))
 	for _, finding := range report.Findings {
 		fmt.Printf("  %s:%d %s %s — %s\n", finding.File, finding.Line, finding.Level, finding.Rule, finding.Message)
+	}
+	for _, note := range report.Notes {
+		fmt.Printf("  note: %s\n", note)
 	}
 	return 0
 }

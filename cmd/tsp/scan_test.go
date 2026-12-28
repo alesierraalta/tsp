@@ -1,9 +1,14 @@
 package main
 
 import (
+	"bytes"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/alesierraalta/tsp/internal/scan"
 )
 
 const scanSarif = `{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"fake"}},"results":[
@@ -43,5 +48,39 @@ func TestScanRefusesAnUnknownLevel(t *testing.T) {
 	dir := verifyTestRepo(t)
 	if code := runScan([]string{"--cwd", dir, "--sarif", scanReport(t, scanSarif), "--level", "critical"}); code != 2 {
 		t.Fatalf("exit = %d, want 2 for an unknown level", code)
+	}
+}
+
+// Non-SARIF JSON must exit 2 (unusable), never 0 (clean).
+func TestScanRejectsNonSarifJSON(t *testing.T) {
+	dir := verifyTestRepo(t)
+	if code := runScan([]string{"--cwd", dir, "--sarif", scanReport(t, `{}`)}); code != 2 {
+		t.Fatalf("exit = %d, want 2 for non-SARIF JSON", code)
+	}
+}
+
+// Plain-text scan output must surface engine notes so a skipped engine does not look like a full scan.
+func TestPrintScanReportIncludesNotes(t *testing.T) {
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	code := printScanReport(scan.Report{
+		Engine:  "gitleaks",
+		Scanned: []string{"main.go"},
+		Notes:   []string{"semgrep is not installed, so only secrets were scanned"},
+	}, false)
+	w.Close()
+	os.Stdout = orig
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, r)
+	r.Close()
+	if code != 0 {
+		t.Fatalf("code = %d, want 0", code)
+	}
+	if !strings.Contains(buf.String(), "only secrets were scanned") {
+		t.Fatalf("text output omitted note: %q", buf.String())
 	}
 }
