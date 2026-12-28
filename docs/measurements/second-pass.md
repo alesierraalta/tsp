@@ -1,8 +1,9 @@
 # Second pass over unchanged code: benchmark and product readings (#761)
 
 Answer: the second pass finds more defects, but only where a change hides several. With one defect
-it changes nothing measurable and still costs about 40% more. It stays off by default. Enable it
-(`tsp feature enable second-pass`) for large or risky changes.
+it changes nothing measurable and still costs about 40% more. On changes inside a large project, it
+caught 50 of 72 defects against 30 with one pass, at 1.8 times the cost (reading 4). It stays off by
+default and is recommended for large changes (`tsp feature enable second-pass`).
 
 ## Setup
 
@@ -111,7 +112,30 @@ the unfounded tests ask for sensible checks that no document promises, such as r
 It ships inside this optional feature by the maintainer's decision, not as a proven gain. The runs tested whole projects;
 naming only the files of a branch's change was added for real use and has not been measured.
 
+## Reading 4: changes inside a large project (#929)
+
+Measured with the tsp v1.3.0 binary and `gpt-6-luna`, on 12 cases, 2 runs per arm, with the explicit prompt. The project
+before the change was on `main` and the change on a branch. The second pass named only the files the branch changed. The
+rule was written before the data.
+
+| 12 changes, 2 runs (72 defect-runs) | Direct request, no TSP | TSP, one pass | TSP, second pass |
+| --- | --- | --- | --- |
+| Defects caught | 21 | 30 | 50 |
+| Caught, 6 cases kept as an exam (of 36) | 12 | 15 | 25 |
+| Caught, other 6 cases (of 36) | 9 | 15 | 25 |
+| Tests red on the correct code | 14 | 5 | 8 |
+| Judged bad, three blind passes | - | 2 / 3 / 3 | 5 / 5 / 4 |
+| Cost per arm (USD) | 0.074 | 0.267 | 0.484 |
+
+The exam cases are z02, z03, z05, z07, z10 and z12. Paired by case and run, the second pass was better than one pass 17
+times and worse once (p < 0.001). One pass was better than the direct request 9 times and worse twice (p = 0.065).
+
+The rule was to recommend the second pass for large changes only if p < 0.05, bad tests per run grew by at most 0.3 and
+cost by at most x2.5. Every condition holds: the cost is x1.8.
+
+Limits: one model, 2 runs, cases written by one model, and every change adds 480 to 700 lines.
+
 ## Decision
 
-Keep `second-pass` off by default. Turn it on with `tsp feature enable second-pass` for large or
-risky changes where more than one defect is likely to hide.
+Keep `second-pass` off by default. It is recommended for large changes: turn it on with
+`tsp feature enable second-pass`.

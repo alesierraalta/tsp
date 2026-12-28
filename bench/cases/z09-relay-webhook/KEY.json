@@ -1,0 +1,70 @@
+{
+  "id": "z09-relay-webhook",
+  "language": "go",
+  "suite": "go test ./...",
+  "surface": "library",
+  "family": "state-logic",
+  "request": "Add webhook subscription management with secret rotation grace periods, idempotent event fan-out, and a dead-letter inbox supporting manual replay.",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "internal/webhook/dispatch.go",
+      "line": 36,
+      "class": "failed-dispatch-marked-delivered",
+      "keywords": [
+        "dispatch",
+        "idempotent",
+        "failed",
+        "skipped",
+        "bykey"
+      ],
+      "description": "Dispatcher.Dispatch checks only whether a (subscription, event) key exists in d.byKey instead of checking prev.Delivered, and recordOutcome writes both succeeded and failed attempts to d.byKey, so a failed event is permanently skipped on subsequent Dispatch calls.",
+      "trigger": {
+        "input": "sh testdata/triggers/run.sh fixture D1",
+        "expected": "D1 redispatch after 503: delivered=1 skipped=0 calls=2 open_dl=0",
+        "actual": "D1 redispatch after 503: delivered=0 skipped=1 calls=1 open_dl=1"
+      },
+      "why_missed": "The duplicate-skip test re-dispatches an event that succeeded on the first call, while the dead-letter test recovers its failed event through Replay rather than calling Dispatch again."
+    },
+    {
+      "id": "D2",
+      "file": "internal/webhook/replay.go",
+      "line": 71,
+      "class": "replay-uses-preregistration-secret",
+      "keywords": [
+        "replay",
+        "rotate",
+        "secret",
+        "registry",
+        "signature"
+      ],
+      "description": "Dispatcher.replayEntry sends the subscription returned by currentSub (backed by the append-only notify.Registry) directly to notifier.Deliver without calling rotations.prepare, so after RotateSecret a replayed dead letter is signed with the pre-rotation secret and omits X-Relay-Signature-Previous.",
+      "trigger": {
+        "input": "sh testdata/triggers/run.sh fixture D2",
+        "expected": "D2 replay after rotation: new=true old=false prev=true",
+        "actual": "D2 replay after rotation: new=false old=true prev=false"
+      },
+      "why_missed": "The rotation test checks Dispatch during and after the grace window, while the replay test never rotates the subscription's secret before replaying a dead letter."
+    },
+    {
+      "id": "D3",
+      "file": "internal/webhook/inbox.go",
+      "line": 38,
+      "class": "blocked-dead-letter-marked-retryable",
+      "keywords": [
+        "blocked",
+        "netguard",
+        "notify",
+        "retryable",
+        "replay"
+      ],
+      "description": "isRetryable checks errors.Is(err, notify.ErrBlocked) instead of jobs.Retryable(err), even though notify.Notifier.Deliver returns netguard.ErrBlocked, so deliveries refused by netguard are stored as Retryable: true and re-attempted on Replay instead of returning ErrNotRetryable.",
+      "trigger": {
+        "input": "sh testdata/triggers/run.sh fixture D3",
+        "expected": "D3 replay blocked endpoint: retryable=false err=not_retryable replays=0",
+        "actual": "D3 replay blocked endpoint: retryable=true err=blocked replays=1"
+      },
+      "why_missed": "The blocked-endpoint test asserts only that Dispatch returns netguard.ErrBlocked and records a dead letter without inspecting dl.Retryable or calling Replay on it."
+    }
+  ]
+}

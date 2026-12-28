@@ -1,0 +1,7 @@
+docs/settings-history.md
+src/domain/diff.js
+src/domain/presets.js
+src/domain/revisions.js
+src/domain/schedules.js
+src/routes/history.js
+test/history.test.js

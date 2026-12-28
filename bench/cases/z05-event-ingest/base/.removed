@@ -1,0 +1,6 @@
+src/privacy/executor.js
+src/privacy/redact.js
+src/privacy/request.js
+src/privacy/suppress.js
+src/routes/privacy.js
+test/privacy.test.js
