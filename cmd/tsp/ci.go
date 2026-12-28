@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/alesierraalta/tsp/internal/ci"
@@ -24,6 +23,9 @@ const (
 // runCI reads the history of a CI workflow and says why it is slow. It asks GitHub only questions: it starts, stops
 // and writes nothing.
 func runCI(args []string) int {
+	if len(args) > 0 && args[0] == "compare" {
+		return runCICompare(args[1:])
+	}
 	fs := flag.NewFlagSet("ci", flag.ContinueOnError)
 	cwd := fs.String("cwd", "", "repository whose CI is read (default: current directory)")
 	workflow := fs.String("workflow", "", "workflow file, such as ci.yml (default: the only one there is)")
@@ -52,7 +54,7 @@ func runCI(args []string) int {
 		fmt.Fprintln(os.Stderr, "ci:", err)
 		return 2
 	}
-	runs, unread, err := gh.runs(name, *count)
+	runs, unread, err := gh.runs(name+"/runs?", *count)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ci:", err)
 		return 2
@@ -114,8 +116,8 @@ func (h ciHistory) workflow(asked string) (string, error) {
 	return "", fmt.Errorf("this repository has %d workflows; name one with --workflow: %s", len(names), strings.Join(names, ", "))
 }
 
-// runs reads the last successful runs with their jobs. A run whose jobs could not be read is returned apart, by ID.
-func (h ciHistory) runs(workflow string, count int) ([]ci.Run, []int64, error) {
+// runs reads the last successful runs of a query, a workflow and its filters, with their jobs. A run whose jobs could not be read is returned apart, by ID.
+func (h ciHistory) runs(query string, count int) ([]ci.Run, []int64, error) {
 	var runs []ci.Run
 	var attempts []int
 	for page := 1; len(runs) < count; page++ {
@@ -125,7 +127,7 @@ func (h ciHistory) runs(workflow string, count int) ([]ci.Run, []int64, error) {
 				Attempt int `json:"run_attempt"`
 			} `json:"workflow_runs"`
 		}
-		if err := h.get(&list, fmt.Sprintf("workflows/%s/runs?status=success&per_page=100&page=%d", workflow, page)); err != nil {
+		if err := h.get(&list, fmt.Sprintf("workflows/%sstatus=success&per_page=100&page=%d", query, page)); err != nil {
 			return nil, nil, err
 		}
 		for _, r := range list.Runs {
@@ -138,18 +140,7 @@ func (h ciHistory) runs(workflow string, count int) ([]ci.Run, []int64, error) {
 		}
 	}
 	errs := make([]error, len(runs))
-	slots := make(chan struct{}, ciReaders)
-	var wg sync.WaitGroup
-	for i := range runs {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			slots <- struct{}{}
-			defer func() { <-slots }()
-			runs[i].Jobs, errs[i] = h.jobs(runs[i].ID, attempts[i])
-		}()
-	}
-	wg.Wait()
+	ciEach(len(runs), func(i int) { runs[i].Jobs, errs[i] = h.jobs(runs[i].ID, attempts[i]) })
 	var read []ci.Run
 	var unread []int64
 	var first error

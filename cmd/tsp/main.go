@@ -157,6 +157,10 @@ commands:
            run twice. It reads through gh and changes nothing. Exit 0 read, 2 it could not be read,
            4 when the --json document could not be written
            (--workflow <file>, --runs <n>, --cwd, --json).
+           compare: say whether the runs after a change are faster than those before it. Every attempt of
+           each run counts, and each side needs 4. Exit 0 faster or slower, 1 it cannot be told, 2 it could
+           not be read, 4 when the --json document could not be written
+           (--before <runs>, --after <runs>: run numbers or branches separated by commas; --workflow, --cwd, --json).
 
   mutate   mutate the production source the change touched and report the mutants no test kills.
            The engine is external (gremlins for Go, mutmut for Python, Stryker for JavaScript);
