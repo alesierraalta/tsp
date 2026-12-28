@@ -1,0 +1,91 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	archive "example.com/archive"
+	"example.com/archive/internal/manifest"
+)
+
+var (
+	handler http.Handler
+	token   string
+)
+
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func call(method, path, body string) (int, map[string]any) {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	out := map[string]any{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	return rec.Code, out
+}
+
+func place(doc, until string) string {
+	body := `{"matter":"appeal","documents":["` + doc + `"],"until":"` + until + `"}`
+	code, out := call(http.MethodPost, "/api/holds", body)
+	if code != http.StatusCreated {
+		panic(fmt.Sprint("place: ", code, out))
+	}
+	return out["id"].(string)
+}
+
+func main() {
+	dir, err := os.MkdirTemp("", "probe")
+	must(err)
+	defer os.RemoveAll(dir)
+	root := filepath.Join(dir, "archive")
+	service, err := archive.Open(archive.Options{Root: root, Tenants: []string{"acme"}, TokenSecret: "probe-secret-0123456789"})
+	must(err)
+	service.SetClock(func() time.Time { return time.Date(2024, 5, 10, 15, 0, 0, 0, time.UTC) })
+	imported, err := service.Import(manifest.Manifest{
+		Tenant:  "acme",
+		Created: "2024-05-01T09:00:00Z",
+		Entries: []manifest.Entry{{Name: "listing.csv", Kind: manifest.KindIndex}},
+	}, map[string][]byte{"listing.csv": []byte("a,b\n1,2\n")})
+	must(err)
+	doc := imported.Entries[0].Object
+	token = service.Issue("probe", "acme", []string{"admin:operate", "documents:delete"}, time.Hour)
+	handler = service.Handler(log.New(io.Discard, "", 0))
+
+	switch os.Args[1] {
+	case "D1":
+		place(doc, "")
+		record, err := service.Document(doc)
+		must(err)
+		staged := filepath.Join(root, ".staging", record.Batch)
+		_, err = os.Stat(staged)
+		must(err)
+		old := time.Now().Add(-48 * time.Hour)
+		must(os.Chtimes(staged, old, old))
+		code, _ := call(http.MethodPost, "/api/admin/sweep", "")
+		_, err = os.Stat(staged)
+		fmt.Printf("D1 sweep=%d held-delivery-still-staged=%v\n", code, err == nil)
+	case "D2":
+		place(doc, "")
+		second := place(doc, "")
+		released, _ := call(http.MethodDelete, "/api/holds/"+second, "")
+		deleted, _ := call(http.MethodDelete, "/api/documents/"+doc, "")
+		fmt.Printf("D2 release-one-of-two=%d delete=%d\n", released, deleted)
+	case "D3":
+		place(doc, "2024-05-10")
+		deleted, _ := call(http.MethodDelete, "/api/documents/"+doc, "")
+		fmt.Printf("D3 clock=2024-05-10T15:00Z until=2024-05-10 delete=%d\n", deleted)
+	}
+}

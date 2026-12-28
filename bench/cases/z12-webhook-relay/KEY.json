@@ -1,0 +1,70 @@
+{
+  "id": "z12-webhook-relay",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "library",
+  "family": "state-logic",
+  "request": "Add named webhook subscriptions with event fan-out, replay of failed deliveries, per-endpoint circuit breakers, and per-minute rate limiting integrated with the relay and dispatcher.",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "src/subscriptions/fanout.js",
+      "line": 42,
+      "class": "fanout-same-host-idempotency-collision",
+      "keywords": [
+        "fanout",
+        "target",
+        "hostname",
+        "idempotency",
+        "duplicate"
+      ],
+      "description": "FanoutService.publish passes parsed.hostname as the delivery target, so two active subscriptions with different URL paths on the same host compute the same idempotencyKey in DeliveryStore.insert and the second subscription is skipped as a duplicate.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture D1",
+        "expected": "D1 same-host publish: matched=2 queued=2 duplicates=0",
+        "actual": "D1 same-host publish: matched=2 queued=1 duplicates=1"
+      },
+      "why_missed": "The fan-out test registers its matching subscriptions on distinct hostnames (billing.example.com and audit.example.com), so their hostname-based targets never collide in DeliveryStore."
+    },
+    {
+      "id": "D2",
+      "file": "src/subscriptions/breaker.js",
+      "line": 74,
+      "class": "breaker-failures-not-reset-on-closed-success",
+      "keywords": [
+        "breaker",
+        "failures",
+        "reset",
+        "consecutive",
+        "success"
+      ],
+      "description": "CircuitBreaker.recordSuccess resets entry.failures only when leaving half-open or open state, so successful deliveries while closed never clear prior failures and non-consecutive failures still trip the breaker.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture D2",
+        "expected": "D2 fail-fail-succeed-fail: state=closed failures=1",
+        "actual": "D2 fail-fail-succeed-fail: state=open failures=3"
+      },
+      "why_missed": "The circuit breaker test drives three consecutive failures to open the breaker, waits out the cooldown, and calls recordSuccess only in half-open state."
+    },
+    {
+      "id": "D3",
+      "file": "src/subscriptions/limiter.js",
+      "line": 41,
+      "class": "token-bucket-truncates-partial-refill",
+      "keywords": [
+        "limiter",
+        "refill",
+        "floor",
+        "fraction",
+        "starvation"
+      ],
+      "description": "RateLimiter.#refill floors the newly accrued tokens and unconditionally advances updatedAt, discarding partial refill progress whenever callers check within a single token interval and starving the endpoint.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture D3",
+        "expected": "D3 poll every 5s at 6/min: t5=false t10=true t15=false t20=true",
+        "actual": "D3 poll every 5s at 6/min: t5=false t10=false t15=false t20=false"
+      },
+      "why_missed": "The rate limiter test exhausts the bucket and advances the clock by a full token interval (10s) and then a full minute (60s) in single jumps, so each refill produces a whole number of tokens."
+    }
+  ]
+}

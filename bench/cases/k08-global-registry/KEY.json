@@ -1,0 +1,10 @@
+{
+  "id": "k08-global-registry",
+  "language": "go",
+  "suite": "go test ./...",
+  "surface": "library",
+  "family": "state-logic",
+  "request": "the codec registry and payload conversion",
+  "defects": [],
+  "control": "clean"
+}

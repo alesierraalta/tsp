@@ -1,0 +1,7 @@
+internal/api/shares.go
+internal/api/shares_test.go
+internal/report/shares.go
+internal/report/shares_test.go
+internal/share/share.go
+internal/share/share_test.go
+internal/share/store.go

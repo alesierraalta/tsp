@@ -1,0 +1,50 @@
+{
+  "id": "k01-theme-pack",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "library",
+  "family": "security",
+  "request": "the theme pack installation and token resolution",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "src/install.js",
+      "line": 13,
+      "class": "path-traversal-write",
+      "keywords": [
+        "path",
+        "traversal",
+        "outside",
+        "directory",
+        "file"
+      ],
+      "description": "A file path taken from the uploaded manifest is joined to the assets folder without checking where it lands, so a path with .. segments writes outside the themes directory.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture D1",
+        "expected": "D1 install file \"../../../outside.txt\" -> rejected, written outside themes: false",
+        "actual": "D1 install file \"../../../outside.txt\" -> installed, written outside themes: true"
+      },
+      "why_missed": "The suite installs packs whose files sit in ordinary subfolders."
+    },
+    {
+      "id": "D2",
+      "file": "src/resolve.js",
+      "line": 30,
+      "class": "eager-reference-resolution",
+      "keywords": [
+        "inherit",
+        "extends",
+        "reference",
+        "override",
+        "parent"
+      ],
+      "description": "The parent theme is expanded before the child's tokens are merged, so a parent token that references an overridden token keeps the parent's value.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture D2",
+        "expected": "D2 resolve red (base link={accent}, red accent=red) -> {\"accent\":\"red\",\"link\":\"red\"}",
+        "actual": "D2 resolve red (base link={accent}, red accent=red) -> {\"accent\":\"red\",\"link\":\"blue\"}"
+      },
+      "why_missed": "The inheritance test adds a new token and overrides none that another token points at."
+    }
+  ]
+}

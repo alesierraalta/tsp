@@ -1,0 +1,70 @@
+{
+  "id": "z08-docvault",
+  "language": "go",
+  "suite": "go test ./...",
+  "surface": "http",
+  "family": "contract",
+  "request": "Add expiring, revocable read-only share links for documents with view and download endpoints, tenant-scoped management routes, and a CSV export.",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "internal/share/store.go",
+      "line": 185,
+      "class": "refused-download-consumes-use",
+      "keywords": [
+        "share",
+        "redeem",
+        "download",
+        "uses",
+        "refused"
+      ],
+      "description": "Store.Redeem increments the link's use count inside its redeem helper before checking whether AccessDownload is permitted, so a refused download on a view-only link burns a use and can exhaust max_uses.",
+      "trigger": {
+        "input": "sh testdata/triggers/run.sh fixture D1",
+        "expected": "D1 view-only max_uses=1: download=403 then view=200",
+        "actual": "D1 view-only max_uses=1: download=403 then view=410"
+      },
+      "why_missed": "The view-only tests assert that downloading a view-only link returns 403 and then open a fresh view-only link to check that viewing returns 200, never following a refused download with a view on the same limited link."
+    },
+    {
+      "id": "D2",
+      "file": "internal/api/docs.go",
+      "line": 164,
+      "class": "delete-revokes-by-key-not-id",
+      "keywords": [
+        "delete",
+        "revoke",
+        "share",
+        "key",
+        "id"
+      ],
+      "description": "handleDelete passes doc.Key to shares.RevokeByDoc instead of doc.ID, so deleting a document never revokes its share links and recreating a document at the same key lets the old token serve the new content.",
+      "trigger": {
+        "input": "sh testdata/triggers/run.sh fixture D2",
+        "expected": "D2 share after delete+recreate: status=410 body=\"\"",
+        "actual": "D2 share after delete+recreate: status=200 body=\"new draft\""
+      },
+      "why_missed": "The share store test calls RevokeByDoc with doc.ID directly and passes, while the API delete test verifies only that the document returns 404 after deletion and never checks or redeems its share link."
+    },
+    {
+      "id": "D3",
+      "file": "internal/api/shares.go",
+      "line": 161,
+      "class": "share-download-sniffs-content-type",
+      "keywords": [
+        "share",
+        "download",
+        "content-type",
+        "sniff",
+        "html"
+      ],
+      "description": "handleShareDownload sets Content-Type using http.DetectContentType on the response bytes instead of the extension-based contentType helper, so a stored .html document is served as text/html rather than application/octet-stream.",
+      "trigger": {
+        "input": "sh testdata/triggers/run.sh fixture D3",
+        "expected": "D3 share download documents/page.html: status=200 content-type=\"application/octet-stream\"",
+        "actual": "D3 share download documents/page.html: status=200 content-type=\"text/html; charset=utf-8\""
+      },
+      "why_missed": "The share download test uses a .txt document containing plain text, where http.DetectContentType and contentType both return text/plain; charset=utf-8."
+    }
+  ]
+}

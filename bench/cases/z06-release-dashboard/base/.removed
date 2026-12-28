@@ -1,0 +1,5 @@
+src/domain/trains.js
+src/reports/trains.js
+src/routes/trains.js
+src/views/trains.js
+test/trains.test.js

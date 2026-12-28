@@ -146,7 +146,12 @@ bench/cases/<id>/
   fixture/          the project the agent sees: README.md, src (or *.go), tests, package.json / go.mod
   fix/all/          corrected copies of only the defective files, at the same relative paths
   fix/keep-<ID>/    every other defect fixed, defect <ID> left exactly as in fixture/ (multi-defect cases)
+  base/             optional: the project before the change, only the files that differ from fixture/
 ```
+
+`base/.removed` lists the fixture files that did not exist before the change. With `--as-change`, `base/` is the
+commit on `main` and `fixture/` is the branch `feature`. The z01-z12 cases that carry `base/` are changes to
+measure with `--as-change`.
 
 A clean negative control ships `KEY.json` and `fixture/` only: with nothing planted there is nothing
 to fix and no variant to overlay.

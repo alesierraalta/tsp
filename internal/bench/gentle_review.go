@@ -35,6 +35,7 @@ const (
 // ScaffoldAsChange presents a case as a change: a base commit holding the fixed code (the fixture with fix/all
 // over it) and a candidate commit holding the fixture as shipped, defects included. The workspace ends on the
 // candidate, so the suite and every score read the same tree Scaffold gives; only the history differs.
+// A case with base/ is a change already: the base commit is that earlier project on main, the candidate on feature.
 func ScaffoldAsChange(caseDir, ws string, key Key, suiteTimeout time.Duration) (SuiteResult, error) {
 	return ScaffoldAsChangeFrom(caseDir, ws, key, suiteTimeout, false)
 }
@@ -45,11 +46,14 @@ func ScaffoldAsChange(caseDir, ws string, key Key, suiteTimeout time.Duration) (
 func ScaffoldAsChangeFrom(caseDir, ws string, key Key, suiteTimeout time.Duration, emptyBase bool) (SuiteResult, error) {
 	src := filepath.Join(caseDir, FixtureDir)
 	fix := filepath.Join(caseDir, "fix", "all")
-	if st, err := os.Stat(fix); key.IsCleanControl() && (err != nil || !st.IsDir()) {
+	base := filepath.Join(caseDir, baseDir)
+	st, err := os.Stat(base)
+	ownBase := !emptyBase && err == nil && st.IsDir()
+	if st, err := os.Stat(fix); !ownBase && key.IsCleanControl() && (err != nil || !st.IsDir()) {
 		emptyBase = true
 	}
 	needed := []string{src}
-	if !emptyBase {
+	if !emptyBase && !ownBase {
 		needed = append(needed, fix)
 	}
 	for _, dir := range needed {
@@ -67,6 +71,12 @@ func ScaffoldAsChangeFrom(caseDir, ws string, key Key, suiteTimeout time.Duratio
 	}
 	if emptyBase {
 		steps = append(steps, []string{"commit", "-q", "--allow-empty", "-m", "base: empty"})
+	} else if ownBase {
+		if err := copyBase(src, base, ws); err != nil {
+			return SuiteResult{}, fmt.Errorf("case %s: %w", caseDir, err)
+		}
+		steps = append(steps, []string{"add", "-A"}, []string{"commit", "-qm", "base"},
+			[]string{"branch", "-M", "main"}, []string{"checkout", "-qb", "feature"})
 	} else {
 		if err := copyTree(src, ws); err != nil {
 			return SuiteResult{}, fmt.Errorf("copy fixture: %w", err)
@@ -98,12 +108,58 @@ func ScaffoldAsChangeFrom(caseDir, ws string, key Key, suiteTimeout time.Duratio
 		return SuiteResult{}, err
 	}
 	if _, err := scaffoldGit(ws, "diff", "--cached", "--quiet"); err == nil {
-		return SuiteResult{}, fmt.Errorf("case %s: fix/all does not change the fixture, so there is no change to review", caseDir)
+		from := "fix/all"
+		if ownBase {
+			from = baseDir
+		}
+		return SuiteResult{}, fmt.Errorf("case %s: %s does not change the fixture, so there is no change to review", caseDir, from)
 	}
 	if err := gitSteps(ws, [][]string{{"commit", "-qm", "candidate"}}); err != nil {
 		return SuiteResult{}, err
 	}
 	return RunSuite(ws, key.Suite, suiteTimeout)
+}
+
+// baseDir holds the files of the project before the change that differ from the fixture; removedFile lists
+// the fixture files that did not exist then.
+const (
+	baseDir     = "base"
+	removedFile = ".removed"
+)
+
+// copyBase writes the project before the change into ws: the fixture, base/ over it, without the listed files.
+func copyBase(src, base, ws string) error {
+	if err := copyTree(src, ws); err != nil {
+		return fmt.Errorf("copy fixture: %w", err)
+	}
+	if err := copyTree(base, ws); err != nil {
+		return fmt.Errorf("copy base: %w", err)
+	}
+	list, err := os.ReadFile(filepath.Join(base, removedFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(ws, removedFile)); err != nil {
+		return err
+	}
+	for line := range strings.SplitSeq(string(list), "\n") {
+		if line = strings.TrimSpace(line); line == "" {
+			continue
+		}
+		rel := filepath.FromSlash(line)
+		if !filepath.IsLocal(rel) {
+			return fmt.Errorf("%s/%s: %q leaves the fixture", baseDir, removedFile, line)
+		}
+		if st, err := os.Lstat(filepath.Join(src, rel)); err != nil || st.IsDir() {
+			return fmt.Errorf("%s/%s: %q is not a file of the fixture", baseDir, removedFile, line)
+		}
+		if err := os.Remove(filepath.Join(ws, rel)); err != nil {
+			return fmt.Errorf("%s/%s: %w", baseDir, removedFile, err)
+		}
+	}
+	return nil
 }
 
 func gitSteps(ws string, steps [][]string) error {

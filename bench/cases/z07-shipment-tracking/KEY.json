@@ -1,0 +1,70 @@
+{
+  "id": "z07-shipment-tracking",
+  "language": "go",
+  "suite": "go test ./...",
+  "surface": "http",
+  "family": "state-logic",
+  "request": "Add shipment claims with approval decisions that apply approved credits when closing a partner's monthly statement.",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "internal/claim/claim.go",
+      "line": 154,
+      "class": "partial-approval-keeps-full-requested-reserved",
+      "keywords": [
+        "claim",
+        "partial",
+        "approved",
+        "requested",
+        "quote"
+      ],
+      "description": "Ledger.reservedLocked adds c.Requested instead of c.Approved for approved and applied claims, so a partially approved claim keeps its unapproved remainder reserved against the shipment's quoted total and blocks follow-up claims.",
+      "trigger": {
+        "input": "sh testdata/triggers/run.sh fixture D1",
+        "expected": "D1 second claim after partial approval: first=201 decide=200 second=201",
+        "actual": "D1 second claim after partial approval: first=201 decide=200 second=409"
+      },
+      "why_missed": "The tests check that a single claim above quote.Total is refused, that a rejected claim frees the cap, and that a partial approval stores the lower approved amount, without filing a follow-up claim for the remaining balance."
+    },
+    {
+      "id": "D2",
+      "file": "internal/api/handlers_claims.go",
+      "line": 66,
+      "class": "claim-period-uses-reporting-zone",
+      "keywords": [
+        "claim",
+        "period",
+        "zone",
+        "utc",
+        "close"
+      ],
+      "description": "submitClaim derives the claim's accounting month from shipment.Created converted into Config.ZoneOrDefault() instead of UTC via clock.PeriodOf, so a shipment booked near a UTC month boundary in a non-UTC zone is assigned to the following month and omitted when its UTC month closes.",
+      "trigger": {
+        "input": "sh testdata/triggers/run.sh fixture D2",
+        "expected": "D2 Madrid 2024-05-31T23:30:00Z claim period=2024-05 close_2024-05_credit=3.00",
+        "actual": "D2 Madrid 2024-05-31T23:30:00Z claim period=2024-06 close_2024-05_credit=0.00"
+      },
+      "why_missed": "Every test deployment uses SHIPTRACK_ZONE=UTC and books shipments on 2024-05-20T10:00:00Z, where local and UTC accounting months agree."
+    },
+    {
+      "id": "D3",
+      "file": "shiptrack.go",
+      "line": 315,
+      "class": "close-period-skips-mark-applied",
+      "keywords": [
+        "closeperiod",
+        "claim",
+        "applied",
+        "approved",
+        "period"
+      ],
+      "description": "Service.ClosePeriod applies approved claims to the statement but never calls claims.MarkApplied after recording it, leaving applied claims in approved status with an empty applied_period instead of matching the HTTP close route.",
+      "trigger": {
+        "input": "sh testdata/triggers/run.sh fixture D3",
+        "expected": "D3 after ClosePeriod: status=applied applied_period=\"2024-05\"",
+        "actual": "D3 after ClosePeriod: status=approved applied_period=\"\""
+      },
+      "why_missed": "The HTTP claim test closes via POST /api/close and verifies the claim becomes applied, while TestClosePeriodWritesAndRecordsStatement closes a month with no claims."
+    }
+  ]
+}

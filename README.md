@@ -677,7 +677,8 @@ cost. Opt into the one-time second pass with `tsp feature enable second-pass`: a
 `tsp findings next` answers `tsp` once over the unchanged code (listing the open recorded witnesses, and up to 40 source
 files of the branch's change, or of the repository when the branch changes none, that no finding names) before asking for
 any fix and also when round 1 found nothing. It stays off by default: it pays off in large changes that hide several
-defects, costs about twice as much and leaves more tests to discard (see [docs/measurements/second-pass.md](docs/measurements/second-pass.md)). Opt into usage telemetry with `tsp feature enable telemetry`: tsp then appends one local JSON line per
+defects, costs about twice as much and leaves more tests to discard; on changes inside a large project it caught 50
+of 72 defects against 30 with one pass at 1.8 times the cost, so it is recommended for large changes (see [docs/measurements/second-pass.md](docs/measurements/second-pass.md)). Opt into usage telemetry with `tsp feature enable telemetry`: tsp then appends one local JSON line per
 run and per host report to `<state root>/telemetry/events.jsonl` — counts, durations, versions, flag names and
 salted pseudonyms, never code, prompts, finding text, flag values, positional arguments or paths. It is off by
 default, and while it is off nothing is written and no telemetry directory is created. The envelope, every
@@ -1135,7 +1136,8 @@ raising agent time, cost and red-on-fixed tests (51 to 71). A paired product-pat
 extension, `second-pass` off vs on) on 213 non-LLM defect cases caught more defects overall (233 to
 260 of 319, p = 0.0040) but only where a change hides several (154 to 181 of 212); with one defect
 it was flat (79 to 79 of 107) and cost about 40% more ($0.616 to $0.867 on the 79 real upstream
-cases). `second-pass` stays opt-in and off by default; enable it for large or risky changes (see
+cases). On changes inside a large project it caught 50 of 72 defects against 30 with one pass at 1.8 times the cost.
+`second-pass` stays opt-in and off by default; enable it for large or risky changes (see
 [docs/measurements/second-pass.md](docs/measurements/second-pass.md)). Rounds 3 and later and the stop rule itself have not been
 measured. The loop re-runs only the suites its rounds wrote tests in; the rest of the project's
 tests are not re-run by it.

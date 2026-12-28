@@ -1,0 +1,70 @@
+{
+  "id": "z10-tenant-settings",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "http",
+  "family": "contract",
+  "request": "Add immutable tenant settings revision history with diffs, rollbacks, and exports, reusable settings presets with multi-tenant rollout, and scheduled future settings changes.",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "src/domain/revisions.js",
+      "line": 102,
+      "class": "rollback-rejects-default-webhook",
+      "keywords": [
+        "rollback",
+        "webhook_url",
+        "default",
+        "revision",
+        "empty"
+      ],
+      "description": "RevisionService.rollback diffs the current settings against the target snapshot and sends the patch through mergeSettings via apply, which rejects the schema's own empty-string default for notifications.webhook_url and makes any revision recorded before a webhook was configured impossible to roll back to.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture D1",
+        "expected": "D1 rollback to v1: ok version=3 webhook_url=\"\"",
+        "actual": "D1 rollback to v1: error=invalid_field message=\"notifications.webhook_url: has an unsupported format\""
+      },
+      "why_missed": "The rollback test changes retention_days, digest, and features while notifications.webhook_url stays empty in both revisions, so diffSettings omits webhook_url from the patch."
+    },
+    {
+      "id": "D2",
+      "file": "src/domain/presets.js",
+      "line": 138,
+      "class": "bulk-apply-not-atomic",
+      "keywords": [
+        "preset",
+        "applymany",
+        "atomic",
+        "transaction",
+        "partial"
+      ],
+      "description": "PresetService.applyMany mutates tenants one by one inside MemoryStore.transaction, which only serializes calls without rolling back on error, so a failure on a later tenant leaves earlier tenants updated with new revisions.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture D2",
+        "expected": "D2 applyMany [valid, missing]: error=not_found first_digest=weekly first_revisions=1",
+        "actual": "D2 applyMany [valid, missing]: error=not_found first_digest=daily first_revisions=2"
+      },
+      "why_missed": "The multi-tenant test passes only existing tenant ids for the happy path and a single missing tenant id for the error path, never placing a valid tenant before a failing one."
+    },
+    {
+      "id": "D3",
+      "file": "src/domain/schedules.js",
+      "line": 95,
+      "class": "due-schedules-string-sort",
+      "keywords": [
+        "schedule",
+        "rundue",
+        "effective_at",
+        "timezone",
+        "sort"
+      ],
+      "description": "ScheduleService.runDue orders due entries with sortRows, which compares the preserved effective_at strings lexicographically instead of chronologically, so mixed ISO-8601 offsets or fractional seconds apply changes in the wrong order.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture D3",
+        "expected": "D3 runDue mixed offsets: applied=2 final_retention_days=90",
+        "actual": "D3 runDue mixed offsets: applied=2 final_retention_days=60"
+      },
+      "why_missed": "The schedule ordering test uses UTC timestamps ending in Z without fractional seconds, where lexicographical order matches chronological order."
+    }
+  ]
+}

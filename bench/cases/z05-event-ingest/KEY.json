@@ -1,0 +1,70 @@
+{
+  "id": "z05-event-ingest",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "http",
+  "family": "state-logic",
+  "request": "Add tenant-scoped user data erasure (delete or redact) and suppression lists integrated with ingest, day partitions, deduplication and the audit log.",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "src/privacy/executor.js",
+      "line": 43,
+      "class": "partition-window-granularity",
+      "keywords": [
+        "partition",
+        "window",
+        "timestamp",
+        "after",
+        "before"
+      ],
+      "description": "selectPartitionRows filters PartitionedStore buckets only by UTC day bounds without checking matchesWindow on each row, so an intra-day erasure window deletes or redacts same-day events outside the requested timestamp range even though the event store keeps them.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture D1",
+        "expected": "D1 intra-day delete [10:00..12:00] -> store=[\"evt_early\"] partitions=[\"evt_early\"] removed_partitions=1",
+        "actual": "D1 intra-day delete [10:00..12:00] -> store=[\"evt_early\"] partitions=[] removed_partitions=2"
+      },
+      "why_missed": "The erasure suite places one event per day and picks midnight date bounds that cover entire UTC day buckets, so day-level filtering agrees with timestamp-level filtering on every test row."
+    },
+    {
+      "id": "D2",
+      "file": "src/privacy/suppress.js",
+      "line": 79,
+      "class": "stale-expiry-cache",
+      "keywords": [
+        "suppression",
+        "expired",
+        "cache",
+        "prune",
+        "clock"
+      ],
+      "description": "isSuppressed reads the hot-path activeKeys set without checking expires_at against the clock, so an expired suppression continues blocking ingest until prune or remove runs even after list and stats report it inactive.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture D2",
+        "expected": "D2 after ttl_days expired (no prune) -> listed=0 isSuppressed=false accepted=1",
+        "actual": "D2 after ttl_days expired (no prune) -> listed=0 isSuppressed=true accepted=0"
+      },
+      "why_missed": "The suppression test calls prune after advancing the clock and before asserting isSuppressed is false, so activeKeys is always flushed before the lookup."
+    },
+    {
+      "id": "D3",
+      "file": "src/privacy/redact.js",
+      "line": 48,
+      "class": "double-pseudonymization",
+      "keywords": [
+        "redact",
+        "pseudonymize",
+        "idempotent",
+        "token",
+        "hash"
+      ],
+      "description": "redactEvent hashes context.user whenever it is not the literal [redacted] marker, so running redaction twice with pseudonymize enabled hashes the existing sub_ token a second time and breaks user linkage across events.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture D3",
+        "expected": "D3 double redactEvent(pseudonymize=true) -> first=sub_dba44101d0c71c0c second=sub_dba44101d0c71c0c same=true",
+        "actual": "D3 double redactEvent(pseudonymize=true) -> first=sub_dba44101d0c71c0c second=sub_d9bb5a9038c7085a same=false"
+      },
+      "why_missed": "The redaction test checks idempotency only in default marker mode and calls pseudonymize mode once per event, so an already-pseudonymized value is never passed back into redactEvent."
+    }
+  ]
+}

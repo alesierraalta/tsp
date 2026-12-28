@@ -1,0 +1,50 @@
+{
+  "id": "k05-job-defaults",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "library",
+  "family": "security",
+  "request": "the background job queue",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "src/options.js",
+      "line": 14,
+      "class": "shared-state-pollution",
+      "keywords": [
+        "shared",
+        "default",
+        "mutat",
+        "leak",
+        "headers"
+      ],
+      "description": "Settings are a shallow copy of the defaults and nested options are assigned into the shared objects, so one caller's headers or backoff apply to every later job.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture D1",
+        "expected": "D1 add first with authorization header, add second without -> second headers {\"x-client\":\"job-queue\"}",
+        "actual": "D1 add first with authorization header, add second without -> second headers {\"x-client\":\"job-queue\",\"authorization\":\"token-of-first\"}"
+      },
+      "why_missed": "Each test adds its options to a new queue and looks only at that job."
+    },
+    {
+      "id": "D2",
+      "file": "src/queue.js",
+      "line": 55,
+      "class": "retry-overwrites-newer",
+      "keywords": [
+        "retry",
+        "key",
+        "replace",
+        "newer",
+        "stale"
+      ],
+      "description": "A failed job is put back under its key even when a newer job for that key was added meanwhile, so the newer one is lost.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture D2",
+        "expected": "D2 \"new\" added for key k while \"old\" fails once -> ran old, new",
+        "actual": "D2 \"new\" added for key k while \"old\" fails once -> ran old, old"
+      },
+      "why_missed": "The retry test has no key and the key test has no failure."
+    }
+  ]
+}

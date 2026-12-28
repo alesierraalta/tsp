@@ -1,0 +1,50 @@
+{
+  "id": "k06-hook-runner",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "http",
+  "family": "security",
+  "request": "the push webhook that runs hooks",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "src/hooks.js",
+      "line": 19,
+      "class": "command-injection",
+      "keywords": [
+        "shell",
+        "injection",
+        "command",
+        "branch",
+        "exec"
+      ],
+      "description": "The pushed branch name is pasted into a command line run by the shell without quoting, so a branch name with shell metacharacters runs commands of its own.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture D1",
+        "expected": "D1 push to branch \"main;touch${IFS}owned\" -> second command ran: false",
+        "actual": "D1 push to branch \"main;touch${IFS}owned\" -> second command ran: true"
+      },
+      "why_missed": "The suite pushes to branches with plain names."
+    },
+    {
+      "id": "D2",
+      "file": "src/deliveries.js",
+      "line": 6,
+      "class": "failed-delivery-marked-done",
+      "keywords": [
+        "delivery",
+        "retry",
+        "redeliver",
+        "failed",
+        "duplicate"
+      ],
+      "description": "A delivery is recorded before its hooks run and is never released when they fail, so sending it again is answered as a duplicate and nothing runs.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture D2",
+        "expected": "D2 delivery fails, cause is repaired, delivery sent again -> first 500, second ran",
+        "actual": "D2 delivery fails, cause is repaired, delivery sent again -> first 500, second duplicate"
+      },
+      "why_missed": "The suite sends a failing delivery only once."
+    }
+  ]
+}

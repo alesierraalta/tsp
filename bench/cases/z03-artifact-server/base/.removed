@@ -1,0 +1,5 @@
+channels_test.go
+internal/httpapi/handlers_channels.go
+internal/releases/channel.go
+internal/releases/store.go
+internal/releases/store_test.go
