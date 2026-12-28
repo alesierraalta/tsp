@@ -4,29 +4,26 @@
 #
 # `go test ./...` is 88-93% of a pull request's `test` job, so the suite runs as a matrix of cells
 # instead of one step. The split has to be a function of the tree alone: the same tree always yields the
-# same cells, every package lands in exactly one cell, every cmd/tsp and internal/findings test lands in
-# exactly one slice, and
+# same cells, every package lands in exactly one cell, every cmd/tsp test lands in exactly one slice, and
 # every one of internal/bench's subtests lands in exactly one cell.
 #
 # Three units of time, each one measured into existence rather than guessed:
-#   - packages outside cmd/tsp, internal/findings and internal/bench: their tests take seconds in total,
+#   - packages outside cmd/tsp and internal/bench: 43 of them, and their tests measured 1.7 s in total,
 #     so a shard costs checkout and the test-binary links, not its tests;
 #   - cmd/tsp's tests, by name: the 13 packages of its shard summed to 267.2 s and it alone was 265.5 s,
 #     so no redistribution of packages can lower that shard;
-#   - internal/findings' tests, by name: 292 to 366 s of a shard of 402 s, with every other job under 162 s;
 #   - internal/bench, by name and then by corpus case: the own-history suite measured 272.8 s of a 5m15s
 #     round by itself (87% of it) and `-run` selects a subtest positionally, `^Parent$/^(id|id)$`.
 #
 #   scripts/ci-shard.sh packages <index> <total>        one shard's packages, one per line
-#   scripts/ci-shard.sh slice-run <pkg> <index> <total> one slice of a package, as a `go test -run` regex
+#   scripts/ci-shard.sh slice-run <pkg> <index> <total> one cmd/tsp slice, as a `go test -run` regex
 #   scripts/ci-shard.sh bench-run <index> <total>       one bench cell, as a `go test -run` regex
 #   scripts/ci-shard.sh verify-packages <total>         fail unless the shards partition `go list ./...`
-#                                                       less the sliced packages
+#                                                       less cmd/tsp and internal/bench
 #   scripts/ci-shard.sh verify-slice <pkg> <total>      fail unless the slices partition `go test -list`
 #   scripts/ci-shard.sh verify-bench <total>            fail unless the bench cells partition
 #                                                       `go test -list` and the own-history cases
-#   scripts/ci-shard.sh verify <packages> <bench> [tsp [findings]]
-#                                                       all of them, so that they cover the module
+#   scripts/ci-shard.sh verify <packages> <bench> [tsp] all three, so that they cover the module
 #
 # `verify` is what CI runs before it trusts a list, and what to run locally after adding a package,
 # adding a test to internal/bench, adding a bench/cases/o* case, or changing a weight.
@@ -38,16 +35,14 @@ BENCH=github.com/alesierraalta/tsp/internal/bench
 # Its longest single test is 10.8 s of the 265.5, so a hash of the name balances it and no heavy table is
 # needed.
 TSP=github.com/alesierraalta/tsp/cmd/tsp
-FINDINGS=github.com/alesierraalta/tsp/internal/findings
-# The packages no shard runs whole: each one has its own job in ci.yml.
-SLICED=("$BENCH" "$TSP" "$FINDINGS")
 
 # The weight of a package is the number of `func Test` its test files declare. Count is not time:
 # measured, internal/plan at weight 255 ran in 2.5 s, so the table only keeps the large suites off one
-# shard. Move a weight only from an observed shard time. The sliced packages have no entry: they
+# shard. Move a weight only from an observed shard time. The two sliced packages have no entry: they
 # never join the package split. A package that is not listed weighs 1.
 declare -A WEIGHTS=(
   [github.com/alesierraalta/tsp/internal/plan]=255
+  [github.com/alesierraalta/tsp/internal/findings]=89
   [github.com/alesierraalta/tsp/internal/sync]=63
   [github.com/alesierraalta/tsp/internal/gate]=59
   [github.com/alesierraalta/tsp/internal/check]=57
@@ -98,7 +93,7 @@ usage() {
   echo "usage: $0 packages <index> <total> | bench-run <index> <total> |" >&2
   echo "       slice-run <package> <index> <total> |" >&2
   echo "       verify-packages <total> | verify-bench <total> |" >&2
-  echo "       verify-slice <package> <total> | verify <packages> <bench> [tsp [findings]]" >&2
+  echo "       verify-slice <package> <total> | verify <packages> <bench> [tsp]" >&2
   exit 2
 }
 
@@ -363,14 +358,9 @@ verify_slice() {
 # Longest processing time first: the heaviest package goes to the least loaded shard, so the shards end
 # up within one heavy package of each other. Ties go to the lowest index and the list is sorted, so the
 # result does not depend on the order `go list` happens to print. Reads the package list on stdin.
-# The packages of stdin a shard runs whole.
-unsliced() {
-  awk -v sliced="${SLICED[*]}" 'BEGIN { split(sliced, s, " "); for (i in s) out[s[i]] = 1 } NF && !($0 in out)'
-}
-
 split_from() {
   local total=$1
-  unsliced \
+  awk -v bench="$BENCH" -v tsp="$TSP" '$0 != bench && $0 != tsp && NF' \
     | while IFS= read -r pkg; do printf '%s %s\n' "$(weight "$pkg")" "$pkg"; done \
     | LC_ALL=C sort -k1,1nr -k2,2 \
     | awk -v total="$total" '
@@ -432,18 +422,16 @@ bench_run() {
 }
 
 verify_packages() {
-  local total=$1 full expected actual missing extra duplicates pkg
+  local total=$1 full expected actual missing extra duplicates
   if ! full=$(go_list); then return 1; fi
-  for pkg in "${SLICED[@]}"; do
-    if ! has_line "$full" "$pkg"; then
-      echo "ci-shard: $pkg is not in go list ./...: its slices would cover nothing" >&2
-      return 1
-    fi
-  done
-  expected=$(printf '%s\n' "$full" | unsliced | LC_ALL=C sort)
+  if ! has_line "$full" "$BENCH" || ! has_line "$full" "$TSP"; then
+    echo "ci-shard: $BENCH or $TSP is not in go list ./...: their slices would cover nothing" >&2
+    return 1
+  fi
+  expected=$(printf '%s\n' "$full" | awk -v bench="$BENCH" -v tsp="$TSP" '$0 != bench && $0 != tsp' | LC_ALL=C sort)
   actual=$(printf '%s\n' "$full" | split_from "$total" | awk '{ print $3 }' | LC_ALL=C sort)
   if [ "$actual" != "$expected" ]; then
-    echo "ci-shard: the $total package shards are not a partition of go list ./... less ${SLICED[*]}:" >&2
+    echo "ci-shard: the $total package shards are not a partition of go list ./... less $BENCH:" >&2
     missing=$(comm -23 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true)
     extra=$(comm -13 <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true)
     [ -z "$missing" ] || { echo "  in no shard:" >&2; printf '  %s\n' "$missing" >&2; }
@@ -471,7 +459,7 @@ verify_packages() {
             printf "ci-shard: shard %d: %d packages, weight %d\n", shard, packages[shard], load[shard] > "/dev/stderr"
           }
         }'
-  echo "ci-shard: $total package shards partition all $(printf '%s\n' "$actual" | wc -l) packages of go list ./... less ${SLICED[*]}" >&2
+  echo "ci-shard: $total package shards partition all $(printf '%s\n' "$actual" | wc -l) packages of go list ./... less $BENCH and $TSP" >&2
 }
 
 bench_suite_names() {
@@ -625,12 +613,12 @@ verify_bench() {
 verify() {
   verify_packages "$1" || return 1
   verify_bench "$2" || return 1
-  if [ "$#" -lt 4 ]; then
-    echo "ci-shard: not every slice checked: pass the cmd/tsp and internal/findings cell counts too" >&2
+  if [ "$#" -ge 3 ]; then
+    verify_slice "$TSP" "$3" || return 1
+  else
+    echo "ci-shard: cmd/tsp slices not checked: pass the cell count as a third argument to check them" >&2
   fi
-  [ "$#" -lt 3 ] || verify_slice "$TSP" "$3" || return 1
-  [ "$#" -lt 4 ] || verify_slice "$FINDINGS" "$4" || return 1
-  echo "ci-shard: $1 package shards, $2 bench cells, ${3:-no} cmd/tsp slices and ${4:-no} internal/findings slices checked: what each one covers runs in exactly one cell" >&2
+  echo "ci-shard: $1 package shards, $2 bench cells and $3 cmd/tsp slices cover go list ./... exactly: every package, every $BENCH test, and every $OWN_HISTORY_TEST case runs in exactly one cell" >&2
 }
 
 is_count() {
@@ -688,11 +676,15 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
       verify_slice "$2" "$3"
       ;;
     verify)
-      [ "$#" -ge 3 ] && [ "$#" -le 5 ] || usage
-      for count in "${@:2}"; do
-        is_count "$count" && [ "$count" -gt 0 ] || usage
-      done
-      verify "${@:2}"
+      [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || usage
+      is_count "$2" && [ "$2" -gt 0 ] || usage
+      is_count "$3" && [ "$3" -gt 0 ] || usage
+      if [ "$#" -eq 4 ]; then
+        is_count "$4" && [ "$4" -gt 0 ] || usage
+        verify "$2" "$3" "$4"
+      else
+        verify "$2" "$3"
+      fi
       ;;
     *)
       usage
