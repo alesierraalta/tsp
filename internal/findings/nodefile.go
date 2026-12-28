@@ -20,17 +20,40 @@ func fileOutcome(top, file string, result suiteRun) (passed, ran bool) {
 	if !jsFile(file) {
 		return false, false
 	}
-	own, others := map[string]bool{}, map[string]bool{}
+	own, others := nodeTestNames(top, file)
+	proven, doubted := false, false
+	for name, ok := range result.tests {
+		mine, shared := own[name], others[name]
+		_, executed := result.executed[name]
+		switch {
+		case !ok && mine && !shared:
+			return false, true
+		case !ok:
+			// A shared name, or one no file writes because it is built at run time, may be this file's.
+			doubted = doubted || mine || !shared
+		case mine && shared:
+			// The same name may have failed here and been overwritten by the other file's pass.
+			doubted = doubted || result.code != 0
+		case mine:
+			proven = proven || executed
+		}
+	}
+	proven = proven && !doubted
+	return proven, proven
+}
+
+// nodeTestNames lists the test names written in file, and those written in every other file of the repository. A file
+// that cannot load is reported under its own path, so each other path counts as a name of that file.
+func nodeTestNames(top, file string) (own, others map[string]bool) {
+	own, others = map[string]bool{}, map[string]bool{}
 	for _, path := range repoFiles(top) {
 		if !jsFile(path) {
 			continue
 		}
-		names := others
-		if filepath.ToSlash(path) == filepath.ToSlash(file) {
-			names = own
-		} else {
-			// A file that cannot load is reported under its own path: that failure is not this file's.
-			others[filepath.ToSlash(path)] = true
+		names := own
+		if filepath.ToSlash(path) != filepath.ToSlash(file) {
+			names = others
+			names[filepath.ToSlash(path)] = true
 		}
 		source, err := os.ReadFile(filepath.Join(top, path))
 		if err != nil {
@@ -41,23 +64,5 @@ func fileOutcome(top, file string, result suiteRun) (passed, ran bool) {
 			return false
 		})
 	}
-	proven, doubted := false, false
-	for name, ok := range result.tests {
-		switch {
-		case !ok && own[name] && !others[name]:
-			return false, true
-		case !ok && (own[name] || !others[name]):
-			// It may be this file's: a shared name, or one built at run time.
-			doubted = true
-		case ok && own[name] && others[name] && result.code != 0:
-			// The same name may have failed here and been overwritten by the other file's pass.
-			doubted = true
-		case ok && own[name] && !others[name]:
-			if _, executed := result.executed[name]; executed {
-				proven = true
-			}
-		}
-	}
-	proven = proven && !doubted
-	return proven, proven
+	return own, others
 }
