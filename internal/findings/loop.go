@@ -1023,7 +1023,7 @@ func fixInstruction(items []Item) string {
 		}
 	}
 	var b strings.Builder
-	b.WriteString("settle each item: when the contract promises what its test asserts, fix the source; when it does not, record `tsp findings verdict F<n> rejected --reason \"<why>\"` and remove that test.")
+	b.WriteString("settle each item: when the contract promises what its test asserts, fix the source; when it does not, record `tsp findings verdict F<n> rejected --reason \"<why>\"` and remove that test. Outside input that takes effect beyond the result of the call (a file outside its directory, shared state, a command, a query, a header, markup) is a defect without any promise, unless a document allows it.")
 	if suite {
 		b.WriteString(" A suite that did not run test by test is fixed first: nothing it holds can be judged until it does.")
 	}
