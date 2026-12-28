@@ -8,7 +8,9 @@ import (
 	"strings"
 )
 
-var fixtureDirRe = regexp.MustCompile(`(^|/)(fixtures|__fixtures__|testdata|__mocks__|__snapshots__)(/|$)`)
+// fixtureDirRe names the folders whose tests belong to an example, not to the repository. Production source
+// under fixture or fixtures is already left out (gate.excludedDirs), so the two answers have to agree.
+var fixtureDirRe = regexp.MustCompile(`(^|/)(fixtures?|__fixtures__|testdata|__mocks__|__snapshots__)(/|$)`)
 
 var documentDataExts = map[string]bool{
 	".md": true, ".markdown": true, ".txt": true, ".rst": true,
