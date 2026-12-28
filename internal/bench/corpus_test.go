@@ -447,20 +447,27 @@ func TestCorpusSuitesAreGreenOnEveryVariant(t *testing.T) {
 		if err != nil {
 			continue
 		}
-		variants := []string{""}
-		if entries, err := os.ReadDir(filepath.Join(c, FixDir)); err == nil {
-			for _, e := range entries {
-				if e.IsDir() {
-					variants = append(variants, filepath.Join(c, FixDir, e.Name()))
+		t.Run(filepath.Base(c), func(t *testing.T) {
+			if fields := strings.Fields(key.Suite); len(fields) > 2 && fields[1] == "-m" && fields[2] == "pytest" {
+				if out, err := exec.Command(fields[0], "-m", "pytest", "--version").CombinedOutput(); err != nil {
+					t.Skipf("pytest unavailable: %v %s", err, out)
 				}
 			}
-		}
-		for _, v := range variants {
-			green, out, err := suiteOn(filepath.Join(c, FixtureDir), v, c, nil, key.Suite, 5*time.Minute)
-			if err != nil || !green {
-				t.Errorf("%s variant %q: green=%v err=%v\n%s", filepath.Base(c), filepath.Base(v), green, err, tail(out, 600))
+			variants := []string{""}
+			if entries, err := os.ReadDir(filepath.Join(c, FixDir)); err == nil {
+				for _, e := range entries {
+					if e.IsDir() {
+						variants = append(variants, filepath.Join(c, FixDir, e.Name()))
+					}
+				}
 			}
-		}
+			for _, v := range variants {
+				green, out, err := suiteOn(filepath.Join(c, FixtureDir), v, c, nil, key.Suite, 5*time.Minute)
+				if err != nil || !green {
+					t.Errorf("variant %q: green=%v err=%v\n%s", filepath.Base(v), green, err, tail(out, 600))
+				}
+			}
+		})
 	}
 }
 
