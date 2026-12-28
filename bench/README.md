@@ -903,6 +903,28 @@ train, `u03`-`u08` only measure.
 | u07-plugin-envelope | node | library | 2 | prototype-pollution-merge, duplicate-key-overwrite |
 | u08-clean-pager | go | library | 0 (clean control) | — |
 
+### Unwritten-security cases (y*)
+
+`y01`-`y08` plant one input a caller passes on from outside having an effect that leaves the call, and no
+document, comment or test says anything about the danger (#894). `y09`-`y12` are controls with the same
+kinds of effect, documented as the purpose.
+The twelve are train: they tuned the wording of `docs/measurements/unwritten-security.md`.
+
+| id | language | surface | defects | classes |
+|---|---|---|---|---|
+| y01-theme-import | go | library | 1 | archive-entry-path-traversal |
+| y02-guestbook | node | library | 1 | unescaped-html-interpolation |
+| y03-release-notify | python | library | 1 | shell-command-injection |
+| y04-ticket-lookup | python | library | 1 | sql-string-interpolation |
+| y05-catalog-filters | node | library | 1 | prototype-pollution-path |
+| y06-stock-quantity | python | library | 1 | eval-of-input |
+| y07-delivery-log | go | library | 1 | log-record-injection |
+| y08-account-exports | node | library | 1 | regex-from-input |
+| y09-clean-page-blocks | node | library | 0 (clean control) | — |
+| y10-clean-task-runner | python | library | 0 (clean control) | — |
+| y11-clean-feature-flags | go | library | 0 (clean control) | — |
+| y12-clean-build-sweep | node | library | 0 (clean control) | — |
+
 ### The guarded-defect family
 
 `n01` through `g03` all plant defects an unguarded happy path never reaches: the collision sits

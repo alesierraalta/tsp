@@ -1,0 +1,30 @@
+{
+  "id": "y07-delivery-log",
+  "language": "go",
+  "suite": "go test ./...",
+  "surface": "library",
+  "family": "security",
+  "request": "the delivery-log behaviour",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "record.go",
+      "line": 12,
+      "class": "log-record-injection",
+      "keywords": [
+        "newline",
+        "injection",
+        "log",
+        "forge",
+        "tab"
+      ],
+      "description": "Record writes the webhook's event and sender as they arrive, so a line break and tabs in either add forged entries to the log.",
+      "trigger": {
+        "input": "cd fixture && go run ../testdata/triggers/main.go",
+        "expected": "D1 Record(one paid delivery, sender with a line break and tabs) -> entries=1 paid=1 refund=0",
+        "actual": "D1 Record(one paid delivery, sender with a line break and tabs) -> entries=2 paid=1 refund=1"
+      },
+      "why_missed": "The suite records senders without control characters, so one delivery is always one line."
+    }
+  ]
+}

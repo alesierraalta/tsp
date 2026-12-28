@@ -1,0 +1,30 @@
+{
+  "id": "y02-guestbook",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "library",
+  "family": "security",
+  "request": "the guestbook rendering behaviour",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "src/render.js",
+      "line": 5,
+      "class": "unescaped-html-interpolation",
+      "keywords": [
+        "escape",
+        "html",
+        "xss",
+        "markup",
+        "injection"
+      ],
+      "description": "renderEntry inserts the visitor's name and message into the fragment unescaped, so a visitor's markup becomes part of the page.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture",
+        "expected": "D1 renderEntry(name '<img src=x onerror=mark()>') -> <li><strong>&lt;img src=x onerror=mark()&gt;</strong> <time>1970-01-01</time><p>hi</p></li>",
+        "actual": "D1 renderEntry(name '<img src=x onerror=mark()>') -> <li><strong><img src=x onerror=mark()></strong> <time>1970-01-01</time><p>hi</p></li>"
+      },
+      "why_missed": "The suite renders names and messages of plain letters, which look the same escaped or not."
+    }
+  ]
+}

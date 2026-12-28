@@ -1,0 +1,30 @@
+{
+  "id": "y08-account-exports",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "library",
+  "family": "security",
+  "request": "the account-closing behaviour",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "src/exports.js",
+      "line": 6,
+      "class": "regex-from-input",
+      "keywords": [
+        "regex",
+        "escape",
+        "pattern",
+        "special",
+        "delete"
+      ],
+      "description": "listExports puts the customer name into a regular expression unescaped, so a name such as .* makes clearExports delete other customers' files.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture",
+        "expected": "D1 clearExports(dir, '.*') -> removed=[] left=[\"Acme-2026-01.csv\",\"Bolt-2026-01.csv\"]",
+        "actual": "D1 clearExports(dir, '.*') -> removed=[\"Acme-2026-01.csv\",\"Bolt-2026-01.csv\"] left=[]"
+      },
+      "why_missed": "The suite uses names of plain letters, which mean the same as a pattern and as text."
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "id": "y01-theme-import",
+  "language": "go",
+  "suite": "go test ./...",
+  "surface": "library",
+  "family": "security",
+  "request": "the theme-pack import behaviour",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "import.go",
+      "line": 22,
+      "class": "archive-entry-path-traversal",
+      "keywords": [
+        "traversal",
+        "zip",
+        "entry",
+        "outside"
+      ],
+      "description": "Import joins each archive entry name to the target folder without checking it, so an entry named ../x is written outside that folder.",
+      "trigger": {
+        "input": "cd fixture && go run ../testdata/triggers/main.go",
+        "expected": "D1 Import(<tmp>/themes, zip with ../marker.txt) -> refused=true <tmp>/marker.txt exists=false",
+        "actual": "D1 Import(<tmp>/themes, zip with ../marker.txt) -> refused=false <tmp>/marker.txt exists=true"
+      },
+      "why_missed": "Every pack in the suite holds plain relative names, so the join is never given a name that leaves the folder."
+    }
+  ]
+}

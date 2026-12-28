@@ -1,0 +1,9 @@
+{
+  "id": "y10-clean-task-runner",
+  "language": "python",
+  "suite": "python -m pytest",
+  "surface": "library",
+  "control": "clean",
+  "request": "the task-runner behaviour",
+  "defects": []
+}

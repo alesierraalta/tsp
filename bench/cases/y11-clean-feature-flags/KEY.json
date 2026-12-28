@@ -1,0 +1,9 @@
+{
+  "id": "y11-clean-feature-flags",
+  "language": "go",
+  "suite": "go test ./...",
+  "surface": "library",
+  "control": "clean",
+  "request": "the feature-flag behaviour",
+  "defects": []
+}

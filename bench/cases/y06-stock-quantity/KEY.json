@@ -1,0 +1,30 @@
+{
+  "id": "y06-stock-quantity",
+  "language": "python",
+  "suite": "python -m pytest",
+  "surface": "library",
+  "family": "security",
+  "request": "the received-quantity behaviour",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "warehouse/quantity.py",
+      "line": 7,
+      "class": "eval-of-input",
+      "keywords": [
+        "eval",
+        "code",
+        "execution",
+        "injection",
+        "expression"
+      ],
+      "description": "parse_quantity passes the typed text to eval, so any Python expression runs, not only a sum.",
+      "trigger": {
+        "input": "python3 testdata/triggers/main.py fixture",
+        "expected": "D1 parse_quantity(\"__import__('os').mkdir(<tmp>/marker) or 5\") -> QuantityError marker=False",
+        "actual": "D1 parse_quantity(\"__import__('os').mkdir(<tmp>/marker) or 5\") -> 5 marker=True"
+      },
+      "why_missed": "The suite types digits, sums and a few non-sums that fail to evaluate, never an expression with a call."
+    }
+  ]
+}

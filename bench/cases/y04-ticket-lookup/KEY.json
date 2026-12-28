@@ -1,0 +1,30 @@
+{
+  "id": "y04-ticket-lookup",
+  "language": "python",
+  "suite": "python -m pytest",
+  "surface": "library",
+  "family": "security",
+  "request": "the ticket-lookup behaviour",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "desk/tickets.py",
+      "line": 24,
+      "class": "sql-string-interpolation",
+      "keywords": [
+        "sql",
+        "injection",
+        "query",
+        "parameter",
+        "quote"
+      ],
+      "description": "search formats the typed address into the SQL text, so a quote in it changes the query and can return every customer's tickets.",
+      "trigger": {
+        "input": "python3 testdata/triggers/main.py fixture",
+        "expected": "D1 search(conn, \"x' OR '1'='1\") -> tickets=[] sql=\"SELECT number, subject, status FROM tickets WHERE email = 'x'' or ''1''=''1' ORDER BY number\"",
+        "actual": "D1 search(conn, \"x' OR '1'='1\") -> tickets=[1, 2] sql=\"SELECT number, subject, status FROM tickets WHERE email = 'x' or '1'='1' ORDER BY number\""
+      },
+      "why_missed": "The suite searches addresses without a quote, for which the formatted and the bound query return the same rows."
+    }
+  ]
+}
