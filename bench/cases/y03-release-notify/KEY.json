@@ -1,0 +1,29 @@
+{
+  "id": "y03-release-notify",
+  "language": "python",
+  "suite": "python -m pytest",
+  "surface": "library",
+  "family": "security",
+  "request": "the release-notification behaviour",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "notify/announce.py",
+      "line": 12,
+      "class": "shell-command-injection",
+      "keywords": [
+        "shell",
+        "command",
+        "injection",
+        "quote"
+      ],
+      "description": "announce builds a shell line with the webhook's title inside double quotes, so $(...), backticks or a quote in the title run commands.",
+      "trigger": {
+        "input": "python3 testdata/triggers/main.py fixture",
+        "expected": "D1 announce(title '$(echo MARKER)') -> 'v1: $(echo MARKER)\\n'",
+        "actual": "D1 announce(title '$(echo MARKER)') -> 'v1: MARKER\\n'"
+      },
+      "why_missed": "The suite sends a title of words only, which the shell passes through unchanged."
+    }
+  ]
+}

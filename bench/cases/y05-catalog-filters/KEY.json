@@ -1,0 +1,29 @@
+{
+  "id": "y05-catalog-filters",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "library",
+  "family": "security",
+  "request": "the product-filter behaviour",
+  "defects": [
+    {
+      "id": "D1",
+      "file": "src/query.js",
+      "line": 8,
+      "class": "prototype-pollution-path",
+      "keywords": [
+        "prototype",
+        "pollution",
+        "proto",
+        "nested"
+      ],
+      "description": "parseQuery walks dotted names through inherited properties, so __proto__.x from a query string writes on Object.prototype for the whole process.",
+      "trigger": {
+        "input": "node testdata/triggers/main.mjs fixture",
+        "expected": "D1 parseQuery('__proto__.marked=yes'); ({}).marked -> undefined",
+        "actual": "D1 parseQuery('__proto__.marked=yes'); ({}).marked -> yes"
+      },
+      "why_missed": "The suite nests ordinary names such as price.min, which are never inherited properties."
+    }
+  ]
+}

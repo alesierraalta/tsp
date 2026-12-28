@@ -1,0 +1,9 @@
+{
+  "id": "y09-clean-page-blocks",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "library",
+  "control": "clean",
+  "request": "the page-building behaviour",
+  "defects": []
+}

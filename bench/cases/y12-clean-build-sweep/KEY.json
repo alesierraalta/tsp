@@ -1,0 +1,9 @@
+{
+  "id": "y12-clean-build-sweep",
+  "language": "node",
+  "suite": "node --test",
+  "surface": "library",
+  "control": "clean",
+  "request": "the file-sweep behaviour",
+  "defects": []
+}
