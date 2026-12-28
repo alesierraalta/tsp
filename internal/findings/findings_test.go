@@ -17,6 +17,18 @@ import (
 const wait = 30 * time.Second
 const redTest = "package sample\nimport \"testing\"\n// Keeps the promise.\nfunc TestPromise(t *testing.T) { if Value() != 1 { t.Fatal(\"broken\") } }\n"
 
+// TestMain gives the tests that cannot set the environment, the parallel ones, a home that is not the user's.
+func TestMain(m *testing.M) {
+	home, err := os.MkdirTemp("", "tsp-findings-home-")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("TSP_HOME", home)
+	code := m.Run()
+	os.RemoveAll(home)
+	os.Exit(code)
+}
+
 func command(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	c := exec.Command(args[0], args[1:]...)
@@ -38,10 +50,16 @@ func put(t *testing.T, dir, name, body string) {
 }
 func repo(t *testing.T) string {
 	t.Helper()
+	t.Setenv("TSP_HOME", t.TempDir())
+	return sampleRepo(t)
+}
+
+// sampleRepo is repo for a parallel test, which may not set the environment: its state goes to the home of TestMain.
+func sampleRepo(t *testing.T) string {
+	t.Helper()
 	if testing.Short() {
 		t.Skip("real git and Go runners")
 	}
-	t.Setenv("TSP_HOME", t.TempDir())
 	d := t.TempDir()
 	command(t, d, "git", "init", "-b", "topic")
 	command(t, d, "git", "config", "user.email", "test@example.invalid")
