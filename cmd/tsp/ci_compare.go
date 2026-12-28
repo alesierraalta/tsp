@@ -1,0 +1,216 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/alesierraalta/tsp/internal/ci"
+)
+
+// ciHistoryRuns is how many runs before the change say what this CI usually takes.
+const ciHistoryRuns = 100
+
+// runCICompare says whether the runs after a change are faster than those before it, or that it cannot be told.
+func runCICompare(args []string) int {
+	fs := flag.NewFlagSet("ci compare", flag.ContinueOnError)
+	cwd := fs.String("cwd", "", "repository whose CI is read (default: current directory)")
+	workflow := fs.String("workflow", "", "workflow file, such as ci.yml (default: the only one there is)")
+	before := fs.String("before", "", "runs before the change: run numbers or branches, separated by commas")
+	after := fs.String("after", "", "runs after the change, named the same way")
+	asJSON := fs.Bool("json", false, "print the answer as JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	fail := func(err any) int {
+		fmt.Fprintln(os.Stderr, "ci compare:", err)
+		return 2
+	}
+	if fs.NArg() > 0 {
+		return fail(fmt.Sprintf("unexpected argument %q", fs.Arg(0)))
+	}
+	if strings.TrimSpace(*before) == "" || strings.TrimSpace(*after) == "" {
+		return fail("--before and --after name the runs to compare: run numbers or branches, separated by commas")
+	}
+	if _, err := exec.LookPath("gh"); err != nil {
+		return fail("gh is not installed; it is what reads the runs from GitHub")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), ciReadTimeout)
+	defer cancel()
+	gh := ciHistory{ctx: ctx, dir: *cwd}
+	name, err := gh.workflow(*workflow)
+	if err != nil {
+		return fail(err)
+	}
+	was, err := gh.side(name, *before)
+	if err != nil {
+		return fail(err)
+	}
+	is, err := gh.side(name, *after)
+	if err != nil {
+		return fail(err)
+	}
+	for id := range was.ids {
+		if is.ids[id] {
+			return fail(fmt.Sprintf("run %d is on both sides", id))
+		}
+	}
+	usual, err := gh.usual(name, is)
+	answer := ci.Compare(was.Side, is.Side, usual)
+	answer.Workflow = name
+	if err != nil {
+		answer.Notes = append(answer.Notes, "the history could not be read, so nothing says whether the runs before stand for it: "+err.Error())
+	}
+	exit := 0
+	if answer.Verdict == ci.CannotTell {
+		exit = 1
+	}
+	if *asJSON {
+		out, _ := json.MarshalIndent(answer, "", "  ")
+		if code := writeJSONDocument("ci compare", os.Stdout, out); code != 0 {
+			return code
+		}
+		return exit
+	}
+	fmt.Print(ci.CompareText(answer))
+	return exit
+}
+
+// ciSide is a group of runs with what is needed to find those that came before it.
+type ciSide struct {
+	ci.Side
+	ids   map[int64]bool
+	first time.Time
+}
+
+type ciRunHead struct {
+	ID         int64     `json:"id"`
+	Attempt    int       `json:"run_attempt"`
+	Created    time.Time `json:"created_at"`
+	Status     string    `json:"status"`
+	Conclusion string    `json:"conclusion"`
+}
+
+// side reads every attempt of the runs asked for: a number is one run, anything else a branch.
+func (h ciHistory) side(workflow, asked string) (ciSide, error) {
+	s := ciSide{Side: ci.Side{Asked: asked}, ids: map[int64]bool{}}
+	var heads []ciRunHead
+	for _, word := range strings.Split(asked, ",") {
+		word = strings.TrimSpace(word)
+		if word == "" {
+			continue
+		}
+		var found []ciRunHead
+		if id, err := strconv.ParseInt(word, 10, 64); err == nil {
+			var one ciRunHead
+			if err := h.get(&one, fmt.Sprintf("runs/%d", id)); err != nil {
+				return s, err
+			}
+			found = append(found, one)
+		} else {
+			var list struct {
+				Runs []ciRunHead `json:"workflow_runs"`
+			}
+			if err := h.get(&list, fmt.Sprintf("workflows/%s/runs?branch=%s&per_page=100", workflow, url.QueryEscape(word))); err != nil {
+				return s, err
+			}
+			if len(list.Runs) == 0 {
+				return s, fmt.Errorf("%s has no run of %s", word, workflow)
+			}
+			found = list.Runs
+		}
+		for _, r := range found {
+			if !s.ids[r.ID] {
+				s.ids[r.ID] = true
+				heads = append(heads, r)
+			}
+			if s.first.IsZero() || r.Created.Before(s.first) {
+				s.first = r.Created
+			}
+		}
+	}
+	h.attempts(&s, heads)
+	return s, nil
+}
+
+// attempts times every attempt of the runs. One that did not end well, or could not be read, is left out by name.
+func (h ciHistory) attempts(s *ciSide, heads []ciRunHead) {
+	type attempt struct {
+		run     int64
+		number  int
+		seconds float64
+		why     string
+	}
+	var all []attempt
+	for _, r := range heads {
+		for n := 1; n <= max(1, r.Attempt); n++ {
+			all = append(all, attempt{run: r.ID, number: n})
+		}
+	}
+	ciEach(len(all), func(i int) {
+		a := &all[i]
+		var head ciRunHead
+		if err := h.get(&head, fmt.Sprintf("runs/%d/attempts/%d", a.run, a.number)); err != nil {
+			a.why = "could not be read"
+			return
+		}
+		if head.Status != "completed" {
+			a.why = "has not ended"
+			return
+		}
+		if head.Conclusion != "success" {
+			a.why = "ended in " + head.Conclusion
+			return
+		}
+		jobs, err := h.jobs(a.run, a.number)
+		if err != nil || len(jobs) == 0 {
+			a.why = "could not be read"
+			return
+		}
+		a.seconds = ci.Run{Jobs: jobs}.Total()
+	})
+	for _, a := range all {
+		if a.why != "" {
+			s.LeftOut = append(s.LeftOut, ci.Untimed{Run: a.run, Attempt: a.number, Why: a.why})
+			continue
+		}
+		s.Runs = append(s.Runs, ci.Timed{Run: a.run, Attempt: a.number, Seconds: a.seconds})
+	}
+}
+
+// usual is the seconds of the successful runs created before the first one of the group after the change.
+func (h ciHistory) usual(workflow string, after ciSide) ([]float64, error) {
+	runs, _, err := h.runs(workflow+"/runs?created="+url.QueryEscape("<"+after.first.Format(time.RFC3339))+"&", ciHistoryRuns)
+	if err != nil {
+		return nil, err
+	}
+	var out []float64
+	for _, r := range runs {
+		if len(r.Jobs) > 0 && !after.ids[r.ID] {
+			out = append(out, r.Total())
+		}
+	}
+	return out, nil
+}
+
+// ciEach runs work for 0..n-1, a few at a time. Each call owns its own index.
+func ciEach(n int, work func(i int)) {
+	slots := make(chan struct{}, ciReaders)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			work(i)
+		})
+	}
+	wg.Wait()
+}
