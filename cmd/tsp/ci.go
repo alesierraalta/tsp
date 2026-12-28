@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -17,6 +18,7 @@ import (
 
 const (
 	ciReaders     = 6                // requests at a time
+	ciLogs        = 3                // logs read of the job that decides the wait
 	ciReadTimeout = 10 * time.Minute // the whole history
 )
 
@@ -61,6 +63,15 @@ func runCI(args []string) int {
 	}
 	report := ci.Read(runs)
 	report.Workflow, report.UnreadRuns = name, unread
+	if report.Decides != nil {
+		logs, err := gh.logs(runs, report.Decides.Job)
+		if err != nil {
+			report.LogsUnread, report.NothingSeen = err.Error(), false
+		} else {
+			report.Logs = ci.ReadLogs(logs)
+			report.NothingSeen = report.NothingSeen && report.Logs.Nothing()
+		}
+	}
 	if *asJSON {
 		out, _ := json.MarshalIndent(report, "", "  ")
 		return writeJSONDocument("ci", os.Stdout, out)
@@ -76,6 +87,17 @@ type ciHistory struct {
 }
 
 func (h ciHistory) get(into any, resource string) error {
+	out, err := h.raw(resource)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(out, into); err != nil {
+		return fmt.Errorf("gh answered %s with something that is not its JSON: %v", resource, err)
+	}
+	return nil
+}
+
+func (h ciHistory) raw(resource string) ([]byte, error) {
 	cmd := exec.CommandContext(h.ctx, "gh", "api", "--method", "GET", "repos/{owner}/{repo}/actions/"+resource)
 	cmd.Dir = h.dir
 	var stderr bytes.Buffer
@@ -83,12 +105,22 @@ func (h ciHistory) get(into any, resource string) error {
 	out, err := cmd.Output()
 	if err != nil {
 		why, _, _ := strings.Cut(strings.TrimSpace(stderr.String()), "\n")
-		return fmt.Errorf("gh could not read %s: %v: %s", resource, err, why)
+		return nil, fmt.Errorf("gh could not read %s: %v: %s", resource, err, why)
 	}
-	if err := json.Unmarshal(out, into); err != nil {
-		return fmt.Errorf("gh answered %s with something that is not its JSON: %v", resource, err)
-	}
-	return nil
+	return out, nil
+}
+
+// logs reads the last logs of a job, the latest first. GitHub deletes old ones, so any that is missing is an error:
+// a cache that failed in two logs of three must not read as one that failed in all.
+func (h ciHistory) logs(runs []ci.Run, job string) ([]ci.JobLog, error) {
+	jobs, of := ci.JobsNamed(runs, job, ciLogs)
+	logs, errs := make([]ci.JobLog, len(jobs)), make([]error, len(jobs))
+	ciEach(len(jobs), func(i int) {
+		var text []byte
+		text, errs[i] = h.raw(fmt.Sprintf("jobs/%d/logs", jobs[i].ID))
+		logs[i] = ci.JobLog{Run: of[i], Job: job, Seconds: jobs[i].Seconds(), Text: string(text)}
+	})
+	return logs, errors.Join(errs...)
 }
 
 func (h ciHistory) workflow(asked string) (string, error) {

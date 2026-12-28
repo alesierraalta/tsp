@@ -59,7 +59,7 @@ func TestAChangeInsideTheNoiseIsNotAJump(t *testing.T) {
 	r := ci.Read(history(repeat(40, func(i int) map[string]int {
 		return map[string]int{"unit": noisy(180+i/20*8, i)}
 	})...))
-	if len(r.Jumps) != 0 || !r.NothingSeen || !strings.Contains(ci.Text(r), "no jump, stall or repeated commit") {
+	if len(r.Jumps) != 0 || !r.NothingSeen || !strings.Contains(ci.Text(r), "no jump, stall") {
 		t.Fatalf("report: %+v\n%s", r, ci.Text(r))
 	}
 }

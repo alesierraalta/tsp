@@ -18,6 +18,7 @@ type Run struct {
 
 // Job is one job of a run, with the seconds it took to run and not those it waited for a machine.
 type Job struct {
+	ID        int64     `json:"id"`
 	Name      string    `json:"name"`
 	Started   time.Time `json:"started_at"`
 	Completed time.Time `json:"completed_at"`
@@ -50,22 +51,25 @@ const (
 
 // Report is what a history shows. Every finding names the runs that show it.
 type Report struct {
-	Workflow    string    `json:"workflow"`
-	Runs        int       `json:"runs"`
-	From        time.Time `json:"from"`
-	To          time.Time `json:"to"`
-	Median      float64   `json:"median_seconds"`
-	Mean        float64   `json:"mean_seconds"`
-	Worst       float64   `json:"worst_seconds"`
-	WorstRun    int64     `json:"worst_run"`
-	Enough      bool      `json:"enough_runs"`
-	Jumps       []Jump    `json:"jumps"`
-	Decides     *Decider  `json:"decides,omitempty"`
-	Stalls      []Stall   `json:"stalls"`
-	TwiceRun    int       `json:"commits_run_twice"`
-	Commits     int       `json:"commits"`
-	UnreadRuns  []int64   `json:"unread_runs,omitempty"`
-	NothingSeen bool      `json:"nothing_seen"`
+	Workflow   string    `json:"workflow"`
+	Runs       int       `json:"runs"`
+	From       time.Time `json:"from"`
+	To         time.Time `json:"to"`
+	Median     float64   `json:"median_seconds"`
+	Mean       float64   `json:"mean_seconds"`
+	Worst      float64   `json:"worst_seconds"`
+	WorstRun   int64     `json:"worst_run"`
+	Enough     bool      `json:"enough_runs"`
+	Jumps      []Jump    `json:"jumps"`
+	Decides    *Decider  `json:"decides,omitempty"`
+	Stalls     []Stall   `json:"stalls"`
+	TwiceRun   int       `json:"commits_run_twice"`
+	Commits    int       `json:"commits"`
+	UnreadRuns []int64   `json:"unread_runs,omitempty"`
+	// Logs is what the logs of the job that decides the wait show; LogsUnread says why they could not be read.
+	Logs        *LogFindings `json:"logs,omitempty"`
+	LogsUnread  string       `json:"logs_unread,omitempty"`
+	NothingSeen bool         `json:"nothing_seen"`
 }
 
 // Jump is a run from which the total stayed slower, or faster, than before it.
@@ -108,6 +112,19 @@ type Stall struct {
 	Gone     bool      `json:"gone"`
 }
 
+// JobsNamed lists the last n runs of a job, the latest first.
+func JobsNamed(runs []Run, name string, n int) (jobs []Job, of []int64) {
+	runs = slices.SortedFunc(slices.Values(runs), func(a, b Run) int { return b.Created.Compare(a.Created) })
+	for _, r := range runs {
+		for _, j := range r.Jobs {
+			if j.Name == name && len(jobs) < n {
+				jobs, of = append(jobs, j), append(of, r.ID)
+			}
+		}
+	}
+	return jobs, of
+}
+
 // Read judges a history. Runs without a finished job are left out, since they have no time.
 func Read(runs []Run) Report {
 	runs = slices.DeleteFunc(slices.Clone(runs), func(r Run) bool { return len(r.Jobs) == 0 })
@@ -148,6 +165,9 @@ func (r Run) Total() float64 {
 	}
 	return last.Sub(first).Seconds()
 }
+
+// Seconds is how long the job ran.
+func (j Job) Seconds() float64 { return j.seconds() }
 
 func (j Job) seconds() float64  { return j.Completed.Sub(j.Started).Seconds() }
 func (s Step) seconds() float64 { return s.Completed.Sub(s.Started).Seconds() }

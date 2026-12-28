@@ -153,8 +153,8 @@ commands:
            --python <exe>).
 
   ci       read the last successful runs of a GitHub Actions workflow and say why it is slow: when it became
-           slower and which job did, the job that decides the wait, a step that stalls at times, and commits
-           run twice. It reads through gh and changes nothing. Exit 0 read, 2 it could not be read,
+           slower and which job did, the job that decides the wait, a step that stalls at times, commits
+           run twice and, from the logs of that job, a slow test or a cache that saves nothing. It reads through gh and changes nothing. Exit 0 read, 2 it could not be read,
            4 when the --json document could not be written
            (--workflow <file>, --runs <n>, --cwd, --json).
            compare: say whether the runs after a change are faster than those before it. Every attempt of

@@ -50,10 +50,35 @@ func Text(r Report) string {
 	if r.TwiceRun > 0 {
 		line("runs twice: %d of %d commits ran by push and again by pull request", r.TwiceRun, r.Commits)
 	}
+	logsText(r, line)
 	if r.NothingSeen {
-		line("no jump, stall or repeated commit in these runs")
+		line("no jump, stall, repeated commit, slow test or useless cache in these runs")
 	}
 	return b.String()
+}
+
+func logsText(r Report, line func(string, ...any)) {
+	if r.LogsUnread != "" {
+		line("logs not read, so slow tests and useless caches are not judged: %s", r.LogsUnread)
+	}
+	l := r.Logs
+	if l == nil {
+		return
+	}
+	for _, t := range l.SlowTests {
+		line("slow test: %q takes %s, %.0f%% of %q (run %d). The log cannot say whether it works or waits: look for a sleep, a pause or a timeout in it",
+			t.Name, span(t.Seconds), 100*t.Share, l.Job, t.Run)
+	}
+	if !l.Timed {
+		line("slow tests not judged: the log of %q has no time per test. go test -v, node --test and pytest --durations=10 print them", l.Job)
+	}
+	for _, c := range l.Caches {
+		if c.Kind == CacheNeverRestored {
+			line("useless cache: %q restored nothing in the last %d runs: %s", l.Job, c.Of, c.Detail)
+		} else {
+			line("useless cache: in %d of the last %d runs of %q, %s", c.Runs, c.Of, l.Job, c.Detail)
+		}
+	}
 }
 
 func ids(runs []int64) string {
