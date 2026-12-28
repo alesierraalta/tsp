@@ -2358,9 +2358,11 @@ function cleanupRows(facts: CleanupFacts, max: number): string[] {
   const list = (items: readonly string[]): string => formatSummaryList(items, "none", max === Infinity ? Infinity : MAX_SUMMARY_FIELD_CHARS);
   const kept = (items: readonly string[]): string[] => (items.length === 0 ? [] : [`- not restored, left as the child left it: ${list(items)}`]);
   const commands = facts.undo.join(" ; ");
+  const movedAway = new Set(facts.moved.map(({ path }) => path)); // they are gone from the tree and have their own row
+  const restored = facts.restored.filter((path) => !movedAway.has(path));
   return [
-    ...(facts.restored.length === 0 ? [] : [`- restored from the before snapshot: ${list(facts.restored)}`]),
-    ...facts.saved.map(({ copy }) => `- not restored (child edited a file that already had your changes); your version is saved at: ${copy}`),
+    ...(restored.length === 0 ? [] : [`- restored from the before snapshot: ${list(restored)}`]),
+    ...facts.saved.map(({ copy }) => `- not restored (it already had your changes and changed again during the run); your version is saved at: ${copy}`),
     ...kept(facts.left),
     ...kept(facts.renamed),
     ...(facts.unrestored.length === 0 ? [] : [`- could not restore: ${list(facts.unrestored)}${facts.inline === true ? `; undo with: ${commands}` : ""}`]),

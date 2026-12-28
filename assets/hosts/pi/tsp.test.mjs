@@ -6537,6 +6537,20 @@ process.stdout.write(${JSON.stringify(stream + "\n")});
   }
 });
 
+test("the timeout summary never calls a moved file restored, nor says who edited a file that already had changes (#934)", () => {
+  const cleanup = {
+    restored: ["src/a_test.go", "src/new_test.go"], saved: [{ path: "src/held_test.go", copy: "/b/src/held_test.go" }],
+    left: [], renamed: [], untouched: [], unrestored: [], undo: [],
+    moved: [{ path: "src/new_test.go", dest: "/b/src/new_test.go", backupDir: "/b" }],
+  };
+  const text = tspExports.renderRun({ kind: "unverified", reason: "timeout", unverified: ["src/a_test.go"], cleanup }, Infinity);
+  assert.match(text, /^- restored from the before snapshot: src\/a_test\.go$/m);
+  assert.match(text, /moved to backup: \/b\/src\/new_test\.go/);
+  assert.match(text, /^- not restored \(it already had your changes and changed again during the run\); your version is saved at: \/b\/src\/held_test\.go$/m);
+  const onlyMoved = tspExports.renderRun({ kind: "unverified", reason: "timeout", unverified: [], cleanup: { ...cleanup, restored: ["src/new_test.go"] } }, Infinity);
+  assert.doesNotMatch(onlyMoved, /restored from the before snapshot/);
+});
+
 test("spawnPiChild reports the files the child's write and edit tools named, also on a timeout (#934)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "tsp-written-"));
   try {
