@@ -152,6 +152,12 @@ commands:
            --timeout <sec>, --jobs <n>, --budget <min>, --json <path>, --instrument <path>,
            --python <exe>).
 
+  ci       read the last successful runs of a GitHub Actions workflow and say why it is slow: when it became
+           slower and which job did, the job that decides the wait, a step that stalls at times, and commits
+           run twice. It reads through gh and changes nothing. Exit 0 read, 2 it could not be read,
+           4 when the --json document could not be written
+           (--workflow <file>, --runs <n>, --cwd, --json).
+
   mutate   mutate the production source the change touched and report the mutants no test kills.
            The engine is external (gremlins for Go, mutmut for Python, Stryker for JavaScript);
            the harness owns the scope, the budget and the gate. Exit 0 no survivor at the threshold,
@@ -421,6 +427,7 @@ var dispatchedCommands = []dispatchedCommand{
 	{"replay", runReplay},
 	{"matrix", runMatrix},
 	{"impact", runImpact},
+	{"ci", runCI},
 	{"calibrate", runCalibrate},
 	{"scan", runScan},
 	{"findings", runFindings},

@@ -36,6 +36,7 @@ The round an agent runs: `findings record` stores the tests that fail without th
 | `buildinfo` | Which build is this? |
 | `calibrate` | Would the testing notice a defect planted now? |
 | `check` | `tsp check`: is the change tested, asked from the repository alone (CI)? |
+| `ci` | Why is this CI slow, from the history of its runs? |
 | `citation` | Reads `file:line` references. |
 | `doctor` | Is tsp installed well, and what can this machine do? |
 | `evidence` | Which rows of a plan's Evidence table count as observed? |
