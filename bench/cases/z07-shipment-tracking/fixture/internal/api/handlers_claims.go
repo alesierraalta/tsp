@@ -233,7 +233,9 @@ func claimView(c claim.Claim) map[string]any {
 	}
 }
 
-func missingClaim(w http.ResponseWriter) { httpx.JSONError(w, http.StatusNotFound, "not found", "no such claim") }
+func missingClaim(w http.ResponseWriter) {
+	httpx.JSONError(w, http.StatusNotFound, "not found", "no such claim")
+}
 
 func claimError(w http.ResponseWriter, err error) {
 	switch {
