@@ -231,94 +231,106 @@ func jobTimes(runs []Run) map[string][]float64 {
 	return times
 }
 
-// decider names the job that ends last. A job that only gathers the results of others ends last too, without being
-// what anyone waits for, so a job under a tenth of the run is passed over.
+// decider names the job that most often ends last, and its longest step.
 func decider(runs []Run) *Decider {
-	ends := map[string]int{}
-	times := map[string][]float64{}
-	steps := map[string]map[string][]float64{}
+	ended := map[string][]Job{}
 	for _, r := range runs {
-		var last *Job
-		for i := range r.Jobs {
-			j := &r.Jobs[i]
-			if j.seconds() >= r.Total()/10 && (last == nil || j.Completed.After(last.Completed)) {
-				last = j
-			}
-		}
-		if last == nil {
-			continue
-		}
-		ends[last.Name]++
-		times[last.Name] = append(times[last.Name], last.seconds())
-		if steps[last.Name] == nil {
-			steps[last.Name] = map[string][]float64{}
-		}
-		for _, s := range last.Steps {
-			steps[last.Name][s.Name] = append(steps[last.Name][s.Name], s.seconds())
+		if last, ok := lastAtWork(r); ok {
+			ended[last.Name] = append(ended[last.Name], last)
 		}
 	}
-	var d *Decider
-	for _, name := range sortedKeys(ends) {
-		if d == nil || ends[name] > d.Runs {
-			d = &Decider{Job: name, Runs: ends[name], Of: len(runs), Seconds: median(times[name])}
+	name := ""
+	for _, job := range sortedKeys(ended) {
+		if len(ended[job]) > len(ended[name]) {
+			name = job
 		}
 	}
-	if d == nil {
+	if name == "" {
 		return nil
 	}
-	for _, name := range sortedKeys(steps[d.Job]) {
-		if s := median(steps[d.Job][name]); s > d.StepSeconds {
-			d.Step, d.StepSeconds = name, s
+	d := &Decider{Job: name, Runs: len(ended[name]), Of: len(runs)}
+	var times []float64
+	steps := map[string][]float64{}
+	for _, j := range ended[name] {
+		times = append(times, j.seconds())
+		for _, s := range j.Steps {
+			steps[s.Name] = append(steps[s.Name], s.seconds())
+		}
+	}
+	d.Seconds = median(times)
+	for _, step := range sortedKeys(steps) {
+		if s := median(steps[step]); s > d.StepSeconds {
+			d.Step, d.StepSeconds = step, s
 		}
 	}
 	return d
 }
 
-func stalls(runs []Run) []Stall {
-	type key struct{ job, step string }
-	type sample struct {
-		seconds float64
-		run     int64
-		at      time.Time
+// lastAtWork is the job of a run that ends last. A job that only gathers the results of others ends last too, without
+// being what anyone waits for, so a job under a tenth of the run is passed over.
+func lastAtWork(r Run) (last Job, ok bool) {
+	for _, j := range r.Jobs {
+		if j.seconds() >= r.Total()/10 && (!ok || j.Completed.After(last.Completed)) {
+			last, ok = j, true
+		}
 	}
-	seen := map[key][]sample{}
-	var keys []key
+	return last, ok
+}
+
+type stepKey struct{ job, step string }
+
+// timing is how long a step took in one run.
+type timing struct {
+	seconds float64
+	run     int64
+	at      time.Time
+}
+
+func stalls(runs []Run) []Stall {
+	seen := map[stepKey][]timing{}
+	var keys []stepKey // in the order the jobs list them
 	for _, r := range runs {
 		for _, j := range r.Jobs {
 			for _, s := range j.Steps {
-				k := key{j.Name, s.Name}
+				k := stepKey{j.Name, s.Name}
 				if seen[k] == nil {
 					keys = append(keys, k)
 				}
-				seen[k] = append(seen[k], sample{s.seconds(), r.ID, r.Created})
+				seen[k] = append(seen[k], timing{s.seconds(), r.ID, r.Created})
 			}
 		}
 	}
+	latest := runs[len(runs)-1].Created
 	out := []Stall{}
 	for _, k := range keys {
-		times := make([]float64, len(seen[k]))
-		for i, s := range seen[k] {
-			times[i] = s.seconds
-		}
-		if len(times) < MinRuns {
+		if len(seen[k]) < MinRuns {
 			continue
 		}
-		st := Stall{Job: k.job, Step: k.step, Median: median(times), Mean: mean(times), Of: len(times)}
-		for _, s := range seen[k] {
-			if s.seconds >= stallTimes*st.Median && s.seconds-st.Median >= stallSeconds {
-				st.Slow, st.LastSlow = st.Slow+1, s.at
-			}
-			if s.seconds > st.Worst {
-				st.Worst, st.WorstRun = s.seconds, s.run
-			}
-		}
-		if st.Slow >= stallRuns {
-			latest := runs[len(runs)-1].Created
-			st.Gone = !slices.ContainsFunc(seen[k], func(s sample) bool { return s.at.Equal(latest) })
+		if st := stall(k, seen[k], latest); st.Slow >= stallRuns {
 			out = append(out, st)
 		}
 	}
 	return out
+}
+
+func stall(k stepKey, times []timing, latest time.Time) Stall {
+	seconds := make([]float64, len(times))
+	for i, t := range times {
+		seconds[i] = t.seconds
+	}
+	st := Stall{Job: k.job, Step: k.step, Median: median(seconds), Mean: mean(seconds), Of: len(times), Gone: true}
+	for _, t := range times {
+		if t.seconds >= stallTimes*st.Median && t.seconds-st.Median >= stallSeconds {
+			st.Slow, st.LastSlow = st.Slow+1, t.at
+		}
+		if t.seconds > st.Worst {
+			st.Worst, st.WorstRun = t.seconds, t.run
+		}
+		if t.at.Equal(latest) {
+			st.Gone = false
+		}
+	}
+	return st
 }
 
 // twice counts the commits a push and a pull request both ran.
