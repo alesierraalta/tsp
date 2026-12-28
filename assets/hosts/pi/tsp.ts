@@ -100,6 +100,7 @@ export interface CleanupFacts {
   left: string[];
   renamed: string[];
   untouched: string[];
+  foreign?: string[]; // changed meanwhile, but not by a write or edit this run made (#934)
   unrestored: string[];
   undo: string[]; // the commands for the unrestored ones
   inline?: boolean; // the commands travel in the text itself, not in undo.sh
@@ -331,6 +332,7 @@ export interface SpawnPiResult {
   aborted: boolean;
   unavailable?: boolean;
   error?: string;
+  written?: ReadonlySet<string>; // the paths the child's write and edit tools named, as it spelled them
   usage?: SpawnPiUsage; // what the child's own stream reported: the run it performed, never the parent turn's
 }
 export type SpawnPi = (opts: SpawnPiOpts) => Promise<SpawnPiResult>;
@@ -662,20 +664,25 @@ function showRunScreen(ctx: ExtensionContext, cancel: () => void): RunScreen {
 export interface SpawnPiUsage { turns: number; tokens?: TelemetryTokens; cost_usd?: number }
 
 /**
- * Reads the child's event stream line by line, keeping only the counters (never prose) and dropping a partial line
- * past the cap. Reading the stream is also what drains the pipe the child writes to.
+ * Reads the child's event stream line by line, keeping only the counters and the paths its write and edit tools
+ * named into `written` (never prose), and dropping a partial line past the cap. Reading the stream is also what drains the pipe the child writes to.
  */
-function readPiUsage(stream: NodeJS.ReadableStream | null | undefined): SpawnPiUsage {
+function readPiUsage(stream: NodeJS.ReadableStream | null | undefined, written: Set<string>): SpawnPiUsage {
   const measured: SpawnPiUsage = { turns: 0 };
   const tokens: TelemetryTokens = {};
   let cost = 0;
   let buffered = "";
   const count = (line: string) => {
     if (!line.startsWith("{")) return;
-    let event: { type?: unknown; message?: { role?: unknown; usage?: { input?: unknown; output?: unknown; cacheRead?: unknown; cacheWrite?: unknown; cost?: { total?: unknown } } } };
+    let event: { type?: unknown; toolName?: unknown; args?: { path?: unknown } | null; message?: { role?: unknown; usage?: { input?: unknown; output?: unknown; cacheRead?: unknown; cacheWrite?: unknown; cost?: { total?: unknown } } } };
     try { event = JSON.parse(line); } catch { return; }
     if (event === null || typeof event !== "object") return;
     if (event.type === "turn_end") { measured.turns += 1; return; }
+    if (event.type === "tool_execution_start") {
+      const path = event.args?.path;
+      if ((event.toolName === "write" || event.toolName === "edit") && typeof path === "string") written.add(path);
+      return;
+    }
     if (event.type !== "message_end" || event.message?.role !== "assistant") return;
     const usage = event.message.usage;
     if (usage === null || typeof usage !== "object") return;
@@ -781,9 +788,10 @@ export function spawnPiChild(opts: SpawnPiOpts): Promise<SpawnPiResult> {
     }
 
     activeChildren.add(killNow);
-    // The child's stream is read for its own counters and nothing else: the parent summary is built only from
-    // redcheck/check JSON, never from what the child said about itself.
-    const measured = readPiUsage(child.stdout);
+    // The child's stream is read for its own counters and the files it wrote, nothing else: the parent summary is
+    // built only from redcheck/check JSON, never from what the child said about itself.
+    const written = new Set<string>();
+    const measured = readPiUsage(child.stdout, written);
     child.stderr?.resume();
 
     opts.signal?.addEventListener("abort", onAbort, { once: true });
@@ -805,7 +813,7 @@ export function spawnPiChild(opts: SpawnPiOpts): Promise<SpawnPiResult> {
 
     // Resolved on exit, never on close alone: close waits for every holder of the pipes, which a grandchild can be.
     child.on("exit", (code) => {
-      finish({ code, timedOut, aborted, usage: measured });
+      finish({ code, timedOut, aborted, written, usage: measured });
     });
   });
 }
@@ -829,8 +837,9 @@ export function commitRequest(refused: string, paths: readonly string[]): string
   // would put an untracked secret beside the work into the instruction, and a blanket add into the commit.
   const named = paths.length === 0
     ? "Commit the tests this run wrote together with the source changes they pin, and nothing else."
-    : `Commit exactly these paths, and nothing else: ${paths.join(", ")}. Run \`git add -- ${paths.map(shellQuote).join(" ")}\` and then \`git commit -m "<why>"\`.`;
-  return `${COMMIT_LEAD} ${named} Never \`git add -A\` or \`git commit -a\`, and leave every other file untouched. ` +
+    : `Of these paths, commit only the ones that are part of this work: ${paths.join(", ")}. Run \`git add -- ${paths.map(shellQuote).join(" ")}\` and then \`git commit -m "<why>"\`, taking out of the command first: ` +
+      "a scratch file you created: move it out of the repository; a file you did not write: leave it where it is and tell the user.";
+  return `${COMMIT_LEAD} ${named} Never delete a file to clean the tree. Never \`git add -A\` or \`git commit -a\`, and leave every other file untouched. ` +
     `The loop judges commits: once committed, it runs \`tsp findings record\` and asks next. (${refused.replace(/\s+/g, " ").trim()})`;
 }
 
@@ -2335,7 +2344,8 @@ function statusRenameCopyDests(cwd: string): Set<string> {
  * - For `heldBefore` files the child changed or removed: saves the child-start bytes to a backup dir under the
  *   OS temp dir and reports the backup path (or "left as the child left it" if not captured).
  * - For `childOwn` files: restores via `probe.restore` (#701) only when `heldBefore` has no vanished file and
- *   the file is not a suspected rename/copy destination. Undo hints NEVER emit `rm`: for a provably absent-from-HEAD
+ *   the file is not a suspected rename/copy destination. With `written` given, one the child's write and edit tools
+ *   never named may be another process's work: it is left in place and named (#934). Undo hints NEVER emit `rm`: for a provably absent-from-HEAD
  *   file inside the worktree they emit `mkdir -p && mv --` into the run's backup dir. When the summary would
  *   exceed `MAX_SUMMARY_CHARS`, the full commands are written to `<backup>/undo.sh`.
  */
@@ -2348,14 +2358,17 @@ function cleanupRows(facts: CleanupFacts, max: number): string[] {
   const list = (items: readonly string[]): string => formatSummaryList(items, "none", max === Infinity ? Infinity : MAX_SUMMARY_FIELD_CHARS);
   const kept = (items: readonly string[]): string[] => (items.length === 0 ? [] : [`- not restored, left as the child left it: ${list(items)}`]);
   const commands = facts.undo.join(" ; ");
+  const movedAway = new Set(facts.moved.map(({ path }) => path)); // they are gone from the tree and have their own row
+  const restored = facts.restored.filter((path) => !movedAway.has(path));
   return [
-    ...(facts.restored.length === 0 ? [] : [`- restored from the before snapshot: ${list(facts.restored)}`]),
-    ...facts.saved.map(({ copy }) => `- not restored (child edited a file that already had your changes); your version is saved at: ${copy}`),
+    ...(restored.length === 0 ? [] : [`- restored from the before snapshot: ${list(restored)}`]),
+    ...facts.saved.map(({ copy }) => `- not restored (it already had your changes and changed again during the run); your version is saved at: ${copy}`),
     ...kept(facts.left),
     ...kept(facts.renamed),
     ...(facts.unrestored.length === 0 ? [] : [`- could not restore: ${list(facts.unrestored)}${facts.inline === true ? `; undo with: ${commands}` : ""}`]),
     ...(max === Infinity && facts.inline !== true && commands !== "" ? [`- undo commands: ${commands}`] : []),
     ...kept(facts.untouched),
+    ...(facts.foreign === undefined || facts.foreign.length === 0 ? [] : [`- not known to be this run's, left in place: ${list(facts.foreign)}`]),
     ...(facts.noBackup === undefined ? [] : [`- no backup dir: ${facts.noBackup}; files were left as the child left them`]),
   ];
 }
@@ -2367,11 +2380,15 @@ export function cleanUpChildTests(
   unverified: readonly string[],
   beforeContents?: ReadonlyMap<string, Buffer>,
   baseHeaderLength = 256,
+  written?: ReadonlySet<string>,
 ): CleanupResult {
-  const childOwn = unverified.filter((path) => before !== undefined && !before.has(path));
+  const cleanBefore = unverified.filter((path) => before !== undefined && !before.has(path));
+  const spelled = (path: string): string => canonicalSpelling(resolve(worktree, path));
+  const wrote = written === undefined ? undefined : new Set([...written].map(spelled));
+  const childOwn = cleanBefore.filter((path) => wrote === undefined || wrote.has(spelled(path)));
   const heldBefore = unverified.filter((path) => before === undefined || before.has(path));
   const backupDirRef: BackupDirRef = { dir: undefined };
-  const facts: CleanupFacts = { restored: [], saved: [], left: [], renamed: [], untouched: [], unrestored: [], undo: [], moved: [] };
+  const facts: CleanupFacts = { restored: [], saved: [], left: [], renamed: [], untouched: [], unrestored: [], undo: [], moved: [], foreign: cleanBefore.filter((path) => !childOwn.includes(path)) };
   const unbacked = facts.left;
   for (const path of heldBefore) {
     const saved = beforeContents?.get(path);
@@ -5232,7 +5249,7 @@ function registerOffer(pi: ExtensionAPI, opts: OfferOptions): ((ctx: ExtensionCo
       recordUnjudged(ctx, worktree, branch, contentKey, committedKey, kind, failReason, [...changedPaths, ...unverified], childResult.aborted);
       const baseHeaderLength = formatUnverifiedSummary(failReason, unverified).length;
       const cleanup = childResult.timedOut && !childResult.aborted
-        ? cleanUpChildTests(worktree, probe, testsBefore, unverified, testsBeforeContents, baseHeaderLength)
+        ? cleanUpChildTests(worktree, probe, testsBefore, unverified, testsBeforeContents, baseHeaderLength, childResult.written)
         : { lines: [], moved: [], facts: undefined };
       const structured = {
         moved: cleanup.moved,
