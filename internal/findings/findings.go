@@ -384,11 +384,12 @@ type judged struct {
 // suiteRun is one run of a suite: each test's outcome, whether the run could be judged at all, and the cause a run
 // that named no outcome was refused for.
 type suiteRun struct {
-	suite  string
-	tests  map[string]bool
-	failed bool
-	code   int
-	cause  string
+	suite    string
+	tests    map[string]bool
+	executed map[string]bool // a TAP run's outcomes without the skipped tests
+	failed   bool
+	code     int
+	cause    string
 }
 
 // runSuite runs one suite test by test.
@@ -411,7 +412,7 @@ func runSuite(top, suite string, timeout time.Duration) suiteRun {
 		failed = true
 		cause = fmt.Sprintf("the suite exited %d although every named test passed", code)
 	}
-	return suiteRun{suite: suite, tests: tests, failed: failed, code: code, cause: cause}
+	return suiteRun{suite: suite, tests: tests, executed: bench.TAPExecuted(out), failed: failed, code: code, cause: cause}
 }
 
 // allNamedTestsPassed reports a run whose report named outcomes and every one passed: a non-zero exit then
@@ -581,6 +582,9 @@ func (p *reviewPass) apply(f *Finding, file, fingerprint, suffix string) {
 	result := p.run(f.Suite)
 	previous := f.Status
 	passed, ran := result.tests[f.Test]
+	if !ran && file != "" && filepath.ToSlash(f.Test) == filepath.ToSlash(file) {
+		passed, ran = fileOutcome(p.top, file, result)
+	}
 	if file == "" && ran {
 		file, fingerprint, _ = relocate(p.top, *f, "")
 		if file != "" {
