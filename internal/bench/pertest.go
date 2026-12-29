@@ -929,13 +929,24 @@ func tapControl(letter byte) byte {
 // as failed only because its children failed (type 'suite' with failureType 'subtestsFailed' in the YAML block
 // under its line) is not an outcome of its own: its children are reported under it, so the line is dropped and
 // the children keep the full path. A suite that failed by itself (a hook, its own body) keeps its line, and so
-// does a test that failed because of its subtests (t.test): only the suite kind is dropped (#779).
+// does a test that failed because of its subtests (t.test): only the suite kind is dropped (#779). Outcomes that
+// share a name pass only when all of them pass.
 func parseTAP(out string) map[string]bool {
-	res := map[string]bool{}
+	res, _ := readTAP(out)
+	return res
+}
+
+// readTAP is parseTAP plus the names more than one node carries, such as test('api') in one file and
+// describe('api') in another: no one of them speaks for the subtests of another (#864).
+func readTAP(out string) (res map[string]bool, shared map[string]bool) {
+	type outcome struct {
+		name   string
+		passed bool
+	}
 	type frame struct {
 		indent int
-		name   string
-		owned  []string // the res keys this line filed: its own entry and the outcomes folded under it
+		nodes  []string  // the names of this line's node and of every node under it
+		filed  []outcome // the outcomes among them
 	}
 	var pending []frame // subtests seen deeper than the line being read, until their parent line closes them
 	lines := strings.Split(out, "\n")
@@ -948,35 +959,38 @@ func parseTAP(out string) map[string]bool {
 		typ, failureType := tapOutcomeType(lines, i, indent)
 		// Children are printed before their parent: name them once the parent line arrives. Every outcome
 		// already folded under a child keeps the full path, so a test two describes deep is named
-		// grandparent/parent/child and not parent/child. Only the keys the child's own line filed move: an
-		// unrelated test whose name merely shares the child's prefix (a top-level test named 'a/b' beside a
-		// nested test named 'a') stays where it belongs.
-		var children []frame
+		// grandparent/parent/child and not parent/child.
+		node := frame{indent: indent, nodes: []string{name}}
+		children := 0
 		for len(pending) > 0 && pending[len(pending)-1].indent > indent {
-			children = append(children, pending[len(pending)-1])
+			c := pending[len(pending)-1]
 			pending = pending[:len(pending)-1]
-		}
-		for _, c := range children {
-			for _, k := range c.owned {
-				if passed, held := res[k]; held {
-					res[name+"/"+k] = passed
-					delete(res, k)
-				}
+			children++
+			for _, n := range c.nodes {
+				node.nodes = append(node.nodes, name+"/"+n)
+			}
+			for _, o := range c.filed {
+				node.filed = append(node.filed, outcome{name + "/" + o.name, o.passed})
 			}
 		}
-		owned := []string{}
-		if ok || typ != "suite" || failureType != "subtestsFailed" || len(children) == 0 {
-			res[name] = ok
-			owned = append(owned, name)
+		if ok || typ != "suite" || failureType != "subtestsFailed" || children == 0 {
+			node.filed = append(node.filed, outcome{name, ok})
 		}
-		for _, c := range children {
-			for _, k := range c.owned {
-				owned = append(owned, name+"/"+k)
-			}
-		}
-		pending = append(pending, frame{indent, name, owned})
+		pending = append(pending, node)
 	}
-	return res
+	res, shared = map[string]bool{}, map[string]bool{}
+	seen := map[string]bool{}
+	for _, f := range pending {
+		for _, n := range f.nodes {
+			shared[n] = shared[n] || seen[n]
+			seen[n] = true
+		}
+		for _, o := range f.filed {
+			passed, held := res[o.name]
+			res[o.name] = o.passed && (passed || !held)
+		}
+	}
+	return res, shared
 }
 
 var tapSkipped = regexp.MustCompile(`(?m)^ *ok \d+ - .*? # SKIP.*\n`)

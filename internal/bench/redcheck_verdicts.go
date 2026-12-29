@@ -557,9 +557,11 @@ var (
 	jsChecks  = regexp.MustCompile(`assert|expect|throw|process\.exit`)
 	jsExports = regexp.MustCompile(`(?m)^\s*export\s|module\.exports|(^|[^.\w$])exports\.\w+\s*=`)
 	// jsFramework brings a test function in under any name; jsTopCall may register tests from elsewhere.
-	jsFramework    = regexp.MustCompile(`(?m)^\s*import\s+(?:[\w$]+|\*\s+as\s+[\w$]+|\{[^}]*\b(?:test|it|describe|suite|default)\b[^}]*\})[^'"\n]*from\s*['"](?:node:test|test|vitest|@jest/globals|bun:test)['"]|require\(['"](?:node:test|test)['"]\)`)
-	jsTopCall      = regexp.MustCompile(`(?m)^(?:await\s+)?[A-Za-z_$][\w$.]*\s*\(`)
-	jsLiteralTest  = regexp.MustCompile("(^|[^.\\w$])(it|test)\\s*\\(\\s*['\"`]")
+	jsFramework   = regexp.MustCompile(`(?m)^\s*import\s+(?:[\w$]+|\*\s+as\s+[\w$]+|\{[^}]*\b(?:test|it|describe|suite|default)\b[^}]*\})[^'"\n]*from\s*['"](?:node:test|test|vitest|@jest/globals|bun:test)['"]|require\(['"](?:node:test|test)['"]\)`)
+	jsTopCall     = regexp.MustCompile(`(?m)^(?:await\s+)?[A-Za-z_$][\w$.]*\s*\(`)
+	jsLiteralTest = regexp.MustCompile("(^|[^.\\w$])(it|test)\\s*\\(\\s*['\"`]")
+	// jsTopLoop is a loop the module runs as it loads.
+	jsTopLoop      = regexp.MustCompile(`(?m)^(?:for\b|while\b|[\w$.]*(?:\[[^\n]*\])?\.forEach\s*\()`)
 	nodeNamedRe    = regexp.MustCompile(`(^|/)(__tests__|test)/|[._-](test|spec)\.[cm]?[jt]sx?$|(^|/)(test|spec)[-.]`)
 	nodeTestNameRe = regexp.MustCompile(`[._-](test|spec)\.[cm]?[jt]sx?$`)
 	nodeSetupRe    = regexp.MustCompile(`^(setup|globals?|env|helpers?|utils?|fixtures?|mocks?|polyfills?)([._-][\w.-]*)?\.[cm]?[jt]sx?$`)
@@ -642,6 +644,12 @@ func (run fileRun) nodeReason(file string) string {
 	if helper && (!ran || passed) {
 		return helperFile
 	}
+	// A file the suite leaves out registers nothing, whatever names it would give its tests. One that exports and
+	// calls test only inside a function is what another file registers with.
+	registering := declares || jsFramework.Match(code)
+	if !ran && registering && suiteLeavesOut(run.root, run.suite, file) && (!jsExports.Match(code) || jsTopLoop.Match(code)) {
+		return notCollectedReason
+	}
 	// A file that registered tests is named by them, not by itself, so it has no entry of its own.
 	if ran && passed && !declares && (empty || jsExports.Match(code) || registers) {
 		return noTestsReason
@@ -662,6 +670,33 @@ func (run fileRun) nodeReason(file string) string {
 		}
 	}
 	return noOutcomeReason
+}
+
+// suiteLeavesOut reports whether the suite is `node --test` over named files or directories, none of them file. A
+// suite that names none collects by itself, and any other command says nothing about what it runs.
+func suiteLeavesOut(root, suite, file string) bool {
+	fields := strings.Fields(suite)
+	if len(fields) < 2 || fields[0] != "node" || !slices.Contains(fields, "--test") {
+		return false
+	}
+	named := false
+	for _, arg := range fields[1:] {
+		arg = path.Clean(strings.Trim(arg, `'"`))
+		if strings.HasPrefix(arg, "-") {
+			continue
+		}
+		info, err := os.Stat(filepath.Join(root, arg))
+		dir := err == nil && info.IsDir()
+		if !dir && !isNodeTestExt(path.Ext(arg)) {
+			continue
+		}
+		matched, _ := path.Match(arg, file)
+		if matched || sameFilePath(arg, file) || dir && (arg == "." || strings.HasPrefix(file, arg+"/")) || strings.Contains(arg, "**") {
+			return false
+		}
+		named = true
+	}
+	return named
 }
 
 // reported is what the report says of file; a report path belongs to the longest changed file it ends with.

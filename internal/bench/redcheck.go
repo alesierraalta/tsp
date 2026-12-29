@@ -258,7 +258,8 @@ func judgeReport(rep *RedCheckReport, root, head, suite, runner string, wrapper 
 		}
 		rep.Red, rep.PinsNothing = red, pins
 	} else {
-		rep.Red, rep.PinsNothing = judgeTests(before, after)
+		_, shared := readTAP(out)
+		rep.Red, rep.PinsNothing = judgeTestsWithShared(before, after, shared)
 	}
 	// Beside new code, a run with nothing red is that witness alone: the tests that pass are not held against it.
 	if hidden && len(rep.Red) == 0 {
@@ -598,8 +599,12 @@ func definedTestsIn(root, file string) map[string]bool {
 // judgeTests names the tests the change made red and the new tests that pin nothing, comparing the run at base
 // with the run that carries the change's tests.
 func judgeTests(before, after map[string]bool) (red, pins []string) {
+	return judgeTestsWithShared(before, after, nil)
+}
+
+func judgeTestsWithShared(before, after, shared map[string]bool) (red, pins []string) {
 	for name, passed := range after {
-		if newParentCovers(after, before, name) {
+		if !shared[parentTest(name)] && newParentCovers(after, before, name) {
 			continue
 		}
 		if hasOwnName(before, name) {
