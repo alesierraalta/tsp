@@ -233,24 +233,49 @@ func diffTree(top, from, to string) (map[string]CoverageEntry, error) {
 	return diffTreeWith(top, from, to, gitCov)
 }
 
-func lsTreeWith(top, ref, path string, runGit covGitFunc) (mode, oid string, err error) {
-	out, err := runGit(top, "ls-tree", "-z", ref, "--", path)
+type treeEntry struct {
+	mode string
+	oid  string
+}
+
+type treeCache map[string]map[string]treeEntry
+
+// lsTreeAllWith reads every blob, symlink, and gitlink entry in ref's tree in a single git call,
+// so checking hundreds of changed paths never spawns one git process per file (#961).
+func lsTreeAllWith(top, ref string, runGit covGitFunc) (map[string]treeEntry, error) {
+	out, err := runGit(top, "ls-tree", "-r", "-z", ref)
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
-	if out == "" {
-		return "", "", nil
+	entries := map[string]treeEntry{}
+	for raw := range strings.SplitSeq(out, "\x00") {
+		if raw == "" {
+			continue
+		}
+		header, path, ok := strings.Cut(raw, "\t")
+		if !ok {
+			return nil, fmt.Errorf("unexpected ls-tree output for %q", ref)
+		}
+		parts := strings.Fields(header)
+		if len(parts) < 3 {
+			return nil, fmt.Errorf("unexpected ls-tree header for %q", path)
+		}
+		entries[path] = treeEntry{mode: parts[0], oid: parts[2]}
 	}
-	entry := strings.TrimSuffix(out, "\x00")
-	header, _, ok := strings.Cut(entry, "\t")
+	return entries, nil
+}
+
+func (c treeCache) lookup(top, ref, path string, runGit covGitFunc) (mode, oid string, err error) {
+	tree, ok := c[ref]
 	if !ok {
-		return "", "", fmt.Errorf("unexpected ls-tree output for %q", path)
+		tree, err = lsTreeAllWith(top, ref, runGit)
+		if err != nil {
+			return "", "", err
+		}
+		c[ref] = tree
 	}
-	parts := strings.Fields(header)
-	if len(parts) < 3 {
-		return "", "", fmt.Errorf("unexpected ls-tree header for %q", path)
-	}
-	return parts[0], parts[2], nil
+	entry := tree[path]
+	return entry.mode, entry.oid, nil
 }
 
 func isRegularMode(mode string) bool { return mode == "100644" || mode == "100755" }
@@ -483,6 +508,7 @@ func uncoveredPathsForRefCtx(ctx context.Context, top, commitRef string, rec *Co
 	for p := range curDiff {
 		union[p] = struct{}{}
 	}
+	trees := treeCache{}
 	var uncovered []string
 	for _, p := range sortedEntryKeys(union) {
 		recEntry, inRec := rec.Entries[p]
@@ -492,7 +518,7 @@ func uncoveredPathsForRefCtx(ctx context.Context, top, commitRef string, rec *Co
 			continue
 		}
 		if !inCur {
-			mode, oid, err := lsTreeWith(top, commitRef, p, runGit)
+			mode, oid, err := trees.lookup(top, commitRef, p, runGit)
 			if err != nil {
 				return nil, err
 			}
