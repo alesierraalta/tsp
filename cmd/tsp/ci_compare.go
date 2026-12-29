@@ -69,11 +69,15 @@ func runCICompare(args []string) int {
 	if err != nil {
 		answer.Notes = append(answer.Notes, "the history could not be read, so nothing says whether the runs before stand for it: "+err.Error())
 	}
+	return writeCIComparison(answer, *asJSON)
+}
+
+func writeCIComparison(answer ci.Comparison, asJSON bool) int {
 	exit := 0
 	if answer.Verdict == ci.CannotTell {
 		exit = 1
 	}
-	if *asJSON {
+	if asJSON {
 		out, _ := json.MarshalIndent(answer, "", "  ")
 		if code := writeJSONDocument("ci compare", os.Stdout, out); code != 0 {
 			return code
@@ -145,53 +149,30 @@ func (h ciHistory) heads(workflow, word string) ([]ciRunHead, error) {
 	return list.Runs, nil
 }
 
+type ciAttempt struct {
+	run        int64
+	number     int
+	known      bool
+	status     string
+	conclusion string
+	seconds    float64
+	why        string
+}
+
 // attempts times every attempt of the runs. One that did not end well, or could not be read, is left out by name.
 func (h ciHistory) attempts(s *ciSide, heads []ciRunHead) {
-	type attempt struct {
-		run        int64
-		number     int
-		known      bool
-		status     string
-		conclusion string
-		seconds    float64
-		why        string
-	}
-	var all []attempt
+	var all []ciAttempt
 	for _, r := range heads {
 		last := max(1, r.Attempt)
 		for n := 1; n <= last; n++ {
-			a := attempt{run: r.ID, number: n}
+			a := ciAttempt{run: r.ID, number: n}
 			if n == last && r.Status != "" {
 				a.known, a.status, a.conclusion = true, r.Status, r.Conclusion
 			}
 			all = append(all, a)
 		}
 	}
-	ciEach(len(all), func(i int) {
-		a := &all[i]
-		if !a.known {
-			var head ciRunHead
-			if err := h.get(&head, fmt.Sprintf("runs/%d/attempts/%d", a.run, a.number)); err != nil {
-				a.why = "could not be read"
-				return
-			}
-			a.status, a.conclusion = head.Status, head.Conclusion
-		}
-		if a.status != "completed" {
-			a.why = "has not ended"
-			return
-		}
-		if a.conclusion != "success" {
-			a.why = "ended in " + a.conclusion
-			return
-		}
-		jobs, err := h.jobs(a.run, a.number)
-		if err != nil || len(jobs) == 0 {
-			a.why = "could not be read"
-			return
-		}
-		a.seconds = ci.Run{Jobs: jobs}.Total()
-	})
+	ciEach(len(all), func(i int) { h.timeAttempt(&all[i]) })
 	for _, a := range all {
 		if a.why != "" {
 			s.LeftOut = append(s.LeftOut, ci.Untimed{Run: a.run, Attempt: a.number, Why: a.why})
@@ -199,6 +180,31 @@ func (h ciHistory) attempts(s *ciSide, heads []ciRunHead) {
 		}
 		s.Runs = append(s.Runs, ci.Timed{Run: a.run, Attempt: a.number, Seconds: a.seconds})
 	}
+}
+
+func (h ciHistory) timeAttempt(a *ciAttempt) {
+	if !a.known {
+		var head ciRunHead
+		if err := h.get(&head, fmt.Sprintf("runs/%d/attempts/%d", a.run, a.number)); err != nil {
+			a.why = "could not be read"
+			return
+		}
+		a.status, a.conclusion = head.Status, head.Conclusion
+	}
+	if a.status != "completed" {
+		a.why = "has not ended"
+		return
+	}
+	if a.conclusion != "success" {
+		a.why = "ended in " + a.conclusion
+		return
+	}
+	jobs, err := h.jobs(a.run, a.number)
+	if err != nil || len(jobs) == 0 {
+		a.why = "could not be read"
+		return
+	}
+	a.seconds = ci.Run{Jobs: jobs}.Total()
 }
 
 // usual is the seconds of the successful runs created before the first run of either group.
