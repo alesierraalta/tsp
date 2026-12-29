@@ -1020,6 +1020,13 @@ func scopedGoSuite(root, suite string, files []string) string {
 	if !strings.HasPrefix(suite, "go test ") {
 		return suite
 	}
+	// A changed file with suite receiver methods runs through a runner function that may live in an
+	// unchanged file, so a -run filter built only from top-level Test functions would skip it (#972).
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") && len(readGoDecls(root, f).suiteMethods) > 0 {
+			return suite
+		}
+	}
 	names := goTestNames(root, files)
 	if len(names) == 0 {
 		return suite
