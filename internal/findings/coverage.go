@@ -241,10 +241,11 @@ type treeEntry struct {
 
 type treeCache map[string]map[string]treeEntry
 
-// lsTreeAllWith reads every blob, symlink, and gitlink entry in ref's tree in a single git call,
-// so checking hundreds of changed paths never spawns one git process per file (#961).
+// lsTreeAllWith reads every entry in ref's tree in a single git call, so checking hundreds of changed
+// paths never spawns one git process per file (#961). -t lists directories too: a path that is a
+// directory in ref must not read as absent, or it would match a deleted file (#978).
 func lsTreeAllWith(top, ref string, runGit covGitFunc) (map[string]treeEntry, error) {
-	out, err := runGit(top, "ls-tree", "-r", "-z", ref)
+	out, err := runGit(top, "ls-tree", "-r", "-t", "-z", ref)
 	if err != nil {
 		return nil, err
 	}
