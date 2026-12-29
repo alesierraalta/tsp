@@ -297,9 +297,9 @@ func choosePrimaryBase(refs []remoteTrackingRef, maximal []string) (string, stri
 	return primary, primaryRef
 }
 
-func entryMatchesAnyCommitWith(top, path, mode, oid string, commits []string, runGit covGitFunc) (bool, error) {
+func entryMatchesAnyCommitWith(top, path, mode, oid string, commits []string, trees treeCache, runGit covGitFunc) (bool, error) {
 	for _, commit := range commits {
-		commitMode, commitOID, err := lsTreeWith(top, commit, path, runGit)
+		commitMode, commitOID, err := trees.lookup(top, commit, path, runGit)
 		if err != nil {
 			return false, err
 		}
@@ -312,9 +312,10 @@ func entryMatchesAnyCommitWith(top, path, mode, oid string, commits []string, ru
 
 func filterNeededEntriesWith(top string, changed map[string]CoverageEntry, maximal []string, runGit covGitFunc) (map[string]CoverageEntry, error) {
 	needed := map[string]CoverageEntry{}
+	trees := treeCache{}
 	for path, entry := range changed {
 		if len(maximal) > 0 {
-			matches, err := entryMatchesAnyCommitWith(top, path, entry.HeadMode, entry.HeadOID, maximal, runGit)
+			matches, err := entryMatchesAnyCommitWith(top, path, entry.HeadMode, entry.HeadOID, maximal, trees, runGit)
 			if err != nil {
 				return nil, err
 			}
@@ -547,12 +548,12 @@ func remoteHoldsCommitWith(ctx context.Context, top, remote, commit string, held
 	return isHeld, nil
 }
 
-func dropPathsMatchingCommitWith(top, commit string, curDiff map[string]CoverageEntry, drop map[string]bool, runGit covGitFunc) error {
+func dropPathsMatchingCommitWith(top, commit string, curDiff map[string]CoverageEntry, drop map[string]bool, trees treeCache, runGit covGitFunc) error {
 	for path, final := range curDiff {
 		if drop[path] {
 			continue
 		}
-		commitMode, commitOID, err := lsTreeWith(top, commit, path, runGit)
+		commitMode, commitOID, err := trees.lookup(top, commit, path, runGit)
 		if err != nil {
 			return err
 		}
@@ -563,7 +564,7 @@ func dropPathsMatchingCommitWith(top, commit string, curDiff map[string]Coverage
 	return nil
 }
 
-func applyMergedParentWith(ctx context.Context, top, remote, parent string, curDiff map[string]CoverageEntry, drop, held map[string]bool, runGit covGitFunc) error {
+func applyMergedParentWith(ctx context.Context, top, remote, parent string, curDiff map[string]CoverageEntry, drop, held map[string]bool, trees treeCache, runGit covGitFunc) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -574,7 +575,7 @@ func applyMergedParentWith(ctx context.Context, top, remote, parent string, curD
 	if !isHeld {
 		return nil
 	}
-	return dropPathsMatchingCommitWith(top, parent, curDiff, drop, runGit)
+	return dropPathsMatchingCommitWith(top, parent, curDiff, drop, trees, runGit)
 }
 
 // mergedRemoteUnchangedPathsWith finds files whose final content at commitRef came unchanged from a
@@ -587,9 +588,10 @@ func mergedRemoteUnchangedPathsWith(ctx context.Context, top, commitRef, mergeBa
 	}
 	held := map[string]bool{}
 	drop := map[string]bool{}
+	trees := treeCache{}
 	for _, fields := range rows {
 		for _, parent := range fields[2:] {
-			if err := applyMergedParentWith(ctx, top, remote, parent, curDiff, drop, held, runGit); err != nil {
+			if err := applyMergedParentWith(ctx, top, remote, parent, curDiff, drop, held, trees, runGit); err != nil {
 				return nil, err
 			}
 		}

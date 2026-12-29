@@ -84,14 +84,20 @@ func filterCrossBranchCovered(top, currentBranch, commitRef string, curDiff map[
 	if len(other) == 0 {
 		return paths
 	}
+	trees := treeCache{}
+	var treeFailed bool
 	var remaining []string
 	for _, path := range paths {
 		mode, oid := "", ""
 		if e, ok := curDiff[path]; ok {
 			mode, oid = e.HeadMode, e.HeadOID
+		} else if treeFailed {
+			remaining = append(remaining, path)
+			continue
 		} else {
-			m, o, err := lsTreeWith(top, commitRef, path, runGit)
+			m, o, err := trees.lookup(top, commitRef, path, runGit)
 			if err != nil {
+				treeFailed = true
 				remaining = append(remaining, path)
 				continue
 			}
