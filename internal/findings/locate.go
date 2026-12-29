@@ -35,7 +35,7 @@ func locate(root, name string, files []string) (string, string, string) {
 			if i < 0 {
 				continue
 			}
-			test := strings.Split(name[i+1:], "/")[0]
+			parts := strings.Split(name[i+1:], "/")
 			pkg := name[:i]
 			dir := filepath.ToSlash(filepath.Dir(file))
 			if dir != "." && !strings.HasSuffix(pkg, "/"+dir) {
@@ -46,16 +46,19 @@ func locate(root, name string, files []string) (string, string, string) {
 			if e != nil {
 				continue
 			}
-			for _, decl := range tree.Decls {
-				f, ok := decl.(*ast.FuncDecl)
-				if !ok || f.Name.Name != test || f.Body == nil {
-					continue
+			var fn *ast.FuncDecl
+			if at, method := suiteMethod(root, filepath.Dir(file), parts); method != "" {
+				if at == filepath.Clean(file) {
+					fn = declNamed(tree, method, true)
 				}
-				body = source[fs.Position(f.Body.Pos()).Offset:fs.Position(f.Body.End()).Offset]
-				if f.Doc != nil {
-					promise = first(f.Doc.Text())
+			} else {
+				fn = declNamed(tree, parts[0], false)
+			}
+			if fn != nil && fn.Body != nil {
+				body = source[fs.Position(fn.Body.Pos()).Offset:fs.Position(fn.Body.End()).Offset]
+				if fn.Doc != nil {
+					promise = first(fn.Doc.Text())
 				}
-				break
 			}
 		case strings.HasSuffix(file, ".py"):
 			parts := strings.Split(name, "::")
@@ -79,6 +82,94 @@ func locate(root, name string, files []string) (string, string, string) {
 		}
 	}
 	return "", "", ""
+}
+
+// declNamed is the file's function of that name: a method when receiver is set, a plain function otherwise.
+func declNamed(tree *ast.File, name string, receiver bool) *ast.FuncDecl {
+	for _, decl := range tree.Decls {
+		if f, ok := decl.(*ast.FuncDecl); ok && f.Name.Name == name && (f.Recv != nil) == receiver {
+			return f
+		}
+	}
+	return nil
+}
+
+// suiteMethod finds the method a subtest name runs, and the file of its package that holds it (#864). The method
+// is the witness, not the function that runs the suite, unless that function writes the subtest out itself. Of two
+// suites with the method, the one whose type the function names is it; when that does not decide, neither is.
+func suiteMethod(root, dir string, parts []string) (file, method string) {
+	if len(parts) < 2 {
+		return "", ""
+	}
+	paths, _ := filepath.Glob(filepath.Join(root, dir, "*_test.go"))
+	var runner *ast.FuncDecl
+	var trees []*ast.File
+	var files []string
+	for _, path := range paths {
+		tree, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+		rel, relErr := filepath.Rel(root, path)
+		if err != nil || relErr != nil {
+			continue
+		}
+		trees, files = append(trees, tree), append(files, rel)
+		if f := declNamed(tree, parts[0], false); f != nil {
+			runner = f
+		}
+	}
+	if runner == nil || runner.Body == nil {
+		return "", ""
+	}
+	named := map[string]bool{}
+	ast.Inspect(runner.Body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.Ident:
+			named[n.Name] = true
+		case *ast.SelectorExpr:
+			named["."+n.Sel.Name] = true
+		case *ast.BasicLit:
+			named[n.Value] = true
+		}
+		return true
+	})
+	for _, part := range parts[1:] {
+		if named[strconv.Quote(part)] && !named["."+part] {
+			return "", ""
+		}
+		var all, typed []string
+		for i, tree := range trees {
+			for _, decl := range tree.Decls {
+				f, ok := decl.(*ast.FuncDecl)
+				if !ok || f.Recv == nil || f.Name.Name != part || !strings.HasPrefix(part, "Test") || f.Type.Results != nil {
+					continue
+				}
+				all = append(all, files[i])
+				if named[receiverType(f)] {
+					typed = append(typed, files[i])
+				}
+			}
+		}
+		if len(typed) == 1 {
+			return typed[0], part
+		}
+		if len(typed) == 0 && len(all) == 1 {
+			return all[0], part
+		}
+	}
+	return "", ""
+}
+
+func receiverType(f *ast.FuncDecl) string {
+	expr := f.Recv.List[0].Type
+	if star, ok := expr.(*ast.StarExpr); ok {
+		expr = star.X
+	}
+	if generic, ok := expr.(*ast.IndexExpr); ok {
+		expr = generic.X
+	}
+	if ident, ok := expr.(*ast.Ident); ok {
+		return ident.Name
+	}
+	return ""
 }
 
 // unwritten says what keeps a name a runner reported from having a body to pin, where its shape shows it.

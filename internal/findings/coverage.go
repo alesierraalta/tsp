@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -706,9 +707,27 @@ func uncoveredForRoundWith(ctx context.Context, top, commitRef string, last Roun
 	return uncoveredPathsForRefCtx(ctx, top, commitRef, last.Coverage, plan.curDiff, runGit)
 }
 
-func coveredRoundAnswer(ans *CoverageAnswer, last Round, baseRef string) (CoverageAnswer, int) {
+// unwitnessed says that no test backs a covered answer, which otherwise reads as one that does (#864).
+func unwitnessed(rounds []Round) string {
+	var ignored []string
+	for _, round := range rounds {
+		if round.Witnessed || len(round.New) > 0 {
+			return ""
+		}
+		ignored = append(ignored, round.LeftIgnored...)
+	}
+	note := "; no witness backs it: no test recorded in this loop fails without the change"
+	if len(ignored) > 0 {
+		slices.Sort(ignored)
+		note += "; ignored by git, so never a witness: " + quotePaths(slices.Compact(ignored))
+	}
+	return note
+}
+
+func coveredRoundAnswer(ans *CoverageAnswer, loop *Loop, baseRef string) (CoverageAnswer, int) {
+	last := loop.Rounds[len(loop.Rounds)-1]
 	ans.State, ans.Exit = CoverageCovered, ExitCovered
-	ans.Reason = fmt.Sprintf("round %d covers the current production diff against %s", last.N, baseRef)
+	ans.Reason = fmt.Sprintf("round %d covers the current production diff against %s", last.N, baseRef) + unwitnessed(loop.Rounds)
 	ans.Message = fmt.Sprintf("covered by round %d", last.N)
 	return *ans, ExitCovered
 }
@@ -774,7 +793,7 @@ func coverageForRefOptsCtx(ctx context.Context, dir, branch, commitRef, explicit
 	}
 	uncovered = filterCrossBranchCovered(top, r.Branch, commitRef, plan.curDiff, uncovered, runGit)
 	if len(uncovered) == 0 {
-		return coveredRoundAnswer(&ans, last, plan.baseRef)
+		return coveredRoundAnswer(&ans, r.Loop, plan.baseRef)
 	}
 	return notCoveredRoundAnswer(last, dir, &ans, uncovered)
 }

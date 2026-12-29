@@ -87,6 +87,10 @@ type Round struct {
 	// Uncollected names the changed inputs no recorded suite reached: the round judged around them.
 	Uncollected []string  `json:"uncollected,omitempty"`
 	At          time.Time `json:"recorded_at"`
+	// Witnessed says a record of this round recorded a witness, new or known. LeftIgnored names the changed tests
+	// git ignores, which are never one.
+	Witnessed   bool     `json:"witnessed,omitempty"`
+	LeftIgnored []string `json:"left_ignored,omitempty"`
 	// Coverage stores the git mode and object ids of production paths differing between the
 	// branch's merge-base and the recorded commit. Optional so older binaries ignore it and
 	// older registries without it answer unknown.

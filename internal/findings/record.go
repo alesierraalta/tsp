@@ -274,6 +274,10 @@ func (rr *recordRound) placeWitnesses() []placedRed {
 		}
 		placed = append(placed, placedRed{name, file, fingerprint, promise})
 	}
+	// A suite's runner fails because its method does: with the method placed, the runner needs no witness.
+	rr.unplaceable = slices.DeleteFunc(rr.unplaceable, func(name string) bool {
+		return slices.ContainsFunc(placed, func(sub placedRed) bool { return strings.HasPrefix(sub.name, name+"/") })
+	})
 	return placed
 }
 
@@ -338,6 +342,9 @@ func (rr *recordRound) closeRound() {
 		prevRounds = len(r.Loop.Rounds)
 	}
 	r.Loop = advance(r.Loop, rr.base, rr.start, rr.rep.Suite, rr.created, uncollectedLines(rr.rep.Uncollected))
+	last := &r.Loop.Rounds[len(r.Loop.Rounds)-1]
+	last.Witnessed = last.Witnessed || rr.out.Len() > 0
+	last.LeftIgnored = append(last.LeftIgnored, rr.rep.Ignored.Files...)
 	recordCoverage(rr.top, r.Branch, rr.start, rr.base, prevRounds, rr.since != "", r.Loop)
 }
 
