@@ -564,9 +564,11 @@ var (
 	jsChecks  = regexp.MustCompile(`assert|expect|throw|process\.exit`)
 	jsExports = regexp.MustCompile(`(?m)^\s*export\s|module\.exports|(^|[^.\w$])exports\.\w+\s*=`)
 	// jsFramework brings a test function in under any name; jsTopCall may register tests from elsewhere.
-	jsFramework   = regexp.MustCompile(`(?m)^\s*import\s+(?:[\w$]+|\*\s+as\s+[\w$]+|\{[^}]*\b(?:test|it|describe|suite|default)\b[^}]*\})[^'"\n]*from\s*['"](?:node:test|test|vitest|@jest/globals|bun:test)['"]|require\(['"](?:node:test|test)['"]\)`)
-	jsTopCall     = regexp.MustCompile(`(?m)^(?:await\s+)?[A-Za-z_$][\w$.]*\s*\(`)
-	jsLiteralTest = regexp.MustCompile("(^|[^.\\w$])(it|test)\\s*\\(\\s*['\"`]")
+	jsFramework = regexp.MustCompile(`(?m)^\s*import\s+(?:[\w$]+|\*\s+as\s+[\w$]+|\{[^}]*\b(?:test|it|describe|suite|default)\b[^}]*\})[^'"\n]*from\s*['"](?:node:test|test|vitest|@jest/globals|bun:test)['"]|require\(['"](?:node:test|test)['"]\)`)
+	jsTopCall   = regexp.MustCompile(`(?m)^(?:await\s+)?[A-Za-z_$][\w$.]*\s*\(`)
+	// jsLiteralTest matches a test title written whole as a string or interpolation-free template literal,
+	// never a template with ${...} or a concatenated expression whose runtime name will not appear verbatim (#975).
+	jsLiteralTest = regexp.MustCompile("(^|[^.\\w$])(it|test)\\s*\\(\\s*(?:'(?:\\\\.|[^'\\\\\\n])*'|\"(?:\\\\.|[^\"\\\\\\n])*\"|`(?:\\\\.|[^`\\\\$]|\\$[^{`])*`)\\s*[,)]")
 	// jsTopLoop is a loop the module runs as it loads.
 	jsTopLoop      = regexp.MustCompile(`(?m)^(?:for\b|while\b|[\w$.]*(?:\[[^\n]*\])?\.forEach\s*\()`)
 	nodeNamedRe    = regexp.MustCompile(`(^|/)(__tests__|test)/|[._-](test|spec)\.[cm]?[jt]sx?$|(^|/)(test|spec)[-.]`)
