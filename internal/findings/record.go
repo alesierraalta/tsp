@@ -198,6 +198,12 @@ func (rr *recordRound) reportUncollected() {
 	}
 	// A file the build leaves out is not one the caller narrowed away: it is named even so.
 	if rr.suite != "" {
+		// A package the caller's suite leaves out did not run, so its tests are named rather than taken as passed.
+		for _, file := range rr.unjudgedByRun {
+			if file.Reason == bench.UnnamedPackageReason {
+				fmt.Fprintf(&rr.diagnostics, "could not collect: %s (%s)\n", file.File, file.Reason)
+			}
+		}
 		for _, file := range bench.LeftOutByBuild(rr.top, rr.rep.TestFiles, rr.suite) {
 			if !slices.ContainsFunc(rr.rep.Uncollected, func(u bench.Uncollected) bool { return u.File == file.File }) {
 				fmt.Fprintf(&rr.diagnostics, "could not collect: %s (%s)\n", file.File, file.Reason)

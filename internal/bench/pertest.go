@@ -409,21 +409,7 @@ func withTestPackages(argv, testFiles []string) []string {
 	if goFileListMode(argv) {
 		return argv
 	}
-	var patterns []string
-	at := 2
-	for i := 2; i < len(argv); i++ {
-		if argv[i] == "-args" || argv[i] == "--args" {
-			break // everything after -args belongs to the test binary
-		}
-		if strings.HasPrefix(argv[i], "-") {
-			if goValueFlags[goFlagName(argv[i])] {
-				i++
-			}
-			continue
-		}
-		patterns = append(patterns, argv[i])
-		at = i + 1
-	}
+	patterns, at := goSuitePatterns(argv)
 	implicit := len(patterns) == 0
 	if implicit {
 		patterns = []string{"."}
@@ -451,6 +437,43 @@ func withTestPackages(argv, testFiles []string) []string {
 	}
 	out := append(append([]string{}, argv[:at]...), extra...)
 	return append(out, argv[at:]...)
+}
+
+// goSuitePatterns names the packages a go test argv lists and where the last of them ends.
+func goSuitePatterns(argv []string) ([]string, int) {
+	var patterns []string
+	at := 2
+	for i := 2; i < len(argv); i++ {
+		if argv[i] == "-args" || argv[i] == "--args" {
+			break // everything after -args belongs to the test binary
+		}
+		if strings.HasPrefix(argv[i], "-") {
+			if goValueFlags[goFlagName(argv[i])] {
+				i++
+			}
+			continue
+		}
+		patterns = append(patterns, argv[i])
+		at = i + 1
+	}
+	return patterns, at
+}
+
+// goUnnamedPackage reports whether a go test suite's relative patterns leave dir out. Import paths and file lists
+// are not judged: nothing here resolves them.
+func goUnnamedPackage(suite, dir string) bool {
+	argv, _, err := perTestCommand(suite)
+	if err != nil || len(argv) < 2 || argv[0] != "go" || argv[1] != "test" || goFileListMode(argv) {
+		return false
+	}
+	patterns, _ := goSuitePatterns(argv)
+	if len(patterns) == 0 {
+		patterns = []string{"."}
+	}
+	if slices.ContainsFunc(patterns, func(p string) bool { return !strings.HasPrefix(p, ".") }) {
+		return false
+	}
+	return !goPatternsCover(patterns, dir)
 }
 
 // goFileListMode reports whether a go test argv names .go files instead of package patterns.

@@ -46,6 +46,10 @@ func setAsideUnbuildable(head, root string, stageFiles, testFiles []string, suit
 	}
 
 	removed := map[string]string{}
+	widen := testFiles
+	if !inferred {
+		widen = withoutGoTests(testFiles)
+	}
 	runWithout := func(fixture, ws string, files []string) (map[string]bool, string, error) {
 		dir, err := stage(fixture, "", ws, files)
 		if err != nil {
@@ -57,7 +61,7 @@ func setAsideUnbuildable(head, root string, stageFiles, testFiles []string, suit
 				return nil, "", err
 			}
 		}
-		outcomes, _, text, err := perTestWithRunnerMode(dir, run, runner, timeout, inferred, testFiles...)
+		outcomes, _, text, err := perTestWithRunnerMode(dir, run, runner, timeout, inferred, widen...)
 		return outcomes, text, shadowedTreeCause(err, "base")
 	}
 	var rebuilt map[string]bool

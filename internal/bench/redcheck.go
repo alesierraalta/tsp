@@ -192,6 +192,16 @@ func judgeFiles(rep RedCheckReport, head, root string, files, testFiles []string
 				return rep, before, after, out, nil
 			}
 		}
+		// A new-code witness answers for its own packages; those the suite leaves out are still named.
+		if cause == nil {
+			run := fileRun{root: root, suite: suite, out: out, files: testFiles}
+			unjudged, _, _ := run.settle(rep.Uncollected, rep.NewCode)
+			for _, u := range unjudged {
+				if u.Reason == UnnamedPackageReason {
+					rep.Uncollected = append(rep.Uncollected, u)
+				}
+			}
+		}
 		return rep, before, after, out, suiteCause(cause, false, suite, out)
 	}
 	if err = judgeReport(&rep, root, head, suite, runner, declaredWrapper(suite, runner), runTests, before, after, out, timeout); err != nil {
@@ -355,12 +365,21 @@ func runSuites(head, root string, stage, testFiles []string, suite, runner strin
 	if err != nil {
 		return nil, nil, out, nil, shadowedTreeCause(err, "base")
 	}
-	after, _, out, err = testsOnWithRunnerStage(head, "", root, stage, testFiles, run, runner, timeout, inferred)
+	// The Go tests widen only a suite tsp built: a caller's own runs the packages it names, on both sides (#971).
+	widen := testFiles
+	if !inferred {
+		widen = withoutGoTests(testFiles)
+	}
+	after, _, out, err = testsOnWithRunnerStage(head, "", root, stage, widen, run, runner, timeout, inferred)
 	if err != nil {
 		return nil, nil, out, nil, shadowedTreeCause(err, "base")
 	}
 	after, out, aside, err = setAsideUnbuildable(head, root, stage, testFiles, suite, run, runner, timeout, inferred, before, after, out)
 	return before, after, out, aside, err
+}
+
+func withoutGoTests(files []string) []string {
+	return slices.DeleteFunc(slices.Clone(files), func(f string) bool { return strings.HasSuffix(f, "_test.go") })
 }
 
 // shadowedTreeCause turns a run refused because the tree shadows the runner into the unjudgeable cause that
@@ -726,7 +745,8 @@ func newCodeWitness(root, suite, runner string, files []string, timeout time.Dur
 		// Python imports are classified by definition in the working tree, not by a Go package name.
 		return nil, nil
 	}
-	own, _, _, err := perTestWithRunner(root, suite, runner, timeout, files...)
+	// An inferred Go suite already names its packages, so dropping the Go tests widens neither kind (#971).
+	own, _, _, err := perTestWithRunner(root, suite, runner, timeout, withoutGoTests(files)...)
 	if errors.Is(err, errSuiteTimedOut) {
 		return nil, err
 	}
