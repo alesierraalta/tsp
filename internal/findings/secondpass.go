@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/alesierraalta/tsp/internal/gate"
@@ -14,6 +15,68 @@ import (
 
 // maxUnnamedSources bounds the second pass's list: naming 12 files lost the gain that naming 40 measured.
 const maxUnnamedSources = 40
+
+// Large-change thresholds for enabling the second pass automatically when the operator has not set
+// `second-pass` explicitly: reading 4 measured 480-700-line multi-file changes (30 -> 50 of 72,
+// p < 0.001), whereas reading 2 showed small single-defect changes gain nothing at +40% cost.
+const (
+	largeChangeMinLines = 300
+	largeChangeMinFiles = 2
+)
+
+// isLargeChange reports whether the branch's production diff is large enough to trigger the
+// automatic second pass and still has at least one changed production file not named by a finding.
+func isLargeChange(top, snap string, records []Finding) bool {
+	run := func(dir string, args ...string) (string, error) { return gitIn(dir, nil, args...) }
+	base, e := resolveBaseWith(top, "", run)
+	if e != nil {
+		return false
+	}
+	mergeBase, e := mergeBaseOfWith(top, base, "HEAD", run)
+	if e != nil {
+		return false
+	}
+	out, e := gitIn(top, nil, "-c", "core.quotepath=false", "diff", "--numstat", "--no-renames", "-z", mergeBase, snap)
+	if e != nil {
+		return false
+	}
+	var prodFiles []string
+	var prodLines int
+	for entry := range strings.SplitSeq(out, "\x00") {
+		if entry == "" {
+			continue
+		}
+		parts := strings.SplitN(entry, "\t", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		path := filepath.ToSlash(strings.TrimSpace(parts[2]))
+		if !gate.IsProductionSource(path) {
+			continue
+		}
+		prodFiles = append(prodFiles, path)
+		if parts[0] != "-" {
+			if n, err := strconv.Atoi(parts[0]); err == nil {
+				prodLines += n
+			}
+		}
+		if parts[1] != "-" {
+			if n, err := strconv.Atoi(parts[1]); err == nil {
+				prodLines += n
+			}
+		}
+	}
+	if len(prodFiles) < largeChangeMinFiles || prodLines < largeChangeMinLines {
+		return false
+	}
+	rows := findingRows(top, records)
+	for _, f := range prodFiles {
+		if _, err := os.Stat(filepath.Join(top, filepath.FromSlash(f))); err == nil && !namesPath(rows, f) {
+			return true
+		}
+	}
+	return false
+}
 
 // unnamedSources is the part of the second-pass message that names the production sources no recorded finding names,
 // largest first: those the branch changes, or every one in the repository when the branch changes none. In large code

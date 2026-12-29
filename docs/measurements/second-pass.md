@@ -2,8 +2,10 @@
 
 Answer: the second pass finds more defects, but only where a change hides several. With one defect
 it changes nothing measurable and still costs about 40% more. On changes inside a large project, it
-caught 50 of 72 defects against 30 with one pass, at 1.8 times the cost (reading 4). It stays off by
-default and is recommended for large changes (`tsp feature enable second-pass`).
+caught 50 of 72 defects against 30 with one pass, at 1.8 times the cost (reading 4). By default it
+now turns on automatically only for large changes (at least 300 changed production lines across at
+least 2 production files with unnamed files left); `tsp feature enable second-pass` forces it on
+every change, and `tsp feature disable second-pass` turns it off even on large changes.
 
 ## Setup
 
@@ -137,5 +139,8 @@ Limits: one model, 2 runs, cases written by one model, and every change adds 480
 
 ## Decision
 
-Keep `second-pass` off by default. It is recommended for large changes: turn it on with
-`tsp feature enable second-pass`.
+When `second-pass` is unset (the default), the loop enables it automatically only for large changes
+(at least 300 changed production lines across at least 2 production files while unnamed changed files
+remain), avoiding the +40% cost on small changes where reading 2 found no gain. Run
+`tsp feature enable second-pass` to always run it, or `tsp feature disable second-pass` to turn it
+off even on large changes.

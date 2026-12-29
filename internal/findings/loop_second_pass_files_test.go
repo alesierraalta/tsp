@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alesierraalta/tsp/internal/feature"
 	"github.com/alesierraalta/tsp/internal/findings"
 )
 
@@ -93,5 +94,88 @@ func TestSecondPassAddsNoListWhenEveryFileHasAFinding(t *testing.T) {
 	wantFiles(t, files)
 	if strings.Contains(message, "No finding names") || strings.Contains(message, "copy the sentence") {
 		t.Fatalf("the message introduces an empty list:\n%s", message)
+	}
+}
+
+func bigGoFile(pkg, prefix string, lines int) string {
+	var b strings.Builder
+	b.WriteString("package " + pkg + "\n\n")
+	for i := range lines {
+		fmt.Fprintf(&b, "func %s%d() int { return %d }\n", prefix, i, i)
+	}
+	return b.String()
+}
+
+func TestSecondPassAutoTriggersOnLargeChangeWhenUnset(t *testing.T) {
+	d := repo(t)
+	command(t, d, "git", "branch", "main")
+	put(t, d, "part_a.go", bigGoFile("sample", "a", 160))
+	put(t, d, "part_b.go", bigGoFile("sample", "b", 160))
+	put(t, d, "value_test.go", redTest)
+	record(t, d)
+
+	files, _ := secondPassFiles(t, d)
+	wantFiles(t, files, "part_a.go", "part_b.go")
+}
+
+func TestSecondPassStaysOffOnSmallChangeWhenUnset(t *testing.T) {
+	d := repo(t)
+	command(t, d, "git", "branch", "main")
+	put(t, d, "part_a.go", bigGoFile("sample", "a", 20))
+	put(t, d, "part_b.go", bigGoFile("sample", "b", 20))
+	put(t, d, "value_test.go", redTest)
+	record(t, d)
+
+	a := next(t, d, 1)
+	if a.Next != findings.NextFix {
+		t.Fatalf("answer = %+v, want fix (no automatic second pass on small change)", a)
+	}
+}
+
+func TestSecondPassStaysOffOnLargeSingleFileChangeWhenUnset(t *testing.T) {
+	d := repo(t)
+	command(t, d, "git", "branch", "main")
+	put(t, d, "only_one.go", bigGoFile("sample", "a", 320))
+	put(t, d, "value_test.go", redTest)
+	record(t, d)
+
+	a := next(t, d, 1)
+	if a.Next != findings.NextFix {
+		t.Fatalf("answer = %+v, want fix (single-file large change stays in round 1)", a)
+	}
+}
+
+func TestSecondPassExplicitDisableSuppressesLargeChange(t *testing.T) {
+	d := repo(t)
+	if _, err := feature.Set(feature.SecondPassID, false); err != nil {
+		t.Fatalf("disable second-pass: %v", err)
+	}
+	command(t, d, "git", "branch", "main")
+	put(t, d, "part_a.go", bigGoFile("sample", "a", 160))
+	put(t, d, "part_b.go", bigGoFile("sample", "b", 160))
+	put(t, d, "value_test.go", redTest)
+	record(t, d)
+
+	a := next(t, d, 1)
+	if a.Next != findings.NextFix {
+		t.Fatalf("answer = %+v, want fix when user explicitly disabled second-pass", a)
+	}
+}
+
+func TestSecondPassAutoSkipsLargeChangeWhenAllChangedFilesHaveFindings(t *testing.T) {
+	d := repo(t)
+	command(t, d, "git", "branch", "main")
+	put(t, d, "part_a.go", bigGoFile("sample", "a", 160))
+	put(t, d, "part_b.go", bigGoFile("sample", "b", 160))
+	planAll := "# Plan\n\n## Findings\n\n| Id | Finding (path:line, one line) | Severity | Data safe? | Evidence id | Pinning test (suite path :: test name) | Status |\n" +
+		"| --- | --- | --- | --- | --- | --- | --- |\n" +
+		"| F1 | part_a.go:3 and part_b.go:3 | high | yes | - | value_test.go :: TestPromise | open |\n"
+	put(t, d, "docs/testing/test-plan.md", planAll)
+	put(t, d, "value_test.go", redTest)
+	record(t, d)
+
+	a := next(t, d, 1)
+	if a.Next != findings.NextFix {
+		t.Fatalf("answer = %+v, want fix when every changed file already has a finding", a)
 	}
 }
