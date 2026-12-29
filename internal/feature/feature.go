@@ -65,13 +65,15 @@ var declarations = []Feature{
 		Default: false,
 	},
 	{
-		// Opt-in: a second pass over unchanged code caught more defects in the bench reading (229 -> 263 of 321),
-		// but also increased agent time, cost and red-on-fixed tests, so it stays off until a product-arm reading decides.
+		// By default the second pass runs automatically only on large changes (>=300 changed production lines
+		// across >=2 production files with unnamed files left): reading 4 caught 50 vs 30 of 72 defects
+		// (p < 0.001, cost x1.8), while reading 2 showed small changes gain nothing at +40% cost.
+		// Explicit enable runs it on every change; explicit disable turns it off even on large changes.
 		ID:      SecondPassID,
 		Title:   "Second pass",
 		Prompt:  "¿Quieres que el bucle haga una segunda pasada sobre el código sin cambiar antes de pedir arreglos?",
-		Help:    "After round 1, runs one more pass over unchanged code (listing round 1's witnesses and the source files no finding names) before asking for any fix; finds more in large changes, costs about twice as much and leaves more tests to discard.",
-		Preview: "On, tsp findings next answers tsp once after round 1 — before any fix and also when round 1 found nothing — listing the recorded witnesses and asking for defects they do not cover. It happens at most once per loop, counts as a round, respects MaxRounds, and is skipped if production source already changed. Off, the loop keeps today's behaviour.",
+		Help:    "By default, runs automatically only on large changes (at least 300 changed production lines across 2+ files with unnamed files left). Enable to run on every change; disable to turn it off even on large changes.",
+		Preview: "Unset (default): turns on automatically after round 1 only for large changes (>=300 changed production lines across >=2 files while unnamed changed files remain). Enabled: runs after round 1 on every change. Disabled: never runs, even on large changes.",
 		Default: false,
 	},
 	{
@@ -108,22 +110,34 @@ func Enabled(id string) (bool, error) {
 // EnabledReadOnly answers the persisted toggle without resolving the state root by migration. A
 // caller that must not move or create anything reads through here.
 func EnabledReadOnly(id string) (bool, error) {
-	return enabled(id, state.LoadReadOnly)
+	v, _, err := explicit(id, state.LoadReadOnly)
+	return v, err
+}
+
+// ExplicitReadOnly answers the effective toggle and whether the operator persisted an explicit entry
+// in state.json (distinguishing an unset default from an explicit disable).
+func ExplicitReadOnly(id string) (bool, bool, error) {
+	return explicit(id, state.LoadReadOnly)
 }
 
 func enabled(id string, load func() (*state.State, error)) (bool, error) {
+	v, _, err := explicit(id, load)
+	return v, err
+}
+
+func explicit(id string, load func() (*state.State, error)) (bool, bool, error) {
 	declaration, ok := Get(id)
 	if !ok {
-		return false, unknownFeature(id)
+		return false, false, unknownFeature(id)
 	}
 	current, err := load()
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if saved, ok := current.Features[id]; ok {
-		return saved.Enabled, nil
+		return saved.Enabled, true, nil
 	}
-	return declaration.Default, nil
+	return declaration.Default, false, nil
 }
 
 // Set persists a toggle and reports the timestamp written.

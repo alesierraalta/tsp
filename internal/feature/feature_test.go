@@ -133,6 +133,29 @@ func TestSecondPassIsOffWithoutAnEntryAndRoundTrips(t *testing.T) {
 	}
 }
 
+func TestExplicitReadOnlyDistinguishesUnsetFromExplicitFalse(t *testing.T) {
+	t.Setenv("TSP_HOME", t.TempDir())
+
+	enabled, explicit, err := ExplicitReadOnly(SecondPassID)
+	if err != nil || enabled || explicit {
+		t.Fatalf("unset: got (%v, %v, %v), want (false, false, nil)", enabled, explicit, err)
+	}
+	if _, err := Set(SecondPassID, false); err != nil {
+		t.Fatalf("Set false: %v", err)
+	}
+	enabled, explicit, err = ExplicitReadOnly(SecondPassID)
+	if err != nil || enabled || !explicit {
+		t.Fatalf("explicit false: got (%v, %v, %v), want (false, true, nil)", enabled, explicit, err)
+	}
+	if _, err := Set(SecondPassID, true); err != nil {
+		t.Fatalf("Set true: %v", err)
+	}
+	enabled, explicit, err = ExplicitReadOnly(SecondPassID)
+	if err != nil || !enabled || !explicit {
+		t.Fatalf("explicit true: got (%v, %v, %v), want (true, true, nil)", enabled, explicit, err)
+	}
+}
+
 func TestHeadlessLoopIsOffWithoutAnEntryAndRoundTrips(t *testing.T) {
 	t.Setenv("TPP_HOME", t.TempDir())
 

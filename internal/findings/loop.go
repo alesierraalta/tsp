@@ -410,7 +410,13 @@ func Next(dir string, timeout time.Duration) (Answer, int) {
 	changed = remoteHeldOwedPathsWith(context.Background(), top, r.Branch, snap, changed, gitCov)
 	// A round is open at the commit its record judged: until a new commit lands there is nothing new to attack.
 	keep := r.Loop.Pending != "" && r.Loop.Pending == snap
-	secondPass, _ := feature.EnabledReadOnly(feature.SecondPassID)
+	secondPass, explicitSecondPass, _ := feature.ExplicitReadOnly(feature.SecondPassID)
+	secondPassFor := func(records []Finding) bool {
+		if explicitSecondPass {
+			return secondPass
+		}
+		return isLargeChange(top, snap, records)
+	}
 	var a Answer
 	var notes []string
 	if n := len(r.Loop.Rounds); n > 0 {
@@ -450,7 +456,7 @@ func Next(dir string, timeout time.Duration) (Answer, int) {
 			}
 		}
 		notes = append(notes, settleNotes...)
-		a = decide(latest, items, notes, snap, changed, keep, secondPass, nil, diffGit, top)
+		a = decide(latest, items, notes, snap, changed, keep, secondPassFor(latest.Findings), nil, diffGit, top)
 		conclude(latest.Loop, &a, j)
 		settled, _ = json.Marshal(latest.Loop)
 		return nil
@@ -469,7 +475,7 @@ func Next(dir string, timeout time.Duration) (Answer, int) {
 			if e := unchanged(top, snap); e != nil {
 				return e
 			}
-			a = decide(latest, g.items, append(notes, g.notes...), snap, changed, keep, secondPass, &g, diffGit, top)
+			a = decide(latest, g.items, append(notes, g.notes...), snap, changed, keep, secondPassFor(latest.Findings), &g, diffGit, top)
 			conclude(latest.Loop, &a, j)
 			return nil
 		})
