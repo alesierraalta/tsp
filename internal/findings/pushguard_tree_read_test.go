@@ -140,3 +140,41 @@ func TestPushGuardReadsEachCommitTreeOnceRegardlessOfFileCount(t *testing.T) {
 		t.Fatalf("PushGuard allowed an uncovered edit after optimization: msg=%q", msg)
 	}
 }
+
+// commitSorting commits everything and rewords the commit until its id sorts in the asked half. The guard
+// compares with the published commit whose id sorts first, so a test that leaves it to chance is flaky.
+func commitSorting(t *testing.T, dir, msg string, first bool) {
+	t.Helper()
+	covCommitAll(t, dir, msg)
+	for i := range 200 {
+		if id := command(t, dir, "git", "rev-parse", "HEAD"); (id[0] < '8') == first {
+			return
+		}
+		command(t, dir, "git", "commit", "-q", "--amend", "-m", fmt.Sprintf("%s %d", msg, i))
+	}
+	t.Fatal("no commit id sorted in the asked half")
+}
+
+func TestPushGuardDoesNotTakeADirectoryForADeletedFile(t *testing.T) {
+	dir, _ := newRemoteRepo(t, map[string]string{"a.go": newBranchA1, "old.go": newBranchB1})
+	command(t, dir, "git", "checkout", "-q", "-b", "dev", "main")
+	if err := os.Remove(filepath.Join(dir, "old.go")); err != nil {
+		t.Fatal(err)
+	}
+	put(t, dir, "old.go/inner.go", newBranchB1)
+	commitSorting(t, dir, "dev makes old.go a directory", false)
+	command(t, dir, "git", "push", "-q", "-u", "origin", "dev")
+	command(t, dir, "git", "checkout", "-q", "main")
+	put(t, dir, "a.go", newBranchA2)
+	commitSorting(t, dir, "main changes a", true)
+	command(t, dir, "git", "push", "-q", "origin", "main")
+	command(t, dir, "git", "checkout", "-q", "-b", "release", "dev")
+	command(t, dir, "git", "merge", "-q", "--no-edit", "main")
+	command(t, dir, "git", "rm", "-q", "-r", "old.go")
+	covCommitAll(t, dir, "release drops old.go")
+
+	out, code := findings.PushGuard([]string{"-C", dir, "push", "origin", "release"})
+	if code != findings.ExitPushBlock || !strings.Contains(out, "old.go") {
+		t.Fatalf("push that deletes old.go = (%q, %d), want a block naming it", out, code)
+	}
+}
