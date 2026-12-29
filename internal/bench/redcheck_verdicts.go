@@ -25,6 +25,10 @@ const (
 	ignoredReason      = "ignored by git: no round records it, so it is not covered"
 	excludedReason     = "excluded by build constraints"
 	notCollectedReason = "the runner did not collect this file"
+
+	// UnnamedPackageReason marks a changed Go test whose package the suite does not list.
+	UnnamedPackageReason = noOutcomeReason + ": --suite does not name its package"
+
 	cargoSkippedReason = "cargo ran no test from this file"
 	cargoNotRunReason  = "cargo did not run this file: an earlier test binary failed (--no-fail-fast runs them all)"
 	cargoLeftOutReason = "cargo did not run this file: the suite leaves it out"
@@ -209,7 +213,7 @@ func (run fileRun) settle(named []Uncollected, newCode []string) (unjudged []Unc
 			}
 			unjudged = append(unjudged, Uncollected{File: file, Reason: cause.reason})
 		} else if reason != "" {
-			outOfScope := strings.HasPrefix(reason, noOutcomeReason) || strings.HasPrefix(reason, excludedReason) || reason == notCollectedReason || reason == cargoSkippedReason || reason == cargoLeftOutReason
+			outOfScope := strings.HasPrefix(reason, noOutcomeReason) || strings.HasPrefix(reason, excludedReason) || reason == notCollectedReason || reason == UnnamedPackageReason || reason == cargoSkippedReason || reason == cargoLeftOutReason
 			unjudged = append(unjudged, Uncollected{File: file, Reason: reason, OutOfScope: outOfScope})
 		}
 	}
@@ -396,6 +400,9 @@ func (run fileRun) goReason(file string) string {
 		return noTestsReason
 	default:
 		return helperFile
+	}
+	if goUnnamedPackage(run.suite, path.Dir(filepath.ToSlash(file))) {
+		return UnnamedPackageReason
 	}
 	// A package that reported a test built, so a compiler line in the output is about another one.
 	if line, failed := goBuildFailure(run.out); failed && !ran(func(string) bool { return true }) {

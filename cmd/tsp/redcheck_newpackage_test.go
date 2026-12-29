@@ -50,8 +50,8 @@ func TestRedcheckJudgesTheOtherPackagesBesideNewCode(t *testing.T) {
 	}{
 		{"new package", []func(verdictRepo){newX}, "", []any{"x"}},
 		{"new module", []func(verdictRepo){nestedX}, "", []any{"x"}},
-		{"suite limited to a", []func(verdictRepo){newX}, scopedToA, []any{"x"}},
-		{"suite limited to a, new module", []func(verdictRepo){nestedX}, scopedToA, []any{"x"}},
+		{"suite limited to a", []func(verdictRepo){newX}, scopedToA, []any{}},
+		{"suite limited to a, new module", []func(verdictRepo){nestedX}, scopedToA, []any{}},
 		{"symbol added to an old package", []func(verdictRepo){addedSymbol}, "", []any{"b"}},
 		{"broken package beside new code", []func(verdictRepo){addedSymbol, brokenBoth}, "go test ./...", []any{"b"}},
 		{"suite leaves out a broken package", []func(verdictRepo){brokenBoth}, scopedToA, []any{}},
