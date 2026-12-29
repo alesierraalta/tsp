@@ -91,13 +91,15 @@ func TestPushGuardReadsEachCommitTreeOnceRegardlessOfFileCount(t *testing.T) {
 	command(t, d, "git", "push", "-q", "origin", "HEAD:shared-base")
 	command(t, d, "git", "fetch", "-q", "origin")
 
-	// Advance origin/main with a newer commit and set origin/HEAD -> origin/main so origin/main is
-	// always selected as the primary boundary, forcing curDiff to contain all 40 pkg/f*.go files
-	// while origin/shared-base already holds them.
+	// Advance origin/main with 40 distinct production files of its own so whichever of origin/main or
+	// origin/shared-base sorts first by SHA as the primary boundary, curDiff always holds >= 40 files
+	// from the other remote tip — making the >= 40 per-file ls-tree calls 100% deterministic.
 	command(t, d, "git", "checkout", "-q", "main")
-	put(t, d, "unrelated.go", "package sample\nfunc Unrelated() int { return 1 }\n")
-	command(t, d, "git", "add", "unrelated.go")
-	commandEnv(t, d, []string{"GIT_AUTHOR_DATE=2025-01-02T00:00:00Z", "GIT_COMMITTER_DATE=2025-01-02T00:00:00Z"}, "git", "commit", "-qm", "advance main")
+	for i := range 40 {
+		put(t, d, fmt.Sprintf("other/m%02d.go", i), fmt.Sprintf("package other\nfunc M%02d() int { return %d }\n", i, i))
+	}
+	command(t, d, "git", "add", "other")
+	commandEnv(t, d, []string{"GIT_AUTHOR_DATE=2025-01-02T00:00:00Z", "GIT_COMMITTER_DATE=2025-01-02T00:00:00Z"}, "git", "commit", "-qm", "advance main with 40 files")
 	command(t, d, "git", "push", "-q", "origin", "HEAD:main")
 	command(t, bare, "git", "symbolic-ref", "HEAD", "refs/heads/main")
 	command(t, d, "git", "fetch", "-q", "origin")
