@@ -308,8 +308,9 @@ func runCaptureDetail(dir string, argv []string, timeout time.Duration) (code in
 	cmd.Dir = dir
 	// benchGitEnv, not the inherited environment: a suite is run against the tree it is given, so a GIT_DIR a
 	// pre-commit hook exported must not make its git — or a wrapper's `git rev-parse` — answer about the operator's
-	// checkout (#653 review 1, finding 4).
-	cmd.Env = append(benchProcessEnv(dir, RepoFreeEnv(os.Environ())), "PYTHONDONTWRITEBYTECODE=1")
+	// checkout (#653 review 1, finding 4). Also drop TSP's own `# tsp-git-wrapper-v1` directory from PATH so tests
+	// that push to temporary bare repos do not get blocked by an inherited session publish-guard (#968).
+	cmd.Env = append(withoutTSPGitWrapper(benchProcessEnv(dir, RepoFreeEnv(os.Environ()))), "PYTHONDONTWRITEBYTECODE=1")
 	if pythonRun {
 		// The tree's own packages first: an editable install's .pth or an inherited PYTHONPATH must not decide which
 		// checkout the run reads (#682).
@@ -338,6 +339,46 @@ func runCaptureDetail(dir string, argv []string, timeout time.Duration) (code in
 		code = -1
 	}
 	return code, buf.String(), timedOut, startErr
+}
+
+// tspGitWrapperMarker matches findings.GitWrapperMarker without importing internal/findings
+// (which imports internal/bench). Only directories whose `git` file carries this marker are removed
+// from a test suite's PATH (#968).
+const tspGitWrapperMarker = "# tsp-git-wrapper-v1"
+
+func isTSPGitWrapperDir(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	f, err := os.Open(filepath.Join(dir, "git"))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var buf [512]byte
+	n, _ := f.Read(buf[:])
+	return n > 0 && strings.Contains(string(buf[:n]), tspGitWrapperMarker)
+}
+
+func withoutTSPGitWrapper(environ []string) []string {
+	out := make([]string, len(environ))
+	copy(out, environ)
+	for i, entry := range out {
+		key, val, ok := strings.Cut(entry, "=")
+		if !ok || !strings.EqualFold(key, "PATH") {
+			continue
+		}
+		parts := filepath.SplitList(val)
+		kept := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if isTSPGitWrapperDir(p) {
+				continue
+			}
+			kept = append(kept, p)
+		}
+		out[i] = key + "=" + strings.Join(kept, string(os.PathListSeparator))
+	}
+	return out
 }
 
 // goValueFlags are the go test and build flags whose value may be the next word, so that word is
