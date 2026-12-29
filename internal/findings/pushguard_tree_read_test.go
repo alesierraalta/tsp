@@ -37,6 +37,18 @@ exec %q "$@"
 	return binDir, logFile
 }
 
+func commandEnv(t *testing.T, dir string, extraEnv []string, args ...string) string {
+	t.Helper()
+	c := exec.Command(args[0], args[1:]...)
+	c.Dir = dir
+	c.Env = append(os.Environ(), extraEnv...)
+	b, e := c.CombinedOutput()
+	if e != nil {
+		t.Fatalf("%v: %v: %s", args, e, b)
+	}
+	return strings.TrimSpace(string(b))
+}
+
 func countLines(t *testing.T, path string) int {
 	t.Helper()
 	b, err := os.ReadFile(path)
@@ -68,27 +80,28 @@ func TestPushGuardReadsEachCommitTreeOnceRegardlessOfFileCount(t *testing.T) {
 	command(t, d, "git", "push", "-q", "-u", "origin", "HEAD:main")
 	command(t, d, "git", "fetch", "-q", "origin")
 
-	// Create a second remote branch holding 40 production files and merge it into our feature branch,
-	// exercising filterNeededEntriesWith (maximal remote tips) and dropPathsMatchingCommitWith (merged parent).
+	// Create a second remote branch holding 40 production files (explicitly older timestamp so
+	// origin/main is deterministically the primary base and origin/shared-base is a separate remote tip).
 	command(t, d, "git", "checkout", "-q", "-b", "shared-base")
 	for i := range 40 {
 		put(t, d, fmt.Sprintf("pkg/f%02d.go", i), fmt.Sprintf("package pkg\nfunc F%02d() int { return %d }\n", i, i))
 	}
 	command(t, d, "git", "add", "pkg")
-	command(t, d, "git", "commit", "-qm", "add 40 shared files")
+	commandEnv(t, d, []string{"GIT_AUTHOR_DATE=2025-01-01T00:00:00Z", "GIT_COMMITTER_DATE=2025-01-01T00:00:00Z"}, "git", "commit", "-qm", "add 40 shared files")
 	command(t, d, "git", "push", "-q", "origin", "HEAD:shared-base")
 	command(t, d, "git", "fetch", "-q", "origin")
 
-	// Advance origin/main by one unrelated commit so main and shared-base are distinct maximal remote tips:
-	// now feat-many (branched from the new main and merging shared-base) diffs 40+ files against main while
-	// origin/shared-base already holds those 40 files — exercising both filterNeededEntriesWith and
-	// dropPathsMatchingCommitWith on all 40 files.
+	// Advance origin/main with a newer commit and set origin/HEAD -> origin/main so origin/main is
+	// always selected as the primary boundary, forcing curDiff to contain all 40 pkg/f*.go files
+	// while origin/shared-base already holds them.
 	command(t, d, "git", "checkout", "-q", "main")
 	put(t, d, "unrelated.go", "package sample\nfunc Unrelated() int { return 1 }\n")
 	command(t, d, "git", "add", "unrelated.go")
-	command(t, d, "git", "commit", "-qm", "advance main")
+	commandEnv(t, d, []string{"GIT_AUTHOR_DATE=2025-01-02T00:00:00Z", "GIT_COMMITTER_DATE=2025-01-02T00:00:00Z"}, "git", "commit", "-qm", "advance main")
 	command(t, d, "git", "push", "-q", "origin", "HEAD:main")
+	command(t, bare, "git", "symbolic-ref", "HEAD", "refs/heads/main")
 	command(t, d, "git", "fetch", "-q", "origin")
+	command(t, d, "git", "remote", "set-head", "origin", "main")
 
 	// Feature branch from the new main merges shared-base (40 files already on origin/shared-base)
 	// and adds one own production change that is covered by a recorded TSP round.
