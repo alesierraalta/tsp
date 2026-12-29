@@ -99,3 +99,155 @@ func TestCICompareRefusesWhatItCannotRead(t *testing.T) {
 		})
 	}
 }
+
+func TestCICompareExitsOneWhenBiasedBaselineReturnsToNormal(t *testing.T) {
+	bin := buildCLI(t)
+	dir := t.TempDir()
+	calls := filepath.Join(dir, "calls")
+	// 20 history runs at 185 s, interleaved ci-old (245 s, starting earlier) and ci-new (190 s).
+	script := `#!/bin/sh
+echo "$*" >> ` + calls + `
+for last; do :; done
+r=${last#*/actions/}
+case "$r" in
+  workflows\?*) echo '{"workflows":[{"path":".github/workflows/ci.yml","state":"active"}]}' ;;
+  workflows/ci.yml/runs\?branch=ci-old*)
+    echo '{"workflow_runs":['
+    for i in 101 103 105 107 109; do
+      [ "$i" != 101 ] && echo ','
+      printf '{"id":%d,"run_attempt":1,"created_at":"2026-01-21T10:%02d:00Z","status":"completed","conclusion":"success"}' "$i" "$((i-100))"
+    done
+    echo ']}' ;;
+  workflows/ci.yml/runs\?branch=ci-new*)
+    echo '{"workflow_runs":['
+    for i in 102 104 106 108 110; do
+      [ "$i" != 102 ] && echo ','
+      printf '{"id":%d,"run_attempt":1,"created_at":"2026-01-21T10:%02d:00Z","status":"completed","conclusion":"success"}' "$i" "$((i-100))"
+    done
+    echo ']}' ;;
+  workflows/ci.yml/runs\?created=*)
+    # Include run 101 (ci-old) if created filter uses after.first (10:02) instead of before.first (10:01).
+    echo '{"workflow_runs":['
+    case "$r" in
+      *10%3A02*) printf '{"id":101,"run_attempt":1,"created_at":"2026-01-21T10:01:00Z","status":"completed","conclusion":"success"},' ;;
+    esac
+    for i in $(seq 1 20); do
+      [ "$i" != 1 ] && echo ','
+      printf '{"id":%d,"run_attempt":1,"created_at":"2026-01-%02dT10:00:00Z","status":"completed","conclusion":"success"}' "$i" "$i"
+    done
+    echo ']}' ;;
+  runs/10[13579]/attempts/1/jobs*)
+    echo '{"jobs":[{"name":"test","conclusion":"success","started_at":"2026-01-21T10:00:00Z","completed_at":"2026-01-21T10:04:05Z"}]}' ;;
+  runs/10[2468]/attempts/1/jobs*|runs/110/attempts/1/jobs*)
+    echo '{"jobs":[{"name":"test","conclusion":"success","started_at":"2026-01-21T10:00:00Z","completed_at":"2026-01-21T10:03:10Z"}]}' ;;
+  runs/*/attempts/1/jobs*)
+    echo '{"jobs":[{"name":"test","conclusion":"success","started_at":"2026-01-01T10:00:00Z","completed_at":"2026-01-01T10:03:05Z"}]}' ;;
+  runs/*/attempts/1)
+    echo '{"id":1,"run_attempt":1,"created_at":"2026-01-21T10:00:00Z","status":"completed","conclusion":"success"}' ;;
+  *) echo "HTTP 404: $r" >&2; exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH")}
+	out, code := runCLIEnv(t, bin, env, "ci", "compare", "--json", "--before", "ci-old", "--after", "ci-new")
+	if code != 1 {
+		t.Fatalf("exit %d, want 1\n%s", code, out)
+	}
+	var c ci.Comparison
+	if err := json.Unmarshal([]byte(out), &c); err != nil {
+		t.Fatalf("json: %v\n%s", err, out)
+	}
+	if c.Verdict != ci.CannotTell || !strings.Contains(c.Why, "do not beat normal history") {
+		t.Fatalf("got %s: %s", c.Verdict, c.Why)
+	}
+	// History cutoff must be before ci-old (10:01), not ci-new (10:02), so ci-old run 101 never leaks into history.
+	log, _ := os.ReadFile(calls)
+	if strings.Contains(string(log), "10%3A02") {
+		t.Fatalf("history cutoff used after.first instead of earlier before.first:\n%s", log)
+	}
+}
+
+func TestCICompareSkipsRedundantAttemptReadsAndBoundsHistory(t *testing.T) {
+	bin := buildCLI(t)
+	dir := t.TempDir()
+	calls := filepath.Join(dir, "calls")
+	// 4 before + 4 after (plus 1 failed single-attempt run on after) and 40 history runs.
+	script := `#!/bin/sh
+echo "$*" >> ` + calls + `
+for last; do :; done
+r=${last#*/actions/}
+case "$r" in
+  workflows\?*) echo '{"workflows":[{"path":".github/workflows/ci.yml","state":"active"}]}' ;;
+  workflows/ci.yml/runs\?branch=ci-old*)
+    echo '{"workflow_runs":['
+    for i in 201 202 203 204; do
+      [ "$i" != 201 ] && echo ','
+      printf '{"id":%d,"run_attempt":1,"created_at":"2026-02-20T10:0%d:00Z","status":"completed","conclusion":"success"}' "$i" "$((i-200))"
+    done
+    echo ']}' ;;
+  workflows/ci.yml/runs\?branch=ci-new*)
+    echo '{"workflow_runs":['
+    for i in 211 212 213 214; do
+      [ "$i" != 211 ] && echo ','
+      printf '{"id":%d,"run_attempt":1,"created_at":"2026-02-20T11:0%d:00Z","status":"completed","conclusion":"success"}' "$i" "$((i-210))"
+    done
+    echo ',{"id":215,"run_attempt":1,"created_at":"2026-02-20T11:05:00Z","status":"completed","conclusion":"failure"}'
+    echo ']}' ;;
+  workflows/ci.yml/runs\?created=*)
+    echo '{"workflow_runs":['
+    for i in $(seq 1 40); do
+      [ "$i" != 1 ] && echo ','
+      printf '{"id":%d,"run_attempt":1,"created_at":"2026-01-01T10:00:00Z","status":"completed","conclusion":"success"}' "$i"
+    done
+    echo ']}' ;;
+  runs/20[1-4]/attempts/1/jobs*)
+    echo '{"jobs":[{"name":"test","conclusion":"success","started_at":"2026-02-20T10:00:00Z","completed_at":"2026-02-20T10:04:00Z"}]}' ;;
+  runs/21[1-4]/attempts/1/jobs*)
+    echo '{"jobs":[{"name":"test","conclusion":"success","started_at":"2026-02-20T11:00:00Z","completed_at":"2026-02-20T11:02:30Z"}]}' ;;
+  runs/*/attempts/1/jobs*)
+    echo '{"jobs":[{"name":"test","conclusion":"success","started_at":"2026-01-01T10:00:00Z","completed_at":"2026-01-01T10:03:50Z"}]}' ;;
+  runs/215/attempts/1)
+    echo '{"id":215,"run_attempt":1,"created_at":"2026-02-20T11:05:00Z","status":"completed","conclusion":"failure"}' ;;
+  runs/*/attempts/1)
+    echo '{"id":1,"run_attempt":1,"created_at":"2026-02-20T10:00:00Z","status":"completed","conclusion":"success"}' ;;
+  *) echo "HTTP 404: $r" >&2; exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH")}
+	out, code := runCLIEnv(t, bin, env, "ci", "compare", "--json", "--before", "ci-old", "--after", "ci-new")
+	if code != 0 {
+		t.Fatalf("exit %d, want 0\n%s", code, out)
+	}
+	var c ci.Comparison
+	if err := json.Unmarshal([]byte(out), &c); err != nil {
+		t.Fatalf("json: %v\n%s", err, out)
+	}
+	if len(c.After.LeftOut) != 1 || c.After.LeftOut[0].Run != 215 || c.After.LeftOut[0].Why != "ended in failure" {
+		t.Fatalf("left out: %+v", c.After.LeftOut)
+	}
+	logBytes, _ := os.ReadFile(calls)
+	lines := strings.Split(strings.TrimSpace(string(logBytes)), "\n")
+	var attemptHeads, histJobs int
+	for _, l := range lines {
+		if strings.HasSuffix(l, "/attempts/1") {
+			attemptHeads++
+		}
+		if strings.Contains(l, "/runs/215/") {
+			t.Fatalf("fetched failed single-attempt run 215 redundantly: %q", l)
+		}
+		if strings.Contains(l, "/jobs") && !strings.Contains(l, "/runs/20") && !strings.Contains(l, "/runs/21") {
+			histJobs++
+		}
+	}
+	if attemptHeads != 0 {
+		t.Fatalf("made %d redundant /attempts/1 calls for single-attempt runs, want 0", attemptHeads)
+	}
+	if histJobs > 30 {
+		t.Fatalf("fetched %d history job lists, want <= 30", histJobs)
+	}
+}

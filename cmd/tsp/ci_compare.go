@@ -17,7 +17,7 @@ import (
 )
 
 // ciHistoryRuns is how many runs before the change say what this CI usually takes.
-const ciHistoryRuns = 100
+const ciHistoryRuns = 30
 
 // runCICompare says whether the runs after a change are faster than those before it, or that it cannot be told.
 func runCICompare(args []string) int {
@@ -63,7 +63,7 @@ func runCICompare(args []string) int {
 			return fail(fmt.Sprintf("run %d is on both sides", id))
 		}
 	}
-	usual, err := gh.usual(name, is)
+	usual, err := gh.usual(name, was, is)
 	answer := ci.Compare(was.Side, is.Side, usual)
 	answer.Workflow = name
 	if err != nil {
@@ -148,30 +148,41 @@ func (h ciHistory) heads(workflow, word string) ([]ciRunHead, error) {
 // attempts times every attempt of the runs. One that did not end well, or could not be read, is left out by name.
 func (h ciHistory) attempts(s *ciSide, heads []ciRunHead) {
 	type attempt struct {
-		run     int64
-		number  int
-		seconds float64
-		why     string
+		run        int64
+		number     int
+		known      bool
+		status     string
+		conclusion string
+		seconds    float64
+		why        string
 	}
 	var all []attempt
 	for _, r := range heads {
-		for n := 1; n <= max(1, r.Attempt); n++ {
-			all = append(all, attempt{run: r.ID, number: n})
+		last := max(1, r.Attempt)
+		for n := 1; n <= last; n++ {
+			a := attempt{run: r.ID, number: n}
+			if n == last && r.Status != "" {
+				a.known, a.status, a.conclusion = true, r.Status, r.Conclusion
+			}
+			all = append(all, a)
 		}
 	}
 	ciEach(len(all), func(i int) {
 		a := &all[i]
-		var head ciRunHead
-		if err := h.get(&head, fmt.Sprintf("runs/%d/attempts/%d", a.run, a.number)); err != nil {
-			a.why = "could not be read"
-			return
+		if !a.known {
+			var head ciRunHead
+			if err := h.get(&head, fmt.Sprintf("runs/%d/attempts/%d", a.run, a.number)); err != nil {
+				a.why = "could not be read"
+				return
+			}
+			a.status, a.conclusion = head.Status, head.Conclusion
 		}
-		if head.Status != "completed" {
+		if a.status != "completed" {
 			a.why = "has not ended"
 			return
 		}
-		if head.Conclusion != "success" {
-			a.why = "ended in " + head.Conclusion
+		if a.conclusion != "success" {
+			a.why = "ended in " + a.conclusion
 			return
 		}
 		jobs, err := h.jobs(a.run, a.number)
@@ -190,15 +201,19 @@ func (h ciHistory) attempts(s *ciSide, heads []ciRunHead) {
 	}
 }
 
-// usual is the seconds of the successful runs created before the first one of the group after the change.
-func (h ciHistory) usual(workflow string, after ciSide) ([]float64, error) {
-	runs, _, err := h.runs(workflow+"/runs?created="+url.QueryEscape("<"+after.first.Format(time.RFC3339))+"&", ciHistoryRuns)
+// usual is the seconds of the successful runs created before the first run of either group.
+func (h ciHistory) usual(workflow string, before, after ciSide) ([]float64, error) {
+	first := after.first
+	if !before.first.IsZero() && (first.IsZero() || before.first.Before(first)) {
+		first = before.first
+	}
+	runs, _, err := h.runs(workflow+"/runs?created="+url.QueryEscape("<"+first.Format(time.RFC3339))+"&", ciHistoryRuns)
 	if err != nil {
 		return nil, err
 	}
 	var out []float64
 	for _, r := range runs {
-		if len(r.Jobs) > 0 && !after.ids[r.ID] {
+		if len(r.Jobs) > 0 && !before.ids[r.ID] && !after.ids[r.ID] {
 			out = append(out, r.Total())
 		}
 	}

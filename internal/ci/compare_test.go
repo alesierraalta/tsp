@@ -76,6 +76,31 @@ func TestAGroupTakenFromTheSlowestDaysIsSaid(t *testing.T) {
 	}
 }
 
+func TestABiasedBaselineWhereAfterMatchesHistoryCannotTell(t *testing.T) {
+	history := []float64{178, 184, 191, 180, 188, 195, 176, 182, 189, 185, 192, 179, 186, 190, 183, 187, 194, 181, 185, 188}
+	before := side("ci-old", 239, 242, 246, 248, 255)
+	for _, c := range []struct {
+		name  string
+		after ci.Side
+		want  ci.Verdict
+		why   string
+	}{
+		{"after sits at normal history", side("ci-new", 186, 189, 190, 192, 194), ci.CannotTell, "do not beat normal history"},
+		{"after barely below history median", side("ci-new", 181, 182, 183, 184, 185), ci.CannotTell, "do not beat normal history"},
+		{"after genuinely beats normal history", side("ci-new", 156, 158, 160, 162, 164), ci.Faster, "shorter"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := ci.Compare(before, c.after, history)
+			if got.Verdict != c.want || !strings.Contains(got.Why, c.why) {
+				t.Fatalf("got %s: %s (notes: %q)", got.Verdict, got.Why, got.Notes)
+			}
+			if c.want == ci.Faster && len(got.Notes) == 0 {
+				t.Fatalf("expected biased-baseline note when verdict stays faster")
+			}
+		})
+	}
+}
+
 func TestTheTextShowsEveryTimeAndWhatWasLeftOut(t *testing.T) {
 	before := side("main", 300, 280, 290, 310)
 	before.LeftOut = []ci.Untimed{{Run: 9, Attempt: 2, Why: "ended in cancelled"}}

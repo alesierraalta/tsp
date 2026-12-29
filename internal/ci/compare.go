@@ -68,25 +68,41 @@ func Compare(before, after Side, history []float64) Comparison {
 	a, b := before.seconds(), after.seconds()
 	before.Median, after.Median = median(a), median(b)
 	c := Comparison{Verdict: CannotTell, Before: before, After: after}
-	c.Notes = notes(before, after, history)
 	if len(a) < MinEach || len(b) < MinEach {
 		c.Why = fmt.Sprintf("too few runs: %d before and %d after, and each side needs %d. Run the same commits again and compare them", len(a), len(b), MinEach)
+		c.Notes = notes(before, after, history, true)
 		return c
 	}
 	p := byChance(a, b)
 	c.Chance = &p
 	size := after.Median - before.Median
+	biased := biasedSlow(before, history)
 	switch {
 	case p > chance:
 		c.Why = "the difference is inside what runs of the same CI differ by"
 	case math.Abs(size) < max(leastSeconds, leastRatio*before.Median):
 		c.Why = "the difference is too small to notice"
+	case size < 0 && biased && !beatsHistory(after.Median, history):
+		c.Why = fmt.Sprintf("the runs before were unusually slow (median %s vs %s in history), and the runs after (%s) do not beat normal history; `tsp ci` says when it became slow",
+			span(before.Median), span(median(history)), span(after.Median))
+		c.Notes = notes(before, after, history, false)
+		return c
 	case size < 0:
 		c.Verdict, c.Why = Faster, fmt.Sprintf("the median wait is %s shorter (%.0f%%)", span(-size), -100*size/before.Median)
 	default:
 		c.Verdict, c.Why = Slower, fmt.Sprintf("the median wait is %s longer (%.0f%%)", span(size), 100*size/before.Median)
 	}
+	c.Notes = notes(before, after, history, true)
 	return c
+}
+
+func biasedSlow(before Side, history []float64) bool {
+	return len(history) >= MinRuns && before.Median > quantile(history, 0.75)
+}
+
+func beatsHistory(afterMedian float64, history []float64) bool {
+	usual := median(history)
+	return usual-afterMedian >= max(leastSeconds, leastRatio*usual)
 }
 
 func (s Side) seconds() []float64 {
@@ -97,9 +113,9 @@ func (s Side) seconds() []float64 {
 	return out
 }
 
-func notes(before, after Side, history []float64) []string {
+func notes(before, after Side, history []float64, warnBiased bool) []string {
 	var out []string
-	if len(history) >= MinRuns && before.Median > quantile(history, 0.75) {
+	if warnBiased && biasedSlow(before, history) {
 		out = append(out, fmt.Sprintf("the runs before are slower than three in four of the last %d: their median is %s and that of the history %s. "+
 			"Part of a gain may be CI going back to normal; `tsp ci` says when it became slow", len(history), span(before.Median), span(median(history))))
 	}
